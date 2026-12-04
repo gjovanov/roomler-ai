@@ -239,7 +239,9 @@ pub trait FleetLifecycle: Send + Sync {
 /// admin, or left), `chat` owns room membership (`POST …/room/{room_id}/leave`)
 /// and the room itself (`DELETE …/room/{room_id}`, which ends every membership
 /// of the room at once). A module that admitted something on a membership
-/// withdraws it here: `network` the person's tunnel clients in the org, `fleet`
+/// withdraws it here: `remote` the remote-control sessions the person controls
+/// on the org's devices (FR-163), `network` the person's tunnel clients in the
+/// org, `fleet`
 /// the enrollment keys they minted there, `conference` the call seats they hold
 /// (`media:join` admitted them as a member) and the call of a deleted room,
 /// `chat` their room memberships.
@@ -288,11 +290,13 @@ pub trait MembershipLifecycle: Send + Sync {
         Ok(())
     }
 
-    /// Who holds which role in the org `tenant_id` changed, or a role of it
-    /// was deleted: called AFTER the write, by every writer of a member's
-    /// roles (assign, unassign, delete, a member added with roles, an invite
-    /// redeemed). A holder that compiled role-scoped rules ahead of their use
-    /// recompiles them.
+    /// Who holds which role in the org `tenant_id` changed, a role of it was
+    /// deleted, or what a role or a device admits changed: called AFTER the
+    /// write, by every writer of a member's roles (assign, unassign, delete, a
+    /// member added with roles, an invite redeemed), of a role's permissions,
+    /// and of a device's allow-list or owner (FR-163). A holder that compiled
+    /// role-scoped rules ahead of their use recompiles them, and one that
+    /// admitted someone on them decides again.
     ///
     /// ⚠️ It must return at once and cannot fail the write that already
     /// happened: an implementation schedules its work (and coalesces a

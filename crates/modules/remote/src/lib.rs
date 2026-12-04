@@ -135,6 +135,11 @@ pub struct RemoteState {
     /// rejoin runs the gate at most once per 5 s per session and viewer, and
     /// always before a bind or a relay.
     pub rejoin_gates: Arc<rejoin::GateRuns>,
+    /// FR-163 — the access passes this pod has finished, by kind
+    /// ([`access::AccessPasses`]). The integration tests' counting seam;
+    /// nothing reads it in production.
+    #[doc(hidden)]
+    pub access_passes: Arc<access::AccessPasses>,
 }
 
 impl std::ops::Deref for RemoteState {
@@ -176,6 +181,7 @@ impl Module for RemoteState {
             sweep_cursor: Arc::new(sweep::Cursor::default()),
             resume_gate_runs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             rejoin_gates: Arc::new(rejoin::GateRuns::new()),
+            access_passes: Arc::new(access::AccessPasses::default()),
             fleet,
             core,
         };
@@ -187,6 +193,10 @@ impl Module for RemoteState {
         // socket: does your hub hold this session?
         sweep::spawn(state.clone());
         dead_rows::wire_session_held(&state);
+        // FR-163 — what another pod asks at a membership or rights change,
+        // and this pod's re-check of its own sessions.
+        access::wire_recheck(&state);
+        access::spawn_recheck(&state);
         // The agent socket is fleet's; this module's arm (the session-stats
         // merge) is dispatched to it by `ClientMsg::namespace()` (P5c).
         // FR-138 — and its lifecycle answers a hello's claims on the sessions
@@ -401,4 +411,20 @@ impl Module for RemoteState {
             },
         ]
     }
+
+    /// FR-163 — the membership hooks: a removal from an org, or a change of
+    /// roles or rights in it, ends the sessions it does not admit
+    /// ([`access::AccessHooks`]).
+    fn hooks(&self) -> roomler_core::Hooks {
+        access::hooks(self)
+    }
 }
+
+/// FR-163 — a person's remote-control access ends with their membership of
+/// the device's org or their right to control it: the admission rule's
+/// owner half, the membership hooks, each pod's re-check and their lines. At
+/// the end of the file so no anchor above moves.
+pub mod access;
+/// FR-163 — the passes a change asks for, at most one per key at a time on a
+/// pod ([`pass_queue::PassQueue`]).
+mod pass_queue;

@@ -204,9 +204,11 @@ pub async fn update(
 
     // Read the role's CURRENT mask so only the delta is gated. Tenant-scoped,
     // so a role id from another org is a 404 rather than a cross-tenant read.
+    let mut mask_changed = false;
     if let Some(requested) = body.permissions {
         let existing = state.roles.base.find_by_id_in_tenant(tid, rid).await?;
         check_grant(held, existing.permissions, requested)?;
+        mask_changed = existing.permissions != requested;
     }
 
     state
@@ -221,6 +223,11 @@ pub async fn update(
             body.position,
         )
         .await?;
+    // FR-163 — after the write: what the role admits changed, so what its
+    // holders were admitted on is decided again (`org_roles_changed`).
+    if mask_changed {
+        state.hooks.org_roles_changed(tid).await;
+    }
 
     Ok(Json(serde_json::json!({ "updated": true })))
 }

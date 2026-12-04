@@ -500,8 +500,9 @@ const FIELDS = {
   model: ['viewer_rx_bps', 'model_capacity_bps', 'model_floor_bps', 'model_floor_push_back', 'model_rule', 'model_fell', 'pipe_measured_by'],
   // open path (media_delivery.rs, FR-148 O10), in the order `emit_open` writes them
   open: ['pump', 'open_path', 'ssthresh', 'rwnd', 'cwnd', 'inflight_bytes', 'pending_bytes', 'max_payload', 'fast_retransmits', 't3_expiries'],
-  // FR-148 P0 step 4b: the train's line (media_probe.rs `emit_train`), its ran and skip forms in their order (trainSession)
-  train: ['pump', 'entry', 'ran', 'why', 'end', 'stop', 'low_bps', 'high_bps', 'carrier', 'duration_ms', 'written', 't3_expiries', 'losses_after_stop', 'cwnd_at_handoff', 'reset', 'reset_refusal', 'first_frame_after_ms', 'budget', 'lane', 'span_ms'],
+  // FR-148 P0 step 4b: the train's line (media_probe.rs `emit_train`), its ran and skip forms in their order (trainSession);
+  // 4b-10's `first_write_ago_ms` places its span
+  train: ['pump', 'entry', 'ran', 'why', 'end', 'stop', 'low_bps', 'high_bps', 'carrier', 'duration_ms', 'written', 't3_expiries', 'losses_after_stop', 'cwnd_at_handoff', 'reset', 'reset_refusal', 'first_frame_after_ms', 'budget', 'lane', 'span_ms', 'first_write_ago_ms'],
   // FR-148 P0: the target lines (peer.rs), after `a -> b bps`
   target: ['why', 'deferred'],
   landed: ['why'],
@@ -2280,7 +2281,7 @@ function selfTest() {
     const inOrder = (sub, all) => sub.every((k, i) => all.indexOf(k) > (i ? all.indexOf(sub[i - 1]) : -1));
     check(
       "source: the train's row names each form's fields in the order emit_train writes them, the skip form whole, and the four its T3 prose names",
-      ranArm.length === 40 &&
+      ranArm.length === 43 &&
         skipArm.join(',') === ['session_id'].concat(TRAIN_SKIP).join(',') &&
         inOrder(ranRow, ranArm) &&
         FIELDS.train.filter((k) => skipArm.includes(k)).join(',') === TRAIN_SKIP.join(',') &&
@@ -2319,6 +2320,18 @@ function selfTest() {
         mp.includes('inner.facts.span = Some(at.duration_since(first));') &&
         mp.includes('let until = state.stopped_at().unwrap_or_else(Instant::now) + RESTORE_FOR;'),
       restoreFor && restoreFor[1],
+    );
+    // Where the span lies, exactly (4b-10): `of` reads the first write's age
+    // from the first write the span is measured from, every ran line has
+    // one, and the task writes the line it builds with no wait between.
+    check(
+      'source: where the span lies, exactly: first_write_ago read in of from the first write the span is measured from, and the line written at once',
+      mp.includes('let Some(first_write) = inner.first_write else {\n            return Some(Self::skipped(ctx, Why::Ended(end)));\n        };') &&
+        mp.includes('first_write_ago: Some(Instant::now().saturating_duration_since(first_write)),') &&
+        mp.includes('if let (Some(first), None) = (inner.first_write, inner.span_end) {') &&
+        mp.includes('first_write_ago_ms = %OrNone(train.first_write_ago.map(whole_ms)),') &&
+        mp.includes('tokio::spawn(train_then_line(link, Arc::clone(&state), life, ctx));') &&
+        mp.includes('    run(link, Arc::clone(&state), life).await;\n    if let Some(line) = TrainLine::of(ctx, &state) {\n        emit_train(&line);\n    }\n}\n'),
     );
   } catch (e) {
     check('source files readable', false, e.message);
@@ -3054,16 +3067,25 @@ function selfTest() {
     first_frame_after_ms: '219',
     others_bytes: '2404',
     control_wait_max_ms: '12',
+    control_wait_least_ms: '84',
+    control_found_ms: '3',
     budget: 'shadow',
     lane: 'off',
     acks: '57',
     ack_gap_max_ms: '41',
     step_gap_max_ms: '2',
     span_ms: '1576',
+    first_write_ago_ms: '1587',
   };
   const TRAIN_SKIPPED = { pump: 'ffmpeg-dc', entry: 'open', ran: false, why: 'follower', carrier: 'turn_udp', budget: 'shadow', lane: 'off' };
   /** A train line at `sec`: the ran form, or with `ran: false` the skip form, `o` over it. */
   const trainRaw = (sec, sid, o) => raw(sec, TRAIN_MSG, Object.assign({ session_id: sid }, o && o.ran === false ? TRAIN_SKIPPED : TRAIN_RAN, o));
+  /** A ran line as an agent before 4b-10 writes it: without the three fields 4b-10 adds. */
+  const trainOld = (sec, sid, o) => {
+    const line = trainRaw(sec, sid, o);
+    for (const k of ['control_wait_least_ms', 'control_found_ms', 'first_write_ago_ms']) delete line.fields[k];
+    return line;
+  };
   // FR-148 O26, end to end. Session R on the mesh relay, from an agent with
   // `loss` that runs the open-time train; session P on the mesh relay, from
   // an agent before 0.4.227. (i) The train's restore wrote back a one-packet
@@ -3167,21 +3189,27 @@ function selfTest() {
   check('O26: the --rows text, read back offline, renders byte for byte as the direct read', renderRows([o26Text], {}) === o26, firstDiffOf(o26, renderRows([o26Text], {})));
   // FR-148 P0 step 4b: the open-time train's line, and the delivery lines
   // beside its span (trainSession). Session A: the agent test's own ran line
-  // (a `delay` stop, a `lowered` reset, span_ms 1,576) at +11 s, its
-  // `written` an Int64, and three delivery lines with the budget's fields: a
-  // first window of 5 s that ends inside the RESTORE_FOR the line allows
-  // before its span, the next, which holds the span, and one after it. Its
-  // model line after the span rules `probe`, and a delivery line carries two
-  // of the train's names, which stay in the database. Session B: a `budget`
-  // stop on a direct pair, and after its span a delivery line whose
-  // `train_held` counts a verdict. Session C: a ran line without `span_ms`,
-  // and a verdict that no span placed can hold. Session D: the budget `off`,
-  // so no budget fields. Session E: a follower's skip line at each join.
-  // Then a ran line per stop the line carries, a skip line per why the agent
-  // writes, a word this build does not know, and a session with no line.
+  // (a `delay` stop, a `lowered` reset, span_ms 1,576, its first write
+  // 1,587 ms before it) at +11 s, its `written` an Int64, and three delivery
+  // lines with the budget's fields: a first window of 5 s that ends before
+  // the first write, inside the RESTORE_FOR a line before 4b-10 allows before
+  // its span, the next, which holds the span, and one after it. Its model
+  // line after the span rules `probe`, and a delivery line carries two of
+  // the train's names, which stay in the database. Session B: a line from
+  // before 4b-10, a `budget` stop on a direct pair: a window with a verdict
+  // that ends inside the RESTORE_FOR before its span, and after its span a
+  // delivery line whose `train_held` counts a verdict. Session C: a ran line
+  // without `span_ms`, and a verdict that no span placed can hold. Session D:
+  // the budget `off`, so no budget fields. Session E: a follower's skip line
+  // at each join. Session F (4b-10): a line whose first write was 4 s before
+  // it, and three windows with a verdict each: one that ends before the first
+  // write, one that meets the span, and one that starts after the span's end,
+  // before the line; a line before 4b-10 would place all three beside its
+  // span. Then a ran line per stop the line carries, a skip line per why the
+  // agent writes, a word this build does not know, and a session with no line.
   const T4 = 3000;
   const long = (n) => ({ toNumber: () => n });
-  const [sA, sB, sC, sD, sE, sN] = ['d4b1', 'd4b2', 'd4b3', 'd4b4', 'd4b5', 'd4b6'].map(oid);
+  const [sA, sB, sC, sD, sE, sN, sF] = ['d4b1', 'd4b2', 'd4b3', 'd4b4', 'd4b5', 'd4b6', 'd4b7'].map(oid);
   const bq = (sec, sid, o) => dq(sec, sid, Object.assign({ train_held: '(0, 0)', budget_held: '(0, 12)', budget_rate_bps: 0, budget_still: '(0, 0)' }, o));
   const carried = (sec, sid, carrier, relayTransport) =>
     raw(sec, 'session carrier recorded (FR-102 P9c)', { session_id: sid, carrier, relay_transport: relayTransport, local_typ: carrier === 'direct' ? 'Host' : 'Relay', remote_typ: 'Srflx' });
@@ -3198,7 +3226,7 @@ function selfTest() {
     bq(T4 + 25, sA, { budget_held: '(0, 50)', budget_rate_bps: 2100000 }),
     carried(T4 + 100, sB, 'direct', 'none'),
     bq(T4 + 108, sB, { span_ms: 8000, train_held: '(0, 1)', budget_held: '(0, 9)', budget_rate_bps: 11800000 }),
-    trainRaw(T4 + 111, sB, { carrier: 'direct', stop: 'budget', low_bps: '12000000', high_bps: 'none', floor_only: 'true', duration_ms: '402', written: 600000, losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '61', span_ms: '930' }),
+    trainOld(T4 + 111, sB, { carrier: 'direct', stop: 'budget', low_bps: '12000000', high_bps: 'none', floor_only: 'true', duration_ms: '402', written: 600000, losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '61', span_ms: '930' }),
     bq(T4 + 118, sB, { budget_held: '(0, 31)', budget_rate_bps: 9600000 }),
     bq(T4 + 128, sB, { train_held: '(1, 2)', budget_held: '(0, 30)', budget_rate_bps: 9100000 }),
     carried(T4 + 200, sC, 'turn', 'tcp'),
@@ -3215,7 +3243,14 @@ function selfTest() {
   ]
     .concat(T4_STOPS.map((w, i) => trainRaw(T4 + 500 + i, oid(`d4a${i}`), w === 'none' ? noReading : { stop: w })))
     .concat(T4_WHYS.map((w, i) => trainRaw(T4 + 600 + i, oid(`d4${(0xc0 + i).toString(16)}`), { ran: false, why: w, pump: w === 'vp9_444' ? 'vp9-444-dc' : 'ffmpeg-dc' })))
-    .concat([trainRaw(T4 + 700, oid('d4e0'), { ran: false, why: 'a_why_from_the_future' })]);
+    .concat([trainRaw(T4 + 700, oid('d4e0'), { ran: false, why: 'a_why_from_the_future' })])
+    .concat([
+      carried(T4 + 740, sF, 'turn', 'udp'),
+      bq(T4 + 766.5, sF, { span_ms: 3000, train_held: '(0, 1)' }),
+      bq(T4 + 768, sF, { span_ms: 3000, train_held: '(0, 2)' }),
+      trainRaw(T4 + 771, sF, { first_write_ago_ms: '4000' }),
+      bq(T4 + 779, sF, { train_held: '(0, 1)' }),
+    ]);
   const t4Set = { tenant: FX.tenant, agent: FX.agent, from: new Date(at(B + T4 - 60)), to: new Date(at(B + T4 + 800)), limit: 1000 };
   const t4Served = serverRows(timelinePipeline(t4Set), t4Lines);
   const t4Ids = masks();
@@ -3236,6 +3271,7 @@ function selfTest() {
     return a < 0 ? [] : t4l.slice(a, b);
   };
   const placed = (sec, span) => `; the span ended at or before this line, at most 5 s before it: its first write from ${clock(epochMs(at(B + sec)) - span - 5000)} to ${clock(epochMs(at(B + sec)) - span)}`;
+  const exactly = (sec, ago, span) => `; its first write at ${clock(epochMs(at(B + sec)) - ago)}, first_write_ago_ms before this line, and its span from it to ${clock(epochMs(at(B + sec)) - ago + span)}`;
   const TRAIN_ROW = '| open-time train (FR-148 P0, 4b): lines / ran / skip lines by why; delivery lines beside its span / with a verdict in a span (train_held) / of those, beside no span placed | ';
   try {
     const fs = require('fs');
@@ -3250,7 +3286,7 @@ function selfTest() {
     const stored = (v) => (typeof v === 'object' && v !== null && typeof v.toNumber === 'function' ? String(v.toNumber()) : String(v));
     check(
       "4b: the fixture's lines are the agent test's own, field for field, as the uploader stores them",
-      ranWant.length === 40 &&
+      ranWant.length === 43 &&
         ranWant[0][0] === 'session_id' &&
         ranWant.slice(1).map((x) => x[0]).join(',') === Object.keys(TRAIN_RAN).join(',') &&
         ranWant.slice(1).every(([k, v]) => stored(TRAIN_RAN[k]) === v) &&
@@ -3277,12 +3313,12 @@ function selfTest() {
   } catch (e) {
     check('the agent test is readable beside this script', false, e.message);
   }
-  check('4b: every line read, each in its session', t4Served.length === t4Lines.length && t4r.sessions.length === 32, `${t4Served.length} of ${t4Lines.length}; ${t4r.sessions.length} sessions`);
+  check('4b: every line read, each in its session', t4Served.length === t4Lines.length && t4r.sessions.length === 33, `${t4Served.length} of ${t4Lines.length}; ${t4r.sessions.length} sessions`);
   const rowA =
     'pump=ffmpeg-dc entry=open ran=true end=stopped stop=delay low_bps=7663200 high_bps=9216000 carrier=turn_udp duration_ms=1204 written=114000 t3_expiries=0 losses_after_stop=(0,1) cwnd_at_handoff=4380 reset=lowered reset_refusal=inflight first_frame_after_ms=219 budget=shadow lane=off span_ms=1576';
   check(
-    "4b: the agent test's own ran line prints FIELDS.train as written, in its order, and where its span lies",
-    t4Session(sA).includes(`${at3(T4 + 11, 'train')}${rowA}${placed(T4 + 11, 1576)}`),
+    "4b: the agent test's own ran line prints FIELDS.train as written, in its order, and where its span lies: its first write first_write_ago_ms before it (4b-10)",
+    t4Session(sA).includes(`${at3(T4 + 11, 'train')}${rowA} first_write_ago_ms=1587${exactly(T4 + 11, 1587, 1576)}`),
     t4Session(sA)
       .filter((l) => / {2}train {4}/.test(l))
       .join(' | '),
@@ -3302,7 +3338,7 @@ function selfTest() {
     '4b: each stop the line carries prints as written, a send_failed with no reading as none',
     T4_STOPS.every((w, i) => {
       const row = t4Session(oid(`d4a${i}`)).find((l) => l.startsWith(at3(T4 + 500 + i, 'train'))) || '';
-      return w === 'none' ? row.includes(' ran=true end=send_failed stop=none low_bps=none high_bps=none ') : row.includes(` ran=true end=stopped stop=${w} `) && row.endsWith(placed(T4 + 500 + i, 1576));
+      return w === 'none' ? row.includes(' ran=true end=send_failed stop=none low_bps=none high_bps=none ') : row.includes(` ran=true end=stopped stop=${w} `) && row.endsWith(exactly(T4 + 500 + i, 1587, 1576));
     }),
     T4_STOPS.map((w, i) => t4Session(oid(`d4a${i}`)).find((l) => l.startsWith(at3(T4 + 500 + i, 'train')))).join(' | '),
   );
@@ -3320,10 +3356,8 @@ function selfTest() {
   );
   const budgetRows = (sid) => t4Session(sid).filter((l) => / {2}budget {3}/.test(l));
   check(
-    '4b: the budget rows beside the span: the window that ends inside the RESTORE_FOR before it, the one that holds it, not the one after; a budget off writes none',
-    budgetRows(sA).join('\n') ===
-      [`${at3(T4 + 5, 'budget')}train_held=(0, 0) budget_held=(0, 12) budget_rate_bps=0 budget_still=(0, 0)`, `${at3(T4 + 15, 'budget')}train_held=(0, 3) budget_held=(1, 40) budget_rate_bps=7480000 budget_still=(1, 340)`].join('\n') &&
-      budgetRows(sD).length === 0,
+    '4b: the budget rows beside the span: not the window that ends before the first write, inside the RESTORE_FOR a line before 4b-10 allows (B has one), the one that holds the span, not the one after; a budget off writes none',
+    budgetRows(sA).join('\n') === `${at3(T4 + 15, 'budget')}train_held=(0, 3) budget_held=(1, 40) budget_rate_bps=7480000 budget_still=(1, 340)` && budgetRows(sD).length === 0,
     budgetRows(sA).concat(budgetRows(sD)).join(' | '),
   );
   check(
@@ -3338,8 +3372,27 @@ function selfTest() {
     budgetRows(sB).concat(budgetRows(sC)).join(' | '),
   );
   check(
-    '4b: a ran line without span_ms places no span',
-    t4Session(sC).some((l) => l.startsWith(at3(T4 + 211, 'train')) && l.endsWith(' span_ms=none; no span_ms: the span is not placed')),
+    '4b-10: a ran line from before 4b-10 prints first_write_ago_ms as -, and its first write at or before, as before',
+    t4Session(sB).some((l) => l.startsWith(at3(T4 + 111, 'train')) && l.endsWith(` first_frame_after_ms=61 budget=shadow lane=off span_ms=930 first_write_ago_ms=-${placed(T4 + 111, 930)}`)),
+    t4Session(sB)
+      .filter((l) => / {2}train {4}/.test(l))
+      .join(' | '),
+  );
+  const exactRows = t4Session(sF).filter((l) => / {2}(?:train {4}|budget {3})/.test(l));
+  check(
+    "4b-10: the line's first_write_ago_ms places its span exactly: its first write the line's time less it, the span span_ms on; a window that ends before the first write, or starts after the span's end, is not beside it, where a line before 4b-10 would place both",
+    exactRows.join('\n') ===
+      [
+        `${at3(T4 + 766.5, 'budget')}train_held=(0, 1) budget_held=(0, 12) budget_rate_bps=0 budget_still=(0, 0); train_held counts a verdict, and its window meets no span placed`,
+        `${at3(T4 + 768, 'budget')}train_held=(0, 2) budget_held=(0, 12) budget_rate_bps=0 budget_still=(0, 0)`,
+        `${at3(T4 + 771, 'train')}${rowA} first_write_ago_ms=4000${exactly(T4 + 771, 4000, 1576)}`,
+        `${at3(T4 + 779, 'budget')}train_held=(0, 1) budget_held=(0, 12) budget_rate_bps=0 budget_still=(0, 0); train_held counts a verdict, and its window meets no span placed`,
+      ].join('\n'),
+    exactRows.join(' | '),
+  );
+  check(
+    '4b: a ran line without span_ms places no span, whatever its first_write_ago_ms',
+    t4Session(sC).some((l) => l.startsWith(at3(T4 + 211, 'train')) && l.endsWith(' span_ms=none first_write_ago_ms=1587; no span_ms: the span is not placed')),
     t4Session(sC)
       .filter((l) => / {2}train {4}/.test(l))
       .join(' | '),
@@ -3347,20 +3400,21 @@ function selfTest() {
   check(
     "4b: each session's train row: lines, ran, skip lines by why; the delivery lines beside its span, those with a verdict in a span, and of those the ones beside none",
     [
-      [sA, '1 / 1 / -; 2 / 1 / 0'],
+      [sA, '1 / 1 / -; 1 / 1 / 0'],
       [sB, '1 / 1 / -; 2 / 2 / 1'],
       [sC, '1 / 1 / -; - / 1 / 1'],
       [sD, '1 / 1 / -; 0 / 0 / 0'],
       [sE, '2 / 0 / follower 2; - / 0 / 0'],
       [sN, '0 / 0 / -; - / 0 / 0'],
+      [sF, '1 / 1 / -; 1 / 3 / 2'],
     ].every(([sid, cells]) => t4Session(sid).includes(`${TRAIN_ROW}${cells} |`)),
-    [sA, sB, sC, sD, sE, sN].map((sid) => (t4Session(sid).find((l) => l.startsWith(TRAIN_ROW)) || '-').slice(TRAIN_ROW.length)).join(' | '),
+    [sA, sB, sC, sD, sE, sN, sF].map((sid) => (t4Session(sid).find((l) => l.startsWith(TRAIN_ROW)) || '-').slice(TRAIN_ROW.length)).join(' | '),
   );
   const deviceTrain = "| sessions by the open-time train's line (FR-148 P0, 4b): ran / skip lines only / no line; skip lines by why | ";
   check(
     "4b: the device row: the sessions by their train's lines, and the skip lines by why, an unknown word by its name",
     t4l.includes(
-      `${deviceTrain}12 / 19 / 1; follower 3, vp9_444 1, spilled 1, redispatch 1, stats_path 1, mesh_relay 1, carrier_unknown 1, budget_on 1, deadline_on 1, path_model_off 1, session_end 1, pump_ended 1, gone 1, no_association 1, no_channel 1, no_snapshot 1, first_frame_first 1, a_why_from_the_future 1 |`,
+      `${deviceTrain}13 / 19 / 1; follower 3, vp9_444 1, spilled 1, redispatch 1, stats_path 1, mesh_relay 1, carrier_unknown 1, budget_on 1, deadline_on 1, path_model_off 1, session_end 1, pump_ended 1, gone 1, no_association 1, no_channel 1, no_snapshot 1, first_frame_first 1, a_why_from_the_future 1 |`,
     ),
     t4l.find((l) => l.startsWith(deviceTrain)),
   );
@@ -3672,14 +3726,18 @@ function selfTest() {
  * skip form's (TRAIN_SKIP); `none` where the line says a value does not
  * exist, `-` where it carries no such field.
  *
- * Where the span lies. The line names no instant but its own. The task writes
- * it once `run` has returned (`TrainLine::of`), and `run` returns once the
- * span and the restore loop have both ended: the span (`span_ms` from the
- * train's first write) ended at or before the line. The loop ends RESTORE_FOR
- * after the stop at most, and the stop is at or before the span's end, so the
- * span ended at most RESTORE_FOR before the line. A ran row says where its
- * first write lies: from the line's time less `span_ms` and RESTORE_FOR to
- * the line's time less `span_ms`. A ran line without `span_ms` places none.
+ * Where the span lies. From 4b-10 the line names the train's first write:
+ * `first_write_ago_ms` before the line, which `TrainLine::of` reads just
+ * before the task writes it, and the span (`span_ms` from that same first
+ * write) ends `span_ms` after it. A ran row from such a line places both. A
+ * line from before 4b-10 names no instant but its own. The task writes it
+ * once `run` has returned, and `run` returns once the span and the restore
+ * loop have both ended: the span ended at or before the line. The loop ends
+ * RESTORE_FOR after the stop at most, and the stop is at or before the span's
+ * end, so the span ended at most RESTORE_FOR before the line. A ran row from
+ * such a line says where its first write lies: from the line's time less
+ * `span_ms` and RESTORE_FOR to the line's time less `span_ms`. A ran line
+ * without `span_ms` places none, whatever else it carries.
  *
  * Beside the span (FR-148 D86). A delivery line whose window, its own
  * `span_ms` before it, can meet a span so placed prints a `budget` row
@@ -3711,6 +3769,13 @@ function trainSession(s) {
     const span = num(f.span_ms);
     if (span === null) {
       s.ev.push({ t: r.t, what: 'train', line: `${kvAll(f, ranRow)}; no span_ms: the span is not placed` });
+      continue;
+    }
+    const ago = num(f.first_write_ago_ms);
+    if (ago !== null) {
+      const x = { from: r.t - ago, to: r.t - ago, end: r.t - ago + span };
+      t.spans.push(x);
+      s.ev.push({ t: r.t, what: 'train', line: `${kvAll(f, ranRow)}; its first write at ${clock(x.from)}, first_write_ago_ms before this line, and its span from it to ${clock(x.end)}` });
       continue;
     }
     const x = { from: r.t - span - RESTORE_FOR_MS, to: r.t - span, end: r.t };

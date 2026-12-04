@@ -2715,10 +2715,9 @@ pub async fn load_acl(state: &NetworkState, tenant_id: ObjectId) -> AclCtx {
         })
 }
 
-/// Resolve the identity a decision is being made FOR: the node itself, plus
-/// the owner + roles of its backing agent / tunnel client so `UserId` /
-/// `RoleId` selectors can match — or the read error, when the backing row or
-/// the membership could not be read.
+/// The identity a decision is made FOR: the node, plus the owner and roles of
+/// its backing agent / tunnel client that `UserId` / `RoleId` selectors match
+/// ([`counted`]) — or the error of a read (the row, the membership) that failed.
 ///
 /// The strict form. A `UserId`/`RoleId`-scoped grant cannot be evaluated for
 /// a node whose owner is unknown, and a caller deciding an affirmative
@@ -2749,10 +2748,11 @@ pub async fn try_overlay_source_of(
                 .owner_user_id
         }
     };
-    let role_ids = roles.member_roles(state, node, owner_user_id).await?;
+    let held = roles.member_roles(state, node, owner_user_id).await?;
+    let (owner_user_id, role_ids) = counted(Some(owner_user_id), held);
     Ok(OverlaySource {
         node_id: node.id.unwrap_or_default(),
-        owner_user_id: Some(owner_user_id),
+        owner_user_id,
         role_ids,
     })
 }
@@ -2787,18 +2787,18 @@ impl CompileRoles {
     }
 
     /// The roles `owner` holds in the compile's org, as `RoleId` selectors
-    /// see them. A node of another org (never in one compile, by
-    /// construction) holds none here rather than borrowing this org's set.
+    /// see them; `None` when `owner` is no member of it (FR-163), and for a
+    /// node of another org (never in one compile, by construction).
     async fn member_roles(
         &self,
         state: &NetworkState,
         node: &OverlayNode,
         owner: ObjectId,
-    ) -> Result<Vec<ObjectId>, DaoError> {
+    ) -> Result<Option<Vec<ObjectId>>, DaoError> {
         if node.tenant_id != self.tenant_id {
             warn!(node = %node.id.unwrap_or_default(), compile = %self.tenant_id,
-                "overlay acl: a node of another org in this compile; role-scoped rules will not match it");
-            return Ok(Vec::new());
+                "overlay acl: a node of another org in this compile; owner- and role-scoped rules will not match it");
+            return Ok(None);
         }
         let org = self
             .org
@@ -2809,12 +2809,11 @@ impl CompileRoles {
 }
 
 /// [`try_overlay_source_of`] for NETMAP shaping: degrades instead of failing —
-/// an unknown owner matches only `AllNodes` / `NodeId` rules and unreadable
-/// roles match none — because a spurious error here would withhold peers.
+/// an unknown owner, or one whose membership is unreadable, matches only
+/// `AllNodes` / `NodeId` rules — as a spurious error here would withhold peers.
 ///
-/// Each swallowed error is LOGGED. Before FR-19 this was `.ok()` and
-/// `unwrap_or_default()`: a scoped rule silently failing to match, with no
-/// trace to explain a peer that vanished from a netmap.
+/// Each swallowed error is LOGGED (before FR-19 it was `.ok()`: a scoped rule
+/// silently failed to match, and nothing explained a peer gone from a netmap).
 pub async fn overlay_source_of(
     state: &NetworkState,
     node: &OverlayNode,
@@ -2844,17 +2843,18 @@ pub async fn overlay_source_of(
             None
         }
     };
-    let role_ids = match owner_user_id {
+    let held = match owner_user_id {
         Some(uid) => match roles.member_roles(state, node, uid).await {
-            Ok(roles) => roles,
+            Ok(held) => held,
             Err(e) => {
                 warn!(%node_id, %e,
-                    "overlay acl: roles unreadable; role-scoped rules will not match this node");
-                Vec::new()
+                    "overlay acl: membership unreadable; owner- and role-scoped rules will not match this node");
+                None
             }
         },
-        None => Vec::new(),
+        None => None,
     };
+    let (owner_user_id, role_ids) = counted(owner_user_id, held);
     OverlaySource {
         node_id,
         owner_user_id,
@@ -3724,6 +3724,18 @@ pub async fn settle_join_against_owner(
         "overlay.join: refused at the check after the write; releasing the node it wrote");
     release_overlay_node(state, node, reason).await;
     JoinSettlement::Released
+}
+
+/// FR-163 — what a compile matches a node by, from its backing row's `owner`
+/// and that owner's membership of the compile's org (`held`: the roles held
+/// there, `None` for no membership). The owner counts for `UserId` selectors
+/// only while a member, and `RoleId` selectors see the roles held there. At
+/// the end of the file so no anchor above moves.
+fn counted(
+    owner: Option<ObjectId>,
+    held: Option<Vec<ObjectId>>,
+) -> (Option<ObjectId>, Vec<ObjectId>) {
+    (owner.filter(|_| held.is_some()), held.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -4605,5 +4617,63 @@ mod tests {
         pc.last_grant_at = Some(late - Duration::from_secs(30));
         assert!(!churn_note_request(&mut pc, late));
         assert_eq!(pc.cycles, 1, "stale window must reset, not accumulate");
+    }
+
+    /// FR-163 — a node matches a `UserId` rule through its owner only while
+    /// the owner is a member of the compile's org, and `RoleId` rules see
+    /// only the roles held there: an owner with no membership matches neither,
+    /// and the node stays visible through a rule that names no person.
+    #[test]
+    fn a_node_matches_through_its_owner_only_while_the_owner_is_a_member() {
+        use roomler_ai_remote_control::models::{
+            OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
+        };
+        let (owner, role) = (ObjectId::new(), ObjectId::new());
+        let now = bson::DateTime::now();
+        let acl_for = |sources: Vec<OverlaySelector>| AclCtx {
+            mode: OverlayAclMode::Enforce,
+            policies: vec![OverlayPolicy {
+                id: None,
+                tenant_id: ObjectId::new(),
+                name: "the mesh".into(),
+                enabled: true,
+                sources,
+                via: vec![OverlayTarget::AllNodes],
+                destinations: vec![OverlayRule {
+                    cidr: "100.64.0.0/10".into(),
+                    port_range: PortRange {
+                        low: 1,
+                        high: u16::MAX,
+                    },
+                    proto: ProtocolKind::Any,
+                }],
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            }],
+        };
+        let peer = node("peer", "100.64.0.9");
+        let source = |held: Option<Vec<ObjectId>>| {
+            let (owner_user_id, role_ids) = counted(Some(owner), held);
+            OverlaySource {
+                node_id: ObjectId::new(),
+                owner_user_id,
+                role_ids,
+            }
+        };
+        let member = source(Some(vec![role]));
+        let gone = source(None);
+
+        let by_owner = acl_for(vec![OverlaySelector::UserId { user_id: owner }]);
+        assert!(shape_peer(&by_owner, &member, &peer, None, true).is_some());
+        assert!(
+            shape_peer(&by_owner, &gone, &peer, None, true).is_none(),
+            "an owner with no membership matches no rule that names them"
+        );
+        let by_role = acl_for(vec![OverlaySelector::RoleId { role_id: role }]);
+        assert!(shape_peer(&by_role, &member, &peer, None, true).is_some());
+        assert!(shape_peer(&by_role, &gone, &peer, None, true).is_none());
+        let everyone = acl_for(vec![OverlaySelector::AllNodes]);
+        assert!(shape_peer(&everyone, &gone, &peer, None, true).is_some());
     }
 }

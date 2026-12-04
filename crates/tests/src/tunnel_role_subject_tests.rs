@@ -143,7 +143,7 @@ async fn name_role_in_policy(app: &TestApp, policy_id: &str, role_id: &str) {
 }
 
 /// A grant of `127.0.0.1:port` on every device of the org to `subjects`.
-fn grant(name: &str, subjects: Value, port: u16) -> Value {
+pub(crate) fn grant(name: &str, subjects: Value, port: u16) -> Value {
     json!({
         "name": name,
         "subjects": subjects,
@@ -169,7 +169,7 @@ async fn online_device(app: &TestApp, seeded: &SeededTenant, machine_id: &str) -
 
 /// `who` enrolls their own tunnel client, the way `roomler enroll` does.
 /// Returns the client's id and token.
-async fn enroll_client(
+pub(crate) async fn enroll_client(
     app: &TestApp,
     seeded: &SeededTenant,
     who: &SeededUser,
@@ -220,7 +220,7 @@ async fn enroll_client(
 
 /// Say hello in the tunnel-client role and open a session to `target_id`.
 /// Returns the session id.
-async fn open_session(ws: &mut Ws, target_id: &str) -> String {
+pub(crate) async fn open_session(ws: &mut Ws, target_id: &str) -> String {
     send(
         ws,
         json!({
@@ -257,7 +257,7 @@ async fn client_session(
 }
 
 /// Ask for `127.0.0.1:port` as flow `flow_id`.
-async fn request(ws: &mut Ws, session_id: &str, flow_id: u32, port: u16) {
+pub(crate) async fn request(ws: &mut Ws, session_id: &str, flow_id: u32, port: u16) {
     send(
         ws,
         json!({
@@ -284,7 +284,7 @@ async fn assert_forwarded(client: &mut Ws, device: &mut Ws, flow_id: u32, owner:
 }
 
 /// The gate refused the forward: `acl_denied`.
-async fn assert_acl_denied(client: &mut Ws, flow_id: u32, what: &str) {
+pub(crate) async fn assert_acl_denied(client: &mut Ws, flow_id: u32, what: &str) {
     let refused = frame_for_flow(client, "rc:tunnel.tcp.reject", flow_id.into())
         .await
         .unwrap_or_else(|| panic!("{what}: the forward must be refused"));

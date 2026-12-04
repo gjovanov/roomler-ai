@@ -45,6 +45,25 @@ async fn resolve(
         .await?
         .ok_or_else(|| ApiError::NotFound("Consent request not found or expired".to_string()))?;
 
+    // FR-163 — a link counts only while its recipient, the device's owner, is
+    // a member of the device's org, read when it is used and before anything
+    // about the link is answered. Otherwise it is answered as a link that is
+    // not there, whatever its state, and decides nothing.
+    if !state
+        .tenants
+        .is_member(req.tenant_id, req.owner_user_id)
+        .await?
+    {
+        tracing::info!(
+            user = %req.owner_user_id, agent = %req.agent_id, session = %req.session_id.to_hex(),
+            cause = "member_removed", why = "the consent link's recipient is not a member of the device's organization",
+            "rc access refused"
+        );
+        return Err(ApiError::NotFound(
+            "Consent request not found or expired".to_string(),
+        ));
+    }
+
     if req.status != ConsentRequestStatus::Pending {
         return Err(ApiError::BadRequest(
             "This request has already been handled".to_string(),

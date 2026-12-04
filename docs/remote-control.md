@@ -337,11 +337,11 @@ flowchart LR
 ```
 
 - **The mode** is `RcOverlayMode` (`models.rs:1675`). `rc_overlay_mode()` (`:1723`) reads `on` first, then `auto`, else `off`, the same order the page uses.
-- **The far-TURN hint** comes from the authz gate (`far_turn_hint`, `crates/modules/remote/src/controller.rs:775`). It asks the hook registry (`far_turn_udp`, `crates/core/src/hooks.rs:189`) about the target and every device the browser runs on. `network` answers from each one's live overlay node, behind the same 60-minute freshness gate every consumer uses (`far_turn_reach`, `crates/modules/network/src/hooks.rs:265`).
+- **The far-TURN hint** comes from the authz gate (`far_turn_hint`, `crates/modules/remote/src/controller.rs:771`). It asks the hook registry (`far_turn_udp`, `crates/core/src/hooks.rs:189`) about the target and every device the browser runs on. `network` answers from each one's live overlay node, behind the same 60-minute freshness gate every consumer uses (`far_turn_reach`, `crates/modules/network/src/hooks.rs:265`).
   - **The browser's end is its best device** (`browser_reach`, `crates/modules/network/src/hooks.rs:292`). One that measured the far TURN alive decides, because a WSL agent with no UDP out says nothing about the Windows browser beside it. Otherwise one that measured it dead decides, so a device that was not measured cannot hide a dead one.
   - **The rule** is `far_turn_verdict` (`crates/modules/network/src/hooks.rs:306`): either end measured dead is `false`; both measured alive is `true`; anything else is not measured.
   - The gate waits at most 500 ms, then sends no hint. A slow read costs the hint, never the session.
-- **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:740`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:106`, `:127`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:4448`).
+- **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:736`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:106`, `:127`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:4448`).
 - **The target folds in its own netcheck** at the offer (D8): one LocalAPI `status` call beside the `peers` call (`own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). If that netcheck found no UDP out, the far TURN is dead whatever the server saw (`with_own_reach`, `:787`). This is what measures a Mac: its RC target is the GUI worker's row, and that row has no overlay node for the hook to find (`find_live_by_agent`, `crates/services/src/dao/overlay_node.rs:537`). The per-user half answers `status` itself, so it lends the root daemon's netcheck along with the rest of the machine's network fields (`with_machine_network`, `agents/roomlerd/src/person_socket.rs:305`).
 - **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3178`). It decides this once per request, for the relay and the session alike.
 - **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3336`; `forward_offer`, `:2617`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
@@ -502,7 +502,7 @@ AC23's case, TURN blackholed: the hold ran to its bound, and the session opened 
 INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=false local_typ=Host local_proto=Udp local_addr=100.64.0.12:50123 remote_typ=Relay remote_proto=Udp remote_addr=100.64.0.9:50200 waited_ms=0 opening=route route=mesh-relayed hold_ms=2500 hold_exit=bound
 ```
 
-`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:367`, `rc-path-timeline.cjs:368`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:969`, `rc-path-timeline.cjs:1065`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
+`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:367`, `rc-path-timeline.cjs:368`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:969`, `rc-path-timeline.cjs:1066`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
 **The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:892`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record, and after it any `session carrier reconciled` line: that line keeps the record's pair and changes only its carrier, by the viewer's report ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
 
@@ -1092,7 +1092,7 @@ that does not know the map works exactly as before.
 ⚠️ **An absent key never means "unavailable".** Agents before P0c send no map
 at all; their lists say what they claim. The map is off the wire when empty,
 and the server stores caps whole
-([`agent.rs:628`](../crates/services/src/dao/agent.rs#L628)), so an older
+([`agent.rs:649`](../crates/services/src/dao/agent.rs#L649)), so an older
 server drops it and a newer one keeps it with no migration.
 
 ⚠️ **`not-applicable` is the only code that hides a control, and it is how
@@ -3470,15 +3470,29 @@ directive on `ServerMsg::Request`:
 | `push` | the device owner, by web-push card, and in-app | 5 min | waits; the SERVER resolves |
 | `prompt_then_email` | **both, in parallel** | host 30 s / owner 5 min | prompts AND the server emails |
 
+**A mode that asks the owner asks them only while they are a member of the device's
+org** (FR-163, [§11.22](#1122-a-persons-access-ends-with-their-membership-or-their-right-fr-163)).
+The membership is read per request, and only for a mode that asks the owner
+([`access.rs:133`](../crates/modules/remote/src/access.rs#L133)). For an owner who is
+not a member, the device's on-host prompt asks, as `prompt` does, and `consent_asks`
+reads `host`. A read that fails decides nothing: the device's mode stands, and the
+consumer and the link below read the membership again. The consumer sends nothing to an
+owner who is not a member: no request, no link, no notice
+([`consent_consumer.rs:127`](../crates/modules/fleet/src/consent_consumer.rs#L127)).
+A link counts only while its recipient is a member, read when it is used, right after
+its token is found: otherwise approve and deny answer 404, as for a link that is not
+there, whatever the link's state (waiting, decided or expired), and decide nothing
+([`consent.rs:52`](../crates/modules/fleet/src/consent.rs#L52)).
+
 **Every owner-side mode also reaches the owner in-app.** Before the email or push
 leg, the server writes the owner a notification linking to the same
 `/consent/<token>` approve page and fans it to their open tabs
-([`consent_consumer.rs:192`](../crates/modules/fleet/src/consent_consumer.rs#L192)).
+([`consent_consumer.rs:206`](../crates/modules/fleet/src/consent_consumer.rs#L206)).
 ⚠️ A deployment without a push service has **no** web-push leg. `GET
 /api/push/config` then answers an empty `vapid_public_key`, and `push` reaches the
 owner in-app only: an owner who does not have the app open learns of the request
 only from the bell. The server's warning says `owner cannot approve`
-([`:254`](../crates/modules/fleet/src/consent_consumer.rs#L254)), and that is
+([`:268`](../crates/modules/fleet/src/consent_consumer.rs#L268)), and that is
 wrong whenever the in-app leg reaches them. Measured on roomler.ai on 2026-10-23:
 no push service, and the owner approved through the bell (the FR-27 log).
 roomler.ai has had a push service since 2026-10-24, and a browser **opts in**
@@ -4640,7 +4654,7 @@ sequenceDiagram
 | Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
 | Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:732`), on both ends' `rc:terminate` and in the `session_ended` audit row |
 | Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:353`) and says: *"This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:944`). An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:483`, #2326) |
-| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4882`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
+| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4888`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
 
 ⚠️ **The consent prompt has already been answered** by the time the offer
 arrives, so the person at the device approved a session that then cannot start.
@@ -5825,10 +5839,10 @@ starts (`claim`, `crates/modules/remote/src/resume.rs:137`):
 | the row is live | the row's own end reason, so an end written during the gap is enforced here | nothing |
 | `resume_by` has not passed | `agent_disconnect` | an inferred end, `end_source: registration` |
 | the row is not marked `external` (D3; review 1, L6: **The `external` marker**, below) | `agent_disconnect` | a fenced end |
-| the gate a request runs, run again (`resume_gate`, `crates/modules/remote/src/controller.rs:1139`) | `admin_terminated`; a read that failed decides nothing: `agent_disconnect` | a fenced end. When no read answered, the session is still over, since the device is told to close it: an inferred end, `end_source: registration`, written only by the device's newest connection (review 2, N4) |
+| the gate a request runs, run again (`resume_gate`, `crates/modules/remote/src/controller.rs:1177`) | `admin_terminated`; a read that failed decides nothing: `agent_disconnect` | a fenced end. When no read answered, the session is still over, since the device is told to close it: an inferred end, `end_source: registration`, written only by the device's newest connection (review 2, N4) |
 | the org's maximum length, from `started_at` | `idle_timeout`, `limit: max_duration` | a fenced end |
-| the commit at the number read (`commit_resume`, `crates/services/src/dao/remote_session.rs:283`) | decided from the row read again (`commit`, `crates/modules/remote/src/resume.rs:491`), in the table below | |
-| the FR-115 slot, under the session's own id, taken once the commit has won and before the hub rebuilds anything, so its lease enters the hub with the session (`reclaim_slot`, `crates/modules/remote/src/resume.rs:621`; PR D's review, MEDIUM 2) | `agent_disconnect`, before any copy is rebuilt (`Hub::refuse_resumed`, `crates/modules/fleet/src/hub/resume.rs:588`). A copy the pod still held for the device's earlier connection, below the number committed, moves up to it and ends there; one at that number or later is another claim's and is left alone (LOW 3). When the claim's connection is already gone, nobody hears the refusal: the detach is written back instead, as below | a fenced end, at the number committed; or the detach written back |
+| the commit at the number read (`commit_resume`, `crates/services/src/dao/remote_session.rs:283`) | decided from the row read again (`commit`, `crates/modules/remote/src/resume.rs:502`), in the table below | |
+| the FR-115 slot, under the session's own id, taken once the commit has won and before the hub rebuilds anything, so its lease enters the hub with the session (`reclaim_slot`, `crates/modules/remote/src/resume.rs:632`; PR D's review, MEDIUM 2) | `agent_disconnect`, before any copy is rebuilt (`Hub::refuse_resumed`, `crates/modules/fleet/src/hub/resume.rs:588`). A copy the pod still held for the device's earlier connection, below the number committed, moves up to it and ends there; one at that number or later is another claim's and is left alone (LOW 3). When the claim's connection is already gone, nobody hears the refusal: the detach is written back instead, as below | a fenced end, at the number committed; or the detach written back |
 
 A commit that matched nothing was always refused with no write, and its FR-115 lease given back by the session's id
 (P1b-1's review, M4 and L1). It is now decided from the row read again. The claim holds no lease of its own through
@@ -5848,7 +5862,7 @@ first and then found its connection gone, so the row waits at its number for whi
 Refused, the live connection closed a session nobody had ended. **Only the device's newest connection** tries a lost
 commit again or ends a row it refuses: its claim is still pending in this pod's hub (`Hub::claim_pending`,
 `crates/modules/fleet/src/hub/resume.rs:500`) and the device's Redis presence names no other pod (`newest_connection`,
-`crates/modules/remote/src/resume.rs:595`). The socket sets the presence before the hello's claims run, and a
+`crates/modules/remote/src/resume.rs:606`). The socket sets the presence before the hello's claims run, and a
 connection's teardown removes it only while it still owns it, so a later connection to another pod always wins this
 check. A presence that cannot be read counts as another pod's, and the claim is then refused writing nothing, as
 before the review: an older connection's claim must never take the fencing number from the live one, or end the
@@ -5875,7 +5889,7 @@ end removed meanwhile is that end's: neither counted on the new connection nor e
 writes the detach back: the commit cleared the row's deadline, and no pod holds the session, so the row would stay
 live with no deadline until the sweep's second kind found it. The claim records a `SessionDetached` fenced at the
 number committed, with a fresh window from that moment, and keeps the lease to match (`write_back`,
-`crates/modules/remote/src/resume.rs:442`; `Hub::record_detach`, `crates/modules/fleet/src/hub/resume.rs:551`; review
+`crates/modules/remote/src/resume.rs:453`; `Hub::record_detach`, `crates/modules/fleet/src/hub/resume.rs:551`; review
 1, L2). So does a claim refused after its commit whose connection is already gone: nobody hears the refusal, so the
 server decides again at the device's next claim. The device never heard the resume, so it still holds the session as
 kept, to the deadline it set at its first drop (`end_connection`, `agents/roomlerd/src/session_table.rs:1651`): that
@@ -5885,7 +5899,7 @@ at that number, and the sweep ends it if none does.
 
 After the hello's claims, the **registration read** ends every live row of the device created before this
 registration that the hello did not claim, dated by the row's own last clock (`detached_at`, else `stats_at`, else `started_at`) and marked `end_source: registration`
-(`registration_read`, `crates/modules/remote/src/resume.rs:653`). The read is indexed on `{agent_id, phase,
+(`registration_read`, `crates/modules/remote/src/resume.rs:664`). The read is indexed on `{agent_id, phase,
 created_at}` in the remote module's `index_plan` and bounded to 5 s (`READ_BUDGET`), so a roll's registrations never
 walk a device's whole history (P1b-1's review, L3).
 
@@ -5954,9 +5968,9 @@ that took it during the gap would leave the resumed session over its org's cap.
 | a renewal round in flight at the detach | renewal only lengthens (`ZADD … XX GT`, `PEXPIRE … GT`), so the round never cuts the kept lease back. The lease answers as missing, and the hub no longer holds the session, so the round does not put it back | `renew`, `crates/core/src/cluster/session_slots.rs:263` |
 | another session of the org is claimed or restored during the gap | each key's expiry only lengthens there too (LOW 5): the claim reads a key's `PTTL` and writes 90 s only over a shorter one, and a restore writes the score `GT`, then each expiry `NX` (a key with none) and `GT` (a shorter one). So neither takes the kept lease away with its set before its deadline | `CLAIM`, `crates/core/src/cluster/session_slots.rs:110`; `restore`, `:309`; `lengthen`, `:162` |
 | a request finds the org full, on the pod that claimed the lease | above window 0 the holder's row is read first, once per such holder and only when the set is full. The lease is kept only while the session can still be resumed: live with a `resume_by` no more than 10 s past, since a claim that began before the deadline may commit just after it (LOW 4), or live with no `resume_by` on a device in the resume scope, whose detach may not have reached the row yet (MEDIUM 1). Anything else is dropped as stale, as before: ended, not live, past the grace, not in the org, or live with no deadline on a device outside the scope. A row or a scope that cannot be read keeps it (M5) | `stale_holders`, `crates/modules/remote/src/slots.rs:85`; `over`, `:118` |
-| the device's claim | taken again under the session's own id once the commit has won, and before the hub rebuilds anything: its own lease, which the detach kept, or a new one when the org has room. The lease enters the hub with the session (MEDIUM 2). When another session took the slot, the claim is refused before any copy is rebuilt: `agent_disconnect`, fenced at the number committed | `reclaim_slot`, `crates/modules/remote/src/resume.rs:621` |
+| the device's claim | taken again under the session's own id once the commit has won, and before the hub rebuilds anything: its own lease, which the detach kept, or a new one when the org has room. The lease enters the hub with the session (MEDIUM 2). When another session took the slot, the claim is refused before any copy is rebuilt: `agent_disconnect`, fenced at the number committed | `reclaim_slot`, `crates/modules/remote/src/resume.rs:632` |
 | the row read again after the rebuild is ended | given back with the rebuilt copy, and by the session's id too, for a lease the hub never held: a claim that fell back on a Redis error while the kept lease lived on (LOW 6) | `slots::release_ended`, `crates/modules/remote/src/slots.rs:259` |
-| the claim's connection is gone after its commit, or nobody hears its refusal for a full org | kept again, until the fresh `resume_by` plus 10 s, as the detach is written back (L2). After a refusal for a full org the session has no lease left, so nothing is kept | `write_back`, `crates/modules/remote/src/resume.rs:442`; `slots::keep`, `crates/modules/remote/src/slots.rs:274` |
+| the claim's connection is gone after its commit, or nobody hears its refusal for a full org | kept again, until the fresh `resume_by` plus 10 s, as the detach is written back (L2). After a refusal for a full org the session has no lease left, so nothing is kept | `write_back`, `crates/modules/remote/src/resume.rs:453`; `slots::keep`, `crates/modules/remote/src/slots.rs:274` |
 | a claim refused before its commit (D3, the gate, the maximum length, `resume_by` passed) | left to lapse at `resume_by` plus 10 s. Its own pod drops it sooner, at the next request that finds the org full, once the row reads ended. At D1's 60 s window that is no later than before, when a lease nobody renewed lapsed 60 to 90 s after the socket loss | — |
 | nobody claims the session | lapses 10 s after `resume_by`, unless the sweep's end gives it back first | `run_sweep`, `crates/modules/remote/src/sweep.rs:94` |
 
@@ -6015,8 +6029,8 @@ receives the event:
 | the controller's own `rc:terminate` (`controller_end`, `:166`) | the person | `controller_terminate`, which the holding pod applies only to that org and that person (`crates/modules/fleet/src/ctrl.rs:126`) |
 | a redial's `replaces` of a session not detached (`before_request`, `crates/modules/remote/src/row_end.rs:208`) | the person and the device | `controller_terminate` |
 | a redial's `replaces` of a session its device's socket left detached (D5 = A; `replaced_detached`, `crates/modules/remote/src/row_end.rs:263`). The page knew, sent no hangup first, and gave the session up only once its peer went or its own deadline passed, so the session ended on the device's side | the person and the device, live and detached | `controller_terminate` with `agent_disconnect`, as insurance: the row is ended `agent_disconnect` at its own last clock (`detached_at`), marked `end_source: redial`, only as it was read (`end_replaced_detached`, `crates/services/src/dao/remote_session.rs:624`), and its FR-115 slot is given back before the request's gate. A write that matches nothing (a claim resumed the session, or the sweep ended it) takes the row above's path. ⚠️ The detach reaches the row through the audit sink, which batches for up to 200 ms, so a redial inside that gap reads the row attached and ends it `controller_hangup` |
-| the device's own, after its hello, for a session its registration ended unseen (`device_end`, `crates/modules/remote/src/resume.rs:714`) | the device | none: the device's reason (`host_disconnect`, `idle_timeout`/`idle`, `error`) replaces the inferred `agent_disconnect`, `end_source` is cleared, and `ended_at` stays the row's own last clock, since the frame carries no time (`replace_inferred_end`, `crates/services/src/dao/remote_session.rs:480`) |
-| the device's own, for a session whose end was inferred BEFORE this connection: by the sweep, by an earlier connection's registration (review 2, N5; `earlier_inferred_end`, `crates/modules/remote/src/resume.rs:775`), or by its viewer's redial while it was detached (D5 = A) | the device, and an end inferred as `registration`, `sweep` or `redial` (`inferred_by_device_loss`, `crates/services/src/dao/remote_session.rs:770`) | none: as above (`replace_earlier_inferred_end`, `crates/services/src/dao/remote_session.rs:425`). Never the one-time close's rows (`backfill`): that end is an operator's, taken only once the row's own clock has stood still for an hour at least and its device has had a session since, long after any device stopped keeping the session (a window is 120 s at most), and no inference from the device's connection going |
+| the device's own, after its hello, for a session its registration ended unseen (`device_end`, `crates/modules/remote/src/resume.rs:725`) | the device | none: the device's reason (`host_disconnect`, `idle_timeout`/`idle`, `error`) replaces the inferred `agent_disconnect`, `end_source` is cleared, and `ended_at` stays the row's own last clock, since the frame carries no time (`replace_inferred_end`, `crates/services/src/dao/remote_session.rs:480`) |
+| the device's own, for a session whose end was inferred BEFORE this connection: by the sweep, by an earlier connection's registration (review 2, N5; `earlier_inferred_end`, `crates/modules/remote/src/resume.rs:786`), or by its viewer's redial while it was detached (D5 = A) | the device, and an end inferred as `registration`, `sweep` or `redial` (`inferred_by_device_loss`, `crates/services/src/dao/remote_session.rs:770`) | none: as above (`replace_earlier_inferred_end`, `crates/services/src/dao/remote_session.rs:425`). Never the one-time close's rows (`backfill`): that end is an operator's, taken only once the row's own clock has stood still for an hour at least and its device has had a session since, long after the device stopped keeping the session (a window is 120 s at most), and no inference from the device's connection going |
 
 Each writes the audit's `session_ended` as its trail, which projects nothing onto the row
 (`AuditSink::record_trail`, `crates/remote_control/src/audit.rs:100`).
@@ -6928,6 +6942,91 @@ connection that keeps them).
 | `a_setup_marked_read_stays_while_its_session_is_held` (`agents/roomlerd/src/session_setup.rs:288`) | a setup marked read at the crossing has no deadline, and stays while its session is held |
 | `a_setup_from_the_daemons_params_waits_out_the_longest_consent_window` | a GUI worker's setup from the params outwaits any consent window the server asks, and is bounded all the same |
 
+### 11.22 A person's access ends with their membership or their right (FR-163)
+
+A session rests on its controller's membership of the device's org and on their right
+to control the device: owning it, `ADMINISTRATOR`, or `REMOTE_CONTROL` with a place on
+the device's allow-list. The spec is [FR-163](fr/FR-163-access-ends-with-membership.md),
+and the rule across every gate (consent, tunnel grants, overlay rules, tunnel clients)
+is in [security-baseline.md](security-baseline.md#access-ends-with-the-membership-or-the-right-it-rests-on-fr-163).
+
+**Who is admitted.** Owning a device admits its owner only while they are a member of
+the device's org (`owner_admitted`, `crates/modules/remote/src/access.rs:95`): at a
+request (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:924`), and at
+a resume, the device's claim and the viewer's rejoin (`access_decision`, `:1245`, which
+`resume_gate`, `:1177`, runs). An owner who is not a member is refused as any
+non-member is. The rule has no switch.
+
+**The device's row.** A session request is refused when its device's row is gone or
+cannot be read, and a read that fails decides nothing (`device_read`,
+`crates/modules/remote/src/controller.rs:1348`). A row that is gone gets `agent_offline`,
+the answer a device the hub does not hold gets; a read that fails gets `internal`, with
+a sentence that the access could not be checked (`GateRefusal`, `:1291`). The request's
+membership and role reads answer the same when they fail, never `permission_denied`
+(`member_bits`, `:1368`).
+
+**What ends.** A live session that the same decision does not admit ends:
+
+| When | Where | Which sessions are decided |
+|---|---|---|
+| a removal from the org | `org_member_removed` (`crates/modules/remote/src/access.rs:397`): at once on the pod that took the removal, and on every pod that holds one of the org's devices, asked over `PodBus` (`rc.access_recheck`, `:258`): each answers at once and runs its pass 750 ms later | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited | `org_roles_changed` (`:423`): one pass per org at a time on each pod, 750 ms after the change; a change during the pass costs exactly one more (`PassQueue`, `crates/modules/remote/src/pass_queue.rs:35`) | every session on the org's devices |
+| every `rc.access_recheck_secs` (60 s) | each pod's re-check (`spawn_recheck`, `access.rs:333`) | every session its hub holds |
+
+Each pass decides a session as a resume does (`access_decision`,
+`crates/modules/remote/src/controller.rs:1192`), from the database. A session it does
+not admit leaves the hub only while it names the same controller and device, and ends
+as every session the hub holds ends, fenced at the number the hub holds
+(`Hub::end_for_access`, `crates/modules/fleet/src/hub/access.rs:66`). The hub lists
+every session but an external one (FR-52, which has gates of its own), in any phase.
+
+```mermaid
+sequenceDiagram
+    participant W as a write: removal, role, device
+    participant P as pod (remote module)
+    participant H as hub
+    participant A as roomlerd
+    participant V as viewer
+    W->>P: org_member_removed / org_roles_changed
+    P->>P: access_decision, for each session
+    P->>H: end_for_access
+    H->>A: rc:terminate admin_terminated, limit=access_ended
+    H->>V: rc:terminate admin_terminated, limit=access_ended
+    Note over H: audit: session_ended limit=access_ended
+    Note over V: "An administrator ended this session, or changed who may control this device."
+```
+
+**On the wire** the end is `admin_terminated`, a reason every reader knows, with the
+additive `limit` `access_ended` on `rc:terminate` and in the `session_ended` audit row
+(`LIMIT_ACCESS_ENDED`, `crates/modules/fleet/src/hub/access.rs:30`). `limit` is a
+string on the wire (`crates/remote_control/src/signaling.rs:2697`): a device logs it
+and passes it on in `rc:ended`, and the viewer names only the limits it knows, so it
+says the reason's own words and does not retry (`friendlyEndReason`,
+`ui/src/composables/useRemoteControl.ts:949`; `isRetryableTerminateReason`, `:353`).
+
+- ⚠️ **A read that fails decides nothing**: the session stands until the next pass.
+- **A pod that does not answer** is logged with `alert = rc_access_unreached`, and its
+  own re-check ends the session within the period.
+- **The lines**: `rc access refused` and `rc access ended`, at INFO, with `user`,
+  `agent`, `session` and `cause` (`member_removed`, `right_removed` or `recheck`).
+- **Kill switch**: `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
+  `true`) turns off every end above; the admission rule does not depend on it.
+
+| Test (`crates/tests/src/access_ends_with_membership_tests.rs`) | What it locks |
+|---|---|
+| `a_removed_members_live_session_ends_at_once` | a removed member's session ends within 10 s: both ends told `admin_terminated` with `access_ended`, the row and the audit too; another person's session is left as it is |
+| `a_removal_through_another_pod_ends_the_session_where_it_is_held` | a removal made through a second pod ends the session on the pod that holds it |
+| `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else, also in an edit refused for a field after the owner; at the default period, so each end is the change's |
+| `an_edit_that_keeps_the_right_leaves_the_session_as_it_is` | a mask edit that keeps the right leaves the session live after two of the pod's re-checks at 1 s; one that leaves it out ends it |
+| `a_change_of_rights_through_another_pod_reaches_the_pod_that_holds_the_session` | a mask edit made through a second pod: one that keeps the right leaves the session live after a pass the message asked for and two re-checks; one that leaves it out ends it |
+| `a_pod_that_drops_the_message_ends_the_session_at_its_recheck` | a pod that never hears of the change ends the session at its re-check |
+| `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's next request is refused as a non-member's is |
+| `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member`, `a_consent_link_counts_only_while_its_recipient_is_a_member`, `nothing_goes_to_an_owner_who_is_not_a_member` | the consent gate ([§11.2](#112-consent)) |
+
+A cell that reads a session after a pass waits on the pod's passes, counted by kind as
+each ends (`AccessPasses`, `crates/modules/remote/src/access.rs:353`): a test's seam
+that nothing reads in production.
+
 ## 12. Performance targets & budget
 
 ### 12.0 Input to photon, measured (FR-98)
@@ -7113,12 +7212,12 @@ sequenceDiagram
     alt the agent is registered on this pod
         P-->>V: rc:session.created
     else AgentOffline here
-        P->>R: agent_presence_foreign(agent) — 250 ms budget (controller.rs:139)
+        P->>R: agent_presence_foreign(agent) — 250 ms budget (controller.rs:135)
         alt a foreign pod holds a fresh presence record
             P->>O: relay the frame to the owner pod (PR-2)
             O-->>V: rc:session.created, via the relay
         else nobody holds it
-            P-->>V: rc:error agent_offline (error_code, controller.rs:582)
+            P-->>V: rc:error agent_offline (error_code, controller.rs:578)
             Note over V: a first connect fails fast with the reason,<br/>a mid-ladder attempt rides on (isRetryableRcErrorCode).<br/>No client timer was involved either way
         end
     end
@@ -7167,7 +7266,7 @@ the pod-log (~1 day) and `agent_logs` (7 d) windows, a stall in `requesting`
 leaves **no server row at all** (the request never reached a hub), and
 `agent_logs` held **zero** browser-source rows — `POST /api/log/browser`
 (`crates/modules/fleet/src/agent_log.rs:207`, mounted at
-`crates/modules/fleet/src/lib.rs:583`) had existed since rc.58 without a caller.
+`crates/modules/fleet/src/lib.rs:584`) had existed since rc.58 without a caller.
 
 Part 4 is that caller (`ui/src/composables/rcConnectTimingUpload.ts`). When an
 attempt ends — first paint, a phase bound firing, the operator cancelling, or
@@ -7241,7 +7340,7 @@ route by `browser_connect_timing_record_parses` (`agent_log.rs:494`), because a
 
 **Mining it** (`roomler2`, through `scripts/prod-mongo-read.sh`, whose client runs outside
 `mongodb-0` and never prints a credential: [production-mongo-reads.md](production-mongo-reads.md)). Retention is the collection's **7 d
-TTL** (`crates/modules/fleet/src/lib.rs:930`, `crates/db/src/models/agent_log.rs:115`) — the same window
+TTL** (`crates/modules/fleet/src/lib.rs:931`, `crates/db/src/models/agent_log.rs:115`) — the same window
 as the agent's own logs, and the pod log is shorter still — so a stall must be
 mined within the week; `remote_audit` keeps its three marks for 90 d.
 
@@ -7403,7 +7502,7 @@ default to `shadow`.
 | Side | Its switch | Default | Takes effect |
 |---|---|---|---|
 | the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:750`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:220`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
-| the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1258`) | at each device's next connection |
+| the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1285`) | at each device's next connection |
 
 A race at `act` that hands over, on a path whose way up is gone:
 

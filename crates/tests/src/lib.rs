@@ -2,6 +2,11 @@
 // Copyright (C) 2026 G ROX EOOD
 pub mod fixtures;
 
+/// FR-163 — a person's access ends with their membership of the org, or with
+/// their right: live remote sessions on every pod, ownership, consent, tunnel
+/// grants that name a person, overlay rules that name one, and tunnel clients.
+#[cfg(test)]
+mod access_ends_with_membership_tests;
 /// #3199 — the way back from an expired activation link: one answer for every
 /// address, both rate limits, and who can ever be mailed.
 #[cfg(test)]

@@ -837,7 +837,7 @@ pub(crate) async fn tunnel_client_row(
 
 /// The socket answers a ping within 5 s, and no frame it reads on the way to
 /// the pong is `rc:tunnel.revoked`.
-async fn served_unrevoked(ws: &mut TunnelWs) -> Result<(), String> {
+pub(crate) async fn served_unrevoked(ws: &mut TunnelWs) -> Result<(), String> {
     ws.send(Message::Ping(b"admission".to_vec().into()))
         .await
         .map_err(|e| format!("ping: {e}"))?;
@@ -862,7 +862,7 @@ async fn served_unrevoked(ws: &mut TunnelWs) -> Result<(), String> {
 
 /// The reason of the `rc:tunnel.revoked` the socket is told, once the socket
 /// has closed too, both by `until`.
-async fn revoked_then_closed(
+pub(crate) async fn revoked_then_closed(
     ws: &mut TunnelWs,
     until: tokio::time::Instant,
 ) -> Result<String, String> {
@@ -1171,7 +1171,7 @@ async fn the_upgrade_tells_a_client_refused_for_its_row_the_rules_own_reason() {
 
 /// The answer an `rc:tunnel.open` gets on `ws`: the first `rc:tunnel.opened`
 /// or `rc:error` within 5 s, or `null` when neither comes.
-async fn open_answer(ws: &mut TunnelWs) -> Value {
+pub(crate) async fn open_answer(ws: &mut TunnelWs) -> Value {
     let until = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         match tokio::time::timeout_at(until, ws.next()).await {

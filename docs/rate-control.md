@@ -3195,17 +3195,17 @@ read.
 
 #### The task and its ends
 
-**What runs.** `media_probe::run` (`agents/roomlerd/src/media_probe.rs:1171`) runs one train
+**What runs.** `media_probe::run` (`agents/roomlerd/src/media_probe.rs:1188`) runs one train
 beside a session. It reaches the association's handles, opens `rc-probe`, takes the window's
 snapshot, turns the pacer on, and steps the machine every millisecond (`TICK`, `:90`), as
 4a's runner does: it writes what each step asks on `rc-probe`, as messages of the machine's
-length, and steers the pacer to each step's pace (`train`, `:1284`). It ends at the first of
+length, and steers the pacer to each step's pace (`train`, `:1301`). It ends at the first of
 the ends below. After its exit it waits out **the span**: from the train's first write until
 `rc-probe`'s buffered amount reads 0, every byte it wrote acknowledged, or until twice D38's
-2.5 s has passed (`SPAN`, `:99`; `settle`, `:1503`). Only `stopped`, `yield`,
+2.5 s has passed (`SPAN`, `:99`; `settle`, `:1530`). Only `stopped`, `yield`,
 `path_changed` and `send_timeout` wait it out, with the restore loop beside it (below): any
 other end closes it at once, and the token closes it at any of its waits. `ProbeState`
-(`:497`) carries the hand-off, the span, the outcome and the facts for the line, for
+(`:506`) carries the hand-off, the span, the outcome and the facts for the line, for
 the pump and for 4b-6's fences.
 
 **What it holds (R11).** The association's clock, gauges and pacer are atomics, and keep no
@@ -3213,12 +3213,12 @@ association alive. Its window handle is a `Weak`, upgraded for each call on the 
 the snapshot holds the association's state while it waits for the association's lock, within
 its bound, and the lowering and the restore never wait. `rc-probe` holds its
 transport as a `Weak`. And the task holds a `Weak` of the session's connection and one of its
-SCTP transport (`PeerLink`, `media_probe.rs:396`). It upgrades the connection for one call, the
-creation of `rc-probe` (R2), inside the open's bound (`:451`), and for each of the two pair
-reads (D31), inside 100 ms (`PAIR_READ`, `:114`; `PeerLink::pair`, `:486`). The session's
-control slot is a `Weak` too (4b-8), read once at the train's start for the channel it holds,
+SCTP transport (`PeerLink`, `media_probe.rs:406`). It upgrades the connection for one call, the
+creation of `rc-probe` (R2), inside the open's bound (`:462`), and for each of the two pair
+reads (D31), inside 100 ms (`PAIR_READ`, `:114`; `PeerLink::pair`, `:495`). The session's
+control slot is a `Weak` too (4b-8), read at the train's start and at each step until it holds a channel (4b-10),
 itself a `Weak`, upgraded for one read of its buffered amount at a time (C3;
-`PeerLink::with_control_slot`, `:415`). Each handle comes from the transport's accessors, which never wait
+`PeerLink::with_control_slot`, `:426`). Each handle comes from the transport's accessors, which never wait
 (`crates/vendored/webrtc/src/sctp_transport/mod.rs:478`, `:486`, `:534`, `:545`): they answer
 `None` before the association exists or while `stop()` holds its slot, and the task asks again
 every tick, within `no_association`'s bound. The task never closes `rc-probe` and sets no handler
@@ -3229,7 +3229,7 @@ child of the session's `session_end`, and hands the pump a guard that cancels it
 session's stop, close or drop ends the task, and so does a pump that returns, is aborted or
 panics. Every wait races the token first, and so does every wait of the span. 4b-8 threads
 `session_end` into the leader pump as a parameter, in the `Entry` the FFmpeg wrapper hands it
-(`media_probe.rs:2301`), and `media_probe::start` makes the task's lifetime under it (`:2406`):
+(`media_probe.rs:2359`), and `media_probe::start` makes the task's lifetime under it (`:2464`):
 "In the leader pump", below.
 
 | End | When | Bound |
@@ -3239,7 +3239,7 @@ panics. Every wait races the token first, and so does every wait of the span. 4b
 | `session_end` | `session_end` fired: the session's stop, close or drop | at the wait it fired in |
 | `pump_ended` | the pump's guard dropped | the same |
 | `send_failed` | a write erred: the channel or the association closed | — |
-| `send_timeout` | a write waited past what was left of D38's 2.5 s (`media_probe.rs:1470`), or a step's read of `rc-probe`'s buffered amount did (`:1391`) | the deadline's remainder |
+| `send_timeout` | a write waited past what was left of D38's 2.5 s (`media_probe.rs:1497`), or a step's read of `rc-probe`'s buffered amount did (`:1408`) | the deadline's remainder |
 | `no_association` | the handles answered none | 5 s (`NO_ASSOCIATION`, `media_probe.rs:92`) |
 | `no_channel` | `rc-probe` was refused, or did not open | 1 s (`NO_CHANNEL`, `media_probe.rs:94`) |
 | `no_snapshot` | the window's snapshot waited for the association's lock, which its read and write loops and its close hold | 100 ms (`NO_SNAPSHOT`, `media_probe.rs:97`) |
@@ -3261,7 +3261,7 @@ flowchart TD
   N -- "not in 100 ms" --> NS["no_snapshot"]
   N -- "the association gone" --> G
   N -- yes --> P["the pacer on"]
-  P --> S["a step: rc-probe's buffered amount, then control's,<br/>then the hand-off, the gauges and the clock"]
+  P --> S["a step: rc-probe's buffered amount, the ask for<br/>control's channel while none is held, then control's<br/>amount, then the hand-off, the gauges and the clock"]
   S -- "rc-probe's read past<br/>what is left of 2.5 s" --> ST
   S -- "a stop: delay, plateau, loss, budget,<br/>deadline, stall, ready (the hand-off,<br/>or control stuck: yield)" --> PB["the pair read again, within 100 ms:<br/>a new pair is path_changed"]
   PB --> X
@@ -3282,7 +3282,7 @@ flowchart TD
 ```
 
 **The hand-off (ruling C4).** At the seam the pump calls `ProbeState::handoff`
-(`media_probe.rs:751`). It records the hand-off and its instant and, if the pacer is on, caps it at
+(`media_probe.rs:767`). It records the hand-off and its instant and, if the pacer is on, caps it at
 the bytes in flight now (the gauges' `inflight_bytes`), or at the train's cap where that is
 lower, with `PaceSwitch::steer`, which is lock-free. It never turns the pacer off and never
 takes the association's lock: the lock it takes is the state's, which no await holds. So the
@@ -3296,8 +3296,8 @@ nothing either. With the pacer off the frame is released at the seam, and the sa
 gauges gives the window it meets (`cwnd_at_handoff`, below).
 
 **The cap is a minimum, whatever the interleaving.** Every write to the pacer, the task's and
-the seam's, is made under the state's one lock: the pacer on (`Paced::on`, `media_probe.rs:1127`),
-a step's steer (`Paced::steer`, `:1149`), the seam's cap, and the pacer off (`off`, `:1261`). The
+the seam's, is made under the state's one lock: the pacer on (`Paced::on`, `media_probe.rs:1144`),
+a step's steer (`Paced::steer`, `:1166`), the seam's cap, and the pacer off (`off`, `:1278`). The
 seam sets the hand-off under the same lock as its cap. A step reads the hand-off's flag without
 the lock, before it steps, so a step can read "not handed" just before the seam caps. But it
 steers under the lock and reads the hand-off again there, and after the seam's cap a step only
@@ -3306,10 +3306,10 @@ the least of; a steer after it can only lower it. So the cap after the seam is t
 train's and the seam's, and nothing the task does raises it.
 
 **One exit (ruling C4, item 3).** Every end but a panic leaves through `one_exit::exit`
-(`media_probe.rs:1201`): first the stop's read, then the exit's work, which lowers the window
-(`work`, `:1230`; "The restore and the lowering", below), then `Pacing` dropped, which turns the
+(`media_probe.rs:1218`): first the stop's read, then the exit's work, which lowers the window
+(`work`, `:1247`; "The restore and the lowering", below), then `Pacing` dropped, which turns the
 pacer off. The order is the code's, not a convention. Only
-`one_exit` can make, steer or drop the task's `Pacing` (`Paced`, `:1115`), and `off` takes
+`one_exit` can make, steer or drop the task's `Pacing` (`Paced`, `:1132`), and `off` takes
 the receipt that only `work` gives. The task never calls `Pacing::follow(None)`, which turns the
 pacer off at once: a stop goes to the exit like every other end.
 
@@ -3373,7 +3373,7 @@ found it, or as near as the flight allows, and records what it did for the line 
 below).
 
 **The snapshot.** Once `rc-probe` is open, and before the pacer goes on, `train` takes the
-window's snapshot (`media_probe.rs:1349`): the congestion window, the slow start
+window's snapshot (`media_probe.rs:1366`): the congestion window, the slow start
 threshold and `partial_bytes_acked`, read under the association's lock (`WindowHandle::snapshot`,
 `crates/vendored/webrtc-sctp/src/association/windows.rs:113`). Nothing of the train's is sent
 yet, so it is the association as the train finds it, and its threshold is the line's
@@ -3386,10 +3386,10 @@ snapshot and its handle as it keeps `rc-probe`, in its own frame (`Snapped`, han
 `ProbeState` for the line.
 
 **Lower first, then the pacer off (ruling C4, items 2 and 3).** The exit reads the stop, its
-instant and one read of the gauges (`note_stop`, `media_probe.rs:927`), then its work lowers
+instant and one read of the gauges (`note_stop`, `media_probe.rs:944`), then its work lowers
 the window toward the snapshot's, or to what is in flight where that is more, never below one
 MTU and never up (`WindowHandle::try_lower`,
-`crates/vendored/webrtc-sctp/src/association/windows.rs:183`; `work`, `media_probe.rs:1230`).
+`crates/vendored/webrtc-sctp/src/association/windows.rs:183`; `work`, `media_probe.rs:1247`).
 With the window at what is in flight nothing leaves at once when the pacer goes off, and each
 SACK then lets out at most twice what it acknowledged, slow start's own pace. A lowering that
 finds the association's lock held is tried again each tick, within 10 ms (`LOWER_WAIT`,
@@ -3401,8 +3401,8 @@ toward, and a hand-off between the snapshot and the pacer's start released the f
 once, with nothing of the train's sent.
 
 **The restore loop (D35).** For the ends that drain (`stopped`, `yield`, `path_changed`,
-`send_timeout`), `follow` (`media_probe.rs:1564`) runs beside the span from the exit on, one
-try a tick (`ProbeState::restore`, `:970`):
+`send_timeout`), `follow` (`media_probe.rs:1591`) runs beside the span from the exit on, one
+try a tick (`ProbeState::restore`, `:987`):
 
 ```mermaid
 flowchart TD
@@ -3449,11 +3449,11 @@ association's lock; under the state's lock it always agrees.
 
 The *release* is when the first frame meets the window without the pacer: the hand-off itself
 with the pacer off, and the exit's `off` with it on, since the seam's cap holds the frame until
-then. `finish` (`media_probe.rs:1041`) writes the word once the task has ended. A
+then. `finish` (`media_probe.rs:1058`) writes the word once the task has ended. A
 `RestoreRefusal::Gone` never changes the end (`gone` stays the session's: its connection,
 transport, handles or snapshot); it ends the loop, and it is the refusal.
 
-**What the task records (`Facts`, `media_probe.rs:535`).** Each fact is read with
+**What the task records (`Facts`, `media_probe.rs:544`).** Each fact is read with
 `ProbeState::facts` once `run` has returned; one the task never reached is `None`.
 
 | Fact | Recorded | For the line's |
@@ -3465,7 +3465,7 @@ transport, handles or snapshot); it ends the loop, and it is the refusal.
 | `reset`, `reset_refusal` | at the task's end | `reset`, `reset_refusal` |
 | `cwnd_at_handoff` | at the release: the seam's own read with the pacer off; with it on, read under the state's lock as `off` turns it off | `cwnd_at_handoff` |
 | `first_frame_after` | the hand-off less the stop, signed: before the stop at `ready`; none without a hand-off before the task's end | `first_frame_after_ms` |
-| `losses_after_stop` | at the span's end, or its cut, less the stop's counts (`close_span`, `media_probe.rs:1010`) | `losses_after_stop` |
+| `losses_after_stop` | at the span's end, or its cut, less the stop's counts (`close_span`, `media_probe.rs:1027`) | `losses_after_stop` |
 | `span` | the span's end less the first write | `span_ms` |
 
 The line's `written` stays `ProbeState::written`, the bytes the task's writes queued; nothing
@@ -3506,7 +3506,7 @@ cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 a
 
 FR-148 P0, step 4b-4's second part (#3953): C11's line, as the rulings amend it (`reset` takes
 `lowered`, and `cwnd_at_handoff` sits beside `losses_after_stop`), at INFO:
-`path train (FR-148 P0, 4b)` (`TRAIN_LINE`, `agents/roomlerd/src/media_probe.rs:1878`). **Under
+`path train (FR-148 P0, 4b)` (`TRAIN_LINE`, `agents/roomlerd/src/media_probe.rs:1918`). **Under
 `open` an FFmpeg data-channel session writes one `path train` line at each entry, ran or
 skipped**: at its open, then at each re-dispatch or spill after it (a VP9-444 data-channel
 session writes one, at its open). The two data-channel wrappers write their skip lines since
@@ -3517,17 +3517,17 @@ its own skip line at its start, or the train's line once the task has ended, ran
 instant of the last, and reads the peer's window only once a SACK has said it ("What the train
 counts in a session", below).
 
-The line is a value before it is a line. `TrainLine` (`media_probe.rs:1981`) holds the
+The line is a value before it is a line. `TrainLine` (`media_probe.rs:2021`) holds the
 session's context and the line's form, ran or skipped. The context, `LineContext`
-(`media_probe.rs:1912`), is the caller's: the wrappers' skip helper (4b-7) and 4b-8's leader
-fill it with the session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1887`: `open`,
+(`media_probe.rs:1952`), is the caller's: the wrappers' skip helper (4b-7) and 4b-8's leader
+fill it with the session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1927`: `open`,
 `spilled` or `redispatch`), the carrier, and the two switches the caller read, the in-flight
-budget's and the deadline lane's. `TrainLine::of` (`media_probe.rs:2071`) builds the line from
+budget's and the deadline lane's. `TrainLine::of` (`media_probe.rs:2123`) builds the line from
 the task's state once `run` has returned: one read of the bytes written, and the rest under the
 state's lock. A state with no outcome gives no line, since that is a caller's error. An end
 before the train's first write gives that end's skip line, and any other end a ran line.
-`TrainLine::skipped` (`media_probe.rs:2058`) builds a skip line for the wrappers and the leader.
-`emit_train` (`media_probe.rs:2130`) writes either, and it is the one place where the names and
+`TrainLine::skipped` (`media_probe.rs:2109`) builds a skip line for the wrappers and the leader.
+`emit_train` (`media_probe.rs:2185`) writes either, and it is the one place where the names and
 their order live.
 
 **The ran line**, in this order. A duration is in whole milliseconds, rounded down.
@@ -3547,7 +3547,7 @@ their order live.
 | `rwnd_min` | the least of the gauges' `rwnd` over the train's steps (4b-5), each read after the step's SACK count and kept only where that count was above 0 (4b-5b) | literal once a SACK has said the window: a 0 the peer advertised, or what is outstanding reaching its window, counts. A reading before the first SACK does not |
 | `min_rtt_ms`, `rounds`, `duration_ms` | the reading | |
 | `message_len` | `Train::message_len`, in the facts | |
-| `written` | `ProbeState::written` (`agents/roomlerd/src/media_probe.rs:804`): the bytes the task's writes queued | never the reading's `written_bytes`, which counts what the train asked for: at a `ready` stop the last step's bytes were never written |
+| `written` | `ProbeState::written` (`agents/roomlerd/src/media_probe.rs:820`): the bytes the task's writes queued | never the reading's `written_bytes`, which counts what the train asked for: at a `ready` stop the last step's bytes were never written |
 | `wire_bytes` | `written`, by the reading's own formula: `media_train::wire_bytes` (`agents/roomlerd/src/media_train.rs:1290`), which the reading's build calls too | the SCTP packets that carry it, once each (D38) |
 | `fast_retransmits`, `t3_expiries` | the reading: from the train's start to its stop | D31 |
 | `trials` | the facts: `(engaged,confirmed,lifted,claimed,refuted,long,grown)` | D68, 4a-3d |
@@ -3555,16 +3555,18 @@ their order live.
 | `losses_after_stop` | `(fast_retransmits,t3_expiries)` from the stop to the span's end | the loss that D35's reason fears on the first frame (C4) |
 | `cwnd_at_handoff` | the window at the first frame's release | ruling C4, item 6 |
 | `reset`, `reset_refusal` | the task's end (the table above) | |
-| `first_frame_after_ms` | the hand-off less the stop: positive after it, negative before it, with no `+` | its size is rounded down, so a frame less than a millisecond before the stop reads `0` (`signed_ms`, `agents/roomlerd/src/media_probe.rs:2241`) |
+| `first_frame_after_ms` | the hand-off less the stop: positive after it, negative before it, with no `+` | its size is rounded down, so a frame less than a millisecond before the stop reads `0` (`signed_ms`, `agents/roomlerd/src/media_probe.rs:2299`) |
 | `others_bytes`, `control_wait_max_ms` | 4b-5's: the association's acknowledged bytes over the train beside the probe's own (C2), and the longest control's buffered amount stood above 0 without falling (C3) | "What the train counts in a session", below |
+| `control_wait_least_ms`, `control_found_ms` | 4b-10's: the least the yield's rule held at the step before the read that saw `control_wait_max_ms` (`Facts::control_wait_least`, `agents/roomlerd/src/media_probe.rs:608`), and the train's time at the ask that found control's channel, `0` for the read at its start (`Facts::control_found`, `:613`) | D87's bar on that stand is 100 ms, `control_wait_least_ms` and `step_gap_max_ms`, so the line alone judges its yield; "How control reaches the task", below |
 | `budget`, `lane` | the context: the switches the pump read | C6, C7 |
 | `acks`, `ack_gap_max_ms` | read 2's acknowledgement cadence (4b-5b): the SACKs the association accepted from the train's first write to its stop, and the longest gap between two consecutive ones inside that span, read at the steps (`DeliveryClock::acks`) | `ack_gap_max_ms` is exact where the count moved by one between two steps, and where it moved by more an upper bound, high by at most that step gap, which `step_gap_max_ms` bounds (below) |
 | `step_gap_max_ms` | 4b-5's: the longest gap between two of the train's steps (C12) | recorded and read only (ruling 15) |
 | `span_ms` | the span's end less the first write | |
+| `first_write_ago_ms` | 4b-10's: the line's build less the train's first write (`TrainLine::of`, `agents/roomlerd/src/media_probe.rs:2172`) | the task writes the line it builds with no wait between (`train_then_line`, `:2512`), so the first write is the line's time less it, and the span ends `span_ms` after that: the timeline places both |
 
 **The skip line** carries `session_id`, `pump`, `entry`, `ran=false`, `why`, `carrier`, `budget`
 and `lane`, in that order, and nothing of the train's: no `end`, `stop` or `reset`. `why` is one
-enum, `Why` (`agents/roomlerd/src/media_probe.rs:1926`):
+enum, `Why` (`agents/roomlerd/src/media_probe.rs:1966`):
 
 | `why` | Written by | When |
 |---|---|---|
@@ -3593,21 +3595,24 @@ returned:
 | `min_rtt_ms` | no reading, or no sample in it |
 | `cwnd_at_handoff`, `first_frame_after_ms` | no hand-off before the task's end |
 | `reset_refusal` | no refusal recorded: always at `restored` and `not_tried`, at `lowered` when the restore was never tried, and at `skipped_busy` or `gave_up` when the task met none |
-| `control_wait_max_ms` | the session gave the task no control channel, or it was gone at every step's read (4b-5) |
+| `control_wait_max_ms` | the train never held a control channel, or it was gone at each step's read from the one that found it (4b-5, 4b-10) |
+| `control_wait_least_ms` | `control_wait_max_ms` is `none`, or no SACK had set a least by the step before the read that saw the longest stand: there is no bar before the first SACK (O29; 4b-10) |
+| `control_found_ms` | no step found a control channel in the slot (4b-10) |
 | `step_gap_max_ms` | the train ended within its first step (4b-5) |
 | `ack_gap_max_ms` | fewer than two SACKs came inside the span, or the reads saw the count move only once inside it: every SACK in it came between the same two reads, or after the last step (4b-5b) |
 | `rwnd_min` | no step read a SACK count above 0: the side of a new association that holds 0 until its first SACK, with none before the stop (4b-5b) |
 | `rwnd_start` | no SACK had come when the snapshot was read (4b-5b) |
 | `acks`, `others_bytes` | never: the task reads the count at the first write and at the stop, and the train's first step reads the clock before its first write (4b-5, 4b-5b) |
 | `reset`, `losses_after_stop`, `span_ms` | never. Only a call of `of` between the exit and the task's end would find them unwritten |
+| `first_write_ago_ms` | never: a ran line has a first write (4b-10) |
 | `ssthresh_at_start`, `message_len`, `wire_bytes`, `trials`, `inflight_at_stop`, `pending_at_stop` | never: the snapshot's facts and the train's are recorded before its first write, and the stop's gauges at the exit, which every end passes through with the pacer on |
 
-**The cost.** One line a session. The ran line the first cell logs, with every field set, is 759
-bytes, its time, level and newline included, and the cell holds it under 1,024. The skip line the
-second cell logs is 188:
+**The cost.** One line a session. The ran line the first cell logs, with every field set, is 827
+bytes (759 before 4b-10's three fields), its time, level and newline included, and the cell holds
+it under 1,024. The skip line the second cell logs is 188:
 
 ```
-2026-11-28T16:19:48.376836Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=true end=stopped stop=delay low_bps=7663200 high_bps=9216000 floor_only=false unit=sctp_payload_bps provenance=probe carrier=turn_udp open_path=init_ack ssthresh_at_start=1048576 rwnd_start=1048576 rwnd_min=921600 min_rtt_ms=81 rounds=6 duration_ms=1204 message_len=1200 written=114000 wire_bytes=116660 fast_retransmits=0 t3_expiries=0 trials=(1,1,0,1,0,0,0) inflight_at_stop=21600 pending_at_stop=2400 losses_after_stop=(0,1) cwnd_at_handoff=4380 reset=lowered reset_refusal=inflight first_frame_after_ms=219 others_bytes=2404 control_wait_max_ms=12 budget=shadow lane=off acks=57 ack_gap_max_ms=41 step_gap_max_ms=2 span_ms=1576
+2026-11-28T16:19:48.376836Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=true end=stopped stop=delay low_bps=7663200 high_bps=9216000 floor_only=false unit=sctp_payload_bps provenance=probe carrier=turn_udp open_path=init_ack ssthresh_at_start=1048576 rwnd_start=1048576 rwnd_min=921600 min_rtt_ms=81 rounds=6 duration_ms=1204 message_len=1200 written=114000 wire_bytes=116660 fast_retransmits=0 t3_expiries=0 trials=(1,1,0,1,0,0,0) inflight_at_stop=21600 pending_at_stop=2400 losses_after_stop=(0,1) cwnd_at_handoff=4380 reset=lowered reset_refusal=inflight first_frame_after_ms=219 others_bytes=2404 control_wait_max_ms=12 control_wait_least_ms=84 control_found_ms=3 budget=shadow lane=off acks=57 ack_gap_max_ms=41 step_gap_max_ms=2 span_ms=1576 first_write_ago_ms=1587
 2026-11-28T16:19:48.301754Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=false why=mesh_relay carrier=turn_udp budget=shadow lane=off
 ```
 
@@ -3635,9 +3640,11 @@ cargo test -p roomlerd --lib media_probe::line_tests -- --nocapture --test-threa
 
 **Where the line is read.** The path report reads it per session: ran, skip lines only or no
 line, the skip lines by `why`, and for each ran line the estimate (with D42's factor on TURN over
-UDP alone), the hand-off, the window and the acknowledgements, and the yield against O29's bar
+UDP alone), the hand-off, the window and the acknowledgements, the yield against D87's bar from
+the line's own `control_wait_least_ms`, and when control was found
 ([production-mongo-reads.md §8](production-mongo-reads.md#8-fr-148s-path-report)). The path
-timeline prints it in its session's time order, places the span back from the line's time, and
+timeline prints it in its session's time order, places the span from the line's
+`first_write_ago_ms` (a line before 4b-10: back from the line's time, at or before it), and
 prints the delivery lines' budget fields beside it (D86;
 [§8a](production-mongo-reads.md#8a-one-devices-window-line-by-line---timeline)).
 
@@ -3651,7 +3658,7 @@ window left alone and against the full restore. They are measurements (D44): eac
 CI and asserts only what the reading needs, that the frame was written whole and acknowledged
 within 30 s.
 
-**The links** (`Pipe`, `agents/roomlerd/src/media_probe.rs:6079`, over `shaped_link`). The
+**The links** (`Pipe`, `agents/roomlerd/src/media_probe.rs:6200`, over `shaped_link`). The
 agent's direction is the one read.
 
 | Link | The agent's direction | Built with |
@@ -3682,17 +3689,17 @@ queue's peak from the mark too, the longest wait for the wire and the bytes ahea
 the wire's rate, and the drops from the mark, the tail's and the policer's apart.
 
 **The arms.** Only the test's `Link::Windows` changes between them (`ArmWindows`,
-`media_probe.rs:6147`); the task, the pacer and both ends are the real ones.
+`media_probe.rs:6268`); the task, the pacer and both ends are the real ones.
 
 | Arm | The window the frame meets | The hand-off | The release, where the test marks and writes the frame |
 |---|---|---|---|
-| `off` | the train's: `ArmWindows` takes the real snapshot and answers every lowering and restore `FastRecovery`, writing nothing, so the exit's work ends at once and the pacer goes off with the train's window | at the train's own stop on the short queue and behind the policer, read each 1 ms tick; 0.3 s after the first write on the deep queue, a `ready` stop (`Pipe::early`, `media_probe.rs:6110`) | the task's `off` after the hand-off |
+| `off` | the train's: `ArmWindows` takes the real snapshot and answers every lowering and restore `FastRecovery`, writing nothing, so the exit's work ends at once and the pacer goes off with the train's window | at the train's own stop on the short queue and behind the policer, read each 1 ms tick; 0.3 s after the first write on the deep queue, a `ready` stop (`Pipe::early`, `media_probe.rs:6231`) | the task's `off` after the hand-off |
 | `lowered` | A's code: the exit's lowering, the hand-off coming before any restore can run | as `off` | as `off` |
 | `restored` | A's code: the snapshot the restore wrote back | once the facts record the restore (`restored_at`); the restore loop then waits for the hand-off, and the task ends `restored`. A run whose task ends without it is reported and not counted | the hand-off |
 
 The `restored` arm hands off on `restored_at`, not on `reset`: `finish` writes `reset` only once
-the task has ended (`media_probe.rs:1041`), and after a restore the loop waits for the hand-off
-(`follow`, `:1564`), so `reset` reads `restored` only after it. Each counted run reads it then.
+the task has ended (`media_probe.rs:1058`), and after a restore the loop waits for the hand-off
+(`follow`, `:1591`), so `reset` reads `restored` only after it. Each counted run reads it then.
 
 The first two links hand off at the train's own stop because that is the window D66 describes.
 A first try of the short queue's cell handed the frame 0.3 s in: the train's window was 9,180
@@ -3820,14 +3827,14 @@ ruling C4 names as the one a first frame carries today. What the property means,
 lowered to the flight lets nothing go at once, holds in every run: 0 bytes before the first
 packet came back.
 
-**The cells** (`media_probe::tests::first_frame`, `media_probe.rs:6051`; a run is `one_run`,
-`:6357`, a cell `measure`, `:6553`). Each takes 4a's turn (`TURN`).
+**The cells** (`media_probe::tests::first_frame`, `media_probe.rs:6172`; a run is `one_run`,
+`:6478`, a cell `measure`, `:6674`). Each takes 4a's turn (`TURN`).
 
 | Cell | Link and hand-off | Prints |
 |---|---|---|
-| `…::the_first_frame_on_a_short_queue` (`media_probe.rs:6592`) | the short queue, at the train's own stop | a line a run, then each arm's means with their least and most |
-| `…::the_first_frame_behind_a_policer` (`media_probe.rs:6602`) | the policer, at the train's own stop | as the short queue's |
-| `…::a_ready_stop_leaves_no_line_rate_burst` (`media_probe.rs:6617`) | the deep queue, 0.3 s in | as the short queue's, then each run's property: its first gather and its bytes at once against `cwnd_at_handoff` less in flight and one MTU (`Run::room_and_mtu`, `:6287`) |
+| `…::the_first_frame_on_a_short_queue` (`media_probe.rs:6713`) | the short queue, at the train's own stop | a line a run, then each arm's means with their least and most |
+| `…::the_first_frame_behind_a_policer` (`media_probe.rs:6723`) | the policer, at the train's own stop | as the short queue's |
+| `…::a_ready_stop_leaves_no_line_rate_burst` (`media_probe.rs:6738`) | the deep queue, 0.3 s in | as the short queue's, then each run's property: its first gather and its bytes at once against `cwnd_at_handoff` less in flight and one MTU (`Run::room_and_mtu`, `:6408`) |
 
 Run them one at a time, each alone:
 
@@ -3838,7 +3845,7 @@ cargo test -p roomlerd --lib media_probe::tests::first_frame::the_first_frame_on
 and the same with `the_first_frame_behind_a_policer` and `a_ready_stop_leaves_no_line_rate_burst`.
 
 **The CI cell, hardened.** `beside_4a::a_ready_stop_with_bytes_out_is_lowered`
-(`media_probe.rs:5794`) read its premise and its exact checks from the gauges read after the
+(`media_probe.rs:5915`) read its premise and its exact checks from the gauges read after the
 exit. Alone, through cargo, on a Windows box, it failed 1 run in 30: three chunks (3,600 bytes)
 were out at 0.3 s instead of four, under the snapshot's window of 4,380, so "bytes out past the
 window the train found" broke, though the exit had done what its code says and lowered to the
@@ -3864,16 +3871,16 @@ window only once a SACK has said it. **The leader pump runs it under `open` sinc
 the leader pump", below); under `off`, the default, nothing a session sends or reads changes.
 The machine is unchanged: the task reads more at each step and hands the machine what it read.
 
-**A step's reads, in order** (`train`, `agents/roomlerd/src/media_probe.rs:1284`): `rc-probe`'s
-buffered amount (`:1391`), then control's (`:1399`), then, with no await between them, the
-hand-off (`:1414`), the SACK count (`:1417`, 4b-5b), the gauges and the clock (`:1418-1419`). The
-adapter and the tally take them (`:1421-1422`), and the machine steps on what the adapter gives
-it, with `ready` set by the hand-off or by a stuck control message (`:1425`). The count is read at
-three more places, each before what it frames: with the snapshot, before its gauges (`:1361`), at
-the first write (`:1467`), and at the stop, before the exit (`:1189`).
+**A step's reads, in order** (`train`, `agents/roomlerd/src/media_probe.rs:1301`): `rc-probe`'s
+buffered amount (`:1408`), then, while it holds no channel of control's, an ask for one that never waits (`:1418`, 4b-10), then control's buffered amount (`:1426`), then, with no await between them, the
+hand-off (`:1441`), the SACK count (`:1444`, 4b-5b), the gauges and the clock (`:1445-1446`). The
+adapter and the tally take them (`:1448-1449`), and the machine steps on what the adapter gives
+it, with `ready` set by the hand-off or by a stuck control message (`:1452`). The count is read at
+three more places, each before what it frames: with the snapshot, before its gauges (`:1378`), at
+the first write (`:1494`), and at the stop, before the exit (`:1206`).
 
 **1. The train's own bytes (C2, ruling 2).** `own_counts`
-(`agents/roomlerd/src/media_probe.rs:1611`) is pure. The acknowledged bytes it hands the machine
+(`agents/roomlerd/src/media_probe.rs:1638`) is pure. The acknowledged bytes it hands the machine
 are `written - buffered(rc-probe)`, and the pending bytes the least of the association's and
 `rc-probe`'s buffered amount. Every other input stays the association's: the window, the peer's
 window, the threshold, the bytes in flight, the acknowledgement delays and the loss counts are
@@ -3885,7 +3892,7 @@ pending bytes are exact while no other stream has bytes pending, and otherwise r
 most theirs, which the yield bounds in time. With only the train writing, both equal the
 association's, so 4a's cells read what they read.
 
-`others_bytes` (`Tally::others_bytes`, `agents/roomlerd/src/media_probe.rs:1810`) is the clock's
+`others_bytes` (`Tally::others_bytes`, `agents/roomlerd/src/media_probe.rs:1850`) is the clock's
 acknowledged bytes from the first step to the last, less the probe's own at the last: what the
 session's other streams had acknowledged over the train. The handler adds to the clock before it
 releases the streams' buffered amounts, and a step reads the buffered amount before the clock,
@@ -3898,48 +3905,52 @@ write's bound, what is left of D38's 2.5 s, and a read past it ends the train `s
 `video-bytes` (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:483-525`), and the pacer
 holds every stream's new data while it is on, so a control message waits behind every chunk of
 the probe's queued before it, and a cap on trial can hold it about 900 ms (D68). Neither the
-pacer nor the queue lets control pass: the task times it instead. At each step it reads
+pacer nor the queue lets control pass: the task times it instead. At each step, once it holds control's channel, it reads
 control's buffered amount and keeps how long the amount has stood above 0 without falling
-(`Waits::read`, `agents/roomlerd/src/media_probe.rs:1845`). The stand starts at the read that
+(`Waits::read`, `agents/roomlerd/src/media_probe.rs:1885`). The stand starts at the read that
 saw the amount rise from 0, or fall and stay above 0. A rise keeps it, since a message written
 behind a stuck one leaves it as stuck, and 0 ends it. A stand longer than 100 ms (`YIELD_AFTER`,
 `:110`, a constant: D41) and the least round trip is a message stuck, not one in flight. The
 task then hands the machine `ready`, the machine stops `ready`, and the end is `yield` where that
-alone stopped it, with no hand-off and no stop of the machine's own at the same step (`:1436`).
+alone stopped it, with no hand-off and no stop of the machine's own at the same step (`:1463`).
 A stream that falls once a round trip never yields, however much it holds, and with no least
 round trip yet nothing yields: a first window on a long path is in flight, not stuck. The least
 round trip is the machine's, mirrored by its own sample rule on the adapter's inputs
-(`Tally::step`, `:1705`), and a debug assertion holds it equal to the stop's reading. The read
+(`Tally::step`, `:1745`), and a debug assertion holds it equal to the stop's reading. The read
 races the token and its bound, `YIELD_AFTER` and the least round trip (C8's bound for `yield`):
 a read past it is a message stuck that long at least. `control_wait_max_ms` is the longest
 stand a step read. A step takes a lower delay before the rule judges with it, so the step whose
 SACK lowers the least can declare a stand that the step before, under the least it held, did
 not: a declared stand is at most 100 ms, the least as the step before left it, and one step's
 gap. The tally keeps that least for the read that saw the longest stand
-(`Facts::control_wait_least`, `:597`, 4b-7), and the real-time cells' bars read it. The line
-does not carry it.
+(`Facts::control_wait_least`, `:608`, 4b-7), and the real-time cells' bars read it. Since 4b-10
+the line carries it too, `control_wait_least_ms`, and the path report judges a yield by that bar.
 
-**How control reaches the task.** `Link::control` (`agents/roomlerd/src/media_probe.rs:330`)
+**How control reaches the task.** `Link::control` (`agents/roomlerd/src/media_probe.rs:331`)
 gives the task the channel as a `Weak`, upgraded for one read at a time (R11). The task asks for
-it once, at the train's start (`:1380`): after it has waited for the association, opened
-`rc-probe`, read the pair and taken the snapshot, and before its first write. With none, the
-task reads no yield and the line prints `none`. Since 4b-8 the leader hands the task the
-session's control slot, the one the agent's peer keeps for its outbound messages (`control_dc`,
+it at the train's start (`:1397`): after it has waited for the association, opened
+`rc-probe`, read the pair and taken the snapshot, and before its first write. Until it holds one,
+each step asks again, after the probe's buffered read and before control's (`:1418`, 4b-10): the
+step that finds a channel reads it, as every step after it does, and the yield's rule starts there
+(`Tally::found_control`, `:1736`). The line's `control_found_ms` is the train's time at that ask,
+`0` where the read at the start found it. A channel found and later dropped is not asked for
+again. With none found, the task reads no yield and the line prints `none`. Since 4b-8 the leader
+hands the task the session's control slot, the one the agent's peer keeps for its outbound messages (`control_dc`,
 `agents/roomlerd/src/peer.rs:288`), which the `control` arm fills when the viewer's channel opens
 (`:1288`). The link holds the slot as a `Weak` (`PeerLink::with_control_slot`,
-`media_probe.rs:415`), and its `control` (`:480`) reads it without waiting: the slot upgraded for
+`media_probe.rs:426`), and its `control` (`:491`) reads it without waiting: the slot upgraded for
 that read alone, then `try_lock`, and the channel it holds. A held lock, an empty slot or a slot
-the session dropped reads as none, and a channel that opens after the train's start is not read
-("In the leader pump", below).
+the session dropped reads as none at that ask, and the next step asks again ("In the leader pump",
+below).
 
 **3. The pair it ran on (D31, R13).** The task feeds a `PairWatch`
 (`agents/roomlerd/src/media_inflight.rs:1526`) twice: once `rc-probe` is open and before the
-snapshot (`agents/roomlerd/src/media_probe.rs:1336`), and once the machine has stopped, before
-the exit (`:1443`). Each read is `get_selected_candidate_pair`, as `on_pair_check` reads the
-pair, with the connection upgraded for it alone (`PeerLink::pair`, `:486`), and it races the
+snapshot (`agents/roomlerd/src/media_probe.rs:1353`), and once the machine has stopped, before
+the exit (`:1470`). Each read is `get_selected_candidate_pair`, as `on_pair_check` reads the
+pair, with the connection upgraded for it alone (`PeerLink::pair`, `:495`), and it races the
 token, at the start the hand-off too, and its bound, 100 ms (`PAIR_READ`, `:114`). A new pair at
 the stop ends `path_changed`, and the machine's reading stays on the line, its stop and numbers
-beside the end; `path_changed` outranks `yield` and the stop's own end (`:1449`). A first pair is
+beside the end; `path_changed` outranks `yield` and the stop's own end (`:1476`). A first pair is
 no change, and a read that finds no pair (none selected, the connection gone, or the bound
 passed) keeps the last: no change. The line then prints the stop's own end, so a ran line's
 `end=stopped` or `end=yield` also covers a pair the task could not read. The stop's read comes
@@ -3947,24 +3958,24 @@ before the exit, so it can hold the exit, and a first frame handed over meanwhil
 
 **4. The open path, read before the first write (O10).** The line's `open_path` is O10's
 classifier (`OpenedBy::of`, `agents/roomlerd/src/media_delivery.rs:1799`) on the gauges the task
-reads with the window's snapshot (`agents/roomlerd/src/media_probe.rs:1362`), before the pacer
+reads with the window's snapshot (`agents/roomlerd/src/media_probe.rs:1379`), before the pacer
 goes on and before the train's first write. A train that stops on `loss` would make the first
 media write read `unknown`, so reading before the train keeps O10's count right. 4b-4 placed the
 read; 4b-5's cell proves it on a real association, on both paths.
 
 **5. The gaps.** `rwnd_min` is the least of the gauges' `rwnd` over the train's steps
-(`Tally::step`, `agents/roomlerd/src/media_probe.rs:1726`): the peer's window as SCTP calculates
+(`Tally::step`, `agents/roomlerd/src/media_probe.rs:1766`): the peer's window as SCTP calculates
 it, its last advertised window less what is outstanding
 (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1646-1658`). Until the
 association's first SACK that window is not the peer's word: a path C association that no SACK
 has reached yet holds it at 0. So a step keeps its reading only where the SACK count it read just
 before the gauges was above 0 (4b-5b), and `rwnd_start`, read with the snapshot, likewise
-(`media_probe.rs:1361-1362`, `Tally::new`, `:1690`). Once a SACK has come the reading is literal: 0 where what
+(`media_probe.rs:1378-1379`, `Tally::new`, `:1719`). Once a SACK has come the reading is literal: 0 where what
 is outstanding reaches the advertised window, or where the peer advertised 0, and both count. The
 rule rests on the order: the handler adds to the count only after it stored the windows, and a
 step reads the count before the gauges, so a window read after a count above 0 is that SACK's or
 a later one's ("The count moves after the windows", above). `step_gap_max_ms` is the longest gap
-between two steps' instants (`agents/roomlerd/src/media_probe.rs:1732`), recorded and read only
+between two steps' instants (`agents/roomlerd/src/media_probe.rs:1772`), recorded and read only
 (C12, ruling 15): the scoped power-throttling opt-out is P3's precondition.
 
 `acks` and `ack_gap_max_ms` read 2's acknowledgement cadence from the count of the SACKs the
@@ -3974,9 +3985,9 @@ beside the clock, and not the association's statistics
 (`crates/vendored/webrtc-sctp/src/association/association_stats.rs:7`), which count a SACK
 (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1592`) before the handler
 drops one older than the cumulative point. `acks` is how far the count moved from the train's
-first write to its stop (`Tally::acks`, `agents/roomlerd/src/media_probe.rs:1784`), over every
+first write to its stop (`Tally::acks`, `agents/roomlerd/src/media_probe.rs:1824`), over every
 stream. `ack_gap_max_ms` is the longest interval between two consecutive SACKs inside that span,
-read at the steps (`Tally::step_acks`, `:1756`): where the count moved since the step it last
+read at the steps (`Tally::step_acks`, `:1796`): where the count moved since the step it last
 moved at, the interval read is the last SACK's instant now less its instant then. It is exact
 where the count moved by one. Where it moved by more, every SACK after the first of them came
 between the two steps' reads, so the interval read is an upper bound on the longest among them,
@@ -3988,12 +3999,14 @@ interval read at one. Every duration prints in whole milliseconds, rounded down.
 
 | Field | Source | Note | `none` now |
 |---|---|---|---|
-| `rwnd_min` | the least of the gauges' `rwnd` over the steps that read a SACK count above 0 just before them (`Tally::step`, `agents/roomlerd/src/media_probe.rs:1726`) | literal once a SACK has said the window: a 0 the peer advertised counts | no step read a SACK count above 0: no SACK reached the association before its last step |
-| `others_bytes` | the clock from the first step to the last, less the probe's own at the last (`Tally::others_bytes`, `agents/roomlerd/src/media_probe.rs:1810`) | it can read high, by a SACK handled between a step's two reads, and never low | never on a ran line: the first step reads the clock, before the first write |
-| `control_wait_max_ms` | the longest stand of control's buffered amount a step read (`Waits::read`, `agents/roomlerd/src/media_probe.rs:1845`) | a read past its bound counts the bound | the session gave the task no control channel, or it was gone at every step's read |
-| `step_gap_max_ms` | the longest gap between two steps' instants (`agents/roomlerd/src/media_probe.rs:1732`) | recorded only (ruling 15) | the train ended within its first step |
-| `acks` | the SACK count at the stop less the count at the first write (`Tally::acks`, `agents/roomlerd/src/media_probe.rs:1784`; the reads, `:1467`, `:1189`) | SACKs the association accepted and finished, over every stream; one dropped or failed is not counted | never on a ran line |
-| `ack_gap_max_ms` | the longest interval between two consecutive SACKs inside the span, read at the steps (`Tally::step_acks`, `agents/roomlerd/src/media_probe.rs:1756`) | exact where the count moved by one between two steps; where it moved by more, an upper bound high by at most that step gap, which `step_gap_max_ms` bounds | the steps saw the count move fewer than twice inside the span |
+| `rwnd_min` | the least of the gauges' `rwnd` over the steps that read a SACK count above 0 just before them (`Tally::step`, `agents/roomlerd/src/media_probe.rs:1766`) | literal once a SACK has said the window: a 0 the peer advertised counts | no step read a SACK count above 0: no SACK reached the association before its last step |
+| `others_bytes` | the clock from the first step to the last, less the probe's own at the last (`Tally::others_bytes`, `agents/roomlerd/src/media_probe.rs:1850`) | it can read high, by a SACK handled between a step's two reads, and never low | never on a ran line: the first step reads the clock, before the first write |
+| `control_wait_max_ms` | the longest stand of control's buffered amount a step read (`Waits::read`, `agents/roomlerd/src/media_probe.rs:1885`) | a read past its bound counts the bound | the train never held a control channel, or it was gone at each step's read from the one that found it |
+| `control_wait_least_ms` | the least the yield's rule held at the step before the read that saw that longest stand, kept by each read that sees a longer one (`Tally::control`, `agents/roomlerd/src/media_probe.rs:1833`) (4b-10) | D87's bar on the stand: 100 ms, it and `step_gap_max_ms` | `control_wait_max_ms` is `none`, or no SACK had set a least by the step before that read (O29) |
+| `control_found_ms` | the train's time at the ask that found control's channel: `0` for the read at its start, and otherwise the finding step's ask, before that step's read of control (`Tally::found_control`, `agents/roomlerd/src/media_probe.rs:1736`) (4b-10) | from that step on, each step reads control, and the yield's rule starts there | no step found a channel in the session's slot |
+| `step_gap_max_ms` | the longest gap between two steps' instants (`agents/roomlerd/src/media_probe.rs:1772`) | recorded only (ruling 15) | the train ended within its first step |
+| `acks` | the SACK count at the stop less the count at the first write (`Tally::acks`, `agents/roomlerd/src/media_probe.rs:1824`; the reads, `:1494`, `:1206`) | SACKs the association accepted and finished, over every stream; one dropped or failed is not counted | never on a ran line |
+| `ack_gap_max_ms` | the longest interval between two consecutive SACKs inside the span, read at the steps (`Tally::step_acks`, `agents/roomlerd/src/media_probe.rs:1796`) | exact where the count moved by one between two steps; where it moved by more, an upper bound high by at most that step gap, which `step_gap_max_ms` bounds | the steps saw the count move fewer than twice inside the span |
 
 **The yield is a floor.** `ready` is the session's need of the path, and never the link's answer
 (D39). A train stopped at `ready` has seen only that the link carries at least what it
@@ -4008,31 +4021,39 @@ during the train that the pending bytes' overstatement, and a SACK between a ste
 could move the reading. Below it the adapter stands. The share is read off the lines, and no code
 reads it.
 
-**The cells** (`media_probe::tests::counts`, `agents/roomlerd/src/media_probe.rs:6644`). Each CI
+**The cells** (`media_probe::tests::counts`, `agents/roomlerd/src/media_probe.rs:6765`). Each CI
 cell failed first, against a build with a deliberate fault for it, before it passed.
 
 | Test | Shows |
 |---|---|
-| `…::own_counts_equal_the_associations_when_only_the_train_writes` (`media_probe.rs:6685`) | on a model association the cell drives, with five patterns of acknowledgement (all, two, one or none a step, and a loss): the adapter hands the machine the association's own readings step for step, and two machines, one fed each, step alike and stop |
-| `…::the_yield_rule_reads_a_stuck_message_not_a_busy_stream` (`media_probe.rs:6749`) | a message stuck from 10 ms, with two written behind it, yields at the first read past 100 ms and the least round trip (191 ms at 80 ms); a stream that falls once a round trip never yields in 10 s; one that empties starts over; with no least round trip nothing yields; a read that never answers is stuck, its bound the stand; with no control channel there is no wait |
-| `…::the_longest_stand_keeps_the_least_of_the_step_before_it` (`media_probe.rs:6812`) | on the tally alone (4b-7): a message stands from 0 ms, a SACK at 50 ms sets the least at 120 ms, and one at 200 ms lowers it to 80 ms at the step that declares the stand of 200 ms, past 100 ms and 80 ms and within 100 ms, 120 ms and the step's gap: the least kept is 120 ms, and a shorter stand after the message empties keeps it |
-| `…::a_new_pair_at_the_end_is_path_changed` (`media_probe.rs:6852`) | on stand-in pair reads: a new pair at the stop ends `path_changed`, with the reading on the line; the same pair, no pair at the start and no pair at the stop end on the stop's own end; two reads each |
-| `…::each_count_read_ends_at_its_bound` (`media_probe.rs:6887`) | `rc-probe`'s read that never answers ends `send_timeout` at 2.5 s; control's yields, `control_wait_max` at its bound; a pair read that never answers holds the snapshot, or the exit, 100 ms and is no change |
-| `…::a_cancel_at_any_count_read_returns_within_a_tick` (`media_probe.rs:6946`) | the session's end at each of the four reads: `session_end` within a tick and 10 ms |
-| `…::the_line_reads_rwnd_min_as_the_least_over_the_steps`, `…_others_bytes_beside_the_probes_own`, `…_control_wait_max_as_the_longest_stand`, `…_step_gap_max_as_the_longest_gap` (`media_probe.rs:6998`, `:7054`, `:7103`, `:7133`) | each field as filled, on the stand-in: `rwnd_min=600000` beside `rwnd_start=1048576`; `others_bytes=5000`, with the reading the train alone reads, and `0` alone; a yield's stand within a tick past its bound, and `none` with no control channel; `step_gap_max_ms=8` |
-| `…::the_line_reads_the_peers_window_once_a_sack_said_it`, `…_acks_inside_the_span`, `…_ack_gap_max_between_two_sacks_inside_the_span` (`media_probe.rs:7021`, `:7076`, `:7155`) | 4b-5b's fields, on the stand-in: a peer whose window reads 0 until its first SACK, which comes inside a step's take after that step read the count: `rwnd_start=none`, and `rwnd_min=600000`, the first SACK's window, with the 0s before it left out; a 0 a SACK said is kept, `rwnd_min=0`. `acks=3`: the SACKs after the first write, not the one before the task nor the one between the snapshot and the first write. `ack_gap_max_ms` with one SACK a step, exactly the longest gap (2.4 ms); with the last two between the same two steps, 3.3 ms against a longest of 2.7 ms, within one step's gap; with one SACK inside the span, or none, `none` |
-| `…::others_bytes_counts_another_streams_bytes_exactly` (`media_probe.rs:7488`) | on `shaped_link`, 8 Mbit/s at 80 ms, path I: 10,000 bytes on another stream, acknowledged mid-train, read as `others_bytes=10000`. It holds the viewer's acknowledgements before the hand-off, and counts a run only where the link's record shows the agent's reader waiting from before the last step's reads (`ShapedConn::parked_since`), three runs at most |
-| `…::the_open_path_is_read_before_the_first_write` (`media_probe.rs:7559`) | on `shaped_link`, 8 Mbit/s at 80 ms: the line's gauges are the first peek, taken before `rc-probe`'s first send began, with nothing in flight or pending: `cookie_echo` on path C, `init_ack` on path I |
-| `…::the_side_that_starts_at_0_reads_the_peers_window_after_a_sack` (`media_probe.rs:7595`) | on `shaped_link`, 8 Mbit/s at 80 ms, path C, the side that holds the peer's window at 0 until its first SACK, handed over once one came: the snapshot's window reads 0 and `rwnd_start=none`; `rwnd_min` is above 0, the viewer's window less what was in flight (`rwnd_min=1047376` in a run), and `acks` above 0 |
-| `…::a_control_message_waiting_past_the_bound_yields`, `…::a_cap_on_trial_never_holds_control_past_the_bound`, `…::a_train_on_a_deep_lossless_queue_stops_within_its_budget` (`media_probe.rs:7637`, `:7727`, `:7819`) | ignored, measurements (D44), below |
+| `…::own_counts_equal_the_associations_when_only_the_train_writes` (`media_probe.rs:6806`) | on a model association the cell drives, with five patterns of acknowledgement (all, two, one or none a step, and a loss): the adapter hands the machine the association's own readings step for step, and two machines, one fed each, step alike and stop |
+| `…::the_yield_rule_reads_a_stuck_message_not_a_busy_stream` (`media_probe.rs:6870`) | a message stuck from 10 ms, with two written behind it, yields at the first read past 100 ms and the least round trip (191 ms at 80 ms); a stream that falls once a round trip never yields in 10 s; one that empties starts over; with no least round trip nothing yields; a read that never answers is stuck, its bound the stand; with no control channel there is no wait |
+| `…::the_longest_stand_keeps_the_least_of_the_step_before_it` (`media_probe.rs:6933`) | on the tally alone (4b-7): a message stands from 0 ms, a SACK at 50 ms sets the least at 120 ms, and one at 200 ms lowers it to 80 ms at the step that declares the stand of 200 ms, past 100 ms and 80 ms and within 100 ms, 120 ms and the step's gap: the least kept is 120 ms, and a shorter stand after the message empties keeps it |
+| `…::a_new_pair_at_the_end_is_path_changed` (`media_probe.rs:6973`) | on stand-in pair reads: a new pair at the stop ends `path_changed`, with the reading on the line; the same pair, no pair at the start and no pair at the stop end on the stop's own end; two reads each |
+| `…::each_count_read_ends_at_its_bound` (`media_probe.rs:7008`) | `rc-probe`'s read that never answers ends `send_timeout` at 2.5 s; control's yields, `control_wait_max` at its bound; a pair read that never answers holds the snapshot, or the exit, 100 ms and is no change |
+| `…::a_cancel_at_any_count_read_returns_within_a_tick` (`media_probe.rs:7067`) | the session's end at each of the four reads: `session_end` within a tick and 10 ms |
+| `…::the_line_reads_rwnd_min_as_the_least_over_the_steps`, `…_others_bytes_beside_the_probes_own`, `…_control_wait_max_as_the_longest_stand`, `…_step_gap_max_as_the_longest_gap` (`media_probe.rs:7119`, `:7175`, `:7224`, `:7426`) | each field as filled, on the stand-in: `rwnd_min=600000` beside `rwnd_start=1048576`; `others_bytes=5000`, with the reading the train alone reads, and `0` alone; a yield's stand within a tick past its bound, and `none` with no control channel; `step_gap_max_ms=8` |
+| `…::the_line_reads_the_peers_window_once_a_sack_said_it`, `…_acks_inside_the_span`, `…_ack_gap_max_between_two_sacks_inside_the_span` (`media_probe.rs:7142`, `:7197`, `:7448`) | 4b-5b's fields, on the stand-in: a peer whose window reads 0 until its first SACK, which comes inside a step's take after that step read the count: `rwnd_start=none`, and `rwnd_min=600000`, the first SACK's window, with the 0s before it left out; a 0 a SACK said is kept, `rwnd_min=0`. `acks=3`: the SACKs after the first write, not the one before the task nor the one between the snapshot and the first write. `ack_gap_max_ms` with one SACK a step, exactly the longest gap (2.4 ms); with the last two between the same two steps, 3.3 ms against a longest of 2.7 ms, within one step's gap; with one SACK inside the span, or none, `none` |
+| `…::a_control_channel_found_after_the_start_is_read_from_its_step` (`media_probe.rs:7262`) | 4b-10, on the stand-in: the slot empty at the train's start and filled after its first write, with a message already waiting in the channel. The steps before the fill ask and find none, the first ask after it finds the channel, `control_found` is that ask's time, and the message's stand yields within a tick past its bound: `end=yield`, `stop=ready`, a floor. Against the read-once code it stopped on a stall instead |
+| `…::the_line_reads_control_found_as_when_the_train_first_held_it` (`media_probe.rs:7299`) | 4b-10: `control_found_ms=0` with the channel in the slot at the start, and one ask; the finding step's time where the slot was filled after the first write, with no ask after it, and a second channel put in the slot after the first was dropped never read; `none` where no ask found one, each step having asked. Against a later find recorded as 0 it read 0 for 1 ms |
+| `…::the_line_reads_control_wait_least_as_the_facts_hold_it` (`media_probe.rs:7358`) | 4b-10: the line's `control_wait_least_ms` is the facts' least of the step before the longest stand (20); and `none` beside a stand past 100 ms on a path whose SACKs never came (O29). Against a line that took `control_wait_max` it read 121 |
+| `…::the_line_reads_first_write_ago_to_its_own_write` (`media_probe.rs:7400`) | 4b-10, on the task's own path (`train_then_line`): `first_write_ago_ms` runs from the first write to the line's write, longer than to the stop; the line built again 1,234 ms later reads that much more. Against an age taken from the stop it read 5000 for 5007 |
+| `…::others_bytes_counts_another_streams_bytes_exactly` (`media_probe.rs:7788`) | on `shaped_link`, 8 Mbit/s at 80 ms, path I: 10,000 bytes on another stream, acknowledged mid-train, read as `others_bytes=10000`. It holds the viewer's acknowledgements before the hand-off, and counts a run only where the link's record shows the agent's reader waiting from before the last step's reads (`ShapedConn::parked_since`), three runs at most |
+| `…::the_open_path_is_read_before_the_first_write` (`media_probe.rs:7859`) | on `shaped_link`, 8 Mbit/s at 80 ms: the line's gauges are the first peek, taken before `rc-probe`'s first send began, with nothing in flight or pending: `cookie_echo` on path C, `init_ack` on path I |
+| `…::the_side_that_starts_at_0_reads_the_peers_window_after_a_sack` (`media_probe.rs:7895`) | on `shaped_link`, 8 Mbit/s at 80 ms, path C, the side that holds the peer's window at 0 until its first SACK, handed over once one came: the snapshot's window reads 0 and `rwnd_start=none`; `rwnd_min` is above 0, the viewer's window less what was in flight (`rwnd_min=1047376` in a run), and `acks` above 0 |
+| `…::a_control_message_waiting_past_the_bound_yields`, `…::a_cap_on_trial_never_holds_control_past_the_bound`, `…::a_train_on_a_deep_lossless_queue_stops_within_its_budget` (`media_probe.rs:7937`, `:8111`, `:8203`) | ignored, measurements (D44), below |
+| `…::a_control_channel_that_opens_late_is_read_and_yields` (`media_probe.rs:8020`) | ignored, a measurement (D44), below (4b-10) |
 
 **Measured (D44).** Each run alone, with `--test-threads=1`, on a Windows box: one run of the
-deep-queue cell, and on 4b-7's code five runs of the yield cell and 21 of the cap cell:
+deep-queue cell; on 4b-7's code five runs of the yield cell and 21 of the cap cell; and on
+4b-10's code five more of the yield cell, ten more of the cap cell and five of the late-control
+cell:
 
 | Cell | Link | Bar | Read |
 |---|---|---|---|
-| `a_control_message_waiting_past_the_bound_yields` | 8 Mbit/s, 80 ms, path I; the viewer's acknowledgements held from 300 ms after the first write, and a 64-byte control message written then | `end=yield`, `stop=ready`, `floor_only`; timed from the write, the stop within 100 ms, the least round trip and two of the same run's `step_gap_max`, and `control_wait_max` within 100 ms, the least the rule held at the step before the one that declared it (`control_wait_least`) and one | each run `yield`, `ready`, a floor. The stall holds every SACK from the write to the stop, so the least before the stand is the run's: 83.0 to 84.3 ms, with `step_gap_max` 3.5 to 4.0 ms. The stop 185.2 to 188.0 ms after the write, against bars of 190.0 to 191.8 ms, and `control_wait_max` 183.1 to 185.3 ms, against bars of 186.5 to 188.0 ms, the closest 2.4 ms under. Held, five of five |
-| `a_cap_on_trial_never_holds_control_past_the_bound` | D68's case: 50 Mbit/s, 80 ms, the viewer's 64 KiB window, path I; the first round stalled 40 ms from the first send; a 64-byte control message every 20 ms from the step that engaged a cap on trial (4b-7) | a cap engaged on trial, and `control_wait_max_ms` at most 100 ms, the least the rule held at the step before the read that saw it (`control_wait_least`) and the same run's `step_gap_max` | a cap engaged on trial in each run, and control was written from 209.9 to 241.5 ms after the first write. Each ended `stopped`, `budget`, a floor: 13 on the 512 KiB budget, 1.45 to 1.65 s in, and 8 on the write budget, 34,800 to 36,000 bytes in 0.90 to 1.02 s. The least before the longest stand 81.6 to 83.3 ms and `step_gap_max` 3.5 to 4.6 ms, so bars of 185.3 to 187.3 ms; `control_wait_max` 159.5 to 167.0 ms, the closest 19.9 ms under. Held, 21 of 21 |
+| `a_control_message_waiting_past_the_bound_yields` | 8 Mbit/s, 80 ms, path I; the viewer's acknowledgements held from 300 ms after the first write, and a 64-byte control message written then | `end=yield`, `stop=ready`, `floor_only`; timed from the write, the stop within 100 ms, the least round trip and two of the same run's `step_gap_max`, and `control_wait_max` within 100 ms, the least the rule held at the step before the one that declared it (`control_wait_least`) and one | each run `yield`, `ready`, a floor. The stall holds every SACK from the write to the stop, so the least before the stand is the run's: 83.0 to 84.3 ms, with `step_gap_max` 3.5 to 4.0 ms. The stop 185.2 to 188.0 ms after the write, against bars of 190.0 to 191.8 ms, and `control_wait_max` 183.1 to 185.3 ms, against bars of 186.5 to 188.0 ms, the closest 2.4 ms under. Held, five of five. On 4b-10's code, five more: the least 82.8 to 84.3 ms, `step_gap_max` 3.7 to 4.0 ms; the stop 185.7 to 189.2 ms after the write, against bars of 190.7 to 192.2 ms; `control_wait_max` 183.6 to 186.1 ms, against bars of 186.8 to 188.2 ms, the closest 1.4 ms under. Each line's `control_wait_least_ms` is that least in whole ms, 82 to 84, and `control_found_ms=0`. Held, five of five |
+| `a_cap_on_trial_never_holds_control_past_the_bound` | D68's case: 50 Mbit/s, 80 ms, the viewer's 64 KiB window, path I; the first round stalled 40 ms from the first send; a 64-byte control message every 20 ms from the step that engaged a cap on trial (4b-7) | a cap engaged on trial, and `control_wait_max_ms` at most 100 ms, the least the rule held at the step before the read that saw it (`control_wait_least`) and the same run's `step_gap_max` | a cap engaged on trial in each run, and control was written from 209.9 to 241.5 ms after the first write. Each ended `stopped`, `budget`, a floor: 13 on the 512 KiB budget, 1.45 to 1.65 s in, and 8 on the write budget, 34,800 to 36,000 bytes in 0.90 to 1.02 s. The least before the longest stand 81.6 to 83.3 ms and `step_gap_max` 3.5 to 4.6 ms, so bars of 185.3 to 187.3 ms; `control_wait_max` 159.5 to 167.0 ms, the closest 19.9 ms under. Held, 21 of 21. On 4b-10's code, ten more: a cap on trial in each, and control written 235.5 to 239.6 ms after the first write; seven on the 512 KiB budget, 1.46 to 2.08 s in, and three on the write budget, 32,400 to 37,200 bytes in 0.93 to 1.06 s. The least before the longest stand 82.1 to 83.6 ms, 0 to 2.2 ms above the run's last, and `step_gap_max` 3.9 to 4.8 ms, so bars of 186.3 to 188.2 ms; `control_wait_max` 159.5 to 165.5 ms, the closest 21.8 ms under. Each line's `control_wait_least_ms` is the least before the stand, 82 or 83, beside `min_rtt_ms` 81 or 82, and `control_found_ms=0`. Held, ten of ten |
+| `a_control_channel_that_opens_late_is_read_and_yields` | 8 Mbit/s, 80 ms, path I; the slot empty at the train's start and filled 300 ms after its first write, when the viewer's acknowledgements are held and a 64-byte control message is written (4b-10) | the yield cell's two bars, and `control_found` no earlier than the fill | each run `yield`, `ready`, a floor. The slot filled 300.9 to 301.7 ms after the first write, and the channel found 0.1 to 2.6 ms after the fill: `control_found_ms` 301 to 303. The least before the stand 83.2 to 84.3 ms, `step_gap_max` 3.5 to 4.0 ms; the stop 184.7 to 188.1 ms after the write, against bars of 190.8 to 191.8 ms; `control_wait_max` 183.9 to 185.6 ms, against bars of 187.2 to 188.1 ms, the closest 1.7 ms under. Held, five of five |
 | `a_train_on_a_deep_lossless_queue_stops_within_its_budget` | 0.4, 2 and 8 Mbit/s, 60 ms, a queue of 60 s, path I | no `loss` stop; the stop within D38's 512 KiB and 2.5 s; and the first frame, 64 KiB in four 16 KiB messages written at the release on a stream of its own, read within 2.5 s of the first write and one drain (ruling 21) | `plateau`, `delay` and `delay`, with no retransmission; 26,400, 117,600 and 454,800 bytes in 0.69, 0.85 and 1.14 s; the frame read 1.40, 0.32 and 0.13 s after the stop, against bounds of 3.26, 2.06 and 1.58 s after it. Held |
 
 **The misses.** The yield is read at the steps, so it comes at the first step past its bound,
@@ -4044,7 +4065,7 @@ the write, so the stop may trail the write by the bound and two steps' gaps: one
 first reads the message, one more until a step reads its stand past the bound. Its bar on the
 stop takes both, and its bar on the stand, `control_wait_max` as the steps read it, one.
 Against one gap on the stop, 4b-6's run missed by 0.2 ms; it held both bars, and so did
-4b-7's five.
+4b-7's five, 4b-10's five and the five of the late-control cell, whose bars are the same.
 
 Up to 4b-6, D68's cell wrote control from the train's first write, and its bar took the run's
 last least. Placed later, the stall reached no cap on trial: 100, 300 and 600 ms after the first
@@ -4075,10 +4096,12 @@ stop, 0.72 to 0.78 s after it engaged: D68's state, near its 900 ms. Under the c
 eight, control's longest stand was 159.5 to 164.0 ms, against bars of 185.3 to 186.4 ms. A
 measurement that misses its bar is reported, not tuned.
 
-The ran line the yield cell's run logged, with 4b-5b's fields filled:
+The ran line a run of the late-control cell logged on 4b-10's code, with 4b-10's fields filled:
+the least before the stand, the channel found 301 ms after the first write, and the line
+written 1 ms after its span closed:
 
 ```
-2026-12-02T17:14:25.240389Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=true end=yield stop=ready low_bps=222968 high_bps=none floor_only=true unit=sctp_payload_bps provenance=probe carrier=turn_udp open_path=init_ack ssthresh_at_start=1048576 rwnd_start=none rwnd_min=1037712 min_rtt_ms=84 rounds=2 duration_ms=490 message_len=1200 written=26400 wire_bytes=27016 fast_retransmits=0 t3_expiries=0 trials=(0,0,0,0,0,0,0) inflight_at_stop=10864 pending_at_stop=6000 losses_after_stop=(0,1) cwnd_at_handoff=10864 reset=lowered reset_refusal=pending first_frame_after_ms=3 others_bytes=0 control_wait_max_ms=185 budget=shadow lane=off acks=4 ack_gap_max_ms=88 step_gap_max_ms=3 span_ms=1466
+2026-12-04T01:35:20.995139Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=true end=yield stop=ready low_bps=222968 high_bps=none floor_only=true unit=sctp_payload_bps provenance=probe carrier=turn_udp open_path=init_ack ssthresh_at_start=1048576 rwnd_start=none rwnd_min=1037712 min_rtt_ms=84 rounds=2 duration_ms=485 message_len=1200 written=26400 wire_bytes=27016 fast_retransmits=0 t3_expiries=0 trials=(0,0,0,0,0,0,0) inflight_at_stop=10864 pending_at_stop=6000 losses_after_stop=(0,1) cwnd_at_handoff=10864 reset=lowered reset_refusal=pending first_frame_after_ms=1 others_bytes=0 control_wait_max_ms=184 control_wait_least_ms=84 control_found_ms=301 budget=shadow lane=off acks=4 ack_gap_max_ms=85 step_gap_max_ms=3 span_ms=1672 first_write_ago_ms=1673
 ```
 
 `rwnd_start=none` there: the cell's association had no SACK before the snapshot. A session's
@@ -4106,12 +4129,12 @@ every session under `off` and every session that runs no train, every output is 
 (below).
 
 The sampler is the one reader that holds the train's state. It reads the span with
-`ProbeState::fence` (`agents/roomlerd/src/media_probe.rs:843`), which never waits and takes only
-the state's own lock. The answer is `None` until the first write. After it, a `Fence` (`:704`)
+`ProbeState::fence` (`agents/roomlerd/src/media_probe.rs:859`), which never waits and takes only
+the state's own lock. The answer is `None` until the first write. After it, a `Fence` (`:720`)
 holds three things: the first write, as the start; the end (the drain, the cut, or the bound,
 `SPAN` from the first write, once that has passed; `None` while the span is open); and `burst`,
 whether the reset was `lowered` or `skipped_busy`. A reader whose `now` was read before the first
-write was noted counts as inside (`Fence::inside`, `:721`), since the train had begun writing
+write was noted counts as inside (`Fence::inside`, `:737`), since the train had begun writing
 before the reader looked. The governor and the budget never import the train's module: the
 sampler hands each of them plain values.
 
@@ -4160,7 +4183,7 @@ right after `budget_held` (`media_delivery.rs:1614`) when it is there, and write
 place when it is not.
 
 **4. Whether the train and the first frame met (D35, R18).** `ProbeState::overlapped`
-(`media_probe.rs:865`) is true when the train wrote and either its reading's stop is `ready` (the
+(`media_probe.rs:881`) is true when the train wrote and either its reading's stop is `ready` (the
 yield's stop is `ready` too), or its end is `yield`, or its reset is `lowered` or `skipped_busy`.
 A `path_changed` end keeps the machine's reading, and reads as its stop and its reset say.
 It is false for a `restored` reset after any other stop, for `gave_up` and `not_tried`, and for a
@@ -4200,7 +4223,7 @@ next window that delivers: it reads `probe` where the fence holds that window to
 where it does not. A sample's push-back is no window: one from a sample that closes after the
 span, over the burst, reaches the shadow model and the pair memory as any sample's does, and a
 push-back never raises a floor. And the train's first two takes of the gauges, at its start and
-at its first step (`media_probe.rs:1364`, `:1418`), come before its first write, where the span
+at its first step (`media_probe.rs:1381`, `:1445`), come before its first write, where the span
 opens: a sample that closes in between, a few awaits at the open before any media, reads a least
 the train took from.
 
@@ -4223,8 +4246,8 @@ it passed.
 | `media_delivery::fences::the_one_take_comment_names_the_trains_span` (`media_delivery.rs:13078`) | a source pin: the guard comes before the clock's read in `observe`, and the comment over the one take names the train's span | the comment before 4b-6 put back |
 | `encode::governor::tests::fences::the_governor_keeps_the_span_out_of_the_model_and_the_memory` (`governor.rs:8637`) | six spans against one window: one that overlaps it by 1 ms at either edge, lies inside it or is open across it fences it (the model's floor and the memory's best stay at the calm 1.2 Mbit/s, `Pipe`'s own floor takes the 6 Mbit/s, the rule reads `probe`, one window counted); a window that ends at the first write, or starts at the span's end, is not fenced | a span test that fences a window ending at the first write |
 | `encode::governor::tests::fences::a_skipped_busy_fences_the_next_stall_windows` (`governor.rs:8698`) | after `skipped_busy` and after `lowered`, the first window that delivers after the span's is fenced too, and an empty window between them uses none of the count; after `restored`, none is; the window after that reaches both; a reset known after the span arms the count when it comes, once a span | a burst armed with no windows: the window after a `skipped_busy` span taught the model |
-| `media_probe::tests::fences::overlapped_is_true_for_ready_and_skipped_busy` (`media_probe.rs:7926`) | sixteen rows, each read from a task the stand-in ran to its end: true for `ready` with `lowered` or `skipped_busy`, `yield` with `restored`, and `budget` with `lowered` or `skipped_busy`; false for `budget`, `deadline`, `loss` and `stall` with `restored`, for `gave_up`, for `path_changed` after a `budget` stop with `restored`, for the three `not_tried` ends, `first_frame_first` and `no_channel` | an `overlapped` that wants no first write: every true row read false; one that reads `path_changed` as a meeting, as `yield` is: its row read true |
-| `media_probe::tests::fences::the_train_reaches_no_model_and_no_memory` (`media_probe.rs:8193`) | a whole session on the stand-in: the train runs from the open, the sampler holds its state and hands the span to the governor at every pass, and the windows the span overlaps and the burst's after it deliver 9.6 Mbit/s, the others 1.2; the shadow model and the pair memory read 1.2, `Pipe`'s own floor 9.6, the rule `probe`, and the fence counts the span's windows and the burst's; with no probe state the same session teaches both 9.6. Two trains: a `ready` stop whose `lowered` reset is known at the span's bound, and a `budget` stop whose frame comes after the drain | a sampler that never hands the governor the span: the model at 9.6 Mbit/s and no window fenced |
+| `media_probe::tests::fences::overlapped_is_true_for_ready_and_skipped_busy` (`media_probe.rs:8310`) | sixteen rows, each read from a task the stand-in ran to its end: true for `ready` with `lowered` or `skipped_busy`, `yield` with `restored`, and `budget` with `lowered` or `skipped_busy`; false for `budget`, `deadline`, `loss` and `stall` with `restored`, for `gave_up`, for `path_changed` after a `budget` stop with `restored`, for the three `not_tried` ends, `first_frame_first` and `no_channel` | an `overlapped` that wants no first write: every true row read false; one that reads `path_changed` as a meeting, as `yield` is: its row read true |
+| `media_probe::tests::fences::the_train_reaches_no_model_and_no_memory` (`media_probe.rs:8577`) | a whole session on the stand-in: the train runs from the open, the sampler holds its state and hands the span to the governor at every pass, and the windows the span overlaps and the burst's after it deliver 9.6 Mbit/s, the others 1.2; the shadow model and the pair memory read 1.2, `Pipe`'s own floor 9.6, the rule `probe`, and the fence counts the span's windows and the burst's; with no probe state the same session teaches both 9.6. Two trains: a `ready` stop whose `lowered` reset is known at the span's bound, and a `budget` stop whose frame comes after the drain | a sampler that never hands the governor the span: the model at 9.6 Mbit/s and no window fenced |
 
 ```
 cargo test -p roomlerd --lib ::fences::
@@ -4241,7 +4264,7 @@ adds is the switch's read.
 **The two words.** `off` creates no channel, no task and no line. `open` writes a skip line at each
 entry point where a session runs no train, and since 4b-8 also runs the train beside the open of a
 session that leads its FFmpeg pipeline (`media_probe::Mode`,
-`agents/roomlerd/src/media_probe.rs:2254`). `mode_of` (`:2289`) reads `open` as written and
+`agents/roomlerd/src/media_probe.rs:2312`). `mode_of` (`:2347`) reads `open` as written and
 anything else as `off`: unset, `OPEN`, D37's retired `train`, and any word a later build adds to
 the probe ladder (R25).
 
@@ -4261,14 +4284,14 @@ which retires with FR-148 P5).
 
 **`PATH_MODEL=off` forces it off (ruling Q8).** The pump answers the switch beside the path
 model's (`DeliverySampler::path_probe`, `media_delivery.rs:728`, through `Mode::beside`,
-`media_probe.rs:2270`): `off` under `ROOMLERD_PATH_MODEL=off`, P0's kill switch, whatever
+`media_probe.rs:2328`): `off` under `ROOMLERD_PATH_MODEL=off`, P0's kill switch, whatever
 `ROOMLERD_PATH_PROBE` says, and otherwise as read, so `shadow` and `on` never turn it on. The
 sampler keeps the switch as read beside that answer, since where the path model forced an `open`
 off, the leader writes `why=path_model_off` (4b-8). An entry point reads the switch as set: its own
 `why` comes first, so a follower under `PATH_MODEL=off` and `open` still says `follower`.
 
-**The entry points.** Each is one call into `media_probe::skip` (`media_probe.rs:2320`), which
-returns at `off` before it reads anything more (`skip_under`, `:2330`). Under `open` it writes one
+**The entry points.** Each is one call into `media_probe::skip` (`media_probe.rs:2378`), which
+returns at `off` before it reads anything more (`skip_under`, `:2388`). Under `open` it writes one
 skip line: `ran=false`, the entry point's `why`, `carrier=unknown`, and the in-flight budget's and
 the deadline lane's switches as set. The carrier is `unknown` because the wrappers read no
 carrier: its class (`class_now`, `agents/roomlerd/src/media_deadline.rs:421`, `pub(crate)` since
@@ -4296,7 +4319,7 @@ INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-
 INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=vp9-444-dc entry=open ran=false why=vp9_444 carrier=unknown budget=off lane=off
 ```
 
-`media_probe::Entry` (`media_probe.rs:2301`) is what the FFmpeg wrapper hands the leader pump
+`media_probe::Entry` (`media_probe.rs:2359`) is what the FFmpeg wrapper hands the leader pump
 since 4b-8 (`peer.rs:3910`): the session's end, its id, how it entered and its stats path.
 
 **The cells.** Each failed first, against a build with a deliberate fault for it, before it
@@ -4304,10 +4327,10 @@ passed.
 
 | Test | Shows | Red against |
 |---|---|---|
-| `media_probe::switch::mode_of_reads_only_off_and_open` (`media_probe.rs:8265`) | `open` reads `open`; unset, `off`, `train`, `on`, `shadow`, `OPEN`, `Open`, `open` with a space beside it, a blank and `1` read `off`; each word reads back as itself | a `mode_of` that ignores case: `OPEN` read `open` |
+| `media_probe::switch::mode_of_reads_only_off_and_open` (`media_probe.rs:8649`) | `open` reads `open`; unset, `off`, `train`, `on`, `shadow`, `OPEN`, `Open`, `open` with a space beside it, a blank and `1` read `off`; each word reads back as itself | a `mode_of` that ignores case: `OPEN` read `open` |
 | `media_delivery::probe_switch::path_model_off_forces_the_probe_off` (`media_delivery.rs:13119`) | over the three path models and the two words, the pump's answer is `open` only for `open` beside `shadow` or `on`; a sampler not built from the environment reads `off`; and `from_env` reads the switch once, after the path model's own read | a `beside` that keeps the switch under `PATH_MODEL=off` |
-| `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8315`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
-| `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:8378`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
+| `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8699`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
+| `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:8762`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
 | `config_surface::path_probe_surface_tests::path_probe_sets_echoes_refuses_and_clears` (`crates/agent-core/src/config_surface.rs:6350`) | `config set` stores ` Open ` as `open`, echoes it and registers `PATH_PROBE=open` as the env fallback; keeps `off`; clears the key and its fallback on a blank; refuses `train`, `on`, `shadow`, `1`, `true`, `open,off` and `opened`, each leaving the key unset; the key takes a restart and declares `off` and `open` | a kind that declares `train` too |
 | `config_enum_pins::path_probe_declares_every_mode_the_pump_reads` (`agents/roomlerd/src/config_enum_pins.rs:122`) | every declared word is taken by the setter, and `mode_of` reads each as a mode of its own; each mode is read from one | the same kind: `train` and `off` both read `off` |
 | `remote_config::path_probe_tests::desired_config_carries_no_path_probe` (`crates/modules/fleet/src/remote_config.rs:901`) | a push naming `path_probe` leaves it in the body's unknown keys, which neither the device-owned refusal nor a device switch names; and the desired config a device reconciles, read with the key and written back, carries none | a body with a `path_probe` field: the key never reached the unknown keys |
@@ -4322,7 +4345,7 @@ cargo test -p roomler-ai-mod-fleet --lib desired_config_carries_no_path_probe
 
 FR-148 P0, step 4b-8 (#3953). The leader pump is the pump of a session that leads its FFmpeg
 data-channel pipeline (`media_pump_ffmpeg_dc`, `agents/roomlerd/src/peer.rs:6720`). Since 4b-8 it
-makes one call into the train, `media_probe::start` (`agents/roomlerd/src/media_probe.rs:2374`),
+makes one call into the train, `media_probe::start` (`agents/roomlerd/src/media_probe.rs:2432`),
 once: after it read its transport (`peer.rs:6839`) and its lanes read the session's carrier
 (`:6840`), and before capture opens (`:6994`), at `:6841`. Under `ROOMLERD_PATH_PROBE=open` the
 call starts the train beside the session's open, or writes the leader's skip line. Under `off`,
@@ -4337,7 +4360,7 @@ train.
 | the switch as the pump read it | `DeliverySampler::path_probe_as_read` (`agents/roomlerd/src/media_delivery.rs:736`) | `off`: it returns, and reads nothing more |
 | the switch beside the path model | `DeliverySampler::path_probe` (`media_delivery.rs:728`) | `off`, which is what `PATH_MODEL=off` makes of an `open`: the skip line `path_model_off`, with `carrier=unknown`, since under P0's kill switch it reads no carrier |
 | the selected pair's carrier, once | `media_deadline::class_now` (`agents/roomlerd/src/media_deadline.rs:421`) | the carrier every line of this start prints |
-| the leader's skips | `leader_skip` (`media_probe.rs:2423`) | the first that holds writes its skip line (below) |
+| the leader's skips | `leader_skip` (`media_probe.rs:2481`) | the first that holds writes its skip line (below) |
 
 The leader's skips, first to last. Each line carries the carrier `start` read, and the in-flight
 budget's and the deadline lane's switches as this pump read them
@@ -4366,12 +4389,12 @@ INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-
 ```
 
 **Where the train starts.** With no skip, `start` builds the link to the session's connection
-and hands it the session's control slot (`PeerLink::with_control_slot`, `media_probe.rs:2404`),
+and hands it the session's control slot (`PeerLink::with_control_slot`, `media_probe.rs:2462`),
 which it does not read itself. It makes the task's lifetime a child of the session's end
-(`Lifetime::new`, `:2406`), spawns the task (`train_then_line`, `:2453`: `run`, then the
+(`Lifetime::new`, `:2464`), spawns the task (`train_then_line`, `:2512`: `run`, then the
 train's line once `run` has returned, D72), hands the train's state to the sampler
-(`DeliverySampler::hold_probe`, `media_delivery.rs:781`, from `media_probe.rs:2408`), and gives
-the pump a `Probe` (`:2467`): the state, which the opener reads, and a guard the pump holds to
+(`DeliverySampler::hold_probe`, `media_delivery.rs:781`, from `media_probe.rs:2466`), and gives
+the pump a `Probe` (`:2531`): the state, which the opener reads, and a guard the pump holds to
 its own end. `start` waits only for the carrier's read, and the pump goes on to open capture
 while the task runs.
 
@@ -4387,48 +4410,49 @@ above). The ratchet counts what 4b-8 adds to the two pumps: five lines in `media
 start's two lines and the opener's field), both retiring with FR-148 P5.
 
 **The seam.** Where a train started, the sampler's `on_media_write` (`media_delivery.rs:1165`)
-calls the state's `handoff` first (`media_probe.rs:751`, "The hand-off" above), so the first
+calls the state's `handoff` first (`media_probe.rs:767`, "The hand-off" above), so the first
 frame is handed over before it reaches the send task: the FFmpeg pump's seam is the statement
 before its `try_send` (`peer.rs:10243`). With no state, under `off` or after a skip line, the
 seam does as it did before 4b-8.
 
 **The opener.** At the end of its grace, inside `if constrained`, the FR-35 opener writes the
-pair memory through the train (`media_probe::opener_measured`, `media_probe.rs:2502`, called at
+pair memory through the train (`media_probe::opener_measured`, `media_probe.rs:2566`, called at
 `peer.rs:9752`). Where the train met the first frame (`ProbeState::overlapped`, one read that
 never waits: "The fences", above), it writes nothing, and its line carries `opener_skipped=train`
 (`:9677`). Otherwise, and wherever no train ran, it writes as before, and the line carries no
 such field: the field is an `Option`, which records nothing when it is `None`.
 
-**The control channel.** The task reads the session's control slot once, at the train's start
-(`media_probe.rs:1380`), and a channel that opens after that read is not read ("2. A stuck
-control message", above): that train reads no yield, and its line prints
-`control_wait_max_ms=none`. The train's start comes a few milliseconds after the agent's side of
-the association is up: the task looks for the association every millisecond (`TICK`, `:90`), and
-`rc-probe`'s open, the pair's read and the snapshot wait for nothing from the viewer. The slot
-fills when the viewer's open of its `control` channel arrives (`peer.rs:1288`), which the viewer
-sends once its own side of the association is up. Which comes first is a race the code does not
-decide, and the longer the round trip, the likelier the train's start comes first. This is read
-from the code, not measured in the field: the share of ran lines that print
-`control_wait_max_ms=none` will tell.
+**The control channel.** The task reads the session's control slot at the train's start
+(`media_probe.rs:1397`) and, until it holds a channel, again at each step (`:1418`, 4b-10), each
+read without waiting. A channel that opens after the train's start is read from the step that finds
+it ("2. A stuck control message", above), and the line's `control_found_ms` says when. The train's
+start comes a few milliseconds after the agent's side of the association is up: the task looks for
+the association every millisecond (`TICK`, `:90`), and `rc-probe`'s open, the pair's read and the
+snapshot wait for nothing from the viewer. The slot fills when the viewer's open of its `control`
+channel arrives (`peer.rs:1288`), which the viewer sends once its own side of the association is
+up. Which comes first is a race the code does not decide, and the longer the round trip, the
+likelier the train's start comes first. Since 4b-10 the race decides only the step from which the
+train reads control, not whether it does. The share of ran lines whose `control_found_ms` is above
+0, and of those that print `none`, will tell how the race goes in the field.
 
 **The cells.** Each failed first, against a build with a deliberate fault for it, before it
 passed.
 
 | Test | Shows | Red against |
 |---|---|---|
-| `media_probe::leader::off_creates_no_channel_no_task_no_line` (`media_probe.rs:8543`) | on a connected pair, a start under `off` writes nothing, opens no channel and hands the sampler nothing; in the same capture, one under `open` with `PATH_MODEL=off` writes its line; and one with nothing to skip starts the train, whose `rc-probe` the viewer sees open, as it saw nothing open before | a `start` without its first return: the start under `off` wrote `path_model_off` |
-| `…::a_spilled_or_redispatched_entry_writes_its_skip_line` (`media_probe.rs:8588`) | a spilled and a re-dispatched entry each write `spilled` or `redispatch`, ahead of the old stats path, the lane `on` and the budget `on` on a relay, and start nothing; and the wrapper's spill arm sets the entry it hands the leader | a `leader_skip` that reads no entry: the spilled entry wrote `carrier_unknown` |
-| `…::the_mesh_relay_writes_its_skip_line` (`media_probe.rs:8627`) | over every carrier, constrained or not: the mesh relay skips `mesh_relay`, the unknown carrier `carrier_unknown`, and the others run; and the mesh relay's line | the mesh relay among the carriers that run |
-| `…::an_unknown_carrier_writes_its_skip_line` (`media_probe.rs:8658`) | on a pair with none selected, `carrier_unknown`, and nothing started; on a connected pair the carrier reads `direct`, the train starts, the sampler holds its state, and the start writes no line of its own | the unknown carrier among the carriers that run: a train started with no pair selected |
-| `…::budget_on_on_a_relay_writes_its_skip_line` (`media_probe.rs:8697`) | `budget_on` for the budget `on` on a relay only; `on` off a relay, and `shadow` or `off` on one, skip nothing | a budget skip that ignores `constrained`: `on` off a relay wrote `budget_on` |
-| `…::deadline_on_writes_its_skip_line` (`media_probe.rs:8736`) | `deadline_on` for the lane `on`, on every carrier; `shadow` and `off` skip nothing | a lane skip on anything but `off`: `shadow` wrote `deadline_on` |
-| `…::path_model_off_writes_its_skip_line` (`media_probe.rs:8777`) | `PATH_MODEL=off` beside `open` writes `path_model_off`, ahead of a spilled entry, the lane `on` and the budget `on`, with `carrier=unknown` on a pair whose carrier reads `direct`; the probe `off` beside it writes nothing, in the same capture; the path model's `shadow` reads the carrier | a first return on the switch beside the path model: the forced start wrote nothing |
-| `…::the_train_starts_after_the_lanes_and_before_capture` (`media_probe.rs:8833`) | a source pin: one start in the FFmpeg pump, after its transport's read and its lanes' start, before capture's open | the start moved after capture's open |
-| `…::the_seam_precedes_the_handoff` (`media_probe.rs:8856`) | a sampler that holds a state hands it over at its next write, once; `on_media_write` calls `handoff` first; and the FFmpeg pump's seam is the statement before its `try_send` | an `on_media_write` with no hand-off: the state never read handed |
-| `…::only_the_ffmpeg_pump_starts_a_train` (`media_probe.rs:8895`) | a source pin: one start in `peer.rs`, in the FFmpeg pump, none in the dispatcher, the two wrappers or the VP9-444 pump; and `start` is the one place that hands a sampler a train's state | a second start, in the VP9-444 pump |
-| `…::the_opener_writes_through_the_probe` (`media_probe.rs:8933`) | ten states: no train, no first write, a yield before the first write, `restored`, `gave_up`, `not_tried` and a span still open with no reset write; `lowered`, `skipped_busy` and a `yield` after the first write skip it and answer `train`; the field records nothing when `None`; and the pump's one write goes through `opener_measured`, with the field on its line | an opener that ignores `overlapped`: a `lowered` reset wrote |
-| `…::the_session_end_reaches_the_leader` (`media_probe.rs:9021`) | on a connected pair, the session's end ends a started train `session_end` and the pump's drop of its `Probe` `pump_ended`; a task whose session had ended writes its skip line, `why=session_end`, once `run` has returned; and source pins over the spawn, the dispatcher's four calls, the wrapper's `Entry`, the pump's parameter and the lifetime in `start`, with no task-local in `peer.rs` or `media_probe.rs` | a lifetime under a token of its own: the session's end left the train running to a `budget` stop |
-| `…::the_train_reads_the_control_slot_at_its_start` (`media_probe.rs:9102`) | on a connected pair with an open `control` channel: a slot empty at `start` and filled before the train's start is read, and the train's `control_wait_max` holds a reading; one filled after the train's first write, or whose lock is held at the train's start, is not, and it holds none | a `start` that reads the slot itself, as the slot held it at the leader's start: the slot filled before the train's start read none |
+| `media_probe::leader::off_creates_no_channel_no_task_no_line` (`media_probe.rs:8916`) | on a connected pair, a start under `off` writes nothing, opens no channel and hands the sampler nothing; in the same capture, one under `open` with `PATH_MODEL=off` writes its line; and one with nothing to skip starts the train, whose `rc-probe` the viewer sees open, as it saw nothing open before | a `start` without its first return: the start under `off` wrote `path_model_off` |
+| `…::a_spilled_or_redispatched_entry_writes_its_skip_line` (`media_probe.rs:8961`) | a spilled and a re-dispatched entry each write `spilled` or `redispatch`, ahead of the old stats path, the lane `on` and the budget `on` on a relay, and start nothing; and the wrapper's spill arm sets the entry it hands the leader | a `leader_skip` that reads no entry: the spilled entry wrote `carrier_unknown` |
+| `…::the_mesh_relay_writes_its_skip_line` (`media_probe.rs:9000`) | over every carrier, constrained or not: the mesh relay skips `mesh_relay`, the unknown carrier `carrier_unknown`, and the others run; and the mesh relay's line | the mesh relay among the carriers that run |
+| `…::an_unknown_carrier_writes_its_skip_line` (`media_probe.rs:9031`) | on a pair with none selected, `carrier_unknown`, and nothing started; on a connected pair the carrier reads `direct`, the train starts, the sampler holds its state, and the start writes no line of its own | the unknown carrier among the carriers that run: a train started with no pair selected |
+| `…::budget_on_on_a_relay_writes_its_skip_line` (`media_probe.rs:9070`) | `budget_on` for the budget `on` on a relay only; `on` off a relay, and `shadow` or `off` on one, skip nothing | a budget skip that ignores `constrained`: `on` off a relay wrote `budget_on` |
+| `…::deadline_on_writes_its_skip_line` (`media_probe.rs:9109`) | `deadline_on` for the lane `on`, on every carrier; `shadow` and `off` skip nothing | a lane skip on anything but `off`: `shadow` wrote `deadline_on` |
+| `…::path_model_off_writes_its_skip_line` (`media_probe.rs:9150`) | `PATH_MODEL=off` beside `open` writes `path_model_off`, ahead of a spilled entry, the lane `on` and the budget `on`, with `carrier=unknown` on a pair whose carrier reads `direct`; the probe `off` beside it writes nothing, in the same capture; the path model's `shadow` reads the carrier | a first return on the switch beside the path model: the forced start wrote nothing |
+| `…::the_train_starts_after_the_lanes_and_before_capture` (`media_probe.rs:9206`) | a source pin: one start in the FFmpeg pump, after its transport's read and its lanes' start, before capture's open | the start moved after capture's open |
+| `…::the_seam_precedes_the_handoff` (`media_probe.rs:9229`) | a sampler that holds a state hands it over at its next write, once; `on_media_write` calls `handoff` first; and the FFmpeg pump's seam is the statement before its `try_send` | an `on_media_write` with no hand-off: the state never read handed |
+| `…::only_the_ffmpeg_pump_starts_a_train` (`media_probe.rs:9268`) | a source pin: one start in `peer.rs`, in the FFmpeg pump, none in the dispatcher, the two wrappers or the VP9-444 pump; and `start` is the one place that hands a sampler a train's state | a second start, in the VP9-444 pump |
+| `…::the_opener_writes_through_the_probe` (`media_probe.rs:9306`) | ten states: no train, no first write, a yield before the first write, `restored`, `gave_up`, `not_tried` and a span still open with no reset write; `lowered`, `skipped_busy` and a `yield` after the first write skip it and answer `train`; the field records nothing when `None`; and the pump's one write goes through `opener_measured`, with the field on its line | an opener that ignores `overlapped`: a `lowered` reset wrote |
+| `…::the_session_end_reaches_the_leader` (`media_probe.rs:9394`) | on a connected pair, the session's end ends a started train `session_end` and the pump's drop of its `Probe` `pump_ended`; a task whose session had ended writes its skip line, `why=session_end`, once `run` has returned; and source pins over the spawn, the dispatcher's four calls, the wrapper's `Entry`, the pump's parameter and the lifetime in `start`, with no task-local in `peer.rs` or `media_probe.rs` | a lifetime under a token of its own: the session's end left the train running to a `budget` stop |
+| `…::the_train_reads_the_control_slot_until_it_holds_a_channel` (`media_probe.rs:9478`) | on a connected pair with an open `control` channel: a slot empty at `start` and filled before the train's start is read from the start, `control_found` 0; one filled after the train's first write, and one whose lock is held through the train's start and let go after its first write, are found by a later step, `control_found` no earlier than the fill or the let-go; each train's `control_wait_max` holds a reading (4b-10) | a `start` that reads the slot itself, as the slot held it at the leader's start: the slot filled before the train's start read none (4b-8); the read-once code: the slot filled after the first write was never found (4b-10) |
 
 ```
 cargo test -p roomlerd --lib media_probe::leader::
@@ -8139,7 +8163,7 @@ still waiting for its evidence.
 | `QSV_RATE_MODE` | `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3480`, not `encode/mod.rs` | FR-148 P2 (FR-62 A5) | `cbr` | constant bitrate on QSV: `qvbr` opens HEVC and H.264 QSV at QVBR, the target at 0.9 × the cap, and falls back to `cbr` on a refusal (`QsvRateOpen`, [`encoders.md`](encoders.md#qsv-off-constant-bitrate-fr-148-p2)) | FR-148 AC13 read with it on: a QSV keepalive no longer `maxrate ÷ fps ÷ 8` bytes, a still screen under 0.3 Mbit/s. FR-148 P5 then deletes the constant-bitrate path, and the switch with it | FR-148 P5 | — |
 | `INFLIGHT_BUDGET` | `agents/roomlerd/src/media_inflight.rs:160`, not `encode/mod.rs` | FR-148 D46 B1 | off | the in-flight budget, computed in shadow on both data-channel pumps, and its fields at the end of the `path delivery` line ([§ The in-flight budget](#the-in-flight-budget-fr-148-d46--what-may-be-out-in-time)). Since D46's step B3 `on` acts on relay sessions, in place of the relay byte gate and the VP9-444 watermark arm ([§ The budget acts under `on`](#the-budget-acts-under-on-d46-b3)). Since D48 the same computing reads a path that drops for the shadow model and the pair memory ([§ A path that drops](#a-path-that-drops-who-bound-the-sample-d48)) | B3's gates: D46's fresh-delivery bar on the stall shapes, O11's field read of the sessions that ride a TCP leg, and AC32 in the lab; B3 then holds on it on relay sessions. FR-148 P5 deletes the switch, kept or not | FR-148 P5 | — |
 | `VIDEO_DEADLINE` | `agents/roomlerd/src/media_deadline.rs:102`, not `encode/mod.rs` | FR-148 P4b-3 (D55) | off | since P4b-6 (D76), the lane rule on both data-channel send tasks: a discardable frame on `video-deadline` for a viewer that declared two lanes, every other frame on `video-bytes`, the stream's mark and the deadline D on discardable frames ([§ The deadline channel](#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)). Until P4b-6, the video channel's pick per carrier class and the viewer's relay report, and the switch at a key frame with its drain | FR-148 P5: one controller picks the channel and owns D, or the field read rejects the deadline channel. P5 deletes the switch either way | FR-148 P5 | — |
-| `PATH_PROBE` | `agents/roomlerd/src/media_probe.rs:2282`, not `encode/mod.rs` | FR-148 P0 step 4b (D37) | off | the open-time train beside a session's open: since 4b-7, under `open`, the skip lines of the sessions that run no train; since 4b-8 the train itself, in the leader pump of an FFmpeg pipeline ([§ In the leader pump](#in-the-leader-pump), [§ The switch and its entry points](#the-switch-and-its-entry-points)). `PATH_MODEL=off` keeps the train from running | FR-148 P5: the probe ladder's switch is deleted with P3's probes, or the lab's reads reject the train | FR-148 P5 | — |
+| `PATH_PROBE` | `agents/roomlerd/src/media_probe.rs:2340`, not `encode/mod.rs` | FR-148 P0 step 4b (D37) | off | the open-time train beside a session's open: since 4b-7, under `open`, the skip lines of the sessions that run no train; since 4b-8 the train itself, in the leader pump of an FFmpeg pipeline ([§ In the leader pump](#in-the-leader-pump), [§ The switch and its entry points](#the-switch-and-its-entry-points)). `PATH_MODEL=off` keeps the train from running | FR-148 P5: the probe ladder's switch is deleted with P3's probes, or the lab's reads reject the train | FR-148 P5 | — |
 
 **Heuristics with no switch of their own.** FR-62's A4 deletions, FR-63's B4 since 2026-11-05.
 Each one retires through this table too, and its deletion PR cites the precondition below.

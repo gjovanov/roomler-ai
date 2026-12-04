@@ -2,17 +2,22 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #4574 — the one rule that admits a tunnel client.
 //!
-//! Every path that asks whether a tunnel client may act asks [`refusal`] about
-//! the client's row, with the generation of the token it holds:
+//! Every path that asks whether a tunnel client may act asks [`admission`]
+//! about the client's row, with the generation of the token it holds:
 //! - the `/ws?role=tunnel-client` upgrade, which decides whether the socket
 //!   starts ([`crate::tunnel::ws_upgrade_tunnel_client`]), with the token it
 //!   is handed;
 //! - the 60 s check, on every tick while the socket is open
-//!   (`tunnel::spawn_revocation_check`), and each `rc:tunnel.open` on the
-//!   socket (`tunnel::open_refusal`), with the token the upgrade admitted the
-//!   socket with;
+//!   (`tunnel::spawn_revocation_check`), each `rc:tunnel.open` on the socket
+//!   (`tunnel::open_refusal`) and each forward request on it
+//!   (`tunnel::forward_rows`), with the token the upgrade admitted the socket
+//!   with;
 //! - the client's HTTP routes, the renewal and the agent roster
 //!   (`routes::tunnel::accepted_tunnel_client`), with the request's token.
+//!
+//! The rule is the row's ([`refusal`]) and its owner's membership: a tunnel
+//! client acts for its owner, so it is admitted only while its owner is a
+//! member of its org (FR-163).
 //!
 //! It lives in `network`, beside the socket and the routes it admits: every
 //! caller is this module's, and the generation test it reuses as it is,
@@ -21,6 +26,7 @@
 
 use roomler_ai_mod_fleet::auth_agent::generation_refusal;
 use roomler_ai_remote_control::models::{AgentStatus, TunnelClient};
+use roomler_ai_services::dao::{base::DaoResult, tenant::TenantDao};
 
 /// Why a tunnel client's row refuses a token. [`Refusal::reason`] is what the
 /// client is told: in the `rc:tunnel.revoked` of the upgrade and the 60 s check,
@@ -50,6 +56,64 @@ impl Refusal {
             Self::Generation(reason) => reason,
         }
     }
+}
+
+/// Why [`admission`] refuses a token: the row's [`Refusal`], or its owner's
+/// membership. [`NotAdmitted::reason`] is what the client is told, where
+/// [`Refusal::reason`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotAdmitted {
+    /// The row refuses the token ([`refusal`]).
+    Row(Refusal),
+    /// FR-163 — the row admits the token, and the client's owner
+    /// (`owner_user_id`) is not a member of the client's org.
+    OwnerNotMember,
+}
+
+impl NotAdmitted {
+    /// What the client is told: the row's reason, or the owner's.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Row(refusal) => refusal.reason(),
+            Self::OwnerNotMember => "tunnel client's owner is not a member of its organization",
+        }
+    }
+}
+
+/// FR-163 — the rule every path asks. A token is admitted while the client's
+/// row admits it ([`refusal`]) and the client's owner is a member of the
+/// client's org, read at each call: a tunnel client acts for its owner. A row
+/// that refuses the token is answered [`NotAdmitted::Row`], whatever the
+/// membership; a row that admits it, with an owner who is not a member,
+/// [`NotAdmitted::OwnerNotMember`], with one INFO line naming the owner.
+/// `Err` when the membership could not be read: each path answers that as it
+/// answers a row it could not read.
+pub async fn admission(
+    tenants: &TenantDao,
+    client: &TunnelClient,
+    admitted_gen: u32,
+    enforced: bool,
+) -> DaoResult<Option<NotAdmitted>> {
+    if let Some(refusal) = refusal(client, admitted_gen, enforced) {
+        return Ok(Some(NotAdmitted::Row(refusal)));
+    }
+    let member = tenants
+        .is_member(client.tenant_id, client.owner_user_id)
+        .await?;
+    let refused = owner_refusal(member);
+    if refused.is_some() {
+        tracing::info!(
+            tunnel_client_id = %client.id.unwrap_or_default(), owner = %client.owner_user_id,
+            tenant = %client.tenant_id, cause = "member_removed",
+            "tunnel client refused: its owner is not a member of its organization"
+        );
+    }
+    Ok(refused)
+}
+
+/// The owner's half of [`admission`], over the membership's answer.
+fn owner_refusal(owner_is_member: bool) -> Option<NotAdmitted> {
+    (!owner_is_member).then_some(NotAdmitted::OwnerNotMember)
 }
 
 /// The rule: whether `client`'s row admits a token of generation
@@ -196,6 +260,26 @@ mod tests {
                     "live, {status:?}, (row, socket) generations {gens:?}, switch off"
                 );
             }
+        }
+    }
+
+    /// FR-163 — a row the rule admits is refused while its owner is not a
+    /// member of its org, and admitted while they are.
+    #[test]
+    fn an_admitted_row_is_refused_while_its_owner_is_not_a_member() {
+        assert_eq!(owner_refusal(true), None);
+        assert_eq!(owner_refusal(false), Some(NotAdmitted::OwnerNotMember));
+        let generation = generation_refusal(0, 1, false, true).expect("a generation not the row's");
+        let rows = [
+            Refusal::Deleted,
+            Refusal::Quarantined,
+            Refusal::Unenrolled,
+            Refusal::Generation(generation),
+        ];
+        let owner = NotAdmitted::OwnerNotMember.reason();
+        for row in rows {
+            assert_eq!(NotAdmitted::Row(row).reason(), row.reason(), "{row:?}");
+            assert_ne!(row.reason(), owner, "{row:?}");
         }
     }
 
