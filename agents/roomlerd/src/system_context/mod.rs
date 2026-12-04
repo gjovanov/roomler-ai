@@ -92,3 +92,6 @@ pub mod peer_presence;
 pub mod user_profile;
 pub mod winlogon_token;
 pub mod worker_role;
+// #4849 — the cursor channel's pointer, read on a thread that follows the
+// input desktop, as `capture_pump`'s frames and the input thread's events are.
+pub mod cursor_follow;
