@@ -3,8 +3,9 @@
 **Issue:** [#4511](https://github.com/gjovanov/roomler-ai/issues/4511) · **Status:** claimed 2026-11-27, from
 [#4479](https://github.com/gjovanov/roomler-ai/issues/4479). P1, the server, is built
 ([#4522](https://github.com/gjovanov/roomler-ai/pull/4522)) and live in production since 2026-11-27; its switch is
-on, and no client sends an `instance_id` before P2. Nothing else is built; P0's reads are done. D1–D5 were ruled
-on #4511 on 2026-11-27, as recommended; D6 is open, and is P2's.
+on. P2, the clients, is built and in review: no released client sends an `instance_id` yet. P0's reads are done;
+P3 and P4 are not started. D1–D5 were ruled on #4511 on 2026-11-27, as recommended, and D6 on 2026-12-03
+(§ Where the id is kept).
 **Builds on:** [#3328](https://github.com/gjovanov/roomler-ai/issues/3328) (a known machine id re-enrolls only for its
 owner or for a device manager), [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation a
 removal advances)
@@ -12,7 +13,9 @@ removal advances)
 environment, fixed in #4480), [FR-129](FR-129-guided-cross-platform-installer.md) B2 (the macOS root half's machine id,
 from the hardware)
 
-**Anchors:** read on master `21f0923b0` (2026-11-27), in the tree.
+**Anchors:** read on master `21f0923b0` (2026-11-27), in the tree. The ones P2 moved or added were read again on its
+pull request, [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), on 2026-12-03: the facts, D6, One function,
+the kill switches and P2's tests.
 
 ## Goal
 
@@ -77,29 +80,42 @@ From #4479, every anchor read again on master `21f0923b0`.
 | clones of one template, not renamed, enrolled after the clone | **one row** | holds | **one row**: they share the facts |
 | a clone of an enrolled machine, renamed, enrolls again | holds | holds, through the binding below | holds |
 | the same machine, its config folder lost | holds | **a new row**; the old one stays, offline | holds |
+| a machine renamed (Linux, Windows) | **a new id**: the host name enters it | **a new id** at its next enrollment: the host name is in the binding. The old row stays, offline, and the line at enrollment names it | **a new id**: the host name is one of the facts |
 | a Mac on another network | **a new id**: the host name follows the network (`machine.rs:20-23`) | holds | holds, with the hardware UUID |
 | two people on one machine | holds (the config path) | holds | holds |
-| a container created again | a new id each time, as today | a new id, unless a volume keeps the file | a new id each time |
+| a container created again | a new id each time, as today | a new id, unless a volume keeps the file and the host name is fixed (a set `--hostname`, a StatefulSet's stable pod name) | a new id each time |
 
 **Recommended: (b), with (c)'s read of the machine used as a binding, not as the seed.** At its first enrollment a
 client makes a random 128-bit `instance_id` (32 lowercase hex, the shape today's id has) from the OS's random source,
 and keeps it. (a) and (c) both put clones on one row, the failure that must not happen, and (a) also makes a new id
-when a Mac changes networks. (b) fails only where a new row may happen: after the folder was lost, which the person
-sees and removes.
+when a Mac changes networks. (b) fails only where a new row may happen: after the folder was lost, or after the
+machine was renamed, which the person sees and removes.
 
 **The binding.** Beside the id the file keeps a hash of facts about the machine it was made on. An enrollment that
 finds a file whose hash names another machine (a copied or restored profile, a renamed clone) makes a new id. The
 facts, read from the OS and never from the environment:
 
-| OS | the facts |
+| OS | the facts, as P2 reads them (`machine_facts`, `agents/roomler-cli/src/identity.rs:281`) |
 |---|---|
-| Linux | `gethostname(3)`, and `/etc/machine-id` (else `/var/lib/dbus/machine-id`) when it can be read |
-| macOS | the `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address: the root half's facts (`read_mac_hardware`, `machine.rs:100-156`). Never the host name, which follows the network |
-| Windows | the computer name the OS gives (`gethostname`, as the wizard reads it at `commands.rs:543-547`), and the `MachineGuid` |
+| Linux | `gethostname(3)` (`roomler_node_core::machine::hostname`), and `/etc/machine-id` (else `/var/lib/dbus/machine-id`) when it can be read |
+| macOS | the `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address: the root half's facts (`read_mac_hardware`, `crates/agent-core/src/machine.rs:403`). Never the host name, which follows the network |
+| Windows | the computer name the OS gives, `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`: the type the `gethostname` crate reads, so the name the wizard pre-fills (`cmd_default_device_name`, `agents/roomler-setup/src/commands.rs:537-541`). And the `MachineGuid`, through the 64-bit registry view. Both from `read_windows_facts` (`machine.rs:102`), new in P2; nothing from a variable |
 
-The facts are hashed with a fixed tag, as `machine-id(5)` asks of any use of the machine id, and the hash stays on the
-machine: the server never sees it. A fact that cannot be read hashes as empty, so a host that never had one keeps its
-id. Both roads, `roomler enroll` and the wizard, run the same code on all three OSes (below).
+The facts are hashed with a fixed tag (`roomler/tunnel-client-instance/v1`; `fact_hash`, `identity.rs:261`), as
+`machine-id(5)` asks of any use of the machine id, and the hash stays on the machine: the server never sees it. A fact
+the host does not have hashes as empty, so a host that never had one keeps its id. Both roads, `roomler enroll` and the
+wizard, run the same code on all three OSes (below).
+
+**A fact that could not be read** (P2's review, finding 2). Each fact is hashed apart, with the tag and its name, and
+the file keeps one hash per fact. The readers tell a fact the host does not have
+from one whose read failed this time: on Linux a missing machine-id file is none and any other error could not read
+(`machine_id_from`, `identity.rs:313`); on Windows a `MachineGuid` value that is not there is none and any other status could not
+read (`guid_read`, `crates/agent-core/src/machine.rs:175`); on macOS a `read_mac_hardware` error could not read either
+fact, and a virtual Mac's `en0` address that was not found could not be read (`mac_facts`, `identity.rs:330`); a host name the OS
+does not give could not be read. An enrollment compares only the facts it read: a read fact that differs makes a new
+id, and one that could not be read is skipped. After a failed read nothing is written: with no well-formed file, with
+a file from another machine, or with a file and not one fact read, the request carries no `instance_id` that time, and
+one line says why. The next enrollment that reads every fact makes the id.
 
 ### Cloned VMs
 
@@ -115,32 +131,91 @@ id. Both roads, `roomler enroll` and the wizard, run the same code on all three 
 
 ### Where the id is kept (D6)
 
-In a file of its own beside `config.toml` (beside the given path for `--config <path>`), owner-only and replaced
-atomically, as the config is (`config.rs:232`). Not inside `config.toml`: every released writer of that file either
-replaces it whole (`cli.rs:1214-1220`, `orchestrator_tunnel.rs:378-388`) or parses and saves it again
-(`config.rs:208-228`), so an older binary's next token renewal would drop the id, and the next enrollment would make a
-new one and a new row. A file none of them knows survives all of them.
+**Ruled on #4511 on 2026-12-03:** in a file of its own beside `config.toml`, and on Windows both files live in the
+local, non-roaming app-data folder (`%LOCALAPPDATA%`). A client that finds its config in the old place moves it to the
+new place once, before it first reads or writes the id, and leaves no copy behind. Linux and macOS keep their paths.
+An id bound to the machine it was made on must not follow a roaming profile to other machines, and the config moves
+with it so that the two files stay together.
+
+The file is `<config file name>.instance-id` beside the config, or beside the given path for `--config <path>`
+(`id_file_path`, `agents/roomler-cli/src/identity.rs:73`), owner-only and replaced atomically, as the config is
+(`write_private_atomic`, `agents/roomler-cli/src/config.rs:633`). Not inside `config.toml`: every released writer of
+that file either replaces it whole (`roomler enroll` and the wizard before P2) or parses and saves it again (the
+renewal, `save_renewed_token`, `config.rs:609`), so an older binary's next token renewal would drop the id, and the
+next enrollment would make a new one and a new row. A file none of them knows survives all of them.
 
 - Two config files on one machine are two clients, with two ids.
-- A client configured from the environment (`ROOMLER_TUNNEL_SERVER` and `ROOMLER_TUNNEL_TOKEN`, `config.rs:137-150`)
-  never enrolls, so it keeps no id.
-- When a client makes a new id while its config already holds a token, it says so and names the client that token was
-  for, so the person can remove the row it leaves.
+- A client configured from the environment (`ROOMLER_TUNNEL_SERVER` and `ROOMLER_TUNNEL_TOKEN`, `from_environment`,
+  `config.rs:579`) never enrolls, so it keeps no id.
+- When a client makes a new id while its config already holds a token for another row, it says so and names that
+  row (`left_behind`, `identity.rs:379`), so the person can remove it if no other machine uses it. The row is read from
+  the old token's `sub` without verifying it, only to name it (`unverified_subject`,
+  `agents/roomler-cli/src/credential.rs:74`). The line says the client enrolled with an id of its own only when the
+  answer's `keyed_by` is `instance_id`; keyed the old way, it names the row all the same (P2's review, finding 7).
+
+**The paths.** On Windows the config is `config.toml` in `ProjectDirs::config_local_dir()` (`default_config_path`,
+`config.rs:102-116`); before P2 it was the same file in `config_dir()`, the roaming folder (`roaming_config_path`,
+`:130`). Both come from the OS's known folders, never from the environment. The full paths are in
+[tunnel-install.md](../tunnel-install.md#4-enroll-the-tunnel-client).
+
+**The move** runs on Windows once per start, before anything reads or writes the config or the id (`settled_config`,
+`config.rs:157`; `settle`, `:242`), unless `ROOMLER_TUNNEL_CONFIG_MOVE=0` turns it off (§ Kill switches). The new
+place always wins, and modification times decide nothing. Before anything in the old place is moved, copied, removed or
+said not to be used, the two places are compared (`one_place`, `:279`):
+
+| the old place | the new place | the result |
+|---|---|---|
+| nothing | anything | the new place |
+| the new place's file under another name: one path, or folders that resolve to one (a link, or the two app-data folders set to one) | the same file | the new place, with nothing moved or removed. When a folder cannot be resolved, nothing is touched either: the new place is used if it holds a config, else the old, and one line says why (`uncompared`, `:293`) |
+| a config | nothing | moved: renamed, else copied owner-only and atomically and then removed (`move_config`, `:335`). When neither can be made (a locked file, no rights, a disk error), the old place is used for this run, one line says why, and the next start tries again. No config is lost, and none is enrolled twice. When the copy is made but the old file cannot be removed, the copy's hash is kept beside the new config, in `config.toml.old-copy` (`copy_marker`, `:470`; `remove_copy`, `:445`) |
+| a config | a config | the new place. The old file is removed only when it is a copy: the bytes a failed removal marked, unchanged, so that a token renewed meanwhile changes nothing; or, with no mark, a token byte-equal to the new file's. A marked file whose bytes changed (a writer from before P2) is not a copy, and its mark goes. Otherwise both are left, and one line says once per start that the old one is not used, and which of the two to delete (`both_places`, `:388`). A token that cannot be read, or is empty, counts as another client's |
+| a link or a folder | nothing | used where it is, never moved or removed, and said |
+| a link or a folder | a config | the new place; the old one is left, and said not to be used |
+
+- **Why the token, and not the row.** Two configs that name one row can still be two enrollments, because a revived
+  row keeps its id: only a byte-equal token makes the old file a copy.
+- **Probes move nothing.** The wizard's Welcome probe and its preflight row find a config with `found_config_path`
+  (`config.rs:200`): the new place, else the old.
+- **Writers from before P2.** The setup lane ships on its own tags, so for a while a wizard from before P2 can still
+  write the old place after a P2 client has moved the config; and a `roomler` from before P2 looks only in the old
+  place. A rollback of the agent or tunnel lane past P2 does this to every moved client: a release from before P2 finds
+  no config for it until the roll-forward, or until it is enrolled again. No copy is kept for their sake. Their fresh
+  enrollment in the old place meets the config in the new one: the new place wins, and the line says that the old one
+  is not used.
+- **A roaming profile used on several machines.** The first machine whose client moves the config keeps it. Once the
+  profile has synced, its other machines find no config, and each one enrolled there is a client of its own.
+- **The wizard, elevated or not.** Its tunnel role is closed when it runs elevated as another account
+  (`role_open_here`, `agents/roomler-setup/src/role.rs:279-285`), so an elevated tunnel run is the person's own, and
+  its known folders are that person's.
+- **The uninstall** (`install.ps1 -Uninstall`) keeps the client's `config` folder and removes the rest of its install
+  folder, so a reinstall is the same client (`scripts/install.ps1:595-603`). The served script must be live no later
+  than the agent release that carries P2's client.
 
 ### One function, both roads (P2)
 
 `roomler-cli` owns the identity: one function returns the request's two ids, today's `machine_id` and the
-`instance_id`. `roomler enroll` (`cli.rs:1176`) calls it. The wizard's orchestrator (`orchestrator_tunnel.rs:317-325`)
-calls it too and passes both ids to `tunnel_enroll::enroll`, so `roomler-setup-core` stays free of the tunnel crate
-(`tunnel_enroll.rs:11-13`). The wizard's copy of the derivation (`tunnel_enroll.rs:145-180`) goes, and the file's
-pointers to code that moved (`:21`, `:57`, `:147`) are corrected. Its two environment reads go with the copy, and the
-wizard's test that lists every variable the wizard reads (`agents/roomler-setup/src/launch.rs:773-790`) loses its
-exemption for them (`:782`).
+`instance_id` (`enroll_ids`, `agents/roomler-cli/src/identity.rs:90`). `roomler enroll` (`enroll_cmd`,
+`agents/roomler-cli/src/cli.rs:1414`) calls it. The wizard's orchestrator calls it too
+(`agents/roomler-setup/src/orchestrator_tunnel.rs:330`) and passes both ids to `tunnel_enroll::enroll`
+(`crates/roomler-setup-core/src/tunnel_enroll.rs:101`), so `roomler-setup-core` stays free of the tunnel crate
+(`tunnel_enroll.rs:11-13`). The wizard's copy of the derivation went in P2, and so did the file's pointers to code that
+had moved. Its two environment reads went with the copy, and the wizard's test that lists every variable the wizard
+reads (`every_override_the_wizard_reads_is_refused_when_elevated`, `agents/roomler-setup/src/launch.rs:777-796`) lost
+its exemption for them; it scans the CLI's `identity.rs` and `config.rs` now, the tunnel role's own code.
 
-Today's derivation stays, byte for byte, as the legacy value: the lowercase hex of the first 16 bytes of
-SHA-256(name, 0, the variable or `unknown`, 0, OS, 0, architecture). It is how a row enrolled before this FR is found.
-No new binary or library target comes with it, and the new module's name carries none of the substrings Windows
-elevates (`.claude/rules/installers.md`).
+Today's derivation stays, byte for byte, as the legacy value (`legacy_machine_id`, `cli.rs:1533`): the lowercase hex
+of the first 16 bytes of SHA-256(name, 0, the variable or `unknown`, 0, OS, 0, architecture). It is how a row enrolled
+before this FR is found. Its two environment reads stay in `cli.rs` (`hostname_lossy`, `:1552`), by design: they are
+part of the hash, and the wizard's test does not scan that file. No new binary or library target comes with it, and
+the new module's name, `identity`, carries none of the substrings Windows elevates (`.claude/rules/installers.md`).
+
+- **`roomler enroll`** checks the server URL before it reads or makes an id, so a request that cannot be sent makes
+  no file (`cli.rs:1426`).
+- **The id file is written before the request**, so a request whose answer was lost sends the same id when it is
+  tried again.
+- **The answer's `keyed_by`** (AC5's client half, `keyed_note`, `identity.rs:351`): absent, from an older server, or
+  `machine_id`, from a server whose switch is off, says the row was keyed the old way. The client says so and keeps its
+  id; its next enrollment against a server that reads it claims the row.
 
 ### One organization per config
 
@@ -322,8 +397,10 @@ is a field of an HTTP body and `keyed_by` a field of its answer. P2 does not mov
 | phase | switch | off means |
 |---|---|---|
 | P1 | `ROOMLER__RC__TUNNEL_INSTANCE_ID` (`RcSettings`, `crates/config/src/settings.rs:967`), default on | the server looks every request up as an older client's, by `machine_id` alone, writes no `instance_id`, and answers `keyed_by: machine_id` to a request that carried one. A row keyed by an instance id is then not found by today's hash, so its client gets a new row at its next enrollment: the switch is for a P1 fault, not a setting to leave off. On by default is safe, because nothing sends the field before P2 |
-| P2 | `ROOMLER_TUNNEL_INSTANCE_ID=0` on the client | no id file is read or made, and the request carries no `instance_id`. The wizard takes it only when not elevated: it is one more variable `distrusted_variable` refuses, and `launch.rs:773-790` fails until it is listed |
+| P2 | `ROOMLER_TUNNEL_INSTANCE_ID=0` on the client (`agents/roomler-cli/src/identity.rs:93`) | no id file is read or made, and the request carries no `instance_id`. The wizard takes it only when not elevated: it is one more `ROOMLER*` variable `distrusted_variable` refuses (`agents/roomler-setup/src/launch.rs:254`), and the wizard's test finds it in `identity.rs` (`launch.rs:777-796`) |
 | P2 | fail-open, always | a client that cannot read or write its id file enrolls as an older client does, and says why |
+| P2 (D6) | fail-open, always | a Windows config that cannot be moved is used where it is for that run, one line says why, and the next start tries again |
+| P2 (D6) | `ROOMLER_TUNNEL_CONFIG_MOVE=0` on the client (`settled_config`, `agents/roomler-cli/src/config.rs:163`) | no config is moved, copied or removed: the client uses the config in the new place when there is one, else the old place, where a client from before P2 looks (`settle_unless_off`, `:220`). The wizard takes it only when not elevated, as it takes the id's switch, and the same test finds it in `config.rs` |
 
 P0 and P3 read and change nothing. P4 is docs.
 
@@ -346,21 +423,59 @@ Guards, green on master and after: a request without `instance_id` is answered a
 removed legacy row stays 409 `REMOVED_TUNNEL_CLIENT` for its owner without the permission; the switch off answers as
 today. The decision function gets a table test in the network module, one case per row of the outcome table.
 
-**P2, unit**, in `roomler-cli`. The seam's first commit returns today's request, so each test is RED on master's
-derivation:
+**P2, unit**, in `roomler-cli`. The seam's first commit returns today's request (today's hash, no `instance_id`, the
+config where it is), so each test is RED on master's behaviour, on an assertion of its own, and GREEN on P2:
 
-- the id does not follow `HOSTNAME` or `COMPUTERNAME`: one config folder, the variable set and then not set, one id
-  (master's changes);
-- two config folders on one machine, one name and one environment, two ids (master's are equal);
-- the typed name does not enter the id (master's changes with it);
-- a file whose binding names another machine is replaced, and one whose binding matches is kept;
-- a folder that cannot be read or written: the request carries no `instance_id`, and the enrollment goes on;
-- the legacy hash is master's, byte for byte, pinned by values computed from `cli.rs:1228-1243`: the claim depends on
-  it;
-- the file is owner-only and replaced atomically.
+| test (`identity::tests`, unless named) | what it holds |
+|---|---|
+| `the_id_does_not_follow_the_host_variable` | one config folder, the variable set and then not set: one id (master's changes) |
+| `two_config_files_on_one_machine_are_two_clients` | one name and one environment, two config files: two ids (master's are equal) |
+| `the_typed_name_does_not_enter_the_id` | master's changes with it |
+| `a_file_bound_to_another_machine_is_replaced_and_one_bound_here_is_kept` | the binding |
+| `an_id_file_that_cannot_be_read_or_written_means_no_id_and_says_why` | fail-open: no `instance_id`, and the enrollment goes on |
+| `the_id_file_is_replaced_atomically_and_its_unix_mode_is_owner_only` | the file: no temp file left, and on Unix mode `0600` |
+| `the_switch_off_sends_no_id_and_makes_no_file` | `ROOMLER_TUNNEL_INSTANCE_ID=0` |
+| `an_answer_without_keyed_by_was_keyed_the_old_way` | AC5's client half |
+| `a_new_id_names_the_client_it_leaves_behind` | the left row, named by the old token's `sub` |
+| `the_line_credits_the_clients_own_id_only_when_the_server_keyed_by_it` | that line, for each `keyed_by` an answer can carry |
+| `a_failed_read_with_a_file_keeps_the_id_and_the_file` | a fact that could not be read, with a file: the id and the file's bytes are kept; with not one fact read, no id |
+| `a_failed_read_with_no_file_sends_no_id_and_writes_no_file` | a fact that could not be read, with no file: no id and no file; the next full read makes them |
+| `a_file_from_another_machine_is_caught_with_one_fact_unread` | the binding, with one of two facts unread |
+| `an_absent_fact_hashes_as_empty` | a fact the host does not have, and each fact hashed under its name |
+| `the_readers_tell_a_fact_not_there_from_one_not_read` | Linux's machine id and the macOS facts: none here, or could not read |
+| `cli::tests::the_enroll_request_carries_the_instance_id_when_there_is_one` | the request |
+| `credential::tests::a_subject_is_read_without_verifying` | the row a token names |
+| `config::tests::the_windows_config_is_kept_in_the_local_app_data_folder` (Windows) | D6's path |
+| `config::tests::a_config_only_in_the_old_place_moves_and_leaves_no_copy` | the move |
+| `config::tests::a_config_already_in_the_new_place_is_left_as_it_is` | the move |
+| `config::tests::a_move_that_fails_keeps_the_old_config_in_use_and_says_why` | the move's fail-open path |
+| `config::tests::both_places_with_one_token_remove_the_old_copy` | both places: a copy |
+| `config::tests::both_places_with_another_client_leave_both_and_say_so` | both places: another client |
+| `config::tests::both_places_with_one_row_and_a_fresh_token_leave_both` | both places: one row, two enrollments |
+| `config::tests::an_old_file_newer_than_the_new_one_changes_neither_answer` | modification times decide nothing |
+| `config::tests::an_old_config_that_cannot_be_read_counts_as_another_clients` | an unreadable token |
+| `config::tests::what_is_not_a_regular_file_is_never_moved_or_removed` | a folder, and on Unix a link |
+| `config::tests::one_path_for_both_places_keeps_the_config` | one place under one path: nothing touched (P2's review, finding 1) |
+| `config::tests::an_old_folder_that_links_to_the_new_one_keeps_the_config` (Unix) | one place under two names |
+| `config::tests::places_that_cannot_be_compared_are_left_as_they_are` | folders that cannot be resolved: nothing touched |
+| `config::tests::the_move_switched_off_moves_copies_and_removes_nothing` | `ROOMLER_TUNNEL_CONFIG_MOVE=0` |
+| `config::tests::a_refused_rename_is_made_as_a_copy_and_the_old_file_removed` | the copy, when the rename is refused (finding 5) |
+| `config::tests::a_refused_removal_is_said_and_the_next_start_removes_the_copy` | a removal refused: said, marked, and done at the next start |
+| `config::tests::a_copy_left_behind_is_removed_after_a_renewal` | the mark outlives a renewal (finding 8) |
+| `config::tests::a_marked_copy_whose_bytes_changed_is_left_alone` | a marked file another writer changed: not a copy |
 
-**The wizard's test** (`launch.rs:773-790`): with its exemption (`:782`) deleted it is RED on master, because
-`tunnel_enroll.rs:170` and `:174` read `HOSTNAME` and `COMPUTERNAME`, and GREEN on P2.
+The move's tests run on every OS, each in a test's own folders: no test reads the real app-data folders. Guards,
+green on the seam and after: `cli::tests::the_legacy_machine_id_is_masters_byte_for_byte`, which pins the legacy hash
+to values computed from master's derivation (the claim depends on it), and every existing test. In
+`roomler-node-core`, `a_windows_machine_names_itself_from_the_os` reads the Windows facts' shapes, never their values,
+and `a_windows_machine_tells_a_missing_guid_from_an_unread_one` maps the `MachineGuid` read's statuses; both run in
+CI's Windows recorder job, whose filter names them (`.github/workflows/ci.yml:2350`).
+In the wizard's mechanics crate, `the_request_carries_the_instance_id_only_when_there_is_one` and
+`keyed_by_is_read_when_the_answer_has_it`; in the wizard, `the_id_binds_the_computer_name_this_wizard_prefills`
+(Windows).
+
+**The wizard's test** (`launch.rs:777-796`): with its exemption deleted it is RED on the seam, on `HOSTNAME`, which
+the wizard's copy of the hash read, and GREEN on P2.
 
 ### Field cells (vmtest)
 
@@ -419,12 +534,14 @@ later decides D5.
 
 Ship order: P0, then P1 (a server that reads an absent field as today can go before any client sends one), then P2 in
 the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own docs; P4 checks that they are whole.
+P2's setup wizard must be live no later than the first agent or tunnel release that carries P2's client: a wizard from
+before P2 that enrolls after the move writes the old place, where the moved client does not use it.
 
 | phase | what | kill switch | status |
 |---|---|---|---|
 | P0 | the RED reads of F1 and F2 on the current release and server, F4's pair left enrolled; the coordinator's R0–R3 | none: it reads and changes nothing | done: R0–R3 (AC1), F2 and F1 (AC2) read on 2026-11-27 (the field log); F1's pair is kept for F4 |
 | P1 | the server: `instance_id` on the request and the row, the order of the lookups, the claim, the index, `keyed_by`, the 400, the 409 sentence for an instance match; the baseline re-recorded | `ROOMLER__RC__TUNNEL_INSTANCE_ID`, default on | done: built in #4522 (AC3, AC4, AC6), live in production since 2026-11-27 (the field log); AC5's client half is P2's |
-| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone | `ROOMLER_TUNNEL_INSTANCE_ID=0`, and fail-open | not started |
+| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone; D6: on Windows the config and the id in the local app-data folder, a config in the old place moved there once, and an uninstall that keeps them | `ROOMLER_TUNNEL_INSTANCE_ID=0`; `ROOMLER_TUNNEL_CONFIG_MOVE=0`, which turns the move off; and fail-open (a config that cannot be moved is used where it is) | built in [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), in review: CI green on 2026-12-03 (run 47132891670), with AC5's client half and AC7 in its unit tests. No released client carries it yet, so its field reads are P3's |
 | P3 | the field reads F1–F5 on P1's server and P2's clients | P1's switch | not started |
 | P4 | the docs: tunnel-client enrollment in `docs/tunnels.md` (the id, its file, the claim and the split, the 409s, with a diagram), the field and the index in `docs/data-model.md`, and the `docs/README.md` rows | none: docs | not started |
 
@@ -455,7 +572,10 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
   once at random, and bound to the machine it was made on (§ Where the id comes from). A derived or seeded id collides
   wherever two machines share what it is derived from: two Windows clones that nobody renamed share their computer
   name, and the wizard gives both the same default name. A random id never does. Its one failure, a new row after the
-  folder is lost, is the one the root half's rule allows (`machine.rs:169-174`).
+  folder is lost, is the one the root half's rule allows (`machine.rs:169-174`). P2's review found a second, by
+  design: the host name in the binding gives a machine renamed on Linux or Windows a new id and a new row at its next
+  enrollment, since it is what makes a renamed clone a machine of its own (§ Cloned VMs); it is documented, and the
+  binding is unchanged.
 - **D2, the migration: does the client send again the id it enrolled with, or send the old one beside the new?**
   Ruled as recommended on #4511 (2026-11-27): the old beside the new, with the row's `machine_id` never rewritten. A client enrolled today keeps no id
   it could send again (`config.rs:15-40`), so sending today's hash again is the only way such a client can be found,
@@ -471,9 +591,10 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
 - **D5, how long does the server read the legacy hash?** Ruled as recommended on #4511 (2026-11-27): no end date in this FR. Enrolling again is done
   by hand and rarely, so a window of one release would miss most clients, and each one it missed would get a second
   row. The P1 switch turns the reading off, and R3, read again later, decides whether a later FR ends it.
-- **D6, where is the id kept?** Open, and P2's to rule. Recommended: in a file of its own beside `config.toml` (§ Where the id is kept). The
-  alternative, a key in `config.toml` that writers keep from now on, is lost to the first older binary that renews the
-  token.
+- **D6, where is the id kept?** Ruled on #4511 (2026-12-03): in a file of its own beside `config.toml`, and on Windows
+  both files in the local, non-roaming app-data folder, a config in the old place moved there once (§ Where the id is
+  kept). The alternative, a key in `config.toml` that writers keep from now on, is lost to the first older binary that
+  renews the token.
 
 ## Out of scope
 
@@ -487,6 +608,11 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
   and a row an FR-159 client creates shows its `instance_id` there. It is no secret: the owner scope, not the id,
   decides who may revive a row. One config enrolled into two organizations shows one id in both lists, as today's
   hash does; only someone who can read both lists can compare them.
+- Later work, from P2's review: every start still checks the old place after the move, so an old place on a share out
+  of reach waits for its timeout, as master's load did.
+- Later work, from P2's review: the wizard keeps the move's result for its run (the `OnceLock` in `settled_config`,
+  § Where the id is kept (D6)). When its own move could not be made and another process moves the config during the
+  wizard's enrollment round trip, the wizard's fresh config lands in the old place, where it is not used.
 
 ## Field log
 
