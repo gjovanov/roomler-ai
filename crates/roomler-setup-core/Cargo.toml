@@ -42,7 +42,9 @@ reqwest = { workspace = true }
 # `futures::StreamExt::next` for the reqwest bytes_stream loop.
 futures = { workspace = true }
 
-# SHA256 verification of downloaded artifacts + machine-id derivation.
+# SHA256 verification of downloaded artifacts. `hex` served the tunnel
+# client's machine-id derivation, which FR-159 moved to `roomler_cli::identity`;
+# it has no user here now, and stays so that change left Cargo.lock as it was.
 sha2 = { workspace = true }
 hex = { workspace = true }
 
