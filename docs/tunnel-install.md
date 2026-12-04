@@ -225,16 +225,71 @@ roomler enroll `
 ```
 
 <!-- RETIRED-NAME-ANCHOR(5): the CLI resolves its config through
-     ProjectDirs::from("ai", "roomler", "roomler-tunnel"). That segment is
-     frozen: it holds the ENROLLED credential on tunnel only hosts, and
-     renaming it strands every one of them. agents/roomler-cli/src/config.rs -->
+     ProjectDirs::from("ai", "roomler", "roomler-tunnel") on Windows and macOS,
+     and through the same segment of its own config folder on Linux. That
+     segment is frozen: it holds the ENROLLED credential on tunnel only hosts,
+     and renaming it strands every one of them. agents/roomler-cli/src/config.rs -->
 This writes the long-lived `TunnelClient` JWT to:
 
-- Windows: `%APPDATA%\roomler\roomler-tunnel\config.toml`
+- Windows: `%LOCALAPPDATA%\roomler\roomler-tunnel\config\config.toml`, in the local app-data folder (FR-159). A client from before FR-159 kept it in `%APPDATA%\roomler\roomler-tunnel\config\config.toml`, and a newer one moves it from there ([below](#the-clients-own-id-fr-159))
 - Linux: `~/.config/roomler-tunnel/config.toml`, beneath `$XDG_CONFIG_HOME` where that names an absolute folder; a root command's is root's own, beneath `/root`, whatever `HOME` it was given (#3866)
-- macOS: `~/Library/Application Support/roomler-tunnel/config.toml`
+- macOS: `~/Library/Application Support/ai.roomler.roomler-tunnel/config.toml`
 
 Verify on the **Devices** page, with the kind filter on **Tunnels**, that the row appears.
+
+### The client's own id (FR-159)
+
+Beside the config, `config.toml.instance-id` keeps the client's own id (for `--config <path>`, the same name with
+`.instance-id` added, beside that file): 32 hex characters made at random at the client's first enrollment, and a hash
+of facts the OS gives about the machine it was made on (the host name and the machine id on Linux, the hardware on
+macOS, the computer name and the `MachineGuid` on Windows). The hash never leaves the machine. Every enrollment sends the id beside today's `machine_id`, so the server finds this
+client's row again whatever name or host variable it enrolls with
+([tunnels.md](tunnels.md#a-tunnel-clients-own-id-fr-159)).
+
+- **One id per config.** Two config files on one machine are two clients, with two ids.
+- **A file made on another machine** (a copied or restored folder, a clone) is replaced by a new id at the next
+  enrollment, and so is a missing file or one that holds no id. So is the file of a machine renamed on Linux or
+  Windows, and that of a container created again unless a volume keeps the file and the host name is fixed (a set
+  `--hostname`, a StatefulSet's stable pod name): the host name is one of the facts the id is bound to. If the config
+  held another client's token, the enrollment then names that client: its row stays in the organization's list, so
+  remove it there if no other machine uses it.
+- **Off:** `ROOMLER_TUNNEL_INSTANCE_ID=0` reads and makes no id file, and the client enrolls as an older client does. An
+  id file that is there but cannot be read, or that cannot be written, does the same, and the enrollment says why. The
+  setup wizard takes the variable only when it is not elevated.
+- **A fact the OS could not give this time** never changes the id: an id file whose other facts match is kept as it
+  is, and otherwise the enrollment goes without an id this time, writes nothing, and says why.
+- **An older server** ignores the id and keys the row by `machine_id`, as before. The enrollment says so, and the client
+  keeps its id: its next enrollment against a newer server claims the row.
+
+On Windows both files live in the local app-data folder: an id bound to the machine it was made on must not follow a
+roaming profile to other machines, and the config moves with it so that the two files stay together.
+
+- **The move.** The first command that uses the default config moves one it finds only in the old place, and leaves no
+  copy there. If the move cannot be made (a locked file, no rights, a disk error), that run uses the config where it
+  is, says why on one line, and the next start tries again. A link or a folder in the old place is never moved: the
+  client uses it where it is and says so. A probe, such as the setup wizard's check for an existing install, moves
+  nothing.
+- **One folder under two names.** When the old and the new folder are one (a link, or the two app-data folders set to
+  one), the config is used where it is, and nothing is moved or removed. When that cannot be told, nothing is moved or
+  removed either: the client uses the new place if it holds a config, else the old one, and says why on one line.
+- **Off:** `ROOMLER_TUNNEL_CONFIG_MOVE=0` turns the move off. Nothing is moved, copied or removed, and the client uses
+  the config in the new place when there is one, else the old place. The setup wizard takes the variable only when it
+  is not elevated.
+- **A config in both places.** The new place wins, whichever file is newer. The old file is removed only when it holds
+  the same token as the new one, as a copy of it. Otherwise both files stay as they are, and each start says on one
+  line that the old one is not used: delete the old one to keep the new, or the new one to use the old instead.
+- **A copy that could not be removed.** When the move copied the config but could not remove the old file, it says so,
+  and keeps a mark of the copy beside the new config (`config.toml.old-copy`). Each start then removes the old file
+  while it is unchanged, even after the token was renewed, and then the mark. If another client was enrolled in the old
+  place meanwhile, the old file is not a copy any more: it is kept, said not to be used, and the mark goes.
+- **A rollback.** A `roomler` from before FR-159, and a setup wizard from before it, know only the old place. After the
+  move, the older `roomler` finds no config until it is enrolled again, and an older wizard's fresh enrollment lands
+  in the old place, where a newer client then says it is not used, as above.
+- **A roaming profile used on several machines.** The first machine whose client moves the config keeps it. Once the
+  profile has synced, its other machines find no config, and each one enrolled there is a client of its own.
+- **An uninstall** with `install.ps1 -Uninstall` keeps the client's `config` folder (the config and the id file), so a
+  reinstall is the same client. Deleting that folder removes the enrollment from the machine; the client's row stays in
+  the organization's list until it is removed there.
 
 ---
 

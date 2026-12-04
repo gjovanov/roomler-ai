@@ -575,7 +575,10 @@ function Uninstall-Roomler {
     }
 
     # 3) The tunnel-client role (archive install -- by construction it has
-    #    NO Add/Remove record anywhere): dir + its user-PATH entry.
+    #    NO Add/Remove record anywhere): dir + its user-PATH entry. FR-159:
+    #    the dir's `config\` holds the enrollment (the config and the
+    #    client's own id), and an uninstall keeps it, so a reinstall is the
+    #    same client. Deleting that folder removes the enrollment.
     $tcRoot = Join-Path $env:LOCALAPPDATA 'roomler\roomler-tunnel'
     if (Test-Path $tcRoot) {
         try {
@@ -589,8 +592,15 @@ function Uninstall-Roomler {
                     Say "removed the tunnel-client entry from the user PATH"
                 }
             }
-            Remove-Item -Recurse -Force $tcRoot
-            Say "removed $tcRoot"
+            Get-ChildItem -LiteralPath $tcRoot -Force -ErrorAction Stop |
+                Where-Object { $_.Name -ne 'config' } |
+                Remove-Item -Recurse -Force -ErrorAction Stop
+            if (Get-ChildItem -LiteralPath $tcRoot -Force -ErrorAction SilentlyContinue) {
+                Say "kept the tunnel client's enrollment in $(Join-Path $tcRoot 'config'): delete that folder to remove it"
+            } else {
+                Remove-Item -Force -LiteralPath $tcRoot
+                Say "removed $tcRoot"
+            }
         } catch { Warn "tunnel-client cleanup: $_" }
     }
 }
