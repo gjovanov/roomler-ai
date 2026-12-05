@@ -538,7 +538,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   how many Windows devices still keep only the older segment; retire the move if none does, else P3 moves it onto a
   rename by handle. **Decided in P3b-1: retired, with no read and no switch.** The read would not change what any
   device keeps. The resolution (`resolve_machine_global`, `crates/agent-core/src/appdirs.rs:833`) names the older
-  folder, `%ProgramData%\roomler\roomler-agent`, exactly when the newer one is absent and the older one present, and
+  machine folder (the segment an install before rc.194 made; its path is in [`installation.md`, where a step finds its folders](../installation.md#where-a-step-on-the-service-account-finds-its-folders-3702)), exactly when the newer one is absent and the older one present, and
   every writer of the machine folder takes its folder from that answer (`machine_global_dir`, `:812`): a device that
   still has only the older folder keeps using it, as it did while the rename failed.
   `appdirs::tests::machine_global_keeps_a_pre_rename_tree` holds that case. Fresh installs have made the newer
