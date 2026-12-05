@@ -26,10 +26,10 @@
 //! from the caller, which takes them from `roomler_cli::identity` — the
 //! one function `roomler enroll` uses too.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+
+use crate::http::Bound;
 
 /// Output of a successful enroll exchange. Mirrors the backend's
 /// `TunnelEnrollResponse` plus the inputs the orchestrator needs to
@@ -98,6 +98,10 @@ fn os_discriminant() -> Option<&'static str> {
 /// `user_agent` is caller-supplied so each wizard keeps its
 /// historical wire-visible UA (`roomler-tunnel-installer/<v>` for the
 /// legacy shim) and the unified app sends its own.
+///
+/// `bound` is the caller's too (#4815): the wizard gives every enroll it
+/// sends, to either door, the same one.
+#[allow(clippy::too_many_arguments)] // the request's seven inputs, and its bound
 pub async fn enroll(
     server_url: &str,
     enrollment_token: &str,
@@ -106,6 +110,7 @@ pub async fn enroll(
     instance_id: Option<&str>,
     client_version: &str,
     user_agent: &str,
+    bound: Bound,
 ) -> Result<EnrollResult> {
     // Test mocks point the wizard at an in-process mock server via
     // ROOMLER_TUNNEL_ENROLL_BASE_URL. Production: env unset, fall
@@ -127,9 +132,8 @@ pub async fn enroll(
         client_version,
     );
 
-    let client = crate::http::builder()
+    let client = crate::http::builder(bound)
         .user_agent(user_agent)
-        .timeout(Duration::from_secs(30))
         .build()
         .context("building reqwest client")?;
 

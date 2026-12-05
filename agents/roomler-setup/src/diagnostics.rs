@@ -45,11 +45,12 @@ use std::{
 use roomler_ai_remote_control::setup_diagnostics::{
     ELAPSED_MS_MAX, ErrorCode, OS_FAMILIES, Outcome, SetupDiagnostic, Step,
 };
+use wizard_shared::http::Bound;
 
-/// How long one send may take, connect included. A step never waits on it,
-/// but a wizard that exits right after its last boundary should not hold
-/// a socket open for long either.
-pub const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long one send may take, its connect phase as long as the whole. A
+/// step never waits on it, but a wizard that exits right after its last
+/// boundary should not keep a socket for long either.
+pub const SEND_BOUND: Bound = Bound::new(Duration::from_secs(3), Duration::from_secs(3));
 
 /// The path every record is posted to, under the enrolling server's origin.
 pub const ROUTE: &str = "/api/setup/diagnostics";
@@ -61,15 +62,14 @@ pub trait Sender: Send + Sync {
 }
 
 /// The real sender: one POST per record on Tauri's async runtime, with
-/// [`SEND_TIMEOUT`], no retry, the answer dropped at debug level.
+/// [`SEND_BOUND`], no retry, the answer dropped at debug level.
 pub struct HttpSender;
 
 impl Sender for HttpSender {
     fn send(&self, url: String, record: SetupDiagnostic) {
         tauri::async_runtime::spawn(async move {
-            let client = match reqwest::Client::builder()
+            let client = match wizard_shared::http::builder(SEND_BOUND)
                 .user_agent(crate::proxy::USER_AGENT)
-                .timeout(SEND_TIMEOUT)
                 .build()
             {
                 Ok(c) => c,

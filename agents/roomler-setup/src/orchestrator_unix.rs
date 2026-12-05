@@ -714,6 +714,7 @@ async fn run_install_inner(
                     &token,
                     &device_name,
                     install_info(Scope::PerUser),
+                    crate::enroll_step::ENROLL,
                 )
                 .await;
                 let crate::enroll_step::Enrolled {
@@ -981,12 +982,20 @@ async fn enroll_system(
     // privileged half folds into it (#2338).
     let crate::enroll_step::Enrolled {
         mut cfg, outcome, ..
-    } = crate::enroll_step::enroll_folded(config_path, None, server, token, device_name, install)
-        .await
-        .map_err(|e| {
-            let advice = enroll_advice(&e, false);
-            steps.fail(enroll_error_code(&e), e).advise(advice)
-        })?;
+    } = crate::enroll_step::enroll_folded(
+        config_path,
+        None,
+        server,
+        token,
+        device_name,
+        install,
+        crate::enroll_step::ENROLL,
+    )
+    .await
+    .map_err(|e| {
+        let advice = enroll_advice(&e, false);
+        steps.fail(enroll_error_code(&e), e).advise(advice)
+    })?;
     crate::enroll_step::finish(&mut cfg, &outcome, false, options, overlay_default)
         .map_err(Said)
         .or_fail(ErrorCode::AdvancedOptions)?;
@@ -1047,20 +1056,26 @@ async fn enroll_root_half(
     } else {
         crate::role::root_half_name(device_name)
     };
-    let crate::enroll_step::Enrolled { cfg, .. } =
-        crate::enroll_step::enroll_fresh_as(server, token, &name, &id.machine_id, install)
-            .await
-            .map_err(|e| {
-                let advice = enroll_advice(&e, false);
-                let failed = steps.fail(enroll_error_code(&e), e).advise(advice);
-                // A one-row Mac's enroll is the install's only one: no half
-                // of it came first or comes after (rule 5).
-                if one_row {
-                    failed
-                } else {
-                    failed.advise(ROOT_HALF_STOPPED)
-                }
-            })?;
+    let crate::enroll_step::Enrolled { cfg, .. } = crate::enroll_step::enroll_fresh_as(
+        server,
+        token,
+        &name,
+        &id.machine_id,
+        install,
+        crate::enroll_step::ENROLL,
+    )
+    .await
+    .map_err(|e| {
+        let advice = enroll_advice(&e, false);
+        let failed = steps.fail(enroll_error_code(&e), e).advise(advice);
+        // A one-row Mac's enroll is the install's only one: no half
+        // of it came first or comes after (rule 5).
+        if one_row {
+            failed
+        } else {
+            failed.advise(ROOT_HALF_STOPPED)
+        }
+    })?;
     let cfg = root_half_config(cfg, options, one_row)
         .map_err(Said)
         .or_fail(ErrorCode::AdvancedOptions)?;

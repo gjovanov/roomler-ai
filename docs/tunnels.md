@@ -2592,7 +2592,7 @@ The tests: the decision's table in `tunnel_enrollment.rs`, and the integration t
 `roomler enroll` and the setup wizard's tunnel role take the request's two ids from one
 function, `enroll_ids` (`agents/roomler-cli/src/identity.rs:90`). The wizard passes them to
 `tunnel_enroll::enroll` (`agents/roomler-setup/src/orchestrator_tunnel.rs:330`,
-`crates/roomler-setup-core/src/tunnel_enroll.rs:101`), so its mechanics crate keeps no
+`crates/roomler-setup-core/src/tunnel_enroll.rs:105`), so its mechanics crate keeps no
 tunnel dependency.
 
 - **`machine_id`** is the legacy hash, byte for byte (`legacy_machine_id`,
