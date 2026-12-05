@@ -194,7 +194,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
 - **Live.** The start seeds it (`app.rs:5477`), and a local `ConfigSet` of the key re-seeds it
-  (`localapi_state.rs:1752`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
+  (`localapi_state.rs:1762`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
   `lock_state.rs:431`).
 - **Its reach:** each caller reads exactly what it read before (`Caller::before`, `lock_state.rs:328`): the
@@ -230,7 +230,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2899` | AC2: the guard's reader of comments, strings and `#[path]` |
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:2826` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:2154` | AC6: off Windows the monitor reads nothing |
-| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4747` | D4: live, and only a set of the key moves it |
+| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4757` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3982` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13216` | D4: the console gate |
 
