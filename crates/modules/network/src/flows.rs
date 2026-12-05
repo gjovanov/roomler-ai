@@ -11,8 +11,9 @@
 //!   either side closes it, and when its session ends on this pod; this pod's
 //!   re-check also drops the flows of a session it holds no part of. At most
 //!   [`MAX_FLOWS_PER_SESSION`] flows of one session and [`MAX_FLOWS_PER_POD`]
-//!   in all: past either bound a flow is admitted as the gate decided and not
-//!   recorded, with a WARN, and no pass ends it.
+//!   in all, each naming a host of at most [`MAX_HOST_BYTES`]: past any bound
+//!   a flow is admitted as the gate decided and not recorded, with a WARN, and
+//!   no pass ends it.
 //! * **The decision** ([`decide`]): each flow again through the forward gate,
 //!   on durable state read from the database: the origin's row and the
 //!   exit's, the org's live policies, the owner's membership and roles, and
@@ -67,9 +68,16 @@ use crate::tunnel_admission::{self, NotAdmitted};
 /// (`tunnel_core::live_flows`).
 pub use tunnel_core::live_flows::MAX_FLOWS_PER_SESSION;
 
-/// The most flows this pod records in all. A record is a few dozen bytes
-/// beside its destination's host name, so a full table is a few tens of MiB.
+/// The most flows this pod records in all. A record holds its destination's
+/// host, at most [`MAX_HOST_BYTES`], and is less than 1 KiB in all with its
+/// share of its session's entry, so a full table holds less than 256 MiB.
 pub const MAX_FLOWS_PER_POD: usize = 262_144;
+
+/// The longest destination host this pod records, in bytes: the longest name
+/// a SOCKS5 request can carry. A flow that names a longer host is not
+/// recorded, and a report's row that names one is dropped. A host is never
+/// shortened: a pass decides a flow on the host it carries, or not at all.
+pub const MAX_HOST_BYTES: usize = 255;
 
 /// What the forward gate decided a session's flows on: who asked, the exit,
 /// and the org whose policies decide.
@@ -123,6 +131,8 @@ pub enum Recorded {
     SessionFull,
     /// The pod holds [`MAX_FLOWS_PER_POD`] flows: not recorded.
     PodFull,
+    /// The host is longer than [`MAX_HOST_BYTES`]: not recorded.
+    HostTooLong,
 }
 
 /// One flow as a pass decides it.
@@ -160,6 +170,9 @@ pub struct Flows {
     table: Mutex<Table>,
     per_session: usize,
     per_pod: usize,
+    /// When a host past [`MAX_HOST_BYTES`] was last said (ms), so it is said
+    /// at most once a minute.
+    long_host_said_ms: AtomicI64,
 }
 
 impl Default for Flows {
@@ -178,6 +191,7 @@ impl Flows {
             table: Mutex::default(),
             per_session,
             per_pod,
+            long_host_said_ms: AtomicI64::new(0),
         }
     }
 
@@ -187,7 +201,9 @@ impl Flows {
     }
 
     /// Record one flow the gate admitted. A flow already recorded stays as
-    /// it is; the session's origin, exit and org are the latest given.
+    /// it is; the session's origin, exit and org are the latest given. A host
+    /// longer than [`MAX_HOST_BYTES`] is not recorded, and nothing of it is
+    /// kept.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
@@ -198,6 +214,10 @@ impl Flows {
         dst_host: &str,
         dst_port: u16,
     ) -> Recorded {
+        if dst_host.len() > MAX_HOST_BYTES {
+            self.host_too_long(session_id, 1);
+            return Recorded::HostTooLong;
+        }
         let mut table = self.table();
         let Table { sessions, total } = &mut *table;
         let full = *total >= self.per_pod;
@@ -250,6 +270,22 @@ impl Flows {
                 "rc access: this pod reached its bound of recorded tunnel flows; flows past it are not ended by an access change");
         }
         Recorded::PodFull
+    }
+
+    /// `flows` flows of a session named a host longer than
+    /// [`MAX_HOST_BYTES`], said at most once a minute. Takes no lock.
+    fn host_too_long(&self, session_id: ObjectId, flows: usize) {
+        let now = bson::DateTime::now().timestamp_millis();
+        let last = self.long_host_said_ms.load(Ordering::Relaxed);
+        if now - last >= 60_000
+            && self
+                .long_host_said_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            warn!(session = %session_id, flows, bound = MAX_HOST_BYTES,
+                "rc access: a tunnel flow names a host longer than its bound; it is not recorded and an access change does not end it");
+        }
     }
 
     /// One flow closed, or refused by its exit: out of the table. `true`
@@ -849,13 +885,24 @@ pub(crate) async fn recheck_here(state: &NetworkState) -> usize {
     pass_here(state, Scope::Held, Cause::Recheck).await
 }
 
-/// The flow ids a report names that the session's record takes: TCP and UDP
-/// flows only, at most [`MAX_FLOWS_PER_SESSION`].
-fn report_rows(flows: &[TunnelFlowReport]) -> impl Iterator<Item = &TunnelFlowReport> {
-    flows
+/// The flows a report names that the session's record takes: TCP and UDP
+/// flows whose host is at most [`MAX_HOST_BYTES`], at most
+/// [`MAX_FLOWS_PER_SESSION`] of them; and how many rows named a longer host,
+/// which are dropped.
+fn report_rows(flows: &[TunnelFlowReport]) -> (Vec<&TunnelFlowReport>, usize) {
+    let overlong = flows
         .iter()
-        .filter(|f| matches!(f.proto, ProtocolKind::Tcp | ProtocolKind::Udp))
+        .filter(|f| f.dst_host.len() > MAX_HOST_BYTES)
+        .count();
+    let rows = flows
+        .iter()
+        .filter(|f| {
+            matches!(f.proto, ProtocolKind::Tcp | ProtocolKind::Udp)
+                && f.dst_host.len() <= MAX_HOST_BYTES
+        })
         .take(MAX_FLOWS_PER_SESSION)
+        .collect();
+    (rows, overlong)
 }
 
 /// What [`take_report`] did with a report.
@@ -866,17 +913,20 @@ pub enum Report {
     /// Not a session kept on this pod whose exit is the reporting device of
     /// its org: dropped.
     Foreign,
-    /// This many of its flows were recorded.
-    Recorded(usize),
+    /// Read: `recorded` of its flows were recorded, and `overlong` rows named
+    /// a host longer than [`MAX_HOST_BYTES`] and were dropped before anything
+    /// was recorded.
+    Recorded { recorded: usize, overlong: usize },
 }
 
 /// FR-163 P2 (D6) — the flows a resumed session's exit reports after
 /// `rc:tunnel.resumed` (`rc:tunnel.flows`). END-ONLY: a flow it names is
 /// recorded for the passes to decide, and nothing is admitted or sent on its
 /// word. Taken only from the session's exit, the device `device` of org
-/// `tenant`, for a session kept on this pod; a flow of another protocol, and
-/// whatever comes past [`MAX_FLOWS_PER_SESSION`], is dropped. The session's
-/// origin, exit and org are the kept session's, never the report's.
+/// `tenant`, for a session kept on this pod; a flow of another protocol, a
+/// row whose host is longer than [`MAX_HOST_BYTES`] (counted), and whatever
+/// comes past [`MAX_FLOWS_PER_SESSION`], is dropped. The session's origin,
+/// exit and org are the kept session's, never the report's.
 pub(crate) fn take_report(
     state: &NetworkState,
     device: ObjectId,
@@ -899,12 +949,7 @@ pub(crate) fn take_report(
             "rc access: a flow report for a session this device does not serve as a kept exit here; dropped");
         return Report::Foreign;
     };
-    Report::Recorded(record_report(
-        &state.tunnel_flows,
-        session_id,
-        session,
-        flows,
-    ))
+    record_report(&state.tunnel_flows, session_id, session, flows)
 }
 
 /// What a report reads of the kept session it names
@@ -939,14 +984,21 @@ fn report_session(
     })
 }
 
-/// The record half of [`take_report`], over the table alone.
+/// The record half of [`take_report`], over the table alone. The rows that
+/// name a host longer than [`MAX_HOST_BYTES`] are dropped and counted before
+/// anything is recorded.
 fn record_report(
     table: &Flows,
     session_id: ObjectId,
     session: FlowSession,
     flows: &[TunnelFlowReport],
-) -> usize {
-    report_rows(flows)
+) -> Report {
+    let (rows, overlong) = report_rows(flows);
+    if overlong > 0 {
+        table.host_too_long(session_id, overlong);
+    }
+    let recorded = rows
+        .into_iter()
         .filter(|f| {
             table.record(
                 session_id,
@@ -957,7 +1009,8 @@ fn record_report(
                 f.dst_port,
             ) == Recorded::Recorded
         })
-        .count()
+        .count();
+    Report::Recorded { recorded, overlong }
 }
 
 #[cfg(test)]

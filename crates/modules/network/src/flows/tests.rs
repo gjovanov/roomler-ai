@@ -467,6 +467,104 @@ fn a_session_and_the_pod_have_a_bound() {
     assert_eq!(flows.record(b, s, 2, false, HOST, PORT), Recorded::Recorded);
 }
 
+/// A host of `len` bytes.
+fn host(len: usize) -> String {
+    "h".repeat(len)
+}
+
+/// A flow the gate admitted whose host is longer than [`MAX_HOST_BYTES`] is
+/// not recorded, and nothing of it is kept, while a host of exactly the bound
+/// is recorded. The bound is said once a minute.
+#[test]
+fn a_flow_with_an_overlong_host_is_not_recorded() {
+    let s = Org::new().device_session();
+    let flows = Flows::default();
+    let sid = ObjectId::new();
+    let (recorded, lines) = capture(Level::WARN, || {
+        [
+            flows.record(sid, s, 1, false, &host(64 * 1024), PORT),
+            flows.record(sid, s, 2, true, &host(MAX_HOST_BYTES + 1), PORT),
+        ]
+    });
+    assert_eq!(recorded, [Recorded::HostTooLong, Recorded::HostTooLong]);
+    assert!(flows.is_empty(), "nothing of an overlong flow is kept");
+    assert!(
+        flows.rows(Scope::Held).is_empty(),
+        "an overlong flow opens no session entry"
+    );
+    assert_eq!(
+        lines.matches("names a host longer than its bound").count(),
+        1,
+        "{lines}"
+    );
+
+    assert_eq!(
+        flows.record(sid, s, 3, false, &host(MAX_HOST_BYTES), PORT),
+        Recorded::Recorded,
+        "the control: a host of the bound is recorded"
+    );
+    assert!(flows.holds(sid, 3, false));
+    assert!(!flows.holds(sid, 1, false) && !flows.holds(sid, 2, true));
+}
+
+/// A report's rows whose host is longer than [`MAX_HOST_BYTES`] are dropped
+/// and counted before anything is recorded: a report of a session's bound of
+/// them records none, while one of hosts of exactly the bound records all.
+#[test]
+fn a_report_of_overlong_hosts_records_none() {
+    let s = Org::new().device_session();
+    let flows = Flows::default();
+    let report = |len: usize| -> Vec<TunnelFlowReport> {
+        (1..=MAX_FLOWS_PER_SESSION as u32)
+            .map(|flow_id| TunnelFlowReport {
+                flow_id,
+                proto: ProtocolKind::Tcp,
+                dst_host: host(len),
+                dst_port: PORT,
+            })
+            .collect()
+    };
+
+    let overlong = ObjectId::new();
+    assert_eq!(
+        record_report(&flows, overlong, s, &report(MAX_HOST_BYTES + 1)),
+        Report::Recorded {
+            recorded: 0,
+            overlong: MAX_FLOWS_PER_SESSION
+        }
+    );
+    assert!(flows.is_empty(), "no overlong row is recorded");
+
+    let at_the_bound = ObjectId::new();
+    assert_eq!(
+        record_report(&flows, at_the_bound, s, &report(MAX_HOST_BYTES)),
+        Report::Recorded {
+            recorded: MAX_FLOWS_PER_SESSION,
+            overlong: 0
+        },
+        "the control"
+    );
+    assert_eq!(flows.len(), MAX_FLOWS_PER_SESSION);
+
+    let mixed = ObjectId::new();
+    let mut rows = report(MAX_HOST_BYTES + 1);
+    rows.push(TunnelFlowReport {
+        flow_id: 0,
+        proto: ProtocolKind::Udp,
+        dst_host: HOST.into(),
+        dst_port: PORT,
+    });
+    assert_eq!(
+        record_report(&flows, mixed, s, &rows),
+        Report::Recorded {
+            recorded: 1,
+            overlong: MAX_FLOWS_PER_SESSION
+        },
+        "a flow after the overlong rows is recorded"
+    );
+    assert!(flows.holds(mixed, 0, true));
+}
+
 /// A pass takes the flows of its scope: a person's in an org, an org's, or
 /// every flow this pod holds. The org is the one whose policies decide.
 #[test]
@@ -918,7 +1016,13 @@ fn a_report_records_at_most_a_sessions_bound_of_tcp_and_udp_flows() {
         flow(1, ProtocolKind::Udp),
         flow(2, ProtocolKind::Any),
     ];
-    assert_eq!(record_report(&flows, sid, s, &report), 2);
+    assert_eq!(
+        record_report(&flows, sid, s, &report),
+        Report::Recorded {
+            recorded: 2,
+            overlong: 0
+        }
+    );
     assert!(flows.holds(sid, 1, false) && flows.holds(sid, 1, true));
     assert!(!flows.holds(sid, 2, false) && !flows.holds(sid, 2, true));
 
@@ -927,7 +1031,10 @@ fn a_report_records_at_most_a_sessions_bound_of_tcp_and_udp_flows() {
     let report: Vec<_> = (1..=past).map(|id| flow(id, ProtocolKind::Tcp)).collect();
     assert_eq!(
         record_report(&flows, big, s, &report),
-        MAX_FLOWS_PER_SESSION
+        Report::Recorded {
+            recorded: MAX_FLOWS_PER_SESSION,
+            overlong: 0
+        }
     );
     assert!(!flows.holds(big, past, false));
 }
@@ -948,7 +1055,13 @@ async fn a_reported_flow_is_decided_by_the_gate() {
         dst_host: HOST.into(),
         dst_port: PORT,
     }];
-    assert_eq!(record_report(&flows, sid, session, &report), 1);
+    assert_eq!(
+        record_report(&flows, sid, session, &report),
+        Report::Recorded {
+            recorded: 1,
+            overlong: 0
+        }
+    );
     let (teller, counters) = (Teller::default(), SshAccessPasses::default());
     teller.connect(org.exit, true);
     teller.connect(org.device, true);
