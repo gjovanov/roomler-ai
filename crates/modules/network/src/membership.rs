@@ -81,15 +81,11 @@ impl MembershipLifecycle for MembershipHooks {
     /// Who holds which role in the org changed: re-fan its overlay so the
     /// nodes stop (or start) matching role-scoped rules now, not at their next
     /// reconnect. Scheduled, never inline, and never two at once for one org
-    /// ([`RefanQueue`]).
+    /// ([`RefanQueue`]). FR-163 P2 — and every SSH grant on the org's devices
+    /// is decided again ([`crate::access::roles_changed`]).
     async fn org_roles_changed(&self, tenant_id: ObjectId) {
-        let state = self.state.clone();
-        self.roles_refan.request(tenant_id, move |tenant| {
-            let state = state.clone();
-            async move {
-                crate::routes::overlay_policy::refan_for_role_change(&state, tenant).await;
-            }
-        });
+        self.refan(tenant_id);
+        crate::access::roles_changed(&self.state, tenant_id);
     }
 
     async fn org_member_removed(
@@ -107,9 +103,25 @@ impl MembershipLifecycle for MembershipHooks {
         }
         // FR-163 — the person's roles and membership went with the row, so
         // the org's overlay rules are compiled again, as at a role change.
-        self.org_roles_changed(tenant_id).await;
+        self.refan(tenant_id);
+        // FR-163 P2 — and the person's SSH grants on the org's devices end
+        // ([`crate::access::member_removed`]).
+        crate::access::member_removed(&self.state, tenant_id, user_id);
         // Never `Err`: see the module doc.
         Ok(())
+    }
+}
+
+impl MembershipHooks {
+    /// The org's overlay re-fan, queued ([`RefanQueue`]).
+    fn refan(&self, tenant_id: ObjectId) {
+        let state = self.state.clone();
+        self.roles_refan.request(tenant_id, move |tenant| {
+            let state = state.clone();
+            async move {
+                crate::routes::overlay_policy::refan_for_role_change(&state, tenant).await;
+            }
+        });
     }
 }
 
