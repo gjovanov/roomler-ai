@@ -60,7 +60,7 @@ sequenceDiagram
 [`display_match.rs:1336`](../agents/roomlerd/src/display_match.rs#L1336) `may_switch` is the decision, pure and
 unit-tested. [`display_match.rs:1381`](../agents/roomlerd/src/display_match.rs#L1381) `request_for` runs it,
 switches, and logs rc.191's lines ("switched host display mode", "could not switch mode") as before. The
-control-channel arm sends the answer ([`peer.rs:11333`](../agents/roomlerd/src/peer.rs#L11333)).
+control-channel arm sends the answer ([`peer.rs:11354`](../agents/roomlerd/src/peer.rs#L11354)).
 
 ### The answers
 
@@ -108,7 +108,7 @@ roomler config set display_match auto     # auto (default) | always | never
 - **Read live** at every request ([`display_match.rs:1259`](../agents/roomlerd/src/display_match.rs#L1259)
   `set_device_policy`).
 - ⚠️ A value this build does not know reads as `never`, the strictest, and never fails the config file
-  ([`config.rs:2954`](../crates/agent-core/src/config.rs#L2954) `DisplayMatchPolicy`).
+  ([`config.rs:2957`](../crates/agent-core/src/config.rs#L2957) `DisplayMatchPolicy`).
 
 ## Who is at the screen
 
