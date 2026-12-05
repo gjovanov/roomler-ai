@@ -925,23 +925,26 @@ impl AgentPeer {
             }));
         }
 
-        // PC state → logs + fatal Terminate on Failed + cross-process
-        // peer-presence marker for the M3 A1 supervisor.
+        // PC state → logs + fatal Terminate on Failed + the peer-presence
+        // lock.
         //
         // RETIRED-NAME-ANCHOR(4): names the PRE-RENAME appdirs segment a host installed
         // before P4b still has; appdirs::app_segment resolves it, so it is an input.
-        // The marker file (`%PROGRAMDATA%\roomler-agent\
-        // peer-connected.lock`) is the supervisor's signal for
-        // "swap user-context worker for SystemContext worker
-        // because a controller is currently driving this host".
-        // See `system_context::peer_presence` for the contract.
-        // On `Connected` we touch the marker (and the periodic
-        // refresher task below keeps the mtime fresh); on
-        // `Disconnected` / `Closed` / `Failed` we remove it so the
-        // supervisor's next cycle reverts to the user-context arm.
+        // The lock (`%PROGRAMDATA%\roomler-agent\peer-connected.lock`)
+        // shows, while it is fresh, that a controller is connected to this
+        // host's SystemContext worker; see `system_context::peer_presence`.
+        // FR-145 P3a — a worker running as SYSTEM writes it on `Connected`
+        // (the heartbeat task below keeps its mtime fresh) and removes it on
+        // `Disconnected` / `Closed` / `Failed`; a worker that is not writes
+        // nothing and starts no heartbeat.
         // FR-102 P9c — the carrier slot, recorded once after `Connected`.
         // FR-148 AC33: and reconciled with the viewer's report after that.
         let carrier: Arc<crate::session_carrier::CarrierRecord> = Arc::default();
+        // FR-145 P3a — whether this worker writes the peer-presence lock, by
+        // its role, decided once for the session.
+        #[cfg(all(feature = "system-context", target_os = "windows"))]
+        let writes_lock =
+            crate::system_context::peer_presence::writes_the_lock(is_system_context_worker());
         {
             let tx = outbound.clone();
             let carrier_slot = carrier.clone();
@@ -984,21 +987,18 @@ impl AgentPeer {
                 Box::pin(async move {
                     #[cfg(all(feature = "system-context", target_os = "windows"))]
                     {
-                        match s {
-                            RTCPeerConnectionState::Connected => {
-                                if let Err(e) = crate::system_context::peer_presence::signal_connected() {
-                                    tracing::warn!(%e, "peer_presence::signal_connected failed — supervisor cannot swap to SystemContext worker");
-                                }
-                            }
+                        // FR-145 P3a — the lock follows the peer's state: written on
+                        // `Connected`, removed once the peer is gone, and left alone by
+                        // a worker that does not write it (`writes_lock`).
+                        use crate::system_context::peer_presence::{self, PeerState};
+                        let state = match s {
+                            RTCPeerConnectionState::Connected => PeerState::Connected,
                             RTCPeerConnectionState::Disconnected
                             | RTCPeerConnectionState::Closed
-                            | RTCPeerConnectionState::Failed => {
-                                if let Err(e) = crate::system_context::peer_presence::signal_disconnected() {
-                                    tracing::debug!(%e, "peer_presence::signal_disconnected — already gone or unreachable");
-                                }
-                            }
-                            _ => {}
-                        }
+                            | RTCPeerConnectionState::Failed => PeerState::Gone,
+                            _ => PeerState::Other,
+                        };
+                        peer_presence::on_peer_state(writes_lock, state);
                     }
                     if matches!(s, RTCPeerConnectionState::Failed) {
                         let _ = tx
@@ -1013,15 +1013,15 @@ impl AgentPeer {
             }));
         }
 
-        // M3 A1 peer-presence heartbeat. Refreshes the marker file's
-        // mtime every 5 s while the WebRTC peer is in `Connected`
-        // state; the supervisor's `is_signaled` returns false once
-        // the file's mtime is older than `PRESENCE_MAX_AGE` (15 s).
-        // This task is spawned once per session and exits when the
-        // peer connection drops or fails — its `Arc<RTCPeerConnection>`
-        // weak-clone won't keep the connection alive.
+        // M3 A1 peer-presence heartbeat. Refreshes the lock's mtime every
+        // 5 s while the WebRTC peer is in `Connected` state; the lock reads
+        // as stale once its mtime is older than `PRESENCE_MAX_AGE` (15 s).
+        // This task is spawned once per session, only by a worker that
+        // writes the lock, and exits when the peer connection drops or
+        // fails — its `Arc<RTCPeerConnection>` weak-clone won't keep the
+        // connection alive.
         #[cfg(all(feature = "system-context", target_os = "windows"))]
-        {
+        if writes_lock {
             let pc_for_heartbeat = std::sync::Arc::downgrade(&pc);
             tokio::spawn(async move {
                 use crate::system_context::peer_presence;
@@ -1032,9 +1032,9 @@ impl AgentPeer {
                 loop {
                     tick.tick().await;
                     let Some(pc) = pc_for_heartbeat.upgrade() else {
-                        // Peer connection dropped; remove the marker
-                        // so the supervisor doesn't see a stale
-                        // "connected" signal until PRESENCE_MAX_AGE
+                        // Peer connection dropped; remove the lock
+                        // so the status does not show a stale
+                        // "connected" until PRESENCE_MAX_AGE
                         // expires.
                         let _ = peer_presence::signal_disconnected();
                         return;
@@ -1044,7 +1044,7 @@ impl AgentPeer {
                             Ok(()) => {
                                 ticks = ticks.saturating_add(1);
                                 // Log the FIRST successful write loudly
-                                // so a "supervisor never sees marker"
+                                // so a "the status never shows the lock"
                                 // investigation can immediately rule
                                 // out "worker never wrote it". After
                                 // that, every 12th tick (~60 s) so
@@ -1066,7 +1066,7 @@ impl AgentPeer {
                                 tracing::warn!(
                                     %e,
                                     marker_path = %path,
-                                    "peer_presence heartbeat write failed — supervisor cannot swap to SystemContext worker"
+                                    "peer_presence heartbeat write failed — peer-presence-status will not show this session"
                                 );
                             }
                         }

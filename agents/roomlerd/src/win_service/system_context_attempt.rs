@@ -19,6 +19,13 @@
 //! LocalSystem-running CA can write it AND the operator's non-
 //! elevated wizard process can read it.
 //!
+//! FR-145 P3a — written by handle: `%PROGRAMDATA%\roomler` is held at the
+//! end of a walk from `%PROGRAMDATA%` that never goes through a link and
+//! refuses a folder owned by an account other than an administrator
+//! ([`record_in`]); the record is made below that handle with SYSTEM and
+//! Administrators alone and read for Users, then renamed onto its name.
+//! `ROOMLERD_MACHINE_TREE_HELD=0` writes it by path ([`record_at`]).
+//!
 //! ## Schema
 //!
 //! Single entry, overwritten on every invocation (no ring buffer —
@@ -146,20 +153,49 @@ impl Attempt {
 
 /// Location where attempts are persisted: `C:\ProgramData\roomler\`, the
 /// machine's folder as the system names it
-/// ([`crate::appdirs::machine_program_data`]); the parent directory is created
-/// on first write.
+/// ([`crate::appdirs::machine_program_data`]); the parent directory is made
+/// on first write, sealed ([`record_in`]).
 pub fn path() -> PathBuf {
     crate::appdirs::machine_program_data()
         .join("roomler")
-        .join("last-system-context-attempt.json")
+        .join(RECORD_FILE)
 }
+
+/// The record's file name, in `%PROGRAMDATA%\roomler`.
+const RECORD_FILE: &str = "last-system-context-attempt.json";
 
 /// Persist the attempt atomically — write to `<path>.tmp` then rename
 /// into place. Best-effort: failure here doesn't fail the caller (we
 /// don't want a telemetry-write failure to mask the actual return
 /// status of the composite subcommand).
 pub fn record(attempt: &Attempt) -> std::io::Result<()> {
-    record_at(&path(), attempt)
+    record_in(&crate::appdirs::machine_program_data(), attempt)
+}
+
+/// FR-145 P3a — [`record`] under `program_data`, the machine's
+/// `%PROGRAMDATA%` (or a test's stand-in): the record written below its
+/// `roomler` folder, held by its own handle at the end of a walk from
+/// `program_data` (`machine_tree::HeldPath::machine_owned`). Never through a
+/// link; a folder that is not there is made sealed for Users to read; one
+/// owned by an account other than an administrator is refused, with nothing
+/// written. The record is made with Administrators as its owner, SYSTEM and
+/// Administrators alone may change it and Users read it, flushed, and renamed
+/// onto its name relative to the folder's handle. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, by path ([`record_at`]), with one WARN.
+pub fn record_in(program_data: &std::path::Path, attempt: &Attempt) -> std::io::Result<()> {
+    use roomler_node_core::machine_tree::{HeldPath, Seal, held_switch_on};
+    let folder = program_data.join("roomler");
+    if !held_switch_on("attempt record") {
+        return record_at(&folder.join(RECORD_FILE), attempt);
+    }
+    let json = serde_json::to_vec_pretty(attempt)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    HeldPath::machine_owned(program_data, &folder, Seal::Readable)?.write_file(
+        RECORD_FILE,
+        &json,
+        Seal::Readable,
+    )?;
+    Ok(())
 }
 
 /// Explicit-path variant of [`record`] used by unit tests so they
@@ -556,5 +592,82 @@ mod tests {
         let last = read_last_private_in(&tree, Switches::ON);
         assert!(last.is_err(), "another account's record: {last:?}");
         assert_eq!(sddl(&tree.record()), before, "and it is left alone");
+    }
+
+    /// The names in `dir`, sorted; none when it is not there.
+    fn entries_of(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// FR-145 P3a — the record is written below the `roomler` folder its
+    /// writer holds: with a junction where that folder goes, nothing is
+    /// written where it leads, and the write is refused. Control: in the
+    /// folder itself the record is written, Administrators its owner, SYSTEM
+    /// and Administrators alone may change it, and Users read it.
+    #[test]
+    fn the_record_is_written_below_the_folder_it_holds() {
+        use roomler_node_core::machine_tree::test_support::*;
+        if !elevated_or_skip("the record beside a junction") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let pd = program_data(root.path());
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let folder = pd.join("roomler");
+        junction(&folder, &elsewhere);
+        let written = record_in(&pd, &Attempt::ok(ENABLE_COMMAND));
+        assert!(
+            entries_of(&elsewhere).is_empty(),
+            "nothing is written where the junction leads: {:?} ({written:?})",
+            entries_of(&elsewhere)
+        );
+        assert!(written.is_err(), "the write is refused");
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(icacls(&folder, &["/setowner", "*S-1-5-32-544"]));
+        record_in(&pd, &Attempt::ok(ENABLE_COMMAND)).expect("written");
+        let target = folder.join(RECORD_FILE);
+        assert!(last_switched_on(read_last_at(&target).unwrap().as_ref()));
+        let got = sddl(&target);
+        let mut entries = aces(&got);
+        entries.sort();
+        assert!(
+            owner(&got) == "BA"
+                && protected(&got)
+                && entries == ["A;;0x1200a9;;;BU", "A;;FA;;;BA", "A;;FA;;;SY"],
+            "{got}"
+        );
+    }
+
+    /// FR-145 P3a — a `roomler` folder that an account that is not an
+    /// administrator owns is left as found: no record is written in it, and
+    /// its owner and DACL stay as they were.
+    #[test]
+    fn the_record_leaves_a_folder_another_account_owns_as_found() {
+        use roomler_node_core::machine_tree::test_support::*;
+        if !elevated_or_skip("the record in a folder another account owns") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let pd = program_data(root.path());
+        let folder = pd.join("roomler");
+        std::fs::create_dir(&folder).unwrap();
+        let other = local_guest().unwrap_or_else(|| USERS.to_string());
+        assert!(icacls(&folder, &["/setowner", &format!("*{other}")]));
+        let found = sddl(&folder);
+        let written = record_in(&pd, &Attempt::ok(ENABLE_COMMAND));
+        assert!(written.is_err(), "refused: {written:?}");
+        assert!(entries_of(&folder).is_empty(), "{:?}", entries_of(&folder));
+        assert_eq!(sddl(&folder), found, "as found");
     }
 }

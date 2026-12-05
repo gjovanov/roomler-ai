@@ -231,7 +231,7 @@ The no-command text, for R1 and R3 when a condition fails:
       It has to be <name>'s own before `sudo roomlerd one-row` can make this Mac one row;
       see docs/installation.md, section "Which account each step of the package's script writes as".
 
-That section is `docs/installation.md:3520`; P1 adds one-row's row to it. The lines are `chown_words`
+That section is `docs/installation.md:3574`; P1 adds one-row's row to it. The lines are `chown_words`
 (`one_row.rs:1514`) and `folder_words` (`:1647`), with `r5_words` (`:1693`); `refusals` (`:2136`) says them.
 
 ### Refusals at Plan
@@ -333,7 +333,7 @@ result holds no enrollment root's file holds.
 **The supervisor's enrolled worker** (`run --supervised` without `--unenrolled`: a two-row Mac with
 `macos_supervise_gui_worker` on, or one row turned off by hand) never restores a config that is there and does not
 load (`config_at_start::load`, `agents/roomlerd/src/app/config_at_start.rs:121`, through
-`config::load_without_restore`, `crates/agent-core/src/config.rs:5738`), as it never restored a missing one
+`config::load_without_restore`, `crates/agent-core/src/config.rs:5894`), as it never restored a missing one
 (#4157). It ends with 78 and the line `the config at <path> does not load (<why>), and this worker does not restore
 its last good copy: …` (`ConfigDoesNotLoad`, `agents/roomlerd/src/daemon_error.rs:113`), both files as they
 were. The supervisor records no crash for it, and its give-up after exit 78 names both ends (`gave_up_reason`,
@@ -428,8 +428,8 @@ verb's own name (`"read": {…}`). It is parsed with unknown fields refused.
   group or others can write, and the package sets 644 (`postinstall:360-361`). It writes the config with its
   recorded owner bits, 0600 when none was recorded: the file holds a token and a key.
 - **Root's side.** Config bytes go through `config::parse_text(raw, origin)`, split out of `try_load`
-  (`crates/agent-core/src/config.rs:4356-4372`): the same rules, no path, unknown keys noted from the text
-  (`note_unknown_keys` reads by path, `:4776-4779`), and no `.prev` repair, which belongs to the person's own agent
+  (`crates/agent-core/src/config.rs:4367-4383`): the same rules, no path, unknown keys noted from the text
+  (`note_unknown_keys` reads by path, `:4787-4790`), and no `.prev` repair, which belongs to the person's own agent
   (`:3807-3854`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2066`). Root never parses the
   plist's bytes.
 - **Failure.** A non-zero exit, a death by signal, a reply that does not parse, exceeds its bound or carries another
@@ -745,7 +745,7 @@ where macOS does not. Cell C8 reads it.
 
 The docs:
 
-- `docs/installation.md`, "The migration (FR-43 P3c)" (`docs/installation.md:3197`, its sequence at `:3263`): the
+- `docs/installation.md`, "The migration (FR-43 P3c)" (`docs/installation.md:3209`, its sequence at `:3301`): the
   person's child, root's records, the refusals and the revert of older Macs, with the conversion as a mermaid
   sequence.
 - `docs/installation.md`, "Which account each step of the package's script writes as" (`:3320`): one-row's row, and
