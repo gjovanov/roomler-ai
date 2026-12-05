@@ -617,3 +617,49 @@ mod page_range_tests {
         );
     }
 }
+
+/// FR-163 P2 — which preference a read chooses its server by, for the unit
+/// cells of the reads that go to the primary ([`BaseDao::on_the_primary`]).
+#[cfg(test)]
+pub(crate) mod read_probe {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use mongodb::{
+        Client, Database, ServerInfo,
+        options::{ClientOptions, SelectionCriteria, ServerAddress},
+    };
+
+    /// A database whose client prefers, as a connection string's
+    /// `readPreference` would, a predicate that counts every server it is
+    /// asked about: a read that keeps the database's preference asks it, and
+    /// a read on the primary never does. The driver connects lazily, and on a
+    /// direct connection it asks the predicate about its one server before it
+    /// has reached it, so no server is needed. Every read fails after 100 ms
+    /// of server selection, by when the count is taken.
+    pub(crate) fn database(name: &str) -> (Database, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let options = ClientOptions::builder()
+            .hosts(vec![ServerAddress::parse("127.0.0.1:9").unwrap()])
+            .direct_connection(true)
+            .server_selection_timeout(Duration::from_millis(100))
+            .selection_criteria(SelectionCriteria::Predicate(Arc::new(
+                move |_: &ServerInfo| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    false
+                },
+            )))
+            .build();
+        let client = Client::with_options(options).unwrap();
+        (client.database(name), asked)
+    }
+
+    /// How many times the database's preference was asked about a server.
+    pub(crate) fn asked(count: &AtomicUsize) -> usize {
+        count.load(Ordering::SeqCst)
+    }
+}

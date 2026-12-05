@@ -121,8 +121,8 @@ fn video_deadline_declares_every_mode_the_pump_reads() {
 #[test]
 fn path_probe_declares_every_mode_the_pump_reads() {
     use media_probe::Mode;
-    let modes = [Mode::Off, Mode::Open].map(|m| match m {
-        Mode::Off | Mode::Open => m,
+    let modes = [Mode::Off, Mode::Open, Mode::Session].map(|m| match m {
+        Mode::Off | Mode::Open | Mode::Session => m,
     });
     pin_declared_values(
         "path_probe",

@@ -1101,8 +1101,9 @@ mod sshd {
         /// auth succeeded, so the handlers treat its absence as a refusal
         /// rather than a reachable state.
         policy: Option<ResolvedSessionPolicy>,
-        /// Whether the session-deadline watchdog is running; armed on the
-        /// first channel open so multiplexed channels share one timer.
+        /// Whether the session-deadline watchdog is running: armed once, when
+        /// the session authenticates (`auth_succeeded`). A granted session's
+        /// deadline runs from the moment it authenticates.
         deadline_armed: bool,
         /// Each channel's pty request, process input and terminal, by the
         /// channel that asked for them ([`ChannelState`]).
@@ -1139,6 +1140,10 @@ mod sshd {
         /// which turns away its requests, and its input queue went with the
         /// task, which drops its data.
         refused: std::collections::HashSet<ChannelId>,
+        /// FR-163 P2 — this session's serial in the registry of live granted
+        /// sessions ([`super::register_live`]). Taken when a granted session
+        /// authenticates, and given back when the session ends (`Drop`).
+        live: Option<u64>,
     }
 
     impl Handler {
@@ -1160,21 +1165,10 @@ mod sshd {
                 _awake: awake,
                 asker,
                 refused: std::collections::HashSet::new(),
+                live: None,
             }
         }
 
-        /// Start the one-per-session watchdog that ends the connection when
-        /// the granted lifetime runs out. A deadline already in the past
-        /// fires immediately, so a channel opened late in a session cannot
-        /// outrun the bound.
-        ///
-        /// Disconnecting is the whole enforcement: the pty pump's writes then
-        /// fail, which drops the terminal and kills its process group, and an
-        /// exec still in flight is cancelled by the handler's `Drop` (FR-89 —
-        /// a streamed command has no wall clock of its own; the buffered
-        /// kill-switch path is additionally bounded by the engine's).
-        /// Key-list sessions have no deadline (see
-        /// [`ResolvedSessionPolicy::from_key_list`]) and never arm this.
         /// Report one P8 activity event for this session, if the device opted
         /// in AND the session has resolved a policy.
         ///
@@ -1201,6 +1195,20 @@ mod sshd {
             );
         }
 
+        /// Start the one-per-session watchdog that ends the connection when
+        /// the granted lifetime runs out. Called when the session
+        /// authenticates (`auth_succeeded`): a granted session's deadline runs
+        /// from the moment it authenticates. A second call does nothing
+        /// (`deadline_armed`), and a deadline already in the past fires at
+        /// once.
+        ///
+        /// Disconnecting is the whole enforcement: the pty pump's writes then
+        /// fail, which drops the terminal and kills its process group, and an
+        /// exec still in flight is cancelled by the handler's `Drop` (FR-89 —
+        /// a streamed command has no wall clock of its own; the buffered
+        /// kill-switch path is additionally bounded by the engine's).
+        /// Key-list sessions have no deadline (see
+        /// [`ResolvedSessionPolicy::from_key_list`]) and never arm this.
         fn arm_session_deadline(&mut self, session: &mut Session) {
             if self.deadline_armed {
                 return;
@@ -1877,6 +1885,11 @@ mod sshd {
             for (_, abort) in self.exec_aborts.drain() {
                 abort.cancel();
             }
+            // FR-163 P2 — a session that ends gives its place in the
+            // registry back, so a revoke walks live sessions only.
+            if let Some(serial) = self.live.take() {
+                super::unregister_live(serial);
+            }
         }
     }
 
@@ -1946,6 +1959,38 @@ mod sshd {
                 );
                 Ok(Auth::reject())
             }
+        }
+
+        /// FR-163 P2 — the session authenticated. Its deadline is armed here:
+        /// a granted session's deadline runs from the moment it
+        /// authenticates. A granted session also takes its place in the
+        /// registry of live granted sessions, so the server's word can end it
+        /// ([`super::revoke_grants`]). One that cannot is ended now: its grant
+        /// was revoked since this session redeemed it, or the registry is full
+        /// ([`super::MAX_LIVE_GRANT_SESSIONS`]).
+        async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+            self.arm_session_deadline(session);
+            let Some(policy) = &self.policy else {
+                return Ok(());
+            };
+            let Some(grant_id) = policy.grant_id.clone() else {
+                return Ok(());
+            };
+            match super::register_live(&grant_id, &policy.caller, session.handle()) {
+                Ok(serial) => self.live = Some(serial),
+                Err(not_live) => {
+                    warn!(
+                        %grant_id, caller = %policy.caller, why = %not_live,
+                        "ssh: ending the session as it authenticates"
+                    );
+                    session.disconnect(
+                        russh::Disconnect::ByApplication,
+                        not_live.to_client(),
+                        "",
+                    )?;
+                }
+            }
+            Ok(())
         }
 
         async fn channel_open_session(
@@ -3805,6 +3850,9 @@ pub enum GrantSeen {
     Expired,
     /// A full table dropped it to make room for a newer grant.
     Dropped,
+    /// FR-163 P2 — the server ended its access to this device
+    /// (`rc:ssh.revoke`, [`revoke_grants`]).
+    Revoked,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -3815,6 +3863,7 @@ impl std::fmt::Display for GrantSeen {
             Self::Redeemed => "its first copy was redeemed",
             Self::Expired => "its first copy expired unredeemed",
             Self::Dropped => "its first copy was dropped from a full table",
+            Self::Revoked => "the server ended its access to this device",
         })
     }
 }
@@ -3864,13 +3913,33 @@ impl<T: Copy> RememberedIds<T> {
     fn forget_past(&mut self, now: std::time::Instant) {
         self.entries.retain(|(_, _, forget_at)| *forget_at > now);
     }
+
+    /// FR-163 P2 — remember each id of `named` this memory holds as `what`,
+    /// in place: its time to be forgotten stays. Returns those ids.
+    fn mark(
+        &mut self,
+        named: &std::collections::HashSet<&str>,
+        what: T,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        self.forget_past(now);
+        let mut marked = Vec::new();
+        for (id, was, _) in self.entries.iter_mut() {
+            if named.contains(id.as_str()) {
+                *was = what;
+                marked.push(id.clone());
+            }
+        }
+        marked
+    }
 }
 
 /// The ids that left [`GRANTS`]: redeemed, expired unredeemed, or dropped.
 ///
-/// Locked only while `GRANTS` is held, and always after it: one lock order,
-/// and no moment at which a grant has left the table and its id is not yet
-/// remembered.
+/// One lock order: `GRANTS` before `SPENT` before [`LIVE`], and
+/// [`register_live`] takes `SPENT` then `LIVE` alone. A grant leaves `GRANTS`
+/// only while `SPENT` is held too, so there is no moment at which a grant has
+/// left the table and its id is not yet remembered.
 #[cfg(feature = "ssh-server")]
 static SPENT: std::sync::Mutex<RememberedIds<GrantSeen>> =
     std::sync::Mutex::new(RememberedIds::new());
@@ -3912,6 +3981,237 @@ fn first_sight(seen: &mut RememberedIds<()>, grant_id: &str, now: std::time::Ins
     }
     seen.remember(grant_id.to_owned(), (), now);
     true
+}
+
+// ── FR-163 P2: the server ends a grant's access ─────────────────────────────
+//
+// A grant's person can lose their access to this device after the grant
+// arrived: they left the device's org, lost `SSH_DEVICE` there, or are not on
+// the device's SSH allow-list. The server then names the grant in
+// `rc:ssh.revoke`, and [`revoke_grants`] ends every live session it admitted
+// and drops it when no session redeemed it yet.
+
+/// The most live granted sessions one process registers ([`LIVE`]); a granted
+/// session past it is ended as it authenticates ([`register_live`]). A grant
+/// admits one session and lives a minute unredeemed
+/// (`ssh_limits::GRANT_TTL_SECS`), so this is far above what one device
+/// serves; it bounds the registry, and what a revoke walks.
+#[cfg(feature = "ssh-server")]
+pub(crate) const MAX_LIVE_GRANT_SESSIONS: usize = 1024;
+
+/// One live session a server grant admitted, as [`LIVE`] holds it.
+#[cfg(feature = "ssh-server")]
+struct LiveSession {
+    grant_id: String,
+    /// Who the session acts for, for the line that ends it.
+    caller: String,
+    /// What ends it: a disconnect, as at its deadline.
+    handle: russh::server::Handle,
+}
+
+/// FR-163 P2 — the live sessions server grants admitted, by the serial each
+/// took, at most [`MAX_LIVE_GRANT_SESSIONS`]. Filled when a granted session
+/// authenticates (`auth_succeeded`), and emptied when it ends
+/// (`Drop for Handler`) or a revoke ends it ([`revoke_grants`]).
+///
+/// Locked after [`SPENT`] when both are held, never before. A registration
+/// and a revoke each hold `SPENT` while they touch this, so a grant revoked
+/// between a session's redemption and its registration is refused at the
+/// registration.
+#[cfg(feature = "ssh-server")]
+static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, LiveSession>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Where [`LIVE`]'s serials come from.
+#[cfg(feature = "ssh-server")]
+static LIVE_SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Why a granted session is ended as it authenticates ([`register_live`]).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotLive {
+    /// The server ended its grant's access after the session redeemed it.
+    Revoked,
+    /// [`MAX_LIVE_GRANT_SESSIONS`] granted sessions are live.
+    Full,
+}
+
+#[cfg(feature = "ssh-server")]
+impl NotLive {
+    /// What the client is told as it is disconnected.
+    pub(crate) fn to_client(self) -> &'static str {
+        match self {
+            Self::Revoked => "roomler-ssh: access to this device ended",
+            Self::Full => "roomler-ssh: this device serves no more granted sessions now",
+        }
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+impl std::fmt::Display for NotLive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Revoked => "the server ended its grant's access to this device",
+            Self::Full => "the registry of live granted sessions is full",
+        })
+    }
+}
+
+/// Test-only: what runs as a granted session reaches [`register_live`], after
+/// its grant was redeemed, so a cell can land a revoke in that window.
+#[cfg(all(test, feature = "ssh-server"))]
+static BEFORE_REGISTRATION: std::sync::Mutex<Option<fn(&str)>> = std::sync::Mutex::new(None);
+
+#[cfg(all(test, feature = "ssh-server"))]
+fn before_registration(grant_id: &str) {
+    let seam = *BEFORE_REGISTRATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(seam) = seam {
+        seam(grant_id);
+    }
+}
+
+/// FR-163 P2 — register the live session `grant_id` admitted, so a revoke
+/// naming the grant ends it. `Ok` is the serial to give back when the session
+/// ends ([`unregister_live`]); `Err` says why the session ends now.
+#[cfg(feature = "ssh-server")]
+pub(crate) fn register_live(
+    grant_id: &str,
+    caller: &str,
+    handle: russh::server::Handle,
+) -> Result<u64, NotLive> {
+    #[cfg(test)]
+    before_registration(grant_id);
+    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.recall(grant_id, std::time::Instant::now()) == Some(GrantSeen::Revoked) {
+        return Err(NotLive::Revoked);
+    }
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.len() >= MAX_LIVE_GRANT_SESSIONS {
+        return Err(NotLive::Full);
+    }
+    let serial = LIVE_SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    live.insert(
+        serial,
+        LiveSession {
+            grant_id: grant_id.to_string(),
+            caller: caller.to_string(),
+            handle,
+        },
+    );
+    Ok(serial)
+}
+
+/// FR-163 P2 — the session registered as `serial` ended. A revoke that ended
+/// it took it out already, and then this does nothing.
+#[cfg(feature = "ssh-server")]
+pub(crate) fn unregister_live(serial: u64) {
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&serial);
+}
+
+/// What [`revoke_grants`] did.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Revoked {
+    /// Grants no session had redeemed: dropped, and a copy of each refused.
+    pub dropped: usize,
+    /// Live sessions told to end.
+    pub ended: usize,
+    /// The named ids this process holds nothing of: not pending, not
+    /// remembered, not live. A worker hands them to its SYSTEM service, which
+    /// may hold them (FR-105). Each once, in the order named.
+    pub unknown: Vec<String>,
+}
+
+/// FR-163 P2 — the server ended these grants' access to this device
+/// (`rc:ssh.revoke`). Every live session one of them admitted is disconnected,
+/// as at its deadline, with one INFO line each; one that no session redeemed
+/// yet is dropped. Each grant this process holds is remembered as
+/// [`GrantSeen::Revoked`] for [`GRANT_ID_HORIZON`], so a copy that arrives
+/// later is refused ([`record_grant`]) and a session that redeemed it a moment
+/// ago is ended as it registers ([`register_live`]). An id this process never
+/// held is not remembered, so a long list cannot push out the ids the memory
+/// keeps ([`MAX_REMEMBERED_GRANTS`]). Naming a grant again ends nothing more.
+///
+/// The disconnects are spawned on the current tokio runtime.
+#[cfg(feature = "ssh-server")]
+pub(crate) fn revoke_grants(grant_ids: &[String]) -> Revoked {
+    use std::collections::HashSet;
+
+    let named: HashSet<&str> = grant_ids.iter().map(String::as_str).collect();
+    let now = std::time::Instant::now();
+    let mut out = Revoked::default();
+    let mut held: HashSet<String> = HashSet::new();
+    let ending = {
+        let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        prune(&mut grants, &mut spent, now);
+        // Remembered: redeemed, expired, dropped, or revoked before.
+        held.extend(spent.mark(&named, GrantSeen::Revoked, now));
+        // Pending: dropped, and remembered as revoked.
+        let mut dropped = Vec::new();
+        grants.retain(|g| {
+            let revoked = named.contains(g.grant_id.as_str());
+            if revoked {
+                dropped.push(g.grant_id.clone());
+            }
+            !revoked
+        });
+        for grant_id in dropped {
+            tracing::info!(
+                %grant_id,
+                "ssh: access to this device ended — dropped the grant, no session redeemed it"
+            );
+            spent.remember(grant_id.clone(), GrantSeen::Revoked, now);
+            held.insert(grant_id);
+            out.dropped += 1;
+        }
+        // Live: out of the registry, to be ended below.
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let serials: Vec<u64> = live
+            .iter()
+            .filter(|(_, s)| named.contains(s.grant_id.as_str()))
+            .map(|(serial, _)| *serial)
+            .collect();
+        let mut ending = Vec::new();
+        for serial in serials {
+            if let Some(session) = live.remove(&serial) {
+                // A session can outlive its grant's memory: remembered again.
+                if held.insert(session.grant_id.clone()) {
+                    spent.remember(session.grant_id.clone(), GrantSeen::Revoked, now);
+                }
+                ending.push(session);
+            }
+        }
+        ending
+    };
+    for session in ending {
+        tracing::info!(
+            grant_id = %session.grant_id, caller = %session.caller,
+            "ssh: access to this device ended — ending the session its grant admitted"
+        );
+        let handle = session.handle;
+        tokio::spawn(async move {
+            let _ = handle
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    NotLive::Revoked.to_client().to_string(),
+                    String::new(),
+                )
+                .await;
+        });
+        out.ended += 1;
+    }
+    let mut seen = HashSet::new();
+    out.unknown = grant_ids
+        .iter()
+        .filter(|id| !held.contains(id.as_str()) && seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    out
 }
 
 /// Test-only: empty the table, and the ids it let go of, so cases cannot
@@ -8941,6 +9241,572 @@ mod tests {
         #[tokio::test]
         async fn nothing_more_starts_on_a_channel_whose_shell_waits() {
             nothing_more_starts_on_a_waiting_channel(Asks::Shell, 224).await;
+        }
+    }
+
+    /// FR-163 P2 — what the server's word ends on this device
+    /// ([`revoke_grants`](super::revoke_grants)): the live sessions a grant
+    /// admitted, and a grant no session redeemed. A granted session that
+    /// cannot take its place in the registry ([`register_live`](super::register_live))
+    /// ends as it authenticates. And a granted session's deadline runs from
+    /// the moment it authenticates.
+    mod access_ends_tests {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use roomler_ai_remote_control::models::ConsentMode;
+        use tokio::net::{TcpListener, TcpStream};
+
+        use super::super::{GrantRejected, GrantSeen, Revoked};
+        use super::{
+            TestClient, acl_allowing, cfg_with, client_key, connect, exec_slot, grant_test, now_ms,
+            serve_one,
+        };
+
+        /// How long a cell waits for the server to act.
+        const WITHIN: Duration = Duration::from_secs(10);
+
+        /// Record a grant for `line` under `grant_id`, its session bounded to
+        /// `session_secs` (0 is the ceiling).
+        fn grant(grant_id: &str, line: &str, session_secs: u64) -> Result<(), GrantRejected> {
+            super::super::record_grant(
+                grant_id.to_string(),
+                line.to_string(),
+                "alice@example.com".into(),
+                "daemon".into(),
+                None,
+                Some(ConsentMode::Auto),
+                now_ms() + 30_000,
+                session_secs,
+            )
+        }
+
+        /// The grants whose sessions are registered now.
+        fn live_grants() -> Vec<String> {
+            super::super::LIVE
+                .lock()
+                .unwrap()
+                .values()
+                .map(|s| s.grant_id.clone())
+                .collect()
+        }
+
+        /// Whether `test` holds within `within`, polled.
+        async fn within(within: Duration, test: impl Fn() -> bool) -> bool {
+            let until = Instant::now() + within;
+            while Instant::now() < until {
+                if test() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            test()
+        }
+
+        /// A revoke ends the live session its grant admitted, once, and the
+        /// session another grant admitted goes on. A session that ends gives
+        /// its place in the registry back.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_revoke_ends_the_session_its_grant_admitted_and_no_other() {
+            let _lock = grant_test().await;
+            let (key_a, line_a) = client_key(240);
+            let (key_b, line_b) = client_key(241);
+            let (a, b) = ("g-revoke-live-a".to_string(), "g-revoke-live-b".to_string());
+            grant(&a, &line_a, 0).unwrap();
+            grant(&b, &line_b, 0).unwrap();
+            let cfg = cfg_with(Vec::new());
+            let session_a = connect(serve_one(&cfg).await, key_a).await;
+            let session_b = connect(serve_one(&cfg).await, key_b).await;
+            let _channel_a = session_a.channel_open_session().await.unwrap();
+            assert!(
+                within(WITHIN, || {
+                    let live = live_grants();
+                    live.contains(&a) && live.contains(&b)
+                })
+                .await,
+                "both granted sessions are registered as they authenticate"
+            );
+
+            let revoked = super::super::revoke_grants(std::slice::from_ref(&a));
+            assert_eq!(
+                revoked,
+                Revoked {
+                    dropped: 0,
+                    ended: 1,
+                    unknown: Vec::new(),
+                }
+            );
+            assert!(
+                within(WITHIN, || session_a.is_closed()).await,
+                "the revoked grant's session ended"
+            );
+            assert!(!live_grants().contains(&a));
+            assert_eq!(
+                super::super::revoke_grants(std::slice::from_ref(&a)),
+                Revoked::default(),
+                "named again, it ends nothing more"
+            );
+
+            // The other grant's session: still registered, still serving.
+            assert!(!session_b.is_closed(), "the other session goes on");
+            assert!(live_grants().contains(&b));
+            session_b
+                .channel_open_session()
+                .await
+                .expect("the other session opens a channel");
+
+            session_b
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            assert!(
+                within(WITHIN, || !live_grants().contains(&b)).await,
+                "a session that ended gives its place back"
+            );
+        }
+
+        /// A revoked grant no session redeemed is dropped: its key signs in no
+        /// more, and a copy of it is refused. An id this process never held
+        /// is handed back, and not remembered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_revoked_grant_no_session_redeemed_is_dropped_and_its_copy_refused() {
+            let _lock = grant_test().await;
+            let (key, line) = client_key(242);
+            let (id, never) = (
+                "g-revoke-pending".to_string(),
+                "g-revoke-never-held".to_string(),
+            );
+            grant(&id, &line, 0).unwrap();
+            assert_eq!(super::super::pending_grants(), 1);
+
+            let revoked = super::super::revoke_grants(&[id.clone(), never.clone(), id.clone()]);
+            assert_eq!(
+                revoked,
+                Revoked {
+                    dropped: 1,
+                    ended: 0,
+                    unknown: vec![never.clone()],
+                }
+            );
+            assert_eq!(super::super::pending_grants(), 0);
+
+            let copy = grant(&id, &line, 0);
+            assert!(
+                matches!(copy, Err(GrantRejected::Duplicate(GrantSeen::Revoked))),
+                "a copy of a revoked grant is refused: {copy:?}"
+            );
+            assert_eq!(super::super::pending_grants(), 0);
+
+            let addr = serve_one(&cfg_with(Vec::new())).await;
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut client = russh::client::connect_stream(
+                Arc::new(russh::client::Config::default()),
+                stream,
+                TestClient,
+            )
+            .await
+            .unwrap();
+            let hash = client.best_supported_rsa_hash().await.unwrap().flatten();
+            let res = client
+                .authenticate_publickey(
+                    "roomler",
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await
+                .unwrap();
+            assert!(!res.success(), "a revoked grant admits nobody");
+
+            // Never held, so never remembered: a grant under that id is new.
+            grant(&never, &client_key(243).1, 0).unwrap();
+            assert_eq!(super::super::pending_grants(), 1);
+        }
+
+        /// A client that keeps what the server said as it disconnected.
+        #[derive(Clone, Default)]
+        struct Hears(Arc<std::sync::Mutex<Option<String>>>);
+
+        impl Hears {
+            fn said(&self) -> Option<String> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        impl russh::client::Handler for Hears {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _key: &russh::keys::ssh_key::PublicKey,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+            async fn disconnected(
+                &mut self,
+                reason: russh::client::DisconnectReason<Self::Error>,
+            ) -> Result<(), Self::Error> {
+                match reason {
+                    russh::client::DisconnectReason::ReceivedDisconnect(info) => {
+                        *self.0.lock().unwrap() = Some(info.message);
+                        Ok(())
+                    }
+                    russh::client::DisconnectReason::Error(e) => Err(e),
+                }
+            }
+        }
+
+        /// Sign in to `addr` with `key` as a client that keeps what the server
+        /// says as it disconnects (`hears`): whether the server took the key,
+        /// and the session.
+        async fn sign_in_hearing(
+            addr: std::net::SocketAddr,
+            key: russh::keys::ssh_key::private::PrivateKey,
+            hears: &Hears,
+        ) -> (bool, russh::client::Handle<Hears>) {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut client = russh::client::connect_stream(
+                Arc::new(russh::client::Config::default()),
+                stream,
+                hears.clone(),
+            )
+            .await
+            .expect("ssh handshake");
+            let hash = client.best_supported_rsa_hash().await.unwrap().flatten();
+            let took = client
+                .authenticate_publickey(
+                    "roomler",
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await
+                .is_ok_and(|res| res.success());
+            (took, client)
+        }
+
+        /// The grant the revoke seam below names.
+        const REVOKED_AT_REGISTRATION: &str = "g-revoked-at-registration";
+
+        /// Sets the seam that runs as a granted session reaches its
+        /// registration (`BEFORE_REGISTRATION`) for the life of the value.
+        struct BeforeRegistration;
+
+        impl BeforeRegistration {
+            fn set(seam: fn(&str)) -> Self {
+                *super::super::BEFORE_REGISTRATION.lock().unwrap() = Some(seam);
+                Self
+            }
+        }
+
+        impl Drop for BeforeRegistration {
+            fn drop(&mut self) {
+                *super::super::BEFORE_REGISTRATION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        /// A grant revoked after its session redeemed it and before the
+        /// session took its place in the registry: the session ends as it
+        /// authenticates, told that its access to this device ended, and takes
+        /// no place. The control: another grant's session, past the same seam,
+        /// takes its place and goes on.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_grant_revoked_between_redemption_and_registration_ends_as_it_authenticates() {
+            let _lock = grant_test().await;
+            let (key, line) = client_key(247);
+            let (kept_key, kept_line) = client_key(248);
+            let kept = "g-kept-at-registration".to_string();
+            grant(REVOKED_AT_REGISTRATION, &line, 0).unwrap();
+            grant(&kept, &kept_line, 0).unwrap();
+            let _seam = BeforeRegistration::set(|grant_id| {
+                if grant_id == REVOKED_AT_REGISTRATION {
+                    let _ = super::super::revoke_grants(&[grant_id.to_string()]);
+                }
+            });
+            let cfg = cfg_with(Vec::new());
+
+            let hears = Hears::default();
+            let (took, session) = sign_in_hearing(serve_one(&cfg).await, key, &hears).await;
+            assert!(took, "the key signs in: the session redeemed its grant");
+            assert!(
+                within(WITHIN, || hears.said().is_some()).await,
+                "the session ended as it authenticated"
+            );
+            assert_eq!(
+                hears.said().as_deref(),
+                Some(super::super::NotLive::Revoked.to_client())
+            );
+            assert!(within(WITHIN, || session.is_closed()).await);
+            assert!(
+                !live_grants().iter().any(|g| g == REVOKED_AT_REGISTRATION),
+                "it took no place in the registry"
+            );
+
+            let kept_session = connect(serve_one(&cfg).await, kept_key).await;
+            assert!(
+                within(WITHIN, || live_grants().contains(&kept)).await,
+                "another grant's session takes its place"
+            );
+            assert!(!kept_session.is_closed(), "and goes on");
+        }
+
+        /// The places a cell put in the registry, taken out when the value is
+        /// dropped, so a cell that fails leaves the registry as it found it.
+        struct Placed(Vec<u64>);
+
+        impl Drop for Placed {
+            fn drop(&mut self) {
+                let mut live = super::super::LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                for serial in &self.0 {
+                    live.remove(serial);
+                }
+            }
+        }
+
+        /// Past the registry's bound, a granted session ends as it
+        /// authenticates, told that this device serves no more granted
+        /// sessions now, and takes no place. The controls: the first session
+        /// took its place and goes on, and once a place is free, the next
+        /// granted session takes it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn past_the_registry_bound_a_session_ends_as_it_authenticates() {
+            let _lock = grant_test().await;
+            let (key_a, line_a) = client_key(249);
+            let (key_b, line_b) = client_key(250);
+            let (key_c, line_c) = client_key(251);
+            let (a, b, c) = (
+                "g-registry-first".to_string(),
+                "g-registry-past".to_string(),
+                "g-registry-freed".to_string(),
+            );
+            grant(&a, &line_a, 0).unwrap();
+            grant(&b, &line_b, 0).unwrap();
+            grant(&c, &line_c, 0).unwrap();
+            let cfg = cfg_with(Vec::new());
+            let session_a = connect(serve_one(&cfg).await, key_a).await;
+            assert!(
+                within(WITHIN, || live_grants().contains(&a)).await,
+                "a granted session takes its place"
+            );
+            // The fill counts every place taken, so it begins when the first
+            // session holds the only one.
+            assert!(
+                within(WITHIN, || live_grants() == [a.as_str()]).await,
+                "before the fill, the registry holds the first session alone; it also holds {:?}",
+                live_grants()
+                    .into_iter()
+                    .filter(|g| *g != a)
+                    .collect::<Vec<_>>()
+            );
+
+            // The rest of the registry, each place holding the first
+            // session's handle.
+            let mut placed = Placed(Vec::new());
+            {
+                let mut live = super::super::LIVE.lock().unwrap();
+                let handle = live
+                    .values()
+                    .find(|s| s.grant_id == a)
+                    .expect("the first session's place")
+                    .handle
+                    .clone();
+                while live.len() < super::super::MAX_LIVE_GRANT_SESSIONS {
+                    let serial = super::super::LIVE_SERIALS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    live.insert(
+                        serial,
+                        super::super::LiveSession {
+                            grant_id: format!("g-registry-place-{serial}"),
+                            caller: "a place".into(),
+                            handle: handle.clone(),
+                        },
+                    );
+                    placed.0.push(serial);
+                }
+            }
+
+            let hears = Hears::default();
+            let (took, session_b) = sign_in_hearing(serve_one(&cfg).await, key_b, &hears).await;
+            assert!(took, "the key signs in: the session redeemed its grant");
+            assert!(
+                within(WITHIN, || hears.said().is_some()).await,
+                "past the bound, the session ended as it authenticated"
+            );
+            assert_eq!(
+                hears.said().as_deref(),
+                Some(super::super::NotLive::Full.to_client())
+            );
+            assert!(within(WITHIN, || session_b.is_closed()).await);
+            assert!(!live_grants().contains(&b), "it took no place");
+            assert!(!session_a.is_closed(), "the first session goes on");
+
+            let freed = placed.0.pop().expect("a place this cell put there");
+            super::super::unregister_live(freed);
+            let session_c = connect(serve_one(&cfg).await, key_c).await;
+            assert!(
+                within(WITHIN, || live_grants().contains(&c)).await,
+                "a freed place takes the next granted session"
+            );
+            assert!(!session_c.is_closed());
+        }
+
+        /// A granted session's deadline runs from the moment it
+        /// authenticates: a session running a shell ends at it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_deadline_runs_from_authentication_in_a_shell() {
+            let _lock = grant_test().await;
+            let _slot = exec_slot().await;
+            let (key, line) = client_key(244);
+            grant("g-deadline-shell", &line, 2).unwrap();
+            let addr = serve_one(&cfg_with(Vec::new())).await;
+            let session = connect(addr, key).await;
+            let authenticated = Instant::now();
+
+            let channel = session.channel_open_session().await.unwrap();
+            channel
+                .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                .await
+                .unwrap();
+            channel.request_shell(true).await.unwrap();
+            assert!(!session.is_closed(), "the shell's session is up");
+            assert!(
+                within(WITHIN, || session.is_closed()).await,
+                "the session ended at its deadline"
+            );
+            assert!(
+                authenticated.elapsed() >= Duration::from_millis(1900),
+                "it ended before its two seconds: {:?}",
+                authenticated.elapsed()
+            );
+        }
+
+        /// A granted session's deadline runs from the moment it
+        /// authenticates: a session carrying a forward ends at it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_deadline_runs_from_authentication_in_a_forward() {
+            let _lock = grant_test().await;
+            let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = destination.local_addr().unwrap().port();
+            let _accepted = tokio::spawn(async move {
+                let held = destination.accept().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(held);
+            });
+            let (key, line) = client_key(245);
+            grant("g-deadline-forward", &line, 2).unwrap();
+            let mut cfg = cfg_with(Vec::new());
+            cfg.forward_acl = acl_allowing("127.0.0.1", port, port);
+            let session = connect(serve_one(&cfg).await, key).await;
+            let authenticated = Instant::now();
+
+            let _forward = session
+                .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 5555)
+                .await
+                .expect("the allowlist names the destination");
+            assert!(!session.is_closed(), "the forward's session is up");
+            assert!(
+                within(WITHIN, || session.is_closed()).await,
+                "the session ended at its deadline"
+            );
+            assert!(
+                authenticated.elapsed() >= Duration::from_millis(1900),
+                "it ended before its two seconds: {:?}",
+                authenticated.elapsed()
+            );
+        }
+
+        /// The SYSTEM service's doorbell carries a revoke: the service ends
+        /// what the grants admitted in its own tables and answers whether
+        /// that ended anything, so a grant named again, as the server names
+        /// one the service holds at every pass that refuses it, answers that
+        /// it ended nothing more. A request past the bound, or with an id
+        /// that is not an object id, does nothing; the worker's requests never
+        /// are one of those.
+        #[tokio::test]
+        async fn the_doorbell_carries_a_revoke_to_the_service() {
+            use crate::exec_service::{
+                DoorbellReply, DoorbellRequest, MAX_REVOKE_IDS, answer_ssh_revoke, exchange,
+                revoke_requests, serve_connection,
+            };
+
+            async fn ring(req: DoorbellRequest) -> DoorbellReply {
+                let (client, server) = tokio::io::duplex(8 * 1024);
+                let served = tokio::spawn(serve_connection(server, |req| async move {
+                    match req {
+                        DoorbellRequest::SshRevoke { grant_ids } => answer_ssh_revoke(&grant_ids),
+                        _ => DoorbellReply::Refused {
+                            error: "only a revoke is asked".into(),
+                        },
+                    }
+                }));
+                let reply = exchange(client, &req, Duration::from_secs(5))
+                    .await
+                    .expect("the service answers");
+                served.await.unwrap();
+                reply
+            }
+            let revoke = |ids: &[String]| DoorbellRequest::SshRevoke {
+                grant_ids: ids.to_vec(),
+            };
+            let object_id = |n: usize| format!("{n:024x}");
+
+            let _lock = grant_test().await;
+            let (_, line) = client_key(246);
+            let (held, other) = (object_id(0x5eed), object_id(0x5eee));
+            grant(&held, &line, 0).unwrap();
+
+            assert_eq!(
+                ring(revoke(std::slice::from_ref(&other))).await,
+                DoorbellReply::Cancelled { found: false }
+            );
+            assert_eq!(
+                ring(revoke(&[other.clone(), other.clone()])).await,
+                DoorbellReply::Cancelled { found: false },
+                "an id named twice is still one the service does not hold"
+            );
+            assert_eq!(
+                super::super::pending_grants(),
+                1,
+                "an id the service does not hold"
+            );
+            assert_eq!(
+                ring(revoke(std::slice::from_ref(&held))).await,
+                DoorbellReply::Cancelled { found: true }
+            );
+            assert_eq!(super::super::pending_grants(), 0, "the grant it held");
+            assert!(matches!(
+                grant(&held, &line, 0),
+                Err(GrantRejected::Duplicate(GrantSeen::Revoked))
+            ));
+            assert_eq!(
+                ring(revoke(std::slice::from_ref(&held))).await,
+                DoorbellReply::Cancelled { found: false },
+                "named again, the grant it ended ends nothing more"
+            );
+
+            let past: Vec<String> = (0..=MAX_REVOKE_IDS).map(object_id).collect();
+            assert!(matches!(
+                ring(revoke(&past)).await,
+                DoorbellReply::Refused { .. }
+            ));
+            assert!(matches!(
+                ring(revoke(&["g-not-an-object-id".to_string()])).await,
+                DoorbellReply::Refused { .. }
+            ));
+
+            // The worker's side: malformed ids left out, at most the bound a
+            // request, each one a line the service reads and takes.
+            let mut asked: Vec<String> = (0..2 * MAX_REVOKE_IDS + 2).map(object_id).collect();
+            asked.push("g-not-an-object-id".to_string());
+            let requests = revoke_requests(&asked);
+            let sizes: Vec<usize> = requests
+                .iter()
+                .map(|r| match r {
+                    DoorbellRequest::SshRevoke { grant_ids } => grant_ids.len(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(sizes, vec![MAX_REVOKE_IDS, MAX_REVOKE_IDS, 2]);
+            for req in requests {
+                assert_eq!(ring(req).await, DoorbellReply::Cancelled { found: false });
+            }
         }
     }
 }

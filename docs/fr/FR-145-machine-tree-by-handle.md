@@ -1,6 +1,6 @@
 # FR-145: The Windows machine folder by handle — SYSTEM never writes, creates, renames or removes through a link, seals what it makes, and finds a person's profile by their SID
 
-**Issue:** [#3752](https://github.com/gjovanov/roomler-ai/issues/3752) · **Status:** P1 merged, [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) (2026-11-12); P2 in progress, [#4493](https://github.com/gjovanov/roomler-ai/pull/4493). D1–D10 take their defaults (2026-11-12), and the operator may overturn any of them
+**Issue:** [#3752](https://github.com/gjovanov/roomler-ai/issues/3752) · **Status:** P1 merged, [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) (2026-11-12); P2 merged, [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27); P3 is two PRs: P3a in progress, [#4872](https://github.com/gjovanov/roomler-ai/pull/4872), and P3b (the segment move and the gate) not started. D1–D10 take their defaults (2026-11-12), and the operator may overturn any of them; D4 is decided in P3a
 **Builds on:** #3743 (`machine_tree`'s handle code: a folder held by its own handle, a file opened below it, a delete by handle), FR-94 ([#2035](https://github.com/gjovanov/roomler-ai/issues/2035): `machine_tree`'s repair, check and kill switches), #3702 (`appdirs::machine_program_data` and `appdirs::profile_of_account`: the machine's folders and a profile as the system records them)
 **Related:** #3737
 
@@ -106,13 +106,13 @@ flowchart TD
 
 Home: `crates/agent-core/src/machine_tree/held.rs`, a child module of `machine_tree.rs` (already 4,000 lines),
 re-exported as `machine_tree::{HeldPath, Seal, Refusal, Why, TreeRemoval}`. It reuses `win::open`,
-`win::open_below`, `win::delete_by_handle`, `win::set_sd` (`machine_tree.rs:2638`) and `sealed_aces`
-(`:634-651`). Windows only.
+`win::open_below`, `win::delete_by_handle`, `win::set_sd` (`machine_tree.rs:2782`) and `sealed_aces`
+(`:733-750`). Windows only.
 
 **As built in P1 (#3758, accepted 2026-11-12):** the module is public, `machine_tree::held`, and the re-export is
 `machine_tree::{HeldEntry, HeldPath, Seal, TreeRemoval, Why}`. The refusal stays
 `machine_tree::held::Refusal`: `machine_tree::Refusal` is already FR-94's, the machine config's refusal
-(`crates/agent-core/src/machine_tree.rs:537`), so the helper's cannot take that name.
+(`crates/agent-core/src/machine_tree.rs:630`), so the helper's cannot take that name.
 
 | Call | What it does |
 |---|---|
@@ -138,8 +138,8 @@ short name, and that is the name a test's lines show.
 
 | `Seal` | Owner and DACL | Used for |
 |---|---|---|
-| `Private` | owner Administrators; protected; SYSTEM and Administrators full control, inherited by what is made below (`sealed_aces`, `machine_tree.rs:634-651`) | the companion's launch marker |
-| `Readable` | `Private`, plus Users read, list and traverse (`0x1200a9`, as `record_aces` gives the attempt record, `machine_tree.rs:653-667`) | `service-logs` and its files, `crashes` (D10), the attempt record, the machine attention file, the presence lock |
+| `Private` | owner Administrators; protected; SYSTEM and Administrators full control, inherited by what is made below (`sealed_aces`, `machine_tree.rs:733-750`) | the companion's launch marker |
+| `Readable` | `Private`, plus Users read, list and traverse (`0x1200a9`, as `record_aces` gives the attempt record, `machine_tree.rs:752-766`) | `service-logs` and its files, `crashes` (D10), the attempt record, the machine attention file, the presence lock |
 
 Notes on the calls:
 
@@ -153,7 +153,7 @@ Notes on the calls:
   the flag did.
 - A held folder is opened with list, traverse, read-attributes, `READ_CONTROL` and `SYNCHRONIZE`; with
   `WRITE_DAC` and `WRITE_OWNER` too when it is a leaf the policy may seal, and `DELETE` when it may be moved aside
-  or removed. #3743's `win::open` asks for `READ_CONTROL` alone (`machine_tree.rs:2144`), so `held.rs` opens its
+  or removed. #3743's `win::open` asks for `READ_CONTROL` alone (`machine_tree.rs:2275`), so `held.rs` opens its
   own handles and wraps them in a `HeldFolder` rather than widening the anchor reader's.
 - **As built in P1 (accepted 2026-11-12), a reader's way through a folder it may not list:** a name that a read walk
   (`walk`, `open_dir`, `below`) passes through, and that the caller may not open with that set, is held with
@@ -172,7 +172,7 @@ Notes on the calls:
   crash record walks three or four components; a log rotation opens one file below a folder already held.
 - A token that may not name Administrators as an owner (an unelevated test) gets `STATUS_INVALID_OWNER`; the helper
   then makes the entry with the protected DACL and the caller as its owner, as `seal_new_file`'s doc already
-  allows (`machine_tree.rs:1856-1866`). SYSTEM and an elevated administrator always get Administrators.
+  allows (`machine_tree.rs:1979-1989`). SYSTEM and an elevated administrator always get Administrators.
   **As built after review, never on a thread that acts as another account:** a thread that holds an
   impersonation token (read from its effective token; a query that fails counts as one) is refused instead, and
   the site logs its one line. A crash recorded on such a thread (a panic inside `as_session_user`, a transfer
@@ -245,8 +245,8 @@ meets a link or is refused, naming the path. `remove_tree` takes `dry_run`: its 
 
 ### P1: #3743's readers (D6)
 
-`PrivateFolder::open` (`machine_tree.rs:1993-2007`) becomes `HeldPath::base(&machine_program_data())` and `walk`,
-plus its verdict, and the earlier anchor files' deletes (`exec_service.rs:1501-1514`) the same, so their way down
+`PrivateFolder::open` (`machine_tree.rs:2124-2138`) becomes `HeldPath::base(&machine_program_data())` and `walk`,
+plus its verdict, and the earlier anchor files' deletes (`exec_service.rs:1594-1607`) the same, so their way down
 is by handle too. #3743's elevated tests already cover both.
 
 ### P2: service logs
@@ -284,14 +284,33 @@ The attempt record lives in the machine folder's parent, and the attention file 
 machine folder itself: their walk opens those folders and never applies the leaf policy to them (`HeldPath::machine`
 above).
 
+**As built in P3a ([#4872](https://github.com/gjovanov/roomler-ai/pull/4872)):**
+
+- Each writer of the machine folder or its parent holds its folder with `HeldPath::machine_owned(base, target, seal)`
+  (`crates/agent-core/src/machine_tree/held.rs:429`): `machine`'s walk from an explicit base (the machine's
+  `%ProgramData%`, or a test's stand-in). It reads the owner of the parent and of the machine folder through their
+  handles, and refuses one that is not an administrator's (`Why::Foreign`) before anything is made, sealed, moved or
+  written. A folder on the way that is not there is made with the writer's seal. A removal walks with
+  `machine_owned_if_there`, which makes nothing.
+- The machine config's save holds its folder once, before the save's close and the repair (`hold_for_a_save`,
+  `crates/agent-core/src/config.rs:5176`), and writes the temp file, the `.prev` and the config below that handle
+  under the names a save by path uses. A refusal stops the save with the config as it was, and its error names the
+  folder and why.
+- The repair, the adoption, Setup's seal of the parent and a save's close keep their own judgement, and open each
+  entry they change below a walk from the base (`open_by_walk`, `crates/agent-core/src/machine_tree.rs:528`): a link
+  on the way is refused.
+- The presence lock's folder is neither the machine folder nor its parent: it takes the leaf policy (`sealed_dir`,
+  D4), and only a worker running as SYSTEM writes it. `peer-presence-status` reads it through the same walk and
+  writes nothing.
+
 | Site | Today | After |
 |---|---|---|
-| the SystemContext attempt record (`agents/roomlerd/src/win_service/system_context_attempt.rs:151-155`, `:178-197`) | `create_dir_all(parent)`, `create_fresh(tmp)`, `seal_new_record`, `fs::rename` | `HeldPath` on the machine parent, `write_file(.., Seal::Readable)` |
-| the machine attention file (`crates/agent-core/src/notify.rs:113-138`, `:166-177`, `:236-240`, `:260-270`) | `create_dir_all`, `fs::write`, `remove_file` | `write_file` and `remove_file`, `Seal::Readable`; a person's own attention file in their profile is unchanged |
-| the companion's launch marker (`agents/roomlerd/src/companion/launch_once.rs:144-173`, `:177-196`, `:469`) | `create_dir_all`, `create_new`, `remove_file` | `write_file_new` (the first one wins, as `create_new` does today), `remove_file`, `Seal::Private` |
-| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:83-89`, `:115-132`, `:137-144`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:7962`) reads through the same `HeldPath` (D4) |
-| the machine config's saves (`crates/agent-core/src/config.rs:4246`, `:5030`, `:5458`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
-| the repair's and the adoption's opens (`machine_tree.rs:724-735`, `:1088-1100`) | `win::open` of the whole path | `HeldPath::walk` |
+| the SystemContext attempt record (`agents/roomlerd/src/win_service/system_context_attempt.rs:158-162`, `:214-233`) | `create_dir_all(parent)`, `create_fresh(tmp)`, `seal_new_record`, `fs::rename` | `HeldPath` on the machine parent, `write_file(.., Seal::Readable)` |
+| the machine attention file (`crates/agent-core/src/notify.rs:123-166`, `:218-229`, `:315-319`, `:339-349`) | `create_dir_all`, `fs::write`, `remove_file` | `write_file` and `remove_file`, `Seal::Readable`; a person's own attention file in their profile is unchanged |
+| the companion's launch marker (`agents/roomlerd/src/companion/launch_once.rs:153-222`, `:248-277`, `:572`) | `create_dir_all`, `create_new`, `remove_file` | `write_file_new` (the first one wins, as `create_new` does today), `remove_file`, `Seal::Private` |
+| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:7962`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
+| the machine config's saves (`crates/agent-core/src/config.rs:4260`, `:5080`, `:5617`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
+| the repair's and the adoption's opens (`machine_tree.rs:823-835`, `:1210-1222`) | `win::open` of the whole path | `HeldPath::walk` |
 | the one-time segment move (`appdirs.rs:873`, `:1133`, `:1156`, `:1261`, `:1379`) | renames and removes by path | per D7 |
 | the gate (D8) | none | a test in `crates/agent-core` that fails on a new `std::fs` create, write, rename or remove of a path built from `machine_global_dir()` or `machine_program_data()` outside `machine_tree::held` |
 
@@ -299,7 +318,7 @@ above).
 
 `ROOMLERD_MACHINE_TREE_HELD=0` (or `false`, `no`, `off`; `ROOMLER_NODE_MACHINE_TREE_HELD` is read too): a third
 field of `Switches`, beside FR-94's `ROOMLERD_MACHINE_TREE_REPAIR` and `ROOMLERD_MACHINE_TREE_CHECK`
-(`machine_tree.rs:457-490`), read through `switched_off("MACHINE_TREE_HELD")` (`:492-497`), from the process
+(`machine_tree.rs:467-500`), read through `switched_off("MACHINE_TREE_HELD")` (`:585-590`), from the process
 environment only (the service's `Environment` block), never from the config.
 
 - Off: the crash recorder (P1), the log writer and the other `service-logs` writers (P2), and the P3 writers write
@@ -319,10 +338,10 @@ them.
 
 - Junctions (`mklink /J`) need no privilege, so most cases run on every Windows lane. A case that needs an owner
   other than the test's own account, Administrators as an owner at creation, or a symbolic link starts with #3743's
-  `test_support::elevated_or_skip` (`machine_tree.rs:3298-3324`): a loud skip locally, a failure in the lane that
+  `test_support::elevated_or_skip` (`machine_tree.rs:3442-3468`): a loud skip locally, a failure in the lane that
   sets `ROOMLERD_TEST_REQUIRE_ELEVATED`.
-- The swap case uses #3743's `test_support::between_check_and_use` (`machine_tree.rs:3628-3630`), run from
-  `HeldPath`'s step loop as `HeldFolder::file` runs it (`:1924-1925`). **As built in P1 (accepted 2026-11-12):**
+- The swap case uses #3743's `test_support::between_check_and_use` (`machine_tree.rs:3772-3774`), run from
+  `HeldPath`'s step loop as `HeldFolder::file` runs it (`:2047-2048`). **As built in P1 (accepted 2026-11-12):**
   the hook runs once, when a walk holds its last name, before the first act below it, and not at every step:
   D6 puts #3743's readers on the walk, and #3743's swap cases (`exec_service`'s
   `the_copy_reads_the_file_of_the_folder_it_checked` and
@@ -331,7 +350,7 @@ them.
 - GitHub's Windows runners set `TEMP` to an 8.3 short path, so T4's control pins the `GetLongPathNameW` compare;
   without it every tempdir-based case would fail in CI.
 - ⚠️ `roomler-node-core`'s Windows cases run elevated in one step only, filtered to `machine_tree::tests` and three
-  others (`.github/workflows/ci.yml:2348-2350`; `ROOMLERD_TEST_REQUIRE_ELEVATED` job-wide at `:2304`). P1 adds
+  others (`.github/workflows/ci.yml:2349-2351`; `ROOMLERD_TEST_REQUIRE_ELEVATED` job-wide at `:2304`). P1 adds
   `machine_tree::held::tests` and `crash_recorder::tests` to that filter, or the new cases never run on Windows.
   The `install_cleanup` cases run in the daemon's whole `--lib` step (`ci.yml:2202-2206`).
 
@@ -392,25 +411,26 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
 
 | phase | what | kill switch | status |
 |---|---|---|---|
-| P1 | the seam commit with T11–T15 failing; `machine_tree::held` with T1–T10; the crash records (create, write, rename, quarantine, reads, the uploader's deletes); the clean-up's per-Machine arm, per-user arm and vacated-folder sweep on `HeldPath`; the per-user arm's profile by SID; #3743's readers (D6); the CI filter (`ci.yml:2350`) | `ROOMLERD_MACHINE_TREE_HELD=0`: the crash recorder writes as today, with a WARN. None for the clean-up | merged: [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) |
-| P2 | service logs: `HeldRollingWriter` and every other `service-logs` writer (the prune, the panic and stderr files, the caps cache, the install outcome, the wedged MSI log, the update marker) | the same switch: `RollingFileAppender` and today's writers | in progress: [#4493](https://github.com/gjovanov/roomler-ai/pull/4493). The crash recorder's SYSTEM-worker arm and the verdicts ledger keep P1's own walk |
-| P3 | the rest: the attempt record, the machine attention file, the launch marker, the presence lock, the machine config's saves, the repair's and the adoption's opens; the segment move (D7); the gate (D8) | the same switch | not started |
-| Docs | the docs below, each in the PR of the phase it describes, the rest by P3 | none | in progress: P1's in [#3758](https://github.com/gjovanov/roomler-ai/pull/3758), P2's in [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) |
+| P1 | the seam commit with T11–T15 failing; `machine_tree::held` with T1–T10; the crash records (create, write, rename, quarantine, reads, the uploader's deletes); the clean-up's per-Machine arm, per-user arm and vacated-folder sweep on `HeldPath`; the per-user arm's profile by SID; #3743's readers (D6); the CI filter (`ci.yml:2351`) | `ROOMLERD_MACHINE_TREE_HELD=0`: the crash recorder writes as today, with a WARN. None for the clean-up | merged: [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) |
+| P2 | service logs: `HeldRollingWriter` and every other `service-logs` writer (the prune, the panic and stderr files, the caps cache, the install outcome, the wedged MSI log, the update marker) | the same switch: `RollingFileAppender` and today's writers | merged: [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27). The crash recorder's SYSTEM-worker arm and the verdicts ledger keep P1's own walk |
+| P3a | the writers: the attempt record, the machine attention file, the launch marker, the presence lock and its reader (D4), the machine config's saves (the config, its `.prev`, the copy of a config that does not load); the opens of the repair, the adoption, Setup's seal of the parent and a save's close, onto a walk from the base. Each writer of the machine folder or its parent holds it with `HeldPath::machine_owned`, which refuses a parent or machine folder an account other than an administrator owns before anything changes | the same switch: each site's write by path, with one WARN per site | in progress: [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) |
+| P3b | the rest: every `std::fs` create, write, rename or remove of the machine folder that P3a leaves (its PR lists them); the segment move (D7); the gate (D8); `docs/security-baseline.md`'s rule | the same switch | not started |
+| Docs | the docs below, each in the PR of the phase it describes, the rest by P3b | none | in progress: P1's in [#3758](https://github.com/gjovanov/roomler-ai/pull/3758), P2's in [#4493](https://github.com/gjovanov/roomler-ai/pull/4493), P3a's in [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) |
 | Field | the read on a released build (AC6) | read only | not started |
 
 The docs:
 
-- `docs/installation.md`, the clean-up's row (`docs/installation.md:2173`) and wherever it describes
+- `docs/installation.md`, the clean-up's row (`docs/installation.md:2185`) and wherever it describes
   `cleanup-legacy-install`: every removal acts through the folder it checked and leaves a path with a link on it,
   with a report line; the per-user arm reads the profile the system records for the session's account, and removes
   nothing when none is recorded.
 - `docs/security-baseline.md`: a rule beside "A Windows machine config is the machine's only as found"
-  (`docs/security-baseline.md:733`): a privileged process acts on the machine folder only through
+  (`docs/security-baseline.md:744`): a privileged process acts on the machine folder only through
   `machine_tree::HeldPath`, with the walk as a mermaid flow, the two seals and the leaf policy.
 - `.claude/rules/security.md`: the one-line rule for new code.
 - `docs/operator-systemcontext-smoke.md` (`:373-376`, `:483-484`): the folders are sealed (SYSTEM and
   Administrators write, Users read), and what a `<name>.moved-<unix>` entry means.
-- The module docs: `machine_tree.rs:3-86`, `install_cleanup.rs:19-47`, `crash_recorder.rs:17-62`,
+- The module docs: `machine_tree.rs:3-96`, `install_cleanup.rs:19-47`, `crash_recorder.rs:17-62`,
   `win_identity.rs:16-20`.
 - `docs/README.md`: the `security-baseline.md` row names the rule.
 - FR specs that mention these folders are dated history and stay as they are.
@@ -457,14 +477,16 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   check at start. **Default: our own writer, `HeldRollingWriter`, in P2.** `tracing_appender` opens each day's file
   by path at rotation (`logging.rs:252-257`), which a check at start does not cover.
 - **D4. The presence lock's folder**, which sits directly below `%ProgramData%`, outside the machine folder
-  (`peer_presence.rs:83-89`). Options: keep its path, behind `HeldPath`; or move it below the machine folder.
+  (`peer_presence.rs:75-79`). Options: keep its path, behind `HeldPath`; or move it below the machine folder.
   **Default: keep the path, behind `HeldPath`, in P3.** The leaf policy covers it, and moving it changes what its
-  reader reads (`app.rs:7962`) for no gain.
+  reader reads (`app.rs:7962`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
+  SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since
+  0.3.0-rc.7).
 - **D5. File-transfer staging** (`agents/roomlerd/src/files.rs:1694-1696`). Options: in this FR; a design pass of
   its own. **Default: a design pass of its own**, outside this FR: staging has a pipeline of its own, and its
   layout is that pass's to decide.
-- **D6. #3743's readers onto `HeldPath`** (`PrivateFolder::open`, `machine_tree.rs:1993-2007`; the earlier anchor
-  files' deletes, `exec_service.rs:1501-1514`). Options: the helper's PR; the next one. **Default: the helper's
+- **D6. #3743's readers onto `HeldPath`** (`PrivateFolder::open`, `machine_tree.rs:2124-2138`; the earlier anchor
+  files' deletes, `exec_service.rs:1594-1607`). Options: the helper's PR; the next one. **Default: the helper's
   PR.** A few lines, and #3743's elevated tests already cover both.
 - **D7. The one-time segment move** (`appdirs.rs:873`, `:1133`, `:1156`, `:1261`, `:1379`). Options: onto a rename by
   handle in P3; retire it. **Default: read first** how many Windows devices still keep only the older segment;
@@ -473,7 +495,8 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   `disallowed-methods`. **Default: a grep test in `crates/agent-core`.** Clippy's list would also stop the person's
   own daemon, which writes its profile with the same calls.
 - **D9. Phasing.** Options: one PR; phases. **Default: P1, P2 and P3 as above**, each its own PR (P1 may take more
-  than one).
+  than one). P3 took two PRs: P3a, the writers and the opens of the repair and the adoption
+  ([#4872](https://github.com/gjovanov/roomler-ai/pull/4872)); P3b, the segment move and the gate.
 - **D10. Who may read `crashes`.** Options: SYSTEM and Administrators alone (`Seal::Private`); Users read and list
   as well (`Seal::Readable`). **Default: Users read and list.** A worker that runs as the signed-in person
   drains the supervisor's records from that folder (`app.rs:2398-2408`, `crash_recorder.rs:568`); without read

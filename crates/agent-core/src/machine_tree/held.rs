@@ -21,7 +21,9 @@
 //! | [`HeldPath::sealed_dir`], [`HeldPath::walk_sealed`] | as `walk`, and a folder that is not there is made with the seal's descriptor in its `OBJECT_ATTRIBUTES`; the last name gets the leaf policy |
 //! | [`HeldPath::open_or_make_dir`] | one name, opened as it is (a link refused) or made with the seal's descriptor when it is not there; no leaf policy, for a folder another's repair keeps (#3956: the machine config's `peer-auth`) |
 //! | [`HeldPath::machine`] | `base(machine_program_data())`, then down the names of a machine-tree folder; the machine folder and its parent are only opened (made sealed when absent) |
+//! | [`HeldPath::machine_owned`], [`HeldPath::machine_owned_if_there`] | P3a's writers of the machine folder's files and of its parent's: `machine`'s walk from a given base, and the parent and the machine folder must each be owned by an administrator of this computer, else [`Why::Foreign`] before anything is made, sealed, moved or written; `_if_there` makes nothing |
 //! | [`HeldPath::write_file`] | a fresh temp file (`FILE_CREATE`), written and flushed, renamed onto the name relative to the held folder; on failure the temp is deleted by handle |
+//! | [`HeldPath::write_temp`], [`HeldTemp::place`], [`HeldPath::write_file_through`] | `write_file`'s two halves under a temp name the caller gives (a plain file left there deleted by handle first, anything else there refused), so the caller acts between them; the rename replaces, or takes the name only where no entry has it |
 //! | [`HeldPath::append_file`] | for logs: a file there must be a plain file of one link owned by SYSTEM or Administrators, else it is deleted by handle and made again |
 //! | [`HeldPath::read_file`], [`HeldPath::entries`] | read below the held folder, never through a link |
 //! | [`HeldPath::remove_file`], [`HeldPath::remove_empty_dir`], [`HeldPath::rename_file`] | opened below the held folder and acted on through that handle |
@@ -318,6 +320,37 @@ impl std::fmt::Debug for HeldPath {
     }
 }
 
+/// FR-145 P3a — a file [`HeldPath::write_temp`] made and wrote below a held
+/// folder, not yet renamed onto its name. Deleted by its handle when dropped
+/// unplaced.
+pub struct HeldTemp<'a> {
+    folder: &'a HeldPath,
+    file: Option<File>,
+}
+
+impl HeldTemp<'_> {
+    /// Rename the file onto `name`, relative to the folder's handle
+    /// (`FileRenameInformation`). `replace`: a file or a file link at `name`
+    /// is replaced as a name, never written through. Without it, the name is
+    /// taken only where no entry has it, and one there is left as it is. A
+    /// rename that fails deletes the file by its handle.
+    pub fn place(mut self, name: &str, replace: bool) -> Result<(), Refusal> {
+        let file = self.file.take().expect("placed once");
+        rename_by_handle(&file, self.folder.handle(), name, replace).map_err(|code| {
+            let _ = dispose(&file);
+            self.folder.refuse_at(name, why_of(code, Kind::File))
+        })
+    }
+}
+
+impl Drop for HeldTemp<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = dispose(&file);
+        }
+    }
+}
+
 /// How a walk opens the next name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -380,17 +413,68 @@ impl HeldPath {
     /// the machine's `ProgramData` is refused.
     pub fn machine(target: &Path, seal: Seal) -> Result<Self, Refusal> {
         let base = crate::appdirs::machine_program_data();
-        let names = names_of(target, &base)?;
-        let mut held = Self::base(&base)?;
+        Self::machine_from(&base, target, Some(seal), false).map(|held| held.expect("made"))
+    }
+
+    /// FR-145 P3a — the walk of a writer of the machine folder's own files
+    /// and of its parent's (the machine config, the attempt record, the
+    /// machine attention file, the companion's launch marker): from `base`,
+    /// the machine's `%ProgramData%` (or a test's stand-in), down to
+    /// `target` as [`HeldPath::machine`] walks, and the parent and the
+    /// machine folder must each be owned by an administrator of this
+    /// computer (SYSTEM, Administrators, TrustedInstaller, or a member's own
+    /// account). One owned by another account is refused
+    /// ([`Why::Foreign`]) where the walk meets it, before anything is made,
+    /// sealed, moved or written in it.
+    pub fn machine_owned(base: &Path, target: &Path, seal: Seal) -> Result<Self, Refusal> {
+        Self::machine_from(base, target, Some(seal), true).map(|held| held.expect("made"))
+    }
+
+    /// FR-145 P3a — [`HeldPath::machine_owned`] for a removal: it makes
+    /// nothing. `Ok(None)`: a folder on the way, or `target`, is not there.
+    pub fn machine_owned_if_there(base: &Path, target: &Path) -> Result<Option<Self>, Refusal> {
+        Self::machine_from(base, target, None, true)
+    }
+
+    /// The machine walk: `seal` makes what is not there (and gives the last
+    /// name below the machine folder the leaf policy); `None` makes
+    /// nothing. `owned`: the parent and the machine folder must each be an
+    /// administrator's.
+    fn machine_from(
+        base: &Path,
+        target: &Path,
+        seal: Option<Seal>,
+        owned: bool,
+    ) -> Result<Option<Self>, Refusal> {
+        let names = names_of(target, base)?;
+        let mut held = Self::base(base)?;
         for (i, name) in names.iter().enumerate() {
-            let step = if i + 1 == names.len() && i >= 2 {
-                Step::Leaf(seal)
-            } else {
-                Step::Make(seal)
+            let step = match seal {
+                Some(seal) if i + 1 == names.len() && i >= 2 => Step::Leaf(seal),
+                Some(seal) => Step::Make(seal),
+                None => Step::Open { through: false },
             };
-            held = held.step(name, step)?.ok_or_else(|| absent(&held, name))?;
+            held = match held.step(name, step)? {
+                Some(next) => next,
+                None if seal.is_none() => return Ok(None),
+                None => return Err(absent(&held, name)),
+            };
+            if owned && i < 2 {
+                held.owned_by_an_administrator()?;
+            }
         }
-        Ok(held.ready())
+        Ok(Some(held.ready()))
+    }
+
+    /// This folder's owner, read through its handle, is an administrator of
+    /// this computer ([`win::is_administrator`]); otherwise [`Why::Foreign`].
+    fn owned_by_an_administrator(&self) -> Result<(), Refusal> {
+        let sd = win::read_sd(self.handle()).map_err(|e| self.refuse(Why::Io(e)))?;
+        if win::is_administrator(&sd.owner) {
+            Ok(())
+        } else {
+            Err(self.refuse(Why::Foreign { owner: sd.owner }))
+        }
     }
 
     /// `base(base)`, then [`HeldPath::walk`] down the names of `dir` below it.
@@ -417,6 +501,15 @@ impl HeldPath {
     /// a reader running as a person reaches a folder Users may read below one
     /// they may not list; the last name is always held whole.
     pub fn walk(&self, names: &[&str]) -> Result<Option<Self>, Refusal> {
+        Ok(self.walk_to(names)?.map(Self::ready))
+    }
+
+    /// FR-145 P3a — [`HeldPath::walk`] for the opens of the repair, the
+    /// adoption, the parent's seal and a save's close
+    /// (`machine_tree::open_by_walk`), which change an entry below the folder
+    /// it holds rather than write in it: a test's swap between a writer's
+    /// check and its use is not theirs to run.
+    pub(super) fn walk_to(&self, names: &[&str]) -> Result<Option<Self>, Refusal> {
         let Some((last, through)) = names.split_last() else {
             return Err(self.refuse(Why::NotFolder));
         };
@@ -429,9 +522,7 @@ impl HeldPath {
             }
         }
         let at = held.as_ref().unwrap_or(self);
-        Ok(at
-            .step(last, Step::Open { through: false })?
-            .map(Self::ready))
+        at.step(last, Step::Open { through: false })
     }
 
     /// The folder `name` below this one, made with `seal`'s descriptor in its
@@ -538,6 +629,56 @@ impl HeldPath {
             let _ = dispose(&file);
         }
         written
+    }
+
+    /// FR-145 P3a — the first half of [`HeldPath::write_file`], under a temp
+    /// name the caller gives (the machine config's own,
+    /// `config.toml.tmp.<pid>`), so the caller can act between the write and
+    /// the rename: a plain file left under `temp` is deleted by its own handle
+    /// first, and anything else there (a folder, a link) is a refusal naming
+    /// it. The file is made with `FILE_CREATE` and `seal`'s descriptor,
+    /// written and flushed. [`HeldTemp::place`] renames it; dropped unplaced,
+    /// it is deleted by its handle.
+    pub fn write_temp(
+        &self,
+        temp: &str,
+        bytes: &[u8],
+        seal: Seal,
+    ) -> Result<HeldTemp<'_>, Refusal> {
+        self.remove_file(temp)?;
+        let (file, _) = self.make(
+            temp,
+            GENERIC_WRITE | DELETE | READ_CONTROL,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            seal,
+        )?;
+        let written = (&file)
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| self.refuse_at(temp, Why::Io(e)));
+        match written {
+            Ok(()) => Ok(HeldTemp {
+                folder: self,
+                file: Some(file),
+            }),
+            Err(refusal) => {
+                let _ = dispose(&file);
+                Err(refusal)
+            }
+        }
+    }
+
+    /// FR-145 P3a — [`HeldPath::write_temp`] and [`HeldTemp::place`] in one.
+    pub fn write_file_through(
+        &self,
+        temp: &str,
+        name: &str,
+        bytes: &[u8],
+        seal: Seal,
+        replace: bool,
+    ) -> Result<(), Refusal> {
+        self.write_temp(temp, bytes, seal)?.place(name, replace)
     }
 
     /// `FILE_CREATE` straight into `name`, made with `seal`'s descriptor: the
@@ -1030,6 +1171,36 @@ impl HeldPath {
         Ok(Some(file))
     }
 
+    /// FR-145 P3a — the entry `name` below this folder, of either kind,
+    /// opened as itself (a link as the link, never what it leads to) with
+    /// `access` and its attributes, its final path checked: for the opens of
+    /// `machine_tree::open_by_walk`, which judge its kind themselves and
+    /// change its owner or DACL through the handle. `Ok(None)`: it is not
+    /// there.
+    pub(super) fn open_any_below(&self, name: &str, access: u32) -> Result<Option<File>, Below> {
+        let file = match open_below(
+            self.handle(),
+            name,
+            access | READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+        ) {
+            Ok((file, _)) => file,
+            Err(code) if is_absent(code) => return Ok(None),
+            Err(code) => {
+                // SAFETY: a pure conversion of a status code.
+                let dos = unsafe { RtlNtStatusToDosError(code) };
+                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos as i32)));
+            }
+        };
+        let final_path = final_path(&file).map_err(Below::Failed)?;
+        if !same_path(&final_path, &self.checked.join(name)) {
+            return Err(Below::Elsewhere(final_path));
+        }
+        Ok(Some(file))
+    }
+
     fn open_entry_raw(&self, name: &str, access: u32, options: u32) -> Result<File, i32> {
         open_below(
             self.handle(),
@@ -1113,6 +1284,15 @@ fn not_found() -> std::io::Error {
 enum Kind {
     Dir,
     File,
+}
+
+/// Why [`HeldPath::open_any_below`] opened nothing.
+#[derive(Debug)]
+pub(super) enum Below {
+    /// The system's answer to the open.
+    Failed(std::io::Error),
+    /// It opened, and its final path is not the name it was reached by.
+    Elsewhere(PathBuf),
 }
 
 fn is_absent(code: i32) -> bool {

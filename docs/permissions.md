@@ -44,7 +44,7 @@ org only if it is a `roles` row of that org at the moment a decision is made.** 
 id the row lists for a role the org has deleted since, or for a role of another
 org, adds no permission bit and satisfies no rule that names it. One read applies
 the rule for every consumer, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:672`): the permission mask and every
+(`crates/services/src/dao/tenant.rs:707`): the permission mask and every
 role-scoped rule read through it, so the two never disagree on who holds what.
 
 ```mermaid
@@ -67,19 +67,20 @@ next decision, and a role taken back or deleted stops counting there.
 
 | reader | decides | asked | a read that fails |
 |---|---|---|---|
-| `get_member_permissions` (`tenant.rs:724`) | the permission mask behind `require_permission` and every gate that asks for a bit | every request | the request fails; no mask is guessed. No membership row is `not_a_member` |
+| `get_member_permissions` (`tenant.rs:775`) | the permission mask behind `require_permission` and every gate that asks for a bit | every request | the request fails; no mask is guessed. No membership row is `not_a_member` |
 | `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`) | a tunnel policy's `RoleId` subjects ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)) | every forward, when a live policy names a role | no roles, WARN |
 | `CompileRoles` (`crates/modules/network/src/overlay.rs:2775`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants; and whether the node's owner counts for `UserId` sources (FR-163) | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row; no row, no owner and no roles | shaping: no owner and no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
 | `resolve_session_authz` (`crates/modules/remote/src/controller.rs:1055`) | a device's remote-control allow-list (`access_policy.allowed_role_ids`) | every session request | the request is refused as one whose access could not be checked (`internal`, FR-163), never as a person off the allow-list |
 | `access_decision` (`controller.rs:1276`), which `resume_gate` and the access re-check run (FR-163) | the same allow-list when a session resumes, at each pod's re-check and at a change of rights | every resume, re-check and change | a resume is refused, and the viewer's redial runs the whole gate; a re-check or a change decides nothing |
 | `authorize` gate 3 (`crates/modules/network/src/routes/agent_ssh.rs:259`) | `ssh_policy.allowed_role_ids` | every SSH request, when the list names a role | no roles, WARN |
 | `authorize` gate 3 (`crates/modules/fleet/src/agent_exec.rs:319`) | `exec_policy.allowed_role_ids` | every exec request, when the list names a role | no roles, WARN |
+| `get_member_permissions_on_the_primary` and `member_live_role_ids_on_the_primary` (`tenant.rs:786`, `:857`), the same reads on the primary, which fleet's exec pass and network's SSH pass run (FR-163) | the mask and the exec or SSH allow-list a call in flight or a granted session is decided again by | every pass, the roles when the list names a role | the pass decides nothing for that person: the call or grant stands until the next pass, and a WARN names it |
 
 Two readers only show or notify. The members list keeps each row to the org's roles
 with one roles query per listing (`list_members`, `crates/api/src/routes/user.rs:119`),
 so the role chips show what counts. Who is told that a device was paired, or that
 someone from outside came near a device (FR-52), comes from `members_with_permission`
-(`tenant.rs:817`), the same fold over the org's own roles.
+(`tenant.rs:916`), the same fold over the org's own roles.
 
 ⚠️ **No roles is a refusal for role entries, and nothing else.** A user who is not a
 member, a read that fails and a row whose ids the org no longer has all give an
@@ -115,8 +116,16 @@ The same changes, and an edit of a device's exec allow-list, have the org's Flee
 calls in flight decided again, on the pod that holds each, for the person who asked: a
 call ends when they are not a member of the device's org, do not hold `EXEC_DEVICE`
 there, or are not on the device's exec allow-list, the rules a new call's gates 2 and 3
-run (`the_right`, `crates/modules/fleet/src/access.rs:219`; `the_allow_list`, `:249`;
+run (`the_right`, `crates/modules/fleet/src/access.rs:226`; `the_allow_list`, `:256`;
 [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
+
+The same changes, and an edit of a device's SSH allow-list in its users or roles, have
+the roomler SSH grants on the org's devices decided again, on the pod that holds each
+device, for the person each was granted to: the sessions a grant admitted end when
+that person is not a member of the device's org, does not hold `SSH_DEVICE` there, or
+is not on the device's SSH allow-list, as the device's row holds it now (`ssh_right`,
+`crates/modules/network/src/access.rs:126`; `ssh_allow_list`, `:148`;
+[roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 
 ### Who may write a role id
 
@@ -126,8 +135,8 @@ of a grant, never the lookup.
 
 | write | gate | a role that is not the org's |
 |---|---|---|
-| assign a role, `POST …/role/{rid}/assign/{uid}` | `MANAGE_ROLES` | 404: `check_grant_roles` (`crates/api/src/routes/role.rs:82`) resolves each id in the org, then `check_grant` (`:50`) checks the bits; `TenantDao::assign_role` (`tenant.rs:632`) refuses it as well |
-| add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:532`) |
+| assign a role, `POST …/role/{rid}/assign/{uid}` | `MANAGE_ROLES` | 404: `check_grant_roles` (`crates/api/src/routes/role.rs:82`) resolves each id in the org, then `check_grant` (`:50`) checks the bits; `TenantDao::assign_role` (`tenant.rs:666`) refuses it as well |
+| add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:566`) |
 | create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
 | redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
 | a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1034`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
@@ -168,20 +177,20 @@ member, an invite's redemption, registration with an invite) calls
 as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
 device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
 what a role or a device admits (FR-163). A removal from the org re-fans it too
-(`crates/modules/network/src/membership.rs:110`).
-The network module's hook (`crates/modules/network/src/membership.rs:85`) re-fans the
+(`crates/modules/network/src/membership.rs:106`).
+The network module's hook (`crates/modules/network/src/membership.rs:86`) re-fans the
 org 750 ms later, and only while the org's overlay ACL is `warn` or `enforce`
 (`refan_for_role_change`, `crates/modules/network/src/routes/overlay_policy.rs:346`):
 under `off` a role shapes nothing. The request never waits for the re-fan.
 
-⚠️ **One re-fan per org at a time** (`RefanQueue`, `membership.rs:136`). A re-fan
+⚠️ **One re-fan per org at a time** (`RefanQueue`, `membership.rs:148`). A re-fan
 reads on the order of N² rows for an org of N nodes, so runs that overlapped for one
 org would multiply on a shared pod. A change that arrives while a re-fan waits out
 the 750 ms joins it. Changes that arrive while one runs only mark one more run owed:
 the run in progress finishes, then exactly one more starts, whatever the number of
 changes. The mark is cleared before a run reads anything, so every change is
 followed by a run that started after it. A worker that
-panics clears its org's mark as it unwinds (`WorkerMark`, `membership.rs:206`), so
+panics clears its org's mark as it unwinds (`WorkerMark`, `membership.rs:218`), so
 the next change starts a new one.
 
 ## 2 · The managed roles
@@ -240,7 +249,7 @@ still hold them:
 - any role an owner granted `HIVE_RUN` holds bit 32.
 
 §3's reconcile only adds (`stored | definition`,
-`crates/services/src/dao/tenant.rs:471`), so nothing takes them out. A new
+`crates/services/src/dao/tenant.rs:505`), so nothing takes them out. A new
 permission on one of these bits would reach every role that ever held the old
 one at the next boot, with no migration to review. Deleting a name opens the
 same door: `all_contains_every_named_permission` and

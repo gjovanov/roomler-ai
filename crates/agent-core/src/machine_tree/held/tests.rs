@@ -508,6 +508,66 @@ fn a_folder_another_repair_keeps_is_opened_as_it_is_or_made_sealed() {
     println!("{CHECKED}: #3956");
 }
 
+/// FR-145 P3a — `machine_owned`, the walk of a writer of the machine
+/// folder's own files: a parent, then a machine folder, that another account
+/// owns is refused where the walk meets it, and left as found (its owner, its
+/// DACL, what it holds); nothing is made below it. Control: the same tree
+/// owned by Administrators is held as it is, never re-sealed, and a tree
+/// that is not there is made sealed. `machine_owned_if_there` makes nothing.
+#[test]
+fn a_machine_writer_refuses_a_parent_or_folder_another_account_owns() {
+    if !elevated_or_skip("P3a: a machine folder another account owns") {
+        return;
+    }
+    let other = local_guest().unwrap_or_else(|| "S-1-5-32-546".to_string());
+    for foreign in ["parent", "folder"] {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("ProgramData");
+        let parent = base.join("roomler");
+        let folder = parent.join("roomler");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("kept.txt"), b"theirs").unwrap();
+        for dir in [&parent, &folder] {
+            assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+        }
+        let theirs = if foreign == "parent" {
+            &parent
+        } else {
+            &folder
+        };
+        assert!(icacls(theirs, &["/setowner", &format!("*{other}")]));
+        let found = [sddl(&parent), sddl(&folder)];
+        let refused = HeldPath::machine_owned(&base, &folder, Seal::Private)
+            .expect_err("a folder another account owns is refused");
+        assert!(matches!(refused.why, Why::Foreign { .. }), "{refused}");
+        assert_eq!(&refused.at, theirs, "{refused}");
+        assert_eq!([sddl(&parent), sddl(&folder)], found, "{foreign}: as found");
+        assert_eq!(names_in(&folder), ["kept.txt"], "{foreign}: nothing made");
+        assert_eq!(names_in(&parent), ["roomler"], "{foreign}: nothing moved");
+
+        // Control: Administrators its owner, the same walk holds it as it is.
+        assert!(icacls(theirs, &["/setowner", "*S-1-5-32-544"]));
+        let found = [sddl(&parent), sddl(&folder)];
+        let held = HeldPath::machine_owned(&base, &folder, Seal::Private).expect("held");
+        assert!(!held.resealed(), "{held:?}");
+        assert_eq!([sddl(&parent), sddl(&folder)], found, "never re-sealed");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("ProgramData");
+    std::fs::create_dir(&base).unwrap();
+    let folder = base.join("roomler").join("roomler");
+    let none = HeldPath::machine_owned_if_there(&base, &folder).expect("not there");
+    assert!(none.is_none());
+    assert!(names_in(&base).is_empty(), "nothing made");
+    HeldPath::machine_owned(&base, &folder, Seal::Private).expect("made");
+    for dir in [base.join("roomler"), folder] {
+        let shape = sddl(&dir);
+        assert!(sealed(&shape, true) && owner(&shape) == "BA", "{shape}");
+    }
+    println!("{CHECKED}: P3a machine_owned");
+}
+
 /// The folder seal's shape for a file: protected; SYSTEM and Administrators
 /// full control, Users read when `readable`.
 fn file_sealed(sddl: &str, readable: bool) -> bool {
