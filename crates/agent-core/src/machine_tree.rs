@@ -535,17 +535,17 @@ fn open_by_walk(
     if !held_switch_on("machine tree") {
         return win::open(path, kind, false, write);
     }
-    let names: Vec<&str> = crate::appdirs::names_below(path, base)
+    // A name that is not valid Unicode refuses the path, as HeldPath's walks do.
+    let names: Option<Vec<&str>> = crate::appdirs::names_below(path, base)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(std::ffi::OsStr::to_str)
+        .map(std::ffi::OsStr::to_str)
         .collect();
-    let Some((last, way)) = names.split_last() else {
-        return Err(format!(
-            "{} is not below {}",
-            path.display(),
-            base.display()
-        ));
+    let Some((last, way)) = names.as_deref().and_then(<[&str]>::split_last) else {
+        return Err(match &names {
+            None => format!("{} holds a name that is not valid Unicode", path.display()),
+            Some(_) => format!("{} is not below {}", path.display(), base.display()),
+        });
     };
     let base = HeldPath::base(base).map_err(|r| r.to_string())?;
     let folder = if way.is_empty() {
@@ -7123,6 +7123,31 @@ pub(crate) mod tests {
             assert!(adopt_machine_parent(&tree).is_err(), "the parent, never");
             let _ = repair(&tree, true);
             assert_eq!(sddl(&theirs), target, "after the repair too");
+        }
+
+        /// FR-145 P3a — the walk of the repair, the adoption, the parent's
+        /// seal and a save's close refuses a path that holds a name that is
+        /// not valid Unicode, saying so, and opens nothing, with or without
+        /// the rights to change an owner or a DACL: below a stand-in whose
+        /// machine folder is there, a name below that folder made of `k` and
+        /// a lone surrogate.
+        #[test]
+        fn a_walk_refuses_a_name_that_is_not_valid_unicode() {
+            use std::os::windows::ffi::OsStringExt as _;
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path().join("ProgramData");
+            let folder = base.join("roomler").join("roomler");
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join(std::ffi::OsString::from_wide(&[u16::from(b'k'), 0xD800]));
+            for write in [false, true] {
+                let Err(why) = open_by_walk(&base, &path, win::Kind::Dir, write) else {
+                    panic!("write {write}: {} was not refused", path.display());
+                };
+                assert!(
+                    why.contains("holds a name that is not valid Unicode"),
+                    "{why}"
+                );
+            }
         }
 
         /// `path` opened for reading by a handle that shares reading and
