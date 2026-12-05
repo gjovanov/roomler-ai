@@ -391,11 +391,14 @@ pub fn probe_reading(
 /// over the least before it (`Probed::queue`: the probe engages no trial of
 /// a cap), and is a policer's signature otherwise; every other end, an event
 /// among them, is a floor only. `None` for a void reading: a carrier move
-/// during the probe, whose rounds ran on two paths (C11).
+/// during the probe, whose rounds ran on two paths (C11). And `None` for a
+/// probe that read nothing (R3): no round closed and no push-back, so its
+/// low edge is no delivery the probe measured; it folds `Moved::None`, and
+/// the interval stays where a held reading would double it.
 pub fn beside_reading(p: &crate::media_train::beside::Probed) -> Option<ProbeReading> {
     use crate::media_train::Stop;
     use crate::media_train::beside::Ended;
-    if p.void {
+    if p.void || (p.rounds == 0 && !p.ended.is_push_back()) {
         return None;
     }
     let bps = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
@@ -1112,13 +1115,17 @@ impl DeliverySampler {
             return;
         };
         let at = tokio::time::Instant::from_std(now);
-        let read = self.budget.as_deref().map(|s| {
+        let read = self.budget.as_deref_mut().map(|s| {
+            // R6: a still span since the last heartbeat, latched, so one that
+            // ended between two heartbeats is read.
+            let stalled = s.take_stalled();
             let b = s.budget();
             crate::media_probe::session::BudgetRead {
                 rate_bps: b.rate_bps(),
+                newest: b.newest(),
                 least: b.least(),
                 held_lately: b.held_lately(),
-                stalled: b.stalled(),
+                stalled,
                 loss: b.loss(),
             }
         });
@@ -2162,6 +2169,63 @@ mod tests {
     use super::shaped_link::{self, OpenPath};
     use super::*;
     use crate::encode::pipe::Basis;
+
+    /// FR-148 P3-3 (R3): a probe in a session that closed no round and did
+    /// not push back read nothing, so it has no reading and its fold is
+    /// `Moved::None`: the interval stays. W-204's up-step run ended three
+    /// such probes in a row on `budget` in round 0, each a floor the bracket
+    /// already held, and each doubled the interval as edges held. One that
+    /// closed a round is a floor, and a push-back is a reading whatever its
+    /// rounds.
+    #[test]
+    fn a_session_probe_that_read_nothing_has_no_reading() {
+        use crate::media_train::beside::{Ended, Probed};
+        use crate::media_train::{Stop, Unit};
+        let nothing = Probed {
+            low_bps: 0,
+            high_bps: None,
+            ended: Ended::Stop(Stop::Budget),
+            floor_only: true,
+            void: false,
+            unit: Unit::SctpPayloadBps,
+            rounds: 0,
+            padding_bytes: 10_800,
+            wire_bytes: 11_052,
+            offered_bytes: 60_000,
+            start_bps: 3_696_000,
+            target_bps: 4_620_000,
+            pipe_bps: 3_696_000,
+            judged_bps: None,
+            least: Duration::from_millis(84),
+            queue: None,
+            round_offered_bps: 4_000_000,
+            lost_at_bps: None,
+            fast_retransmits: 0,
+            t3_expiries: 0,
+            duration: Duration::from_millis(60),
+        };
+        assert_eq!(beside_reading(&nothing), None, "no round, no push-back");
+        let floor = Probed {
+            rounds: 1,
+            low_bps: 3_500_000,
+            ..nothing.clone()
+        };
+        let row = |p: &Probed| beside_reading(p).map(|r| r.row);
+        assert_eq!(row(&floor), Some(ProbeRow::FloorOnly), "a round closed");
+        let plateau = Probed {
+            ended: Ended::Stop(Stop::Plateau),
+            floor_only: false,
+            low_bps: 3_600_000,
+            high_bps: Some(3_900_000),
+            ..nothing.clone()
+        };
+        assert_eq!(row(&plateau), Some(ProbeRow::PushedBack), "a push-back");
+        let void = Probed {
+            void: true,
+            ..floor
+        };
+        assert_eq!(beside_reading(&void), None, "void");
+    }
 
     /// A reading: bytes acknowledged so far, and the queue's fills and empties
     /// so far.
@@ -5915,6 +5979,9 @@ pub(crate) mod shaped_link {
         /// Since when the end's reader has waited in `recv`: set as it
         /// enters, cleared as a packet is handed to it.
         parked: StdMutex<Option<Instant>>,
+        /// FR-148 P3-3 (R7) — the SCTP this end carries, once a test tapped
+        /// it ([`ShapedConn::tapped`]).
+        tap: std::sync::OnceLock<Arc<Tap>>,
     }
 
     impl Watch {
@@ -5924,6 +5991,135 @@ pub(crate) mod shaped_link {
                 f(marked);
             }
         }
+
+        /// FR-148 P3-3 (R7) — hands the tap to `f`, once a test set one.
+        fn tapped(&self, f: impl FnOnce(&Tap)) {
+            if let Some(tap) = self.tap.get() {
+                f(tap);
+            }
+        }
+    }
+
+    /// FR-148 P3-3 (R7) — the SCTP one end carries, read off the link: each
+    /// packet the end put on it, with when the bottleneck began and finished
+    /// serialising it, and each packet the end's reader was handed. The link
+    /// carries SCTP in the clear: the association writes its packets to the
+    /// conn and reads them from it, with no DTLS beneath. So a test dates a
+    /// message from its own chunks as they pass, and no counter of the
+    /// association's is in the reading. Nothing here changes what the link
+    /// does.
+    #[derive(Debug, Default)]
+    pub(crate) struct Tap {
+        sent: StdMutex<Vec<Tapped>>,
+        handed: StdMutex<Vec<Tapped>>,
+    }
+
+    impl Tap {
+        /// Each packet the end put on the link, in order.
+        pub(crate) fn sent(&self) -> Vec<Tapped> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        /// Each packet the end's reader was handed, in order.
+        pub(crate) fn handed(&self) -> Vec<Tapped> {
+            self.handed.lock().unwrap().clone()
+        }
+
+        fn put(&self, at: Instant, wire: Option<(Instant, Instant)>, packet: &[u8]) {
+            let (data, sack) = chunks_of(packet);
+            self.sent.lock().unwrap().push(Tapped {
+                at,
+                wire,
+                data,
+                sack,
+            });
+        }
+
+        fn hand(&self, at: Instant, packet: &[u8]) {
+            let (data, sack) = chunks_of(packet);
+            self.handed.lock().unwrap().push(Tapped {
+                at,
+                wire: None,
+                data,
+                sack,
+            });
+        }
+    }
+
+    /// FR-148 P3-3 (R7) — one SCTP packet on the link.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Tapped {
+        /// When the end's `send` took it, or the end's reader was handed it.
+        pub(crate) at: Instant,
+        /// A packet the end put on the link: when the bottleneck began and
+        /// finished serialising it. `None` for one the link dropped, and for
+        /// one handed.
+        pub(crate) wire: Option<(Instant, Instant)>,
+        pub(crate) data: Vec<DataChunk>,
+        pub(crate) sack: Option<SackChunk>,
+    }
+
+    /// FR-148 P3-3 (R7) — a DATA chunk's header (RFC 9260 §3.3.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct DataChunk {
+        pub(crate) tsn: u32,
+        pub(crate) stream: u16,
+        pub(crate) ssn: u16,
+        /// The B and E bits: the message's first fragment, and its last.
+        pub(crate) first: bool,
+        pub(crate) last: bool,
+        /// Its user data, bytes.
+        pub(crate) len: u16,
+    }
+
+    /// FR-148 P3-3 (R7) — a SACK chunk (RFC 9260 §3.3.4): its cumulative TSN
+    /// ack, and its gap blocks as offsets from it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct SackChunk {
+        pub(crate) cumulative: u32,
+        pub(crate) gaps: Vec<(u16, u16)>,
+    }
+
+    /// FR-148 P3-3 (R7) — the DATA chunks and the first SACK of one SCTP
+    /// packet: a 12-byte common header, then chunks of a type, flags and a
+    /// length, each padded to 4 bytes. A short or malformed chunk ends the
+    /// read.
+    fn chunks_of(packet: &[u8]) -> (Vec<DataChunk>, Option<SackChunk>) {
+        let u16_at = |i: usize| u16::from_be_bytes([packet[i], packet[i + 1]]);
+        let u32_at =
+            |i: usize| u32::from_be_bytes([packet[i], packet[i + 1], packet[i + 2], packet[i + 3]]);
+        let (mut data, mut sack) = (Vec::new(), None);
+        let mut i = 12;
+        while i + 4 <= packet.len() {
+            let (kind, flags, len) = (packet[i], packet[i + 1], usize::from(u16_at(i + 2)));
+            if len < 4 || i + len > packet.len() {
+                break;
+            }
+            match kind {
+                0 if len >= 16 => data.push(DataChunk {
+                    tsn: u32_at(i + 4),
+                    stream: u16_at(i + 8),
+                    ssn: u16_at(i + 10),
+                    first: flags & 0x02 != 0,
+                    last: flags & 0x01 != 0,
+                    len: u16::try_from(len - 16).unwrap_or(u16::MAX),
+                }),
+                3 if len >= 16 && sack.is_none() => {
+                    let gaps = (0..usize::from(u16_at(i + 12)))
+                        .map(|k| i + 16 + 4 * k)
+                        .take_while(|&at| at + 4 <= i + len)
+                        .map(|at| (u16_at(at), u16_at(at + 2)))
+                        .collect();
+                    sack = Some(SackChunk {
+                        cumulative: u32_at(i + 4),
+                        gaps,
+                    });
+                }
+                _ => {}
+            }
+            i += len.div_ceil(4) * 4;
+        }
+        (data, sack)
     }
 
     /// What one end put on the link from a mark on, and what its policer and
@@ -6027,20 +6223,24 @@ pub(crate) mod shaped_link {
 
     impl Shaper {
         fn send(&self, b: &[u8]) {
+            let now = Instant::now();
+            // FR-148 P3-3 (R7): a packet the link drops is in the tap too.
+            let dropped = || self.watch.tapped(|t| t.put(now, None, b));
             if self.drop_every > 0
                 && b.len() >= FULL_PACKET
                 && (self.full_packets.fetch_add(1, Ordering::Relaxed) + 1)
                     .is_multiple_of(self.drop_every)
             {
+                dropped();
                 return; // Lost on the way, as a lossy carrier loses it.
             }
-            let now = Instant::now();
             if self
                 .policer
                 .as_ref()
                 .is_some_and(|policer| !policer.passes(now, b.len()))
             {
                 self.watch.note(|m| m.policed += 1);
+                dropped();
                 return; // Dropped by the policer, ahead of the queue.
             }
             let mut next_free = self.next_free.lock().unwrap();
@@ -6050,6 +6250,7 @@ pub(crate) mod shaped_link {
             if wait > self.queue {
                 self.tail_drops.fetch_add(1, Ordering::Relaxed);
                 self.watch.note(|m| m.tail_drops += 1);
+                dropped();
                 return; // Dropped at the tail, as a full router queue does.
             }
             let wait_ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
@@ -6061,6 +6262,9 @@ pub(crate) mod shaped_link {
             };
             let wire = Duration::from_nanos(b.len() as u64 * 8 * 1_000_000_000 / bps);
             *next_free = start + wire;
+            // FR-148 P3-3 (R7): the packet's turn at the bottleneck.
+            self.watch
+                .tapped(|t| t.put(now, Some((start, start + wire)), b));
             let _ = self.due.send((start + wire + self.one_way, b.to_vec()));
         }
 
@@ -6113,6 +6317,14 @@ pub(crate) mod shaped_link {
         /// capacity step up or down.
         pub(crate) fn with_step(mut self, at: Instant, to_bps: u64) -> Self {
             self.out.step = Some((at, to_bps));
+            self
+        }
+
+        /// FR-148 P3-3 (R7) — `tap` records the SCTP this end carries
+        /// ([`Tap`]): each packet it puts on the link, and each its reader is
+        /// handed.
+        pub(crate) fn tapped(self, tap: Arc<Tap>) -> Self {
+            let _ = self.out.watch.tap.set(tap);
             self
         }
 
@@ -6561,6 +6773,9 @@ pub(crate) mod shaped_link {
                     self.out.watch.note(|m| {
                         m.first_in.get_or_insert_with(Instant::now);
                     });
+                    // FR-148 P3-3 (R7): what the association is handed, and
+                    // when.
+                    self.out.watch.tapped(|t| t.hand(Instant::now(), &p));
                     let n = p.len().min(buf.len());
                     buf[..n].copy_from_slice(&p[..n]);
                     Ok(n)

@@ -273,6 +273,26 @@
 #     before the association is established, one older than the cumulative
 #     point and one whose processing fails; a reader thread that reads the
 #     count, then the window, while SACKs come; and the order in the source).
+#   - src/chunk/chunk_payload_data.rs, src/association/association_internal.rs
+#     and src/association/gauges.rs (FR-148 P3-3, D95): the acknowledgement
+#     delay's sample, whole. Where a DATA chunk's `since` is stamped at its
+#     first transmission, it records the bytes in flight ahead of it then
+#     (`inflight_ahead`: the inflight queue's unacknowledged user data, its
+#     own not yet among it). The SACK path that finds the newest chunk sent
+#     once reports that chunk's delay and the bytes in flight once it had
+#     left, its own among them, as one pair, and the gauges keep the pair
+#     with the least delay since a reader's last take, packed in one word
+#     (`Gauges::ack_sample_min`, `AckSample`), so a delay is never paired
+#     with another chunk's in flight. The agent's probe beside a stream read
+#     the in flight from its own log at the step that wrote the padding,
+#     while the pacer's tokens could hold the padding in the pending queue
+#     after it: the acknowledgements that came in the hold made its reading
+#     over what the packet left with. `ack_delay_min` and everything the
+#     association sends are unchanged. Its tests, in
+#     src/association/association_internal/association_internal_test.rs:
+#     the sample is one chunk's (Karn's chunk left out, two SACKs whose
+#     least delay comes first, a gap block's chunk), and a chunk the
+#     pacer's tokens held is sampled at its departure.
 
 [package]
 edition = "2021"

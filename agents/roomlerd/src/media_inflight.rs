@@ -611,6 +611,14 @@ pub struct Budget {
     /// FR-148 D46 B3 — the last step found a still span standing for the
     /// least and S ([`Self::stalled`]).
     still_now: bool,
+    /// FR-148 P3-3 (R6) — a step since the last take found a still span
+    /// standing for the least and S; taken by [`Self::take_stalled`].
+    stalled_since: bool,
+    /// FR-148 D95 (R1″) — the acknowledgement clock's newest figure: the
+    /// bytes acknowledged over the last window and the window, µs; `None`
+    /// before the first full window on this association
+    /// ([`Self::newest`]).
+    newest: Option<(u64, u64)>,
     /// FR-148 D46 B2 — the opening: whether this association's figures gave
     /// the last step's rate, or the opening rate stood in (before the first
     /// full second, and after it while the application-limited rule keeps
@@ -726,6 +734,8 @@ impl Budget {
             stood: None,
             mark: false,
             still_now: false,
+            stalled_since: false,
+            newest: None,
             measured: false,
             first_measured: None,
             stepped: 0,
@@ -762,6 +772,7 @@ impl Budget {
         let still = self.still_age(t);
         self.mark = read || still.is_some();
         self.still_now = still.is_some();
+        self.stalled_since |= self.still_now;
         let through = still.and_then(|age| self.through(rate, age));
         let out = r.out();
         let verdict = if out == 0 {
@@ -877,6 +888,29 @@ impl Budget {
     /// and S: a hold then is a stall of the carrier, and calls no AIMD decrease.
     pub fn stalled(&self) -> bool {
         self.still_now
+    }
+
+    /// FR-148 P3-3 (R6) — whether a step since the last take found a still
+    /// span standing for the least and S; the take clears it. The probe
+    /// task's terms take it at each heartbeat, so a stall that began and
+    /// ended between two heartbeats is read: [`Self::stalled`] is the last
+    /// step's alone, and a heartbeat a second apart missed a third of a
+    /// 0.9 s outage's still spans at 80 ms.
+    pub fn take_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.stalled_since)
+    }
+
+    /// FR-148 D95 (R1″) — the acknowledgement clock's newest figure: the
+    /// bytes its acknowledgements delivered over the budget's last window,
+    /// and that window, [`RATE_WINDOW`] or longer where it starts inside a
+    /// released still span (`Self::rate_at`). It is what the link carried
+    /// in that window, where the rate ([`Self::rate_bps`]) holds the most of
+    /// the figures over application-limited seconds: a probe's pipe starts
+    /// from this, never from that. `None` before the first full window on
+    /// this association, where only the opening rate stands in.
+    pub fn newest(&self) -> Option<(u64, Duration)> {
+        self.newest
+            .map(|(bytes, window)| (bytes, Duration::from_micros(window)))
     }
 
     /// FR-148 P0 (4b-6, C6) — the caller's word before a step: the budget
@@ -1064,6 +1098,7 @@ impl Budget {
         self.stood = None;
         self.mark = false;
         self.still_now = false;
+        self.newest = None;
         self.measured = false;
         self.first_measured = None;
         self.forget_reading();
@@ -1226,6 +1261,7 @@ impl Budget {
             .filter(|from| t.saturating_sub(from.at) >= us(RATE_WINDOW));
         let Some(from) = from else {
             self.measured = false;
+            self.newest = None;
             return opening;
         };
         // FR-148 D46 — a window that starts inside a released still span, or
@@ -1237,6 +1273,8 @@ impl Budget {
             .filter(|&(first, end, _)| first < from.at && from.at <= end)
             .map_or((from.at, from.acked), |(first, _, count)| (first, count));
         let bps = acked.saturating_sub(base).saturating_mul(8_000_000) / t.saturating_sub(start);
+        // FR-148 D95 (R1″) — the figure as it is, before any hold keeps it.
+        self.newest = Some((acked.saturating_sub(base), t.saturating_sub(start)));
         self.add_figure(t, start, bps);
         while self
             .figures
@@ -1978,6 +2016,11 @@ impl Shadow {
     /// FR-148 D46 B2 — [`Budget::take_mark`].
     pub fn take_mark(&mut self) -> bool {
         self.budget.take_mark()
+    }
+
+    /// FR-148 P3-3 (R6) — [`Budget::take_stalled`].
+    pub fn take_stalled(&mut self) -> bool {
+        self.budget.take_stalled()
     }
 
     /// A test's least, as `media_delivery`'s tests set the sampler's.
@@ -2996,6 +3039,43 @@ mod tests {
             let want: Vec<u64> = (2_300..=2_850).step_by(50).collect();
             assert_eq!(marked, want, "burst {burst}");
         }
+    }
+
+    /// FR-148 P3-3 (R6) — the still span is latched until a take: a take
+    /// after the stall ended reads it once, where the last step's
+    /// `stalled` already reads nothing; a take with no still span since the
+    /// last reads nothing.
+    #[test]
+    fn a_still_span_is_latched_until_a_take() {
+        let mut b = Budget::new();
+        let t0 = Instant::now();
+        let (before, after): (Vec<_>, Vec<_>) = stall_then_release(true)
+            .into_iter()
+            .partition(|s| s.0 < 2_000);
+        feed(&mut b, t0, &before);
+        assert!(!b.take_stalled(), "no still span yet");
+        feed(&mut b, t0, &after);
+        assert!(!b.stalled(), "the last step is past the stall");
+        assert!(b.take_stalled(), "a stall between two takes");
+        assert!(!b.take_stalled(), "a take clears it");
+    }
+
+    /// FR-148 D95 (R1″) — the newest figure is what the clock counted over
+    /// the last window, where the rate holds its most: none before the first
+    /// full second; 4 Mbit/s while busy; then an application-limited
+    /// 1 Mbit/s that leaves the rate at 4 Mbit/s and reads 125,000 bytes over
+    /// the window.
+    #[test]
+    fn the_newest_figure_is_what_the_window_delivered_whatever_the_rate_holds() {
+        let mut b = Budget::new();
+        let t0 = Instant::now();
+        let acked = run(&mut b, t0, 0, 950, 0, 4_000_000, 10 << 20);
+        assert_eq!(b.newest(), None, "no full window before 1 s");
+        let acked = run(&mut b, t0, 1_000, 2_950, acked, 4_000_000, 10 << 20);
+        assert_eq!(b.newest(), Some((500_000, Duration::from_secs(1))));
+        run(&mut b, t0, 3_000, 5_000, acked, 1_000_000, 1);
+        assert!(near(b.rate_bps(), 4_000_000), "{:?}", b.rate_bps());
+        assert_eq!(b.newest(), Some((125_000, Duration::from_secs(1))));
     }
 
     /// FR-148 D46 B2 — what the budget saw over a delivery sample's span,

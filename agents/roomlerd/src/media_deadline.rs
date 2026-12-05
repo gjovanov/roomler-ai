@@ -4847,6 +4847,7 @@ mod tests {
             forward_tsns: 0,
             ack_delay: Some(Duration::from_millis(37)),
             ack_delay_min: None,
+            ack_sample_min: None,
         }
     }
 

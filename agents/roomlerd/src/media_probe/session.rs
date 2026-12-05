@@ -175,8 +175,8 @@ pub struct Terms {
     /// R2: the last closed sample's least delay over the session's least;
     /// `None` where it did not count, which shows no queue.
     pub queue: Option<Duration>,
-    /// R3: the budget held lately, or stands in a still span now; and the
-    /// last still span or release it marked.
+    /// R3: the budget held lately, or stood in a still span since the last
+    /// heartbeat (R6's latch); and the last heartbeat that read one.
     pub held_lately: bool,
     pub stalled: bool,
     pub still_at: Option<Instant>,
@@ -200,6 +200,11 @@ pub struct Terms {
     /// size, bytes.
     pub rate_bps: Option<u64>,
     pub frame: u64,
+    /// FR-148 D95 (R1″) — the acknowledgement clock's newest figure (the
+    /// budget's, `media_inflight::Budget::newest`): the bytes the stream's
+    /// acknowledgements delivered over the budget's last window, and the
+    /// window. A probe's pipe starts from it; none before a whole window.
+    pub newest: Option<(u64, Duration)>,
     /// Viewer windows closed unfenced since the last span's end, the
     /// open-time train's or a probe's; `u32::MAX` before any span.
     pub clear_windows: u32,
@@ -293,8 +298,9 @@ pub enum Why {
     Interval,
     /// The minute's byte budget has no room for a probe.
     MinuteBudget,
-    /// No rate to start from, or no least: the budget has not read the
-    /// association yet.
+    /// No rate to start from, no least, or no figure of what the stream
+    /// delivered (D95): the budget has not read the association yet, or not
+    /// over a whole window.
     NoRate,
     /// The leader's skip at the session's open (D40, D92, `budget_on` aside):
     /// the task never started. Its word is the train line's.
@@ -550,16 +556,19 @@ impl Schedule {
         {
             return skip(Why::Interval);
         }
-        let (Some(rate_bps), Some(least)) = (t.rate_bps, t.least) else {
+        let (Some(rate_bps), Some(least), Some(delivered)) = (t.rate_bps, t.least, t.newest) else {
             return skip(Why::NoRate);
         };
         let given = Given {
             rate_bps,
             least,
             top_bps: top,
+            delivered,
         };
         let exempt = set.has(Want::Open) && !self.open_spent;
-        let cost = padding_budget(rate_bps / 8, top / 8, least);
+        // R2 under D95: the plan the probe itself makes (`Beside::new`),
+        // from the same start pipe.
+        let cost = padding_budget(delivered, top / 8, least);
         let spent = self.padding_in_minute(now);
         let share = delivered_in_minute.saturating_mul(MINUTE_SHARE_PCT) / 100;
         if !exempt && spent.saturating_add(cost) > share {
@@ -642,8 +651,12 @@ pub struct Watch {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudgetRead {
     pub rate_bps: Option<u64>,
+    /// D95 (R1″): the newest figure, bytes over the window.
+    pub newest: Option<(u64, Duration)>,
     pub least: Option<Duration>,
     pub held_lately: bool,
+    /// R6: a still span since the last heartbeat (`Budget::take_stalled`),
+    /// not only at the last step.
     pub stalled: bool,
     pub loss: Option<u64>,
 }
@@ -785,6 +798,7 @@ impl Watch {
             least: b.least,
             rate_bps: b.rate_bps,
             frame: beat.frame,
+            newest: b.newest,
             clear_windows,
             delivered: self.minute.iter().map(|&(_, bytes)| bytes).sum(),
         }
@@ -882,6 +896,8 @@ pub struct Ran {
     pub stop: &'static str,
     pub start_bps: u64,
     pub target_bps: u64,
+    /// D95 — the pipe's rate at the stop ([`Probed::pipe_bps`]).
+    pub pipe_bps: u64,
     pub low_bps: u64,
     pub high_bps: Option<u64>,
     /// The edges' verdict, once the sampler folded the reading.
@@ -937,6 +953,7 @@ pub fn emit(line: &ProbeLine) {
             provenance = %super::PROVENANCE,
             start_bps = r.start_bps,
             target_bps = r.target_bps,
+            pipe_bps = r.pipe_bps,
             low_bps = r.low_bps,
             high_bps = %super::OrNone(r.high_bps),
             moved = %super::OrNone(r.moved.map(Moved::word)),
@@ -1046,6 +1063,7 @@ pub(super) async fn run<L: Link>(
                                 stop: probed.ended.as_str(),
                                 start_bps: probed.start_bps,
                                 target_bps: probed.target_bps,
+                                pipe_bps: probed.pipe_bps,
                                 low_bps: probed.low_bps,
                                 high_bps: probed.high_bps,
                                 moved: None,
@@ -1071,9 +1089,11 @@ pub(super) async fn run<L: Link>(
 /// One probe beside the stream: the association's handles, `rc-probe` (opened
 /// here at the first probe where no train opened it), the window's snapshot,
 /// the pacer on, then a step of [`Beside`] each [`TICK`] until it stops; then
-/// its [`exit_probe`], on every path, and the span until its padding drained
-/// or its bound. `Ok(None)`: no handles or no channel, nothing written. The
-/// reading, the most the span lent, and how long it took.
+/// its [`exit_probe`], on every path, and the span until what it was offered
+/// up to its last step, its padding among it, is acknowledged (R4,
+/// [`span_drained`]), or its bound. `Ok(None)`: no handles or no channel,
+/// nothing written. The reading, the most the span lent, and how long it
+/// took.
 async fn beside<L: Link>(
     link: &L,
     state: &ProbeState,
@@ -1164,11 +1184,15 @@ async fn beside<L: Link>(
     if let Some(start) = first_write {
         let bound = start + SPAN;
         let floor = at_start.frame.max(message.len() as u64);
+        let through = machine.written_through();
         loop {
-            let g = meters.peek();
             let now = Instant::now();
-            if (g.pending_bytes == 0 && g.inflight_bytes <= floor)
-                || now >= bound
+            if span_drained(
+                through,
+                meters.delivery().acked_bytes,
+                &meters.peek(),
+                floor,
+            ) || now >= bound
                 || life.ended().is_some()
             {
                 state.close_session_span(now);
@@ -1181,6 +1205,26 @@ async fn beside<L: Link>(
         return Err(end);
     }
     Ok(probed.map(|p| (p, lent, t0.elapsed())))
+}
+
+/// FR-148 P3-3 (R4) — whether a probe's span has drained: the association
+/// acknowledged `acked` bytes in all, and `through` is where everything it
+/// was offered up to the probe's last step, its padding among it, is
+/// acknowledged ([`Beside::written_through`]), the exact cumulative count.
+/// Only where the probe never stepped is it the floor that came before:
+/// nothing pending, and in flight within `floor` (a frame, or a message).
+/// Beside a stream whose own pipe is more than a frame, that floor never
+/// held, and every span stood to its bound, [`SPAN`].
+fn span_drained(
+    through: Option<u64>,
+    acked: u64,
+    g: &webrtc::sctp::association::gauges::Gauges,
+    floor: u64,
+) -> bool {
+    match through {
+        Some(w) => acked >= w,
+        None => g.pending_bytes == 0 && g.inflight_bytes <= floor,
+    }
 }
 
 /// P3-2's room rule as its model reads it (`media_train/beside/machine.rs`,

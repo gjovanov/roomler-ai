@@ -21,6 +21,7 @@ fn wanting() -> Terms {
         least: Some(40 * MS),
         rate_bps: Some(1_000_000),
         frame: 6_000,
+        newest: Some((125_000, Duration::from_secs(1))),
         clear_windows: u32::MAX,
         delivered: 60 * 125_000,
         ..Terms::default()
@@ -238,9 +239,22 @@ fn a_probe_needs_a_want_the_budget_and_room_held_for_a_sample() {
                 (given.rate_bps, given.least, given.top_bps),
                 (1_000_000, 40 * MS, 4_000_000)
             );
+            assert_eq!(given.delivered, (125_000, Duration::from_secs(1)));
         }
         other => panic!("{other:?}"),
     }
+    // D95 (R1″): with no figure of what the stream delivered over a whole
+    // window, no probe starts, as with no rate.
+    let mut unread = Schedule::new();
+    let no_figure = Terms {
+        newest: None,
+        ..wanting()
+    };
+    unread.decide(t0, &no_figure, true, 0);
+    assert_eq!(
+        unread.decide(t0 + ROOM_HOLD, &no_figure, true, 0),
+        Decision::Skip(Why::NoRate, set(&[Want::Open]))
+    );
     // The probe ends, a viewer's ask stopped it: quiet, then the fold.
     let end = t0 + Duration::from_secs(3);
     s.ended(end, 100_000, true);
@@ -350,7 +364,7 @@ fn the_minute_budget_bounds_the_padding_and_w_open_is_exempt_once() {
         fps_top: Some(4_000_000),
         ..wanting()
     };
-    let cost = padding_budget(1_000_000 / 8, 4_000_000 / 8, 40 * MS);
+    let cost = padding_budget((125_000, Duration::from_secs(1)), 4_000_000 / 8, 40 * MS);
     let enough = (cost * 100).div_ceil(MINUTE_SHARE_PCT);
     let mut s = Schedule::new();
     s.decide(t0, &measured, true, enough);
@@ -633,6 +647,7 @@ fn the_line_names_the_probe_and_stays_small() {
             stop: "delay",
             start_bps: 18_446_744_073_709,
             target_bps: 18_446_744_073_709,
+            pipe_bps: 18_446_744_073_709,
             low_bps: 18_446_744_073_709,
             high_bps: Some(18_446_744_073_709),
             moved: Some(Moved::Lowered),
@@ -652,6 +667,7 @@ fn the_line_names_the_probe_and_stays_small() {
         "stop=delay",
         "provenance=probe",
         "target_bps=",
+        "pipe_bps=",
         "high_bps=",
         "moved=lowered",
         "lent_bps=",
@@ -697,6 +713,7 @@ fn no_room_is_a_frame_that_waits_under_the_cap() {
         rate_bps: 3_000_000,
         least: 80 * MS,
         top_bps: 6_000_000,
+        delivered: (375_000, Duration::from_secs(1)),
     };
     let machine = Beside::new(1_200, given);
     let (cap, msg) = (machine.cap(), machine.message_len() as u64);
@@ -713,4 +730,97 @@ fn no_room_is_a_frame_that_waits_under_the_cap() {
         !frame_waits(&machine, &g(cap / 2, 40_000)),
         "SCTP's own window, under the cap"
     );
+}
+
+/// R4: a probe's span ends when what the association was offered up to the
+/// probe's last step, its padding among it, is acknowledged
+/// ([`span_drained`], the exact cumulative count). With fake gauges of a
+/// 3 Mbit/s stream whose every byte is acknowledged a least after it was
+/// offered, at 80 and at 150 ms, a probe stopped 300 ms in has its span
+/// closed within the least and three ticks of its exit. The floor before it,
+/// nothing pending and in flight within a frame, never holds beside that
+/// stream, whose own pipe is two and a half frames at 80 ms: every span stood
+/// to its bound, `SPAN`.
+#[test]
+fn a_span_ends_when_what_the_probe_wrote_is_acknowledged() {
+    use crate::media_train::beside::{BesideStep, Events, Seen};
+    use webrtc::sctp::association::delivery::Delivery;
+    use webrtc::sctp::association::gauges::Gauges;
+    const RATE: u64 = 375_000;
+    const BASE: u64 = 9_000_000;
+    let frame = RATE / 30;
+    let span = SPAN.as_millis() as u64;
+    for least_ms in [80_u64, 150] {
+        let least = Duration::from_millis(least_ms);
+        let mut machine = Beside::new(
+            1_200,
+            Given {
+                rate_bps: RATE * 8,
+                least,
+                top_bps: 6_000_000,
+                delivered: (RATE, Duration::from_secs(1)),
+            },
+        );
+        let floor = frame.max(machine.message_len() as u64);
+        // Bytes offered by the end of each ms, each acknowledged a least on.
+        let mut offered = vec![0_u64];
+        let acked_at = |offered: &[u64], t: u64| {
+            BASE + t.checked_sub(least_ms).map_or(0, |b| offered[b as usize])
+        };
+        let gauges_at = |offered: &[u64], t: u64, acked: u64| Gauges {
+            inflight_bytes: BASE + offered[t as usize] - acked,
+            ack_delay_min: (t >= least_ms).then_some(least),
+            max_payload: 1_200,
+            ..Gauges::default()
+        };
+        let (warm, stop) = (1_000_u64, 1_300_u64);
+        let (mut through, mut exit, mut closed) = (None, 0, None);
+        for t in 1_u64..20_000 {
+            let mut total = *offered.last().unwrap();
+            if t.is_multiple_of(33) {
+                total += frame;
+            }
+            offered.push(total);
+            let acked = acked_at(&offered, t);
+            if through.is_none() {
+                if t >= warm && t.is_multiple_of(2) {
+                    let g = gauges_at(&offered, t, acked);
+                    let seen = Seen {
+                        frame,
+                        events: Events {
+                            viewer: t >= stop,
+                            ..Events::default()
+                        },
+                    };
+                    let d = Delivery {
+                        acked_bytes: acked,
+                        ..Delivery::default()
+                    };
+                    match machine.step(Duration::from_millis(t - warm), &d, &g, seen) {
+                        BesideStep::Write(n) => *offered.last_mut().unwrap() += n,
+                        BesideStep::Stopped(_) => (through, exit) = (machine.written_through(), t),
+                    }
+                }
+                continue;
+            }
+            let g = gauges_at(&offered, t, acked);
+            assert!(
+                !span_drained(None, acked, &g, floor),
+                "the floor before held {} ms after the exit at {least_ms} ms",
+                t - exit
+            );
+            if closed.is_none() && span_drained(through, acked, &g, floor) {
+                closed = Some(t - exit);
+            }
+            if t - exit >= span {
+                break;
+            }
+        }
+        println!("R4 at {least_ms} ms: the span closed {closed:?} ms after the exit");
+        assert!(through.is_some(), "the probe stopped at {least_ms} ms");
+        assert!(
+            closed.is_some_and(|c| c <= least_ms + 3),
+            "{closed:?} ms after the exit at {least_ms} ms"
+        );
+    }
 }

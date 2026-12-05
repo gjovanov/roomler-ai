@@ -45,7 +45,7 @@ use webrtc::sctp::stream::Stream;
 use super::*;
 use crate::encode::governor::{AppliedBitrate, GateSkip, GovernorFlags, RateGovernor};
 use crate::media_delivery::DeliverySampler;
-use crate::media_delivery::shaped_link::{self, OpenPath, Outages, ShapedConn};
+use crate::media_delivery::shaped_link::{self, OpenPath, Outages, ShapedConn, Tap, Tapped};
 use crate::media_inflight::{Mode as Budget, PumpCount};
 use crate::media_probe::{Mode as Probes, SctpMeters, Unsent};
 use crate::media_train::cells::TURN;
@@ -59,6 +59,8 @@ const DEPTH: usize = 2;
 const WATERMARK: usize = 256 * 1024;
 /// The send task's message (`peer.rs`, `SCTP_CHUNK_SIZE`).
 const SLICE: usize = 16 * 1024;
+/// The video stream; the probe task's `rc-probe` is stream 1.
+const VIDEO: u16 = 2;
 /// The link's packet: 1,228 bytes, 1,200 of them payload (D42).
 const PAYLOAD: u64 = 1_200;
 const PACKET: u64 = 1_228;
@@ -68,6 +70,7 @@ const ACKED_EVERY: Duration = Duration::from_millis(100);
 /// The pump's skip: the gate again 2 ms later (`peer.rs`).
 const RETRY: Duration = Duration::from_millis(2);
 /// The link in every cell: 80 ms, a 1 s queue at each end (O32's shape).
+/// `ROOMLERD_HARNESS_RTT_MS` runs every cell at another round trip.
 const RTT: Duration = Duration::from_millis(80);
 const QUEUE: Duration = Duration::from_secs(1);
 /// The smallest frame the pump makes.
@@ -107,15 +110,15 @@ enum Shape {
 }
 
 impl Shape {
-    fn ends(self, t0: Clock) -> (ShapedConn, ShapedConn) {
+    fn ends(self, t0: Clock, rtt: Duration) -> (ShapedConn, ShapedConn) {
         match self {
-            Shape::Plain { bps } => shaped_link::shaped(bps, RTT / 2, QUEUE),
+            Shape::Plain { bps } => shaped_link::shaped(bps, rtt / 2, QUEUE),
             Shape::Stepped { bps, at, to } => {
-                let (agent, viewer) = shaped_link::shaped(bps, RTT / 2, QUEUE);
+                let (agent, viewer) = shaped_link::shaped(bps, rtt / 2, QUEUE);
                 (agent.with_step(t0 + at, to), viewer)
             }
             Shape::Outage { bps, at, len } => {
-                shaped_link::shaped_outaged(bps, RTT / 2, QUEUE, Outages { t0, every: at, len })
+                shaped_link::shaped_outaged(bps, rtt / 2, QUEUE, Outages { t0, every: at, len })
             }
         }
     }
@@ -143,6 +146,8 @@ impl Shape {
 struct Cell {
     name: &'static str,
     shape: Shape,
+    /// The link's round trip.
+    rtt: Duration,
     /// A relay is constrained: the pump's transport as its plan reads it.
     constrained: bool,
     /// The plan's ceiling, the pump's `bitrate_cap`; `u32::MAX`, the VP9-444
@@ -167,6 +172,10 @@ impl Cell {
         Self {
             name,
             shape: Shape::Plain { bps: 4_000_000 },
+            rtt: std::env::var("ROOMLERD_HARNESS_RTT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(RTT, Duration::from_millis),
             constrained: true,
             ceiling: crate::encode::relay_max_bps(),
             budget: Budget::Shadow,
@@ -183,14 +192,38 @@ impl Cell {
 struct Frame {
     handed: Clock,
     len: u64,
-    /// Its last byte's place on the association's axis once written, and
-    /// when.
-    end: Option<u64>,
+    /// Its messages on the video stream, once written: the first's number,
+    /// counted from the stream's first message, and how many.
+    msgs: Option<(u64, u64)>,
     written: Option<Clock>,
-    /// When its last byte left SCTP's pending queue, and when it was
-    /// acknowledged, to the watcher's step.
+    /// R7: dated from its own chunks, read off the link once the run ends
+    /// ([`Chunks::date`]): `left`, when its last chunk was first put on the
+    /// link; `acked`, when the agent was handed the SACK that covered the
+    /// last of its chunks, cumulatively or in a gap block.
     left: Option<Clock>,
     acked: Option<Clock>,
+    /// The rest of its trip, off the link.
+    trail: Option<Trail>,
+    /// R7: when its first chunk was first put on the link, and the longest
+    /// any of its chunks waited for that behind the one before it.
+    first_out: Option<Clock>,
+    gap: Option<Duration>,
+}
+
+/// R7: a frame's trip past `left`, off the link: its last chunk at the
+/// bottleneck and at the viewer, and the SACK that covered the last of its
+/// chunks.
+#[derive(Debug, Clone, Copy)]
+struct Trail {
+    /// When the bottleneck began serialising the packet that first carried
+    /// its last chunk (its wait runs from `left`), and when it finished.
+    wire: Option<(Clock, Clock)>,
+    /// When the viewer was handed the last of its chunks to be covered.
+    arrived: Option<Clock>,
+    /// When the viewer put on the link the SACK that covered it.
+    sack_sent: Option<Clock>,
+    /// The last of its chunks to be covered was its last chunk.
+    in_order: bool,
 }
 
 /// What the cell's tasks share.
@@ -207,6 +240,10 @@ struct Rig {
     spans: StdMutex<Vec<(Clock, Option<Clock>)>>,
     /// The acknowledged bytes, every [`ACKED_EVERY`].
     acked: StdMutex<Vec<(Clock, u64)>>,
+    /// The least acknowledgement delay the watcher saw, microseconds
+    /// (`u64::MAX`: none): the least sample delay with no probe, whose terms
+    /// carry it otherwise.
+    least: AtomicU64,
     stop: AtomicBool,
     read: AtomicBool,
 }
@@ -229,6 +266,10 @@ struct Beat {
     high: Option<u64>,
     floor: Option<u64>,
     terms: Option<Terms>,
+    /// A want stood, and the stall rule's terms held (`room`'s R3: the
+    /// budget stalled, or still within QUIET): where it holds, the stall
+    /// rule, and not a want's absence, kept a probe out (R6, printed).
+    stall_held: bool,
 }
 
 /// What the pump counts, inside a probe's span and outside one.
@@ -358,10 +399,13 @@ async fn pump(
                 list.push(Frame {
                     handed: now,
                     len,
-                    end: None,
+                    msgs: None,
                     written: None,
                     left: None,
                     acked: None,
+                    trail: None,
+                    first_out: None,
+                    gap: None,
                 });
                 drop(list);
                 sampler.on_handed(len);
@@ -387,13 +431,17 @@ async fn pump(
             let at = Clock::now();
             let view = governor.path_view(at, None);
             let bps = |n: Option<crate::encode::pipe::PathNumber>| n.map(|n| u64::from(n.bps));
+            let terms = rig.state.terms();
             let beat = Beat {
                 t: at.saturating_duration_since(rig.t0),
                 applied: governor.applied_bps(),
                 low: bps(view.model_low),
                 high: bps(view.model_high),
                 floor: bps(view.model_floor),
-                terms: rig.state.terms(),
+                terms,
+                stall_held: terms.is_some_and(|t| {
+                    !wants(&t).0.is_empty() && (t.stalled || within(t.still_at, QUIET, at.into()))
+                }),
             };
             if let (Some(after), Some(low)) = (cell.read_after, beat.low)
                 && out.read_at.is_none()
@@ -410,63 +458,47 @@ async fn pump(
 }
 
 /// The send task: each frame in 16 KiB messages on the stream's channel,
-/// its bytes the pump's own until SCTP takes them; after the last, the place
-/// of its last byte.
+/// its bytes the pump's own until SCTP takes them; after the last, when, and
+/// which of the stream's messages are its own. An ordered stream numbers its
+/// messages from 0 (their stream sequence number, modulo 2^16), and this
+/// task is the stream's only writer, so the count names them.
 async fn send(
     rig: Arc<Rig>,
     video: Arc<Stream>,
     mut rx: mpsc::Receiver<(usize, Bytes)>,
-    clock: DeliveryClock,
-    gauges: GaugeReader,
     count: PumpCount,
 ) {
+    let mut messages = 0_u64;
     while let Some((i, wire)) = rx.recv().await {
         let mut unsent = count.unsent(wire.len());
+        let first = messages;
         let mut off = 0;
         while off < wire.len() {
             let end = (off + SLICE).min(wire.len());
             if video.write(&wire.slice(off..end)).await.is_err() {
                 return;
             }
+            messages += 1;
             unsent.sent(end - off);
             off = end;
         }
-        let g = gauges.peek();
-        let end = clock
-            .read()
-            .acked_bytes
-            .saturating_add(g.inflight_bytes)
-            .saturating_add(g.pending_bytes);
+        let written = Clock::now();
         let mut list = rig.frames.lock().unwrap();
-        list[i].end = Some(end);
-        list[i].written = Some(Clock::now());
+        list[i].msgs = Some((first, messages - first));
+        list[i].written = Some(written);
     }
 }
 
-/// The watcher, a step each [`POLL`]: when each frame's last byte left the
-/// pending queue and was acknowledged, each probe's span, and the
-/// acknowledged count.
+/// The watcher, a step each [`POLL`]: each probe's span, the acknowledged
+/// count, and the least acknowledgement delay.
 async fn watch(rig: Arc<Rig>, clock: DeliveryClock, gauges: GaugeReader) {
-    let mut unacked = 0;
     let mut kept: Option<Clock> = None;
     while !rig.stop.load(Ordering::SeqCst) {
         let now = Clock::now();
         let acked = clock.read().acked_bytes;
-        let sent = acked.saturating_add(gauges.peek().inflight_bytes);
-        {
-            let mut list = rig.frames.lock().unwrap();
-            while list.get(unacked).is_some_and(|f| f.acked.is_some()) {
-                unacked += 1;
-            }
-            for f in list[unacked..].iter_mut() {
-                let Some(end) = f.end else { break };
-                if f.left.is_none() && sent >= end {
-                    f.left = Some(now);
-                }
-                if f.acked.is_none() && acked >= end {
-                    f.acked = Some(now);
-                }
-            }
+        if let Some(d) = gauges.peek().ack_delay {
+            let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX - 1);
+            rig.least.fetch_min(us, Ordering::SeqCst);
         }
         if let Some(f) = rig.state.fence(Instant::from_std(now)) {
             let (start, end) = (f.start.into_std(), f.end.map(Instant::into_std));
@@ -481,6 +513,182 @@ async fn watch(rig: Arc<Rig>, clock: DeliveryClock, gauges: GaugeReader) {
             rig.acked.lock().unwrap().push((now, acked));
         }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// R7: what the link carried of the association, read off its taps once a
+/// run ends ([`Tap`]): each DATA chunk's first transmission and its arrival
+/// at the viewer, and the first SACK the agent was handed that covered it.
+/// A TSN is read as its distance from the first DATA chunk's, in serial
+/// arithmetic (RFC 1982), so a run's TSNs never wrap.
+struct Chunks {
+    /// The agent's packets on the link.
+    sent: Vec<Tapped>,
+    /// By TSN: the packet in `sent` that first carried it.
+    first: Vec<Option<usize>>,
+    /// By TSN: when the viewer was first handed it.
+    arrived: Vec<Option<Clock>>,
+    /// By TSN: the first SACK in `sacks` that covered it.
+    covered: Vec<Option<usize>>,
+    /// Each SACK the agent was handed: when, and when the viewer put it on
+    /// the link. The n-th packet the agent is handed is the n-th the viewer
+    /// sent: one queue each way, in order, and none lost on the way back.
+    sacks: Vec<(Clock, Option<Clock>)>,
+    /// The video stream's messages in order: the TSN of each one's first
+    /// chunk and, once it was sent, of its last.
+    messages: Vec<(usize, Option<usize>)>,
+}
+
+impl Chunks {
+    fn read(agent: &Tap, viewer: &Tap) -> Self {
+        let sent = agent.sent();
+        let base = sent
+            .iter()
+            .find_map(|p| p.data.first())
+            .map_or(0, |d| d.tsn);
+        let at = |tsn: u32| usize::try_from(tsn.wrapping_sub(base) as i32).ok();
+        let mut first: Vec<Option<usize>> = Vec::new();
+        let mut messages: Vec<(usize, Option<usize>)> = Vec::new();
+        for (k, p) in sent.iter().enumerate() {
+            for d in &p.data {
+                let Some(i) = at(d.tsn) else { continue };
+                if first.len() <= i {
+                    first.resize(i + 1, None);
+                }
+                if first[i].is_some() {
+                    continue; // A retransmission.
+                }
+                first[i] = Some(k);
+                if d.stream != VIDEO {
+                    continue;
+                }
+                if d.first {
+                    // The stream's messages leave in their order, each
+                    // numbered by its sequence number, modulo 2^16.
+                    assert_eq!(
+                        d.ssn,
+                        messages.len() as u16,
+                        "the video stream's message {} at TSN {}",
+                        messages.len(),
+                        d.tsn
+                    );
+                    messages.push((i, None));
+                }
+                if d.last
+                    && let Some(m) = messages.last_mut()
+                {
+                    m.1 = Some(i);
+                }
+            }
+        }
+        let len = first.len();
+        let mut arrived = vec![None; len];
+        for p in viewer.handed() {
+            for d in &p.data {
+                if let Some(i) = at(d.tsn).filter(|&i| i < len)
+                    && arrived[i].is_none()
+                {
+                    arrived[i] = Some(p.at);
+                }
+            }
+        }
+        let back = viewer.sent();
+        let mut covered = vec![None; len];
+        let mut sacks = Vec::new();
+        // The TSNs under this one are covered cumulatively.
+        let mut through = 0;
+        for (n, p) in agent.handed().iter().enumerate() {
+            let Some(s) = &p.sack else { continue };
+            let k = sacks.len();
+            let departed = back
+                .get(n)
+                .filter(|v| v.sack.as_ref() == Some(s))
+                .map(|v| v.at);
+            sacks.push((p.at, departed));
+            let cum = i64::from(s.cumulative.wrapping_sub(base) as i32);
+            let upto = usize::try_from(cum + 1).unwrap_or(0).min(len);
+            for c in covered.iter_mut().take(upto).skip(through) {
+                c.get_or_insert(k);
+            }
+            through = through.max(upto);
+            for &(from, to) in &s.gaps {
+                for i in cum + i64::from(from)..=cum + i64::from(to) {
+                    if let Some(c) = usize::try_from(i).ok().and_then(|i| covered.get_mut(i)) {
+                        c.get_or_insert(k);
+                    }
+                }
+            }
+        }
+        Self {
+            sent,
+            first,
+            arrived,
+            covered,
+            sacks,
+            messages,
+        }
+    }
+
+    /// `f`'s dates from its own chunks: `left`, its last chunk's first
+    /// transmission; `acked`, the first SACK the agent was handed that
+    /// covered the last of its chunks to be covered; and its trail. A frame
+    /// whose chunks were not all sent keeps no dates, and one whose chunks
+    /// were not all covered keeps no `acked`.
+    fn date(&self, f: &mut Frame) {
+        let Some((m, n)) = f.msgs else { return };
+        let (Ok(m), Ok(n)) = (usize::try_from(m), usize::try_from(n)) else {
+            return;
+        };
+        let Some(msgs) = self.messages.get(m..m + n) else {
+            return;
+        };
+        if msgs.iter().any(|&(_, last)| last.is_none()) {
+            return;
+        }
+        let Some(&(_, Some(last))) = msgs.last() else {
+            return;
+        };
+        let Some(k) = self.first.get(last).copied().flatten() else {
+            return;
+        };
+        f.left = Some(self.sent[k].at);
+        // Its chunks' first transmissions in TSN order, the order the
+        // association put them on the link.
+        let outs: Vec<Clock> = msgs
+            .iter()
+            .flat_map(|&(from, to)| from..=to.unwrap_or(from))
+            .filter_map(|i| self.first.get(i).copied().flatten())
+            .map(|k| self.sent[k].at)
+            .collect();
+        f.first_out = outs.first().copied();
+        f.gap = f.first_out.map(|_| {
+            outs.windows(2)
+                .map(|p| p[1].saturating_duration_since(p[0]))
+                .max()
+                .unwrap_or_default()
+        });
+        let wire = self.sent[k].wire;
+        // The last of its chunks to be covered: when, its TSN, its SACK.
+        let mut closing: Option<(Clock, usize, usize)> = None;
+        for &(from, to) in msgs {
+            for i in from..=to.unwrap_or(from) {
+                let Some(s) = self.covered.get(i).copied().flatten() else {
+                    return;
+                };
+                let at = self.sacks[s].0;
+                if closing.is_none_or(|(t, _, _)| at >= t) {
+                    closing = Some((at, i, s));
+                }
+            }
+        }
+        let Some((at, i, s)) = closing else { return };
+        f.acked = Some(at);
+        f.trail = Some(Trail {
+            wire,
+            arrived: self.arrived.get(i).copied().flatten(),
+            sack_sent: self.sacks[s].1,
+            in_order: i == last,
+        });
     }
 }
 
@@ -577,13 +785,14 @@ impl Line {
         }
         let high = self.get("high_bps").parse::<u64>().ok().map(mbps);
         format!(
-            "{:6.1}s ran  wants={} stop={} start={:.3} target={:.3} low={:.3} high={} moved={} \
-             lent={:.3} written={} wire={} rounds={} ms={} interval_s={}",
+            "{:6.1}s ran  wants={} stop={} start={:.3} target={:.3} pipe={:.3} low={:.3} high={} \
+             moved={} lent={:.3} written={} wire={} rounds={} ms={} interval_s={}",
             self.t.as_secs_f64(),
             self.get("wants"),
             self.get("stop"),
             mbps(self.num("start_bps")),
             mbps(self.num("target_bps")),
+            mbps(self.num("pipe_bps")),
             mbps(self.num("low_bps")),
             high.map_or("none".to_owned(), |h| format!("{h:.3}")),
             self.get("moved"),
@@ -623,11 +832,14 @@ struct Delay {
     /// Its write, from the link's start.
     t: Duration,
     len: u64,
-    /// Its wait in the send channel; its last byte's wait in the pending
-    /// queue, and from leaving it to its acknowledgement.
+    /// Its wait in the send channel; from its write to its last chunk's
+    /// first transmission (its pending time), and from there to the SACK
+    /// that covered the last of its chunks.
     channel: Duration,
     wait: Duration,
     ack: Duration,
+    /// R7: the rest of its trip, off the link.
+    parts: Option<Parts>,
     /// From its write to its last byte's acknowledgement, less its own
     /// chunks' link time ahead of its last ([`Run::own_ahead`]): what the
     /// least round trip, a standing queue and a padding message ahead of it
@@ -636,6 +848,41 @@ struct Delay {
     /// Written inside a probe's span, and inside the span's padding.
     inside: bool,
     padding: bool,
+}
+
+/// R7: a frame's trip from its last chunk's first transmission to the SACK
+/// that covered the last of its chunks, in its parts.
+#[derive(Debug, Clone, Copy)]
+struct Parts {
+    /// The packet that carried its last chunk: its wait at the bottleneck,
+    /// and its serialisation there.
+    queued: Duration,
+    wire: Duration,
+    /// From the bottleneck to the viewer's reader: the link's one way and
+    /// its delivery.
+    out: Duration,
+    /// The receiver's ack delay: from the viewer's reader being handed the
+    /// last of its chunks to be covered to the SACK that covered it leaving.
+    receiver: Duration,
+    /// That SACK's return, to the agent's reader.
+    back: Duration,
+    in_order: bool,
+}
+
+impl Parts {
+    fn of(f: &Frame) -> Option<Self> {
+        let (left, acked, t) = (f.left?, f.acked?, f.trail?);
+        let (start, end) = t.wire?;
+        let (arrived, sack) = (t.arrived?, t.sack_sent?);
+        Some(Self {
+            queued: start.saturating_duration_since(left),
+            wire: end.saturating_duration_since(start),
+            out: arrived.saturating_duration_since(end),
+            receiver: sack.saturating_duration_since(arrived),
+            back: acked.saturating_duration_since(sack),
+            in_order: t.in_order,
+        })
+    }
 }
 
 /// What a cell's run gave.
@@ -649,6 +896,8 @@ struct Run {
     msg: u64,
     spans: Vec<(Clock, Option<Clock>)>,
     acked: Vec<(Clock, u64)>,
+    /// The least acknowledgement delay the watcher saw over the run.
+    least_sample: Option<Duration>,
     lines: Vec<Line>,
 }
 
@@ -771,6 +1020,7 @@ impl Run {
                     channel: w.saturating_duration_since(f.handed),
                     wait: l.saturating_duration_since(w),
                     ack: a.saturating_duration_since(l),
+                    parts: Parts::of(f),
                     delay: a
                         .saturating_duration_since(w)
                         .saturating_sub(self.own_ahead(f.len)),
@@ -784,11 +1034,12 @@ impl Run {
     fn describe(&self) -> String {
         let c = self.cell;
         let mut s = format!(
-            "cell {}: link {:.2} Mbit/s ({:.3} payload) {:?}, constrained {}, ceiling {}, budget {:?}, probes {:?}, end {:?}\n",
+            "cell {}: link {:.2} Mbit/s ({:.3} payload) {:?}, rtt {:?}, constrained {}, ceiling {}, budget {:?}, probes {:?}, end {:?}\n",
             c.name,
             mbps(c.shape.bps()),
             mbps(c.shape.payload_bps()),
             c.shape,
+            c.rtt,
             c.constrained,
             c.ceiling,
             c.budget,
@@ -815,12 +1066,37 @@ impl Run {
         for l in &self.lines {
             s += &format!("  {}\n", l.short());
         }
+        let payload = c.shape.payload_bps();
         for (i, (a, b)) in self.span_times().iter().enumerate() {
             s += &format!(
-                "  span {i}: {:.2}s to {:.2}s\n",
+                "  span {i}: {:.2}s to {:.2}s",
                 a.as_secs_f64(),
                 b.as_secs_f64()
             );
+            // D95 (R1″): the terms the probe started from, the last
+            // heartbeat's before its span, and the pipe they start.
+            let terms = self
+                .pumped
+                .beats
+                .iter()
+                .rfind(|beat| beat.t <= *a && beat.terms.is_some())
+                .and_then(|beat| beat.terms);
+            if let Some((t, (bytes, over), least)) =
+                terms.and_then(|t| Some((t, t.newest?, t.least?)))
+            {
+                let pipe0 = crate::media_train::beside::start_pipe((bytes, over), least, self.msg);
+                let link_pipe = payload as f64 / 8.0 * least.as_secs_f64();
+                s += &format!(
+                    "; started from the newest figure {bytes} B over {:.0} ms ({:.3} C), \
+                     the held rate {:.3} C, least {:.1} ms: pipe0 {pipe0} B ({:.3} C x least)",
+                    msf(over),
+                    bytes as f64 * 8.0 / over.as_secs_f64() / payload as f64,
+                    t.rate_bps.unwrap_or(0) as f64 / payload as f64,
+                    msf(least),
+                    pipe0 as f64 / link_pipe,
+                );
+            }
+            s += "\n";
         }
         for b in self.pumped.beats.iter().step_by(5) {
             let wants = b.terms.map(|t| Shown(wants(&t).0).to_string());
@@ -891,7 +1167,10 @@ async fn measure(cell: Cell) -> Run {
 }
 
 async fn session(cell: Cell, t0: Clock) -> Run {
-    let (a, b) = cell.shape.ends(t0);
+    let (a, b) = cell.shape.ends(t0, cell.rtt);
+    // R7: what each end carries, read off the link, for the frames' dates.
+    let taps = (Arc::new(Tap::default()), Arc::new(Tap::default()));
+    let (a, b) = (a.tapped(Arc::clone(&taps.0)), b.tapped(Arc::clone(&taps.1)));
     let (agent, viewer) = shaped_link::pair_opened(
         Arc::new(a),
         Arc::new(b),
@@ -902,7 +1181,7 @@ async fn session(cell: Cell, t0: Clock) -> Run {
     .await;
     let agent = Arc::new(agent);
     let video = agent
-        .open_stream(2, PayloadProtocolIdentifier::Binary)
+        .open_stream(VIDEO, PayloadProtocolIdentifier::Binary)
         .await
         .unwrap();
     let rig = Arc::new(Rig {
@@ -915,6 +1194,7 @@ async fn session(cell: Cell, t0: Clock) -> Run {
         msg: AtomicU64::new(0),
         spans: StdMutex::default(),
         acked: StdMutex::default(),
+        least: AtomicU64::new(u64::MAX),
         stop: AtomicBool::new(false),
         read: AtomicBool::new(false),
     });
@@ -933,8 +1213,6 @@ async fn session(cell: Cell, t0: Clock) -> Run {
         Arc::clone(&rig),
         Arc::clone(&video),
         rx,
-        agent.delivery_clock(),
-        agent.gauges(),
         sampler.pump_count(),
     ));
     let watcher = tokio::spawn(watch(
@@ -992,10 +1270,15 @@ async fn session(cell: Cell, t0: Clock) -> Run {
     let _ = sender.await;
     let _ = tokio::time::timeout(secs(5), agent.close()).await;
     let _ = tokio::time::timeout(secs(5), viewer.close()).await;
-    let frames = rig.frames.lock().unwrap().clone();
+    let mut frames = rig.frames.lock().unwrap().clone();
+    let chunks = Chunks::read(&taps.0, &taps.1);
+    for f in &mut frames {
+        chunks.date(f);
+    }
     let writes = rig.writes.lock().unwrap().clone();
     let spans = rig.spans.lock().unwrap().clone();
     let acked = rig.acked.lock().unwrap().clone();
+    let least = rig.least.load(Ordering::SeqCst);
     Run {
         cell,
         t0,
@@ -1006,6 +1289,7 @@ async fn session(cell: Cell, t0: Clock) -> Run {
         msg: rig.msg.load(Ordering::SeqCst),
         spans,
         acked,
+        least_sample: (least != u64::MAX).then(|| Duration::from_micros(least)),
         lines: Vec::new(),
     }
 }
@@ -1127,29 +1411,41 @@ async fn an_up_step_read_within_one_interval_and_a_probe() {
     assert!(read <= bar, "the step read in {read:?}, over {bar:?}");
 }
 
-/// No probe while still or stalled, or after a viewer's ask: an outage of
-/// 1.5 s at 30 s and 60 s (the budget's still span, then its quiet), and the
-/// viewer's key-frame asks at 42 s and 47 s. No span starts from half a
-/// second into an outage to 9 s after it, or from 1 s after an ask to 10 s
-/// after it; the skip lines there name the term.
+/// No probe while still or stalled, or after a viewer's ask. The stall half
+/// (R6): an outage of 0.9 s every 20 s from 20 s, under SCTP's least RTO
+/// (1 s) and the link's 1 s queue, so no loss moves R4's count; on a relay
+/// whose ceiling, 2 Mbit/s, keeps the outage's frames under the watermark
+/// (256 KiB), so nothing sheds and the encoder stays pinned; and the first
+/// before the first reading, so W-rate stands through its window and the
+/// stall rule alone keeps a probe out: the budget's still span, latched
+/// between heartbeats (`Budget::take_stalled`), then its quiet. The ask
+/// half: the viewer's key-frame asks at 42 s and 47 s. No span starts from
+/// half a second into an outage to 9 s after it, or from 1 s after an ask
+/// to 10 s after it; the skip lines there name the term. In the first
+/// outage's window a want stands at a heartbeat while the stall rule's terms
+/// hold (`stall_held`); with the stall rule removed from `room`, a probe
+/// starts there. R4: no span stands across an outage it did not start
+/// before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
 async fn no_probe_while_still_or_stalled_or_after_an_ask() {
     const ASKS: &[Duration] = &[Duration::from_secs(42), Duration::from_secs(47)];
-    let len = Duration::from_millis(1_500);
+    const OUTAGES: [u64; 3] = [20, 40, 60];
+    let len = Duration::from_millis(900);
     let r = measured(Cell {
         name: "still, stalled, a viewer's ask",
         shape: Shape::Outage {
             bps: 4_000_000,
-            at: secs(30),
+            at: secs(OUTAGES[0]),
             len,
         },
+        ceiling: 2_000_000,
         asks: ASKS,
         run_for: secs(75),
         ..Cell::relay("")
     })
     .await;
-    let mut windows: Vec<(&str, Duration, Duration)> = [30, 60]
+    let mut windows: Vec<(&str, Duration, Duration)> = OUTAGES
         .iter()
         .map(|&o| {
             (
@@ -1159,6 +1455,30 @@ async fn no_probe_while_still_or_stalled_or_after_an_ask() {
             )
         })
         .collect();
+    let mut held_first = None;
+    for &(_, from, to) in &windows {
+        let held = r
+            .pumped
+            .beats
+            .iter()
+            .filter(|b| b.t >= from && b.t <= to && b.stall_held)
+            .count();
+        held_first.get_or_insert(held);
+        println!("stall {from:?} to {to:?}: {held} heartbeats with a want the stall rule held");
+    }
+    assert!(
+        held_first.is_some_and(|n| n > 0),
+        "no want stood while the stall rule held in the first outage's window"
+    );
+    for o in OUTAGES.map(secs) {
+        for (start, end) in r.span_times() {
+            assert!(
+                start < o || start >= o + len || end <= o,
+                "a span from {start:?} to {end:?} stands across the outage at {o:?}, \
+                 which it did not start before"
+            );
+        }
+    }
     windows.extend(ASKS.iter().map(|&a| ("ask", a + secs(1), a + secs(10))));
     for (what, from, to) in windows {
         let whys: Vec<&str> = r
@@ -1217,9 +1537,12 @@ async fn probe_bytes_within_budget() {
 /// message (the design's §2.2: a frame written during a probe waits behind
 /// one padding message at most, and behind the standing queue the delay
 /// stop keeps near 10 ms over the least). Each frame written inside a span,
-/// from its write into SCTP to its last byte's acknowledgement, less its own
-/// chunks' link time ahead of its last, against the session's least, 10 ms,
-/// one packet on the link, and the probe task's two steps.
+/// from its write into SCTP to the SACK that covered the last of its chunks
+/// reaching the agent, less its own chunks' link time ahead of its last,
+/// against the session's least, 10 ms, one packet on the link, and the probe
+/// task's two steps. Its dates are its own chunks' (R7,
+/// [`a_frame_is_dated_from_its_own_chunks`]), and each frame printed shows
+/// its trip's parts off the link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
 async fn a_frames_delay_during_a_probe() {
@@ -1251,7 +1574,7 @@ async fn a_frames_delay_during_a_probe() {
     let padding = sorted(|d| d.padding, |d| d.delay);
     let outside = sorted(|d| !d.inside, |d| d.delay);
     println!(
-        "a frame's delay ms (its write to its last byte's acknowledgement, less its own chunks ahead of its last):\n  \
+        "a frame's delay ms (its write to the SACK that covered the last of its chunks, less its own chunks ahead of its last):\n  \
          in spans {}\n  in the padding {}\n  outside {}\n  \
          its pending wait ms: in spans {}; outside {}\n  \
          bar {:.1} ms (least {:.1}, 10 ms, packet {:.2}, grain {:.1}); over the bar: {} in spans, {} in the padding, {} outside",
@@ -1276,8 +1599,25 @@ async fn a_frames_delay_during_a_probe() {
         .take(8)
         .chain(worst.iter().filter(|d| !d.inside).take(4))
     {
+        let parts = d
+            .parts
+            .map_or("; its trip's parts not read".to_owned(), |p| {
+                format!(
+                    "; last chunk queued {:.2} wire {:.2} out {:.2} receiver {:.2} back {:.2}{}",
+                    msf(p.queued),
+                    msf(p.wire),
+                    msf(p.out),
+                    msf(p.receiver),
+                    msf(p.back),
+                    if p.in_order {
+                        ""
+                    } else {
+                        " (covered last: not its last)"
+                    },
+                )
+            });
         println!(
-            "  {:6.2}s {} {:6} B: channel {:5.1} pending {:5.1} ack {:5.1} delay {:5.1} ms",
+            "  {:6.2}s {} {:6} B: channel {:5.1} pending {:5.1} ack {:5.1} delay {:5.1} ms{parts}",
             d.t.as_secs_f64(),
             if d.padding {
                 "padding"
@@ -1296,6 +1636,146 @@ async fn a_frames_delay_during_a_probe() {
     assert!(!inside.is_empty(), "frames inside a probe's span");
     let worst = *inside.last().unwrap();
     assert!(worst <= bar, "a frame's delay {worst:?} over {bar:?}");
+}
+
+/// R7, the instrument: a frame is dated from its own chunks. Its write into
+/// SCTP; `left`, its last chunk's first transmission onto the link; and
+/// `acked`, the SACK that covered the last of its chunks, cumulatively or in
+/// a gap block, as the agent was handed it. On the 4 Mbit/s relay with no
+/// probe, the pump at its 3 Mbit/s cap (a link with room): every frame
+/// written before the run's last 2 s is dated; every frame reads
+/// written ≤ left ≤ acked, and acked − left at least the round-trip floor,
+/// the least sample delay less one message on the link; and from 5 s on,
+/// past the association's slow start, nothing holds a frame 1 ms or more on
+/// its way to the link: its first chunk leaves within 1 ms of its write, none
+/// of its chunks waits 1 ms or more behind the one before it, and its last
+/// leaves before its own chunks ahead of it could cross the link. The
+/// congestion window, the receive window, the pacer on this link, and a
+/// write loop not woken each hold a frame's start or a gap between its
+/// chunks. A frame whose last chunk still leaves 1 ms or more after its
+/// write is counted and named: the association's write loop puts its
+/// packets on the link one at a time, each marshalled on a blocking thread
+/// and then sent (vendored `association/mod.rs`, the write loop).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn a_frame_is_dated_from_its_own_chunks() {
+    const WARM: Duration = Duration::from_secs(5);
+    const HELD: Duration = Duration::from_millis(1);
+    let r = measured(Cell {
+        probes: Probes::Off,
+        run_for: secs(30),
+        ..Cell::relay("a frame dated from its own chunks, no probe")
+    })
+    .await;
+    let least = r.least_sample.expect("an acknowledgement delay");
+    let floor = least.saturating_sub(r.cell.shape.packet_time());
+    let last = r.cell.run_for.saturating_sub(secs(2));
+    let (mut dated, mut undated) = (0, 0);
+    let (mut order, mut short) = (Vec::new(), Vec::new());
+    let (mut held, mut paced) = (Vec::new(), Vec::new());
+    let (mut pending, mut early, mut trip) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut start, mut gaps) = (Vec::new(), Vec::new());
+    for f in &r.frames {
+        let Some(w) = f.written else { continue };
+        let t = r.at(w);
+        let (Some(l), Some(a)) = (f.left, f.acked) else {
+            if t < last {
+                undated += 1;
+            }
+            continue;
+        };
+        dated += 1;
+        if !(w <= l && l <= a) {
+            order.push(t);
+        }
+        let ack = a.saturating_duration_since(l);
+        trip.push(ack);
+        if ack < floor {
+            short.push((t, ack));
+        }
+        let wait = l.saturating_duration_since(w);
+        if t < WARM {
+            early.push(wait);
+            continue;
+        }
+        pending.push(wait);
+        // What held it, read off the link: a wait before its first chunk
+        // left, or between two of its chunks; else its own packets ahead of
+        // its last, one at a time.
+        let first = f.first_out.map(|s| s.saturating_duration_since(w));
+        start.extend(first);
+        gaps.extend(f.gap);
+        if first.is_none_or(|s| s >= HELD)
+            || f.gap.is_none_or(|g| g >= HELD)
+            || (wait >= HELD && wait >= r.own_ahead(f.len))
+        {
+            held.push((t, wait));
+        } else if wait >= HELD {
+            paced.push((t, wait));
+        }
+    }
+    let show = |v: &mut Vec<Duration>| {
+        v.sort();
+        let at = |p: usize| v.get(v.len() * p / 100).copied().map_or(f64::NAN, msf);
+        format!(
+            "n {} min {:.3} p50 {:.3} p90 {:.3} p99 {:.3} max {:.3}",
+            v.len(),
+            v.first().copied().map_or(f64::NAN, msf),
+            at(50),
+            at(90),
+            at(99),
+            v.last().copied().map_or(f64::NAN, msf)
+        )
+    };
+    let listed = |v: &[(Duration, Duration)]| {
+        v.iter()
+            .take(12)
+            .map(|(t, d)| format!("{:.3}s {:.3} ms", t.as_secs_f64(), msf(*d)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!(
+        "the instrument: {dated} frames dated, {undated} written before {:.0} s undated\n  \
+         written <= left <= acked: {} out of order {:?}\n  \
+         acked - left ms {} against the floor {:.3} (least {:.3} less a message {:.3}): {} under: {}\n  \
+         pending ms from {:.0} s: {}\n  \
+         its write to its first chunk out ms: {}; the longest wait between two of its chunks ms: {}\n  \
+         held {:.0} ms or more before its first chunk or between two, or past its own chunks ahead: {}: {}\n  \
+         its last chunk out {:.0} ms or more after its write, only the write loop's pace over its own packets: {}: {}\n  \
+         pending ms before it: {}",
+        last.as_secs_f64(),
+        order.len(),
+        order
+            .iter()
+            .take(12)
+            .map(|t| t.as_secs_f64())
+            .collect::<Vec<_>>(),
+        show(&mut trip),
+        msf(floor),
+        msf(least),
+        msf(r.cell.shape.packet_time()),
+        short.len(),
+        listed(&short),
+        WARM.as_secs_f64(),
+        show(&mut pending),
+        show(&mut start),
+        show(&mut gaps),
+        msf(HELD),
+        held.len(),
+        listed(&held),
+        msf(HELD),
+        paced.len(),
+        listed(&paced),
+        show(&mut early),
+    );
+    assert!(dated > 0 && undated == 0, "{undated} frames undated");
+    assert!(order.is_empty(), "{} frames out of order", order.len());
+    assert!(short.is_empty(), "{} frames under the floor", short.len());
+    assert!(
+        held.is_empty(),
+        "{} frames held {HELD:?} or more",
+        held.len()
+    );
 }
 
 /// E3 with the pump in the loop: the budget `on` on a 4 Mbit/s relay, under
