@@ -227,15 +227,21 @@ pub fn rollback_accuses(info: &AttentionInfo, running: &str) -> bool {
 /// missing file or a permission glitch is silent.
 pub fn clear_attention() {
     if let Some(path) = attention_path() {
-        let _ = std::fs::remove_file(path);
+        remove_attention_file(&path);
     }
+}
+
+/// Remove the sentinel at `path`, one of [`all_attention_paths`].
+/// Best-effort: a missing file or a permission glitch is silent.
+fn remove_attention_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// S1b — clear EVERY sentinel unconditionally (re-enroll resolves all
 /// reasons, including `rollback_failed`).
 pub fn clear_all_attention() {
     for path in all_attention_paths() {
-        let _ = std::fs::remove_file(path);
+        remove_attention_file(&path);
     }
 }
 
@@ -265,7 +271,7 @@ pub fn clear_attention_on_healthy_connect_from(running_version: &str) {
         if !should_clear_on_healthy_connect(&info, running_version) {
             continue;
         }
-        let _ = std::fs::remove_file(&path);
+        remove_attention_file(&path);
     }
 }
 
@@ -679,5 +685,209 @@ mod tests {
             "before FR-53: names none"
         );
         assert!(read_attention_from(&[]).is_empty());
+    }
+
+    /// FR-145 P3a — the machine attention file, each case in a child process
+    /// of this test binary: a case names its own stand-in for the machine's
+    /// `%ProgramData%` (`appdirs::test_fixture::program_data_is`), which is
+    /// process-wide. Writing into a sealed folder takes SYSTEM's or an
+    /// elevated administrator's token, so a case says so and stops
+    /// unelevated, and fails in CI's elevated lane.
+    #[cfg(windows)]
+    mod in_the_machine_folder {
+        use std::path::{Path, PathBuf};
+
+        use super::super::{
+            ATTENTION_FILENAME, REASON_AUTH, raise_attention_at_with_reason, remove_attention_file,
+        };
+        use crate::machine_tree::test_support::{
+            aces, elevated_or_skip, icacls, junction, local_guest, owner, program_data, protected,
+            sddl,
+        };
+
+        const ROOT: &str = "ROOMLER_NODE_TEST_ATTENTION_ROOT";
+        const CHECKED: &str = "attention case: checked";
+
+        /// The parent's half: a stand-in `%ProgramData%` with the machine
+        /// folder below it, owned by Administrators, and a folder beside it
+        /// that nothing names; then the case `name` in a child, which must say
+        /// it ran.
+        fn run(name: &str, case: &str) {
+            run_with(name, case, &[]);
+        }
+
+        /// [`run`], with `env` set for the child.
+        fn run_with(name: &str, case: &str, env: &[(&str, &str)]) {
+            if !elevated_or_skip(case) {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let folder = pd.join("roomler").join("roomler");
+            std::fs::create_dir_all(&folder).unwrap();
+            for dir in [folder.parent().unwrap(), &folder] {
+                assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+            }
+            std::fs::create_dir_all(root.path().join("elsewhere")).unwrap();
+            let module = module_path!();
+            let test = format!(
+                "{}::{name}",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(ROOT, root.path())
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+        }
+
+        /// The child's half: the stand-in, before anything names the machine
+        /// tree. `None` in the parent.
+        fn child() -> Option<PathBuf> {
+            let root = PathBuf::from(std::env::var_os(ROOT)?);
+            crate::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            Some(root)
+        }
+
+        fn names_in(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// The machine attention file is written and removed below the
+        /// machine folder the writer holds: with a junction where the machine
+        /// folder goes, nothing is written where it leads, and a file there
+        /// is not removed. Control: in the machine folder the file is
+        /// written with SYSTEM and Administrators alone, Users read, and the
+        /// removal takes it.
+        #[test]
+        fn the_machine_attention_file_is_written_and_removed_below_the_folder_it_holds() {
+            let Some(root) = child() else {
+                return run(
+                    "the_machine_attention_file_is_written_and_removed_below_the_folder_it_holds",
+                    "the machine attention file and a junction",
+                );
+            };
+            let elsewhere = root.join("elsewhere");
+            let machine = crate::appdirs::machine_global_dir();
+            std::fs::remove_dir(&machine).unwrap();
+            junction(&machine, &elsewhere);
+            let written = raise_attention_at_with_reason(&machine, REASON_AUTH, "a test");
+            assert!(
+                names_in(&elsewhere).is_empty(),
+                "nothing is written where the junction leads: {:?} ({written:?})",
+                names_in(&elsewhere)
+            );
+            assert!(written.is_err(), "the write is refused");
+            std::fs::write(elsewhere.join(ATTENTION_FILENAME), b"theirs").unwrap();
+            remove_attention_file(&machine.join(ATTENTION_FILENAME));
+            assert_eq!(
+                std::fs::read(elsewhere.join(ATTENTION_FILENAME)).ok(),
+                Some(b"theirs".to_vec()),
+                "nothing is removed where the junction leads"
+            );
+
+            // Control: the machine folder itself.
+            std::fs::remove_dir(&machine).unwrap();
+            std::fs::create_dir(&machine).unwrap();
+            assert!(icacls(&machine, &["/setowner", "*S-1-5-32-544"]));
+            let path = raise_attention_at_with_reason(&machine, REASON_AUTH, "a test")
+                .expect("written in the machine folder");
+            assert_eq!(path, machine.join(ATTENTION_FILENAME));
+            let shape = sddl(&path);
+            let mut got = aces(&shape);
+            got.sort();
+            assert!(
+                owner(&shape) == "BA"
+                    && protected(&shape)
+                    && got == ["A;;0x1200a9;;;BU", "A;;FA;;;BA", "A;;FA;;;SY"],
+                "SYSTEM and Administrators alone, Users read: {shape}"
+            );
+            remove_attention_file(&path);
+            assert!(!path.exists(), "removed");
+            println!("{CHECKED}");
+        }
+
+        /// A machine folder that an account that is not an administrator owns
+        /// is left as found: no attention file is written in it, and its owner
+        /// and DACL stay as they were.
+        #[test]
+        fn the_machine_attention_file_leaves_a_folder_another_account_owns_as_found() {
+            let Some(_root) = child() else {
+                return run(
+                    "the_machine_attention_file_leaves_a_folder_another_account_owns_as_found",
+                    "the machine attention file in a folder another account owns",
+                );
+            };
+            let machine = crate::appdirs::machine_global_dir();
+            let other = local_guest().unwrap_or_else(|| "S-1-5-32-545".to_string());
+            assert!(icacls(&machine, &["/setowner", &format!("*{other}")]));
+            let found = sddl(&machine);
+            let written = raise_attention_at_with_reason(&machine, REASON_AUTH, "a test");
+            assert!(written.is_err(), "refused: {written:?}");
+            assert!(names_in(&machine).is_empty(), "{:?}", names_in(&machine));
+            assert_eq!(sddl(&machine), found, "as found");
+            println!("{CHECKED}");
+        }
+
+        /// With `ROOMLERD_MACHINE_TREE_HELD=0` the machine attention file and
+        /// the machine config are written by path, as before they held their
+        /// folders: the attention file is made with what its folder hands
+        /// down, the fresh save leaves a tree the check judges the machine's,
+        /// and each site logs one WARN that names the switch.
+        #[test]
+        fn with_the_switch_at_0_the_machine_folder_is_written_by_path() {
+            let Some(_root) = child() else {
+                return run_with(
+                    "with_the_switch_at_0_the_machine_folder_is_written_by_path",
+                    "the machine folder's writers with the switch at 0",
+                    &[("ROOMLERD_MACHINE_TREE_HELD", "0")],
+                );
+            };
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
+                .with_target(false)
+                .finish();
+            roomler_log_capture::with_default(subscriber, || {
+                let machine = crate::appdirs::machine_global_dir();
+                let path = raise_attention_at_with_reason(&machine, REASON_AUTH, "a test")
+                    .expect("written");
+                assert!(!protected(&sddl(&path)), "by path: {}", sddl(&path));
+
+                let tree = crate::machine_tree::MachineTree::here();
+                let mut cfg = crate::config::test_fixture();
+                cfg.server_url = "https://a.invalid".into();
+                crate::config::save_fresh(&tree.config(), &cfg).expect("saved");
+                crate::machine_tree::check(&tree).expect("the machine's");
+            });
+            let text = log.text();
+            for site in ["attention file", "config", "machine tree"] {
+                assert_eq!(
+                    text.lines()
+                        .filter(|l| l.contains("WARN")
+                            && l.contains(&format!("{site}: "))
+                            && l.contains("ROOMLERD_MACHINE_TREE_HELD=0"))
+                        .count(),
+                    1,
+                    "one WARN for {site}: {text}"
+                );
+            }
+            println!("{CHECKED}");
+        }
     }
 }

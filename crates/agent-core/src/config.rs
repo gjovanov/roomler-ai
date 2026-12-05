@@ -10143,6 +10143,150 @@ tenant_id = "tid2"
                 sddls("M-f-save-repair", &entries(&b))
             );
         }
+
+        /// The names in `dir`, sorted.
+        fn names_in(dir: &std::path::Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// FR-145 P3a — an elevated save that writes a fresh config into a
+        /// tree the check judges not the machine's, every folder on the way
+        /// owned by SYSTEM or Administrators, leaves a tree the next check
+        /// judges the machine's: a machine folder Users may add to, a drifted
+        /// tree, and a config another account owns.
+        #[test]
+        fn an_elevated_fresh_save_leaves_a_tree_the_check_judges_the_machines() {
+            if !elevated_or_skip("a fresh save into a tree that was not the machine's") {
+                return;
+            }
+            for case in ["an open folder", "a drifted tree", "a config another owns"] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = match case {
+                    "an open folder" => {
+                        let tree = waiting_tree(root.path());
+                        std::fs::write(tree.config(), minimal_toml()).unwrap();
+                        tree
+                    }
+                    "a drifted tree" => unsealed_tree(root.path()),
+                    _ => {
+                        let tree = enrolled_tree(root.path());
+                        assert!(icacls(
+                            &tree.config(),
+                            &["/setowner", &format!("*{}", other_account())]
+                        ));
+                        tree
+                    }
+                };
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+                }
+                assert!(
+                    crate::machine_tree::check(&tree).is_err(),
+                    "{case}: not the machine's"
+                );
+                stand_in(&tree);
+                save_fresh(&tree.config(), &test_fixture())
+                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert_eq!(crate::machine_tree::check(&tree), Ok(()), "{case}");
+            }
+        }
+
+        /// FR-145 P3a — a save where the machine folder, or its parent, is
+        /// owned by an account that is not an administrator leaves the tree
+        /// exactly as found: every owner and DACL, what the folder holds, and
+        /// the config. The check still refuses the tree, and the save says
+        /// why, naming the folder.
+        #[test]
+        fn a_save_leaves_a_folder_or_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("a save in a tree another account owns") {
+                return;
+            }
+            for theirs in ["the machine folder", "the parent"] {
+                for fresh in [true, false] {
+                    let root = tempfile::tempdir().unwrap();
+                    let (tree, mut entries) = waiting_with_staging(root.path());
+                    std::fs::write(tree.config(), minimal_toml()).unwrap();
+                    entries.push(tree.config());
+                    let dir = match theirs {
+                        "the parent" => tree.parent(),
+                        _ => tree.folder(),
+                    };
+                    assert!(icacls(
+                        dir,
+                        &["/setowner", &format!("*{}", other_account())]
+                    ));
+                    let found = sddls("P3a-T2-before", &entries);
+                    let held = names_in(tree.folder());
+                    stand_in(&tree);
+                    let saved = if fresh {
+                        save_fresh(&tree.config(), &test_fixture())
+                    } else {
+                        save(&tree.config(), &test_fixture())
+                    };
+                    let why = format!("{:#}", saved.expect_err("the save is refused"));
+                    assert!(
+                        why.contains(&dir.display().to_string()) && why.contains("owned by"),
+                        "{theirs}: {why}"
+                    );
+                    assert_eq!(sddls("P3a-T2-after", &entries), found, "{theirs}: as found");
+                    assert_eq!(
+                        names_in(tree.folder()),
+                        held,
+                        "{theirs}: nothing set aside or written"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(tree.config()).unwrap(),
+                        minimal_toml()
+                    );
+                    assert!(
+                        crate::machine_tree::check(&tree).is_err(),
+                        "{theirs}: still refused"
+                    );
+                }
+            }
+        }
+
+        /// FR-145 P3a — a machine save makes nothing through a link on the
+        /// way: a junction where the parent goes, or where the machine folder
+        /// goes, to an empty folder elsewhere. The save is refused, and the
+        /// folder the link leads to stays empty.
+        #[test]
+        fn a_machine_save_makes_nothing_through_a_link_on_the_way() {
+            if !elevated_or_skip("a machine save beside a junction") {
+                return;
+            }
+            for at in ["the parent", "the machine folder"] {
+                let root = tempfile::tempdir().unwrap();
+                let pd = program_data(root.path());
+                let elsewhere = root.path().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                let parent = pd.join("roomler");
+                if at == "the parent" {
+                    junction(&parent, &elsewhere);
+                } else {
+                    std::fs::create_dir(&parent).unwrap();
+                    assert!(icacls(&parent, &["/setowner", "*S-1-5-32-544"]));
+                    junction(&parent.join("roomler"), &elsewhere);
+                }
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                let saved = save_fresh(&tree.config(), &test_fixture());
+                assert!(saved.is_err(), "{at}: refused");
+                assert!(
+                    names_in(&elsewhere).is_empty(),
+                    "{at}: nothing made where it leads: {:?}",
+                    names_in(&elsewhere)
+                );
+            }
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only

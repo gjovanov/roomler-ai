@@ -942,6 +942,11 @@ impl AgentPeer {
         // FR-102 P9c — the carrier slot, recorded once after `Connected`.
         // FR-148 AC33: and reconciled with the viewer's report after that.
         let carrier: Arc<crate::session_carrier::CarrierRecord> = Arc::default();
+        // FR-145 P3a — whether this worker writes the peer-presence lock, by
+        // its role, decided once for the session.
+        #[cfg(all(feature = "system-context", target_os = "windows"))]
+        let writes_lock =
+            crate::system_context::peer_presence::writes_the_lock(is_system_context_worker());
         {
             let tx = outbound.clone();
             let carrier_slot = carrier.clone();
@@ -984,21 +989,15 @@ impl AgentPeer {
                 Box::pin(async move {
                     #[cfg(all(feature = "system-context", target_os = "windows"))]
                     {
-                        match s {
-                            RTCPeerConnectionState::Connected => {
-                                if let Err(e) = crate::system_context::peer_presence::signal_connected() {
-                                    tracing::warn!(%e, "peer_presence::signal_connected failed — supervisor cannot swap to SystemContext worker");
-                                }
-                            }
+                        use crate::system_context::peer_presence::{self, PeerState};
+                        let state = match s {
+                            RTCPeerConnectionState::Connected => PeerState::Connected,
                             RTCPeerConnectionState::Disconnected
                             | RTCPeerConnectionState::Closed
-                            | RTCPeerConnectionState::Failed => {
-                                if let Err(e) = crate::system_context::peer_presence::signal_disconnected() {
-                                    tracing::debug!(%e, "peer_presence::signal_disconnected — already gone or unreachable");
-                                }
-                            }
-                            _ => {}
-                        }
+                            | RTCPeerConnectionState::Failed => PeerState::Gone,
+                            _ => PeerState::Other,
+                        };
+                        peer_presence::on_peer_state(writes_lock, state);
                     }
                     if matches!(s, RTCPeerConnectionState::Failed) {
                         let _ = tx
@@ -1021,7 +1020,7 @@ impl AgentPeer {
         // peer connection drops or fails — its `Arc<RTCPeerConnection>`
         // weak-clone won't keep the connection alive.
         #[cfg(all(feature = "system-context", target_os = "windows"))]
-        {
+        if writes_lock {
             let pc_for_heartbeat = std::sync::Arc::downgrade(&pc);
             tokio::spawn(async move {
                 use crate::system_context::peer_presence;

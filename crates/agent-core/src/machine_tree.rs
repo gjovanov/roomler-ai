@@ -1968,6 +1968,14 @@ impl HeldFile {
         win::read_to_end(&self.file, &self.path, max_len).map(Some)
     }
 
+    /// FR-145 P3a — when the file was last written, read through this handle.
+    pub fn modified(&self) -> Result<std::time::SystemTime, String> {
+        self.file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
     /// Delete the file through this handle (`FileDispositionInfo`), never by
     /// its name. Opened [`OpenFor::Delete`].
     pub fn delete(self) -> Result<(), String> {
@@ -6944,6 +6952,40 @@ pub(crate) mod tests {
                 "the reason names the entry: {why}"
             );
             assert_eq!(sddl(&elsewhere), target);
+        }
+
+        /// FR-145 P3a — the adoption takes nothing through a link on the way:
+        /// with a junction where the parent goes, to a tree whose machine
+        /// folder another account owns, the machine folder's adoption is
+        /// refused, naming the link, and the folder it leads to keeps its
+        /// owner and DACL. The parent's adoption and the repair leave it too.
+        #[test]
+        fn the_adoption_takes_nothing_through_a_link_on_the_way() {
+            if !elevated_or_skip("the adoption beside a junction on the way") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let program_data = root.path().join("ProgramData");
+            std::fs::create_dir(&program_data).unwrap();
+            set_dacl(&program_data, PROGRAM_DATA);
+            let elsewhere = root.path().join("elsewhere");
+            let theirs = elsewhere.join("roomler");
+            std::fs::create_dir_all(&theirs).unwrap();
+            let other = local_guest().unwrap_or_else(|| USERS.to_string());
+            assert!(icacls(&theirs, &["/setowner", &format!("*{other}")]));
+            let parent = program_data.join("roomler");
+            junction(&parent, &elsewhere);
+            let tree = MachineTree::under(&parent);
+            let target = sddl(&theirs);
+            let why = adopt_machine_folder(&tree).expect_err("never taken over");
+            assert!(
+                why.contains(&parent.display().to_string()),
+                "the reason names the link: {why}"
+            );
+            assert_eq!(sddl(&theirs), target, "the folder it leads to");
+            assert!(adopt_machine_parent(&tree).is_err(), "the parent, never");
+            let _ = repair(&tree, true);
+            assert_eq!(sddl(&theirs), target, "after the repair too");
         }
 
         /// `path` opened for reading by a handle that shares reading and

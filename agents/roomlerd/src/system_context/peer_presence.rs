@@ -63,8 +63,17 @@
 //! and "file is too old".
 
 use std::fs;
+#[cfg(target_os = "windows")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
+
+/// The lock's folder, directly below the machine's `%PROGRAMDATA%`, and the
+/// lock's file name in it.
+#[cfg(target_os = "windows")]
+const LOCK_FOLDER: &str = "roomler-agent";
+#[cfg(target_os = "windows")]
+const LOCK_FILE: &str = "peer-connected.lock";
 
 /// How often the worker should call [`signal_connected`] while a
 /// controller is connected. The supervisor checks at its loop
@@ -83,13 +92,70 @@ pub const PRESENCE_MAX_AGE: Duration = Duration::from_secs(15);
 pub fn marker_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        crate::appdirs::machine_program_data()
-            .join("roomler-agent")
-            .join("peer-connected.lock")
+        marker_path_in(&crate::appdirs::machine_program_data())
     }
     #[cfg(not(target_os = "windows"))]
     {
         PathBuf::from("/tmp/roomler-agent/peer-connected.lock")
+    }
+}
+
+/// [`marker_path`] below `base`: the machine's `%PROGRAMDATA%`, or a test's
+/// stand-in.
+#[cfg(target_os = "windows")]
+pub fn marker_path_in(base: &Path) -> PathBuf {
+    base.join(LOCK_FOLDER).join(LOCK_FILE)
+}
+
+/// FR-145 P3a — whether this worker writes the lock. `system_context`: it
+/// runs as SYSTEM (`worker_role::probe_self`).
+pub fn writes_the_lock(system_context: bool) -> bool {
+    let _ = system_context;
+    true
+}
+
+/// What a change of the peer connection's state means for the lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// `Connected`: the lock is written.
+    Connected,
+    /// `Disconnected`, `Closed` or `Failed`: the lock is removed.
+    Gone,
+    /// Anything else: nothing.
+    Other,
+}
+
+/// The peer's state hook: the lock written or removed for `state`, when this
+/// worker writes it (`writes`, from [`writes_the_lock`]).
+#[cfg(target_os = "windows")]
+pub fn on_peer_state(writes: bool, state: PeerState) {
+    on_peer_state_in(writes, state, &crate::appdirs::machine_program_data());
+}
+
+/// [`on_peer_state`] below `base` ([`marker_path_in`]).
+#[cfg(target_os = "windows")]
+pub fn on_peer_state_in(writes: bool, state: PeerState, base: &Path) {
+    if !writes {
+        return;
+    }
+    match state {
+        PeerState::Connected => {
+            if let Err(e) = signal_connected_in(base) {
+                tracing::warn!(
+                    %e,
+                    "peer_presence::signal_connected failed — supervisor cannot swap to SystemContext worker"
+                );
+            }
+        }
+        PeerState::Gone => {
+            if let Err(e) = signal_disconnected_in(base) {
+                tracing::debug!(
+                    %e,
+                    "peer_presence::signal_disconnected — already gone or unreachable"
+                );
+            }
+        }
+        PeerState::Other => {}
     }
 }
 
@@ -113,21 +179,44 @@ pub fn marker_path() -> PathBuf {
 /// — `peer-presence-status` self-write probe showed `signal_connected:
 /// OK; post-write age=2162s` after a successful write.
 pub fn signal_connected() -> std::io::Result<()> {
-    let path = marker_path();
-    if let Some(parent) = path.parent() {
-        // Best-effort directory creation. Errors-on-already-exists
-        // are normal and ignored by `create_dir_all`. Errors-on-
-        // permission-denied surface up — caller logs and moves on.
-        fs::create_dir_all(parent)?;
+    #[cfg(target_os = "windows")]
+    {
+        signal_connected_in(&crate::appdirs::machine_program_data())
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        write_by_path(&marker_path())
+    }
+}
+
+/// [`signal_connected`] below `base` ([`marker_path_in`]).
+#[cfg(target_os = "windows")]
+pub fn signal_connected_in(base: &Path) -> std::io::Result<()> {
+    write_by_path(&marker_path_in(base))
+}
+
+/// The lock's body: the current unix time, newline-terminated, so every write
+/// changes it ([`signal_connected`]).
+fn body() -> String {
     let now_secs = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     // Newline-terminated decimal so a human running `Get-Content` sees
     // a clean unix epoch they can compare against `Get-Date -UFormat %s`.
-    let body = format!("{now_secs}\n");
-    fs::write(&path, body.as_bytes())?;
+    format!("{now_secs}\n")
+}
+
+/// The lock written at `path` by its path, its folder made when it is not
+/// there.
+fn write_by_path(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        // Best-effort directory creation. Errors-on-already-exists
+        // are normal and ignored by `create_dir_all`. Errors-on-
+        // permission-denied surface up — caller logs and moves on.
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, body().as_bytes())?;
     Ok(())
 }
 
@@ -135,8 +224,25 @@ pub fn signal_connected() -> std::io::Result<()> {
 /// `Disconnected` / `Closed` / `Failed`. Idempotent — `NotFound` is
 /// not an error.
 pub fn signal_disconnected() -> std::io::Result<()> {
-    let path = marker_path();
-    match fs::remove_file(&path) {
+    #[cfg(target_os = "windows")]
+    {
+        signal_disconnected_in(&crate::appdirs::machine_program_data())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        remove_by_path(&marker_path())
+    }
+}
+
+/// [`signal_disconnected`] below `base` ([`marker_path_in`]).
+#[cfg(target_os = "windows")]
+pub fn signal_disconnected_in(base: &Path) -> std::io::Result<()> {
+    remove_by_path(&marker_path_in(base))
+}
+
+/// The lock at `path` removed by its path; `NotFound` is not an error.
+fn remove_by_path(path: &std::path::Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -179,7 +285,24 @@ pub struct Snapshot {
 /// raw observability data the supervisor + CLI use to differentiate
 /// "no controller connected" from "marker write failed".
 pub fn snapshot() -> Snapshot {
-    let path = marker_path();
+    #[cfg(target_os = "windows")]
+    {
+        snapshot_in(&crate::appdirs::machine_program_data())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        snapshot_at(marker_path())
+    }
+}
+
+/// [`snapshot`] below `base` ([`marker_path_in`]). Makes nothing.
+#[cfg(target_os = "windows")]
+pub fn snapshot_in(base: &Path) -> Snapshot {
+    snapshot_at(marker_path_in(base))
+}
+
+/// The lock at `path`, read by its path.
+fn snapshot_at(path: PathBuf) -> Snapshot {
     match fs::metadata(&path) {
         Ok(meta) => match meta.modified() {
             Ok(mtime) => match SystemTime::now().duration_since(mtime) {
@@ -391,6 +514,219 @@ mod tests {
         // when the file is missing (proxy for stale).
         let _ = signal_disconnected();
         assert!(!is_signaled());
+    }
+
+    /// FR-145 P3a — the lock below a stand-in `%PROGRAMDATA%` made by
+    /// `machine_tree::test_support`, never this computer's: none of these
+    /// takes `MARKER_LOCK`. Owners and seals take an elevated token.
+    #[cfg(target_os = "windows")]
+    mod below_a_stand_in {
+        use super::super::*;
+        use roomler_node_core::machine_tree::test_support::{
+            USERS, aces, elevated_or_skip, icacls, junction, local_guest, owner, program_data,
+            protected, sddl,
+        };
+
+        /// The names in `dir`, sorted; none when it is not there.
+        fn entries_of(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// `got`'s ACEs, sorted.
+        fn sorted_aces(got: &str) -> Vec<String> {
+            let mut entries = aces(got);
+            entries.sort();
+            entries
+        }
+
+        /// SYSTEM and Administrators alone may change it, Users read it:
+        /// `Seal::Readable` on a folder (`folder`) or a file.
+        fn sealed_readable(got: &str, folder: bool) -> bool {
+            let want: &[&str] = if folder {
+                &["A;OICI;0x1200a9;;;BU", "A;OICI;FA;;;BA", "A;OICI;FA;;;SY"]
+            } else {
+                &["A;;0x1200a9;;;BU", "A;;FA;;;BA", "A;;FA;;;SY"]
+            };
+            owner(got) == "BA" && protected(got) && sorted_aces(got) == want
+        }
+
+        /// What `f` logs, as the daemon's log file writes it.
+        fn logged(f: impl FnOnce()) -> String {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
+                .with_target(false)
+                .finish();
+            roomler_log_capture::with_default(subscriber, f);
+            log.text()
+        }
+
+        /// A worker that is not SYSTEM writes and removes nothing, and logs
+        /// no WARN: the role decides it, once, before any write.
+        #[test]
+        fn a_worker_that_is_not_system_writes_and_logs_nothing() {
+            if !elevated_or_skip("the lock of a worker that is not SYSTEM") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            assert!(writes_the_lock(true), "a SYSTEM worker writes the lock");
+            let writes = writes_the_lock(false);
+            let text = logged(|| {
+                tracing::warn!("the control line");
+                on_peer_state_in(writes, PeerState::Connected, &pd);
+                on_peer_state_in(writes, PeerState::Gone, &pd);
+            });
+            assert!(text.contains("the control line"), "the capture: {text}");
+            assert_eq!(
+                text.lines().filter(|l| l.contains("WARN")).count(),
+                1,
+                "no WARN but the control: {text}"
+            );
+            assert!(!writes, "a worker that is not SYSTEM writes no lock");
+            assert!(entries_of(&pd).is_empty(), "{:?}", entries_of(&pd));
+        }
+
+        /// A SYSTEM worker writes the lock below the folder it holds, sealed
+        /// for Users to read, and removes it there. With a junction where
+        /// the folder goes, nothing is written or removed where it leads.
+        #[test]
+        fn a_system_worker_writes_and_removes_the_lock_below_the_folder_it_holds() {
+            if !elevated_or_skip("the lock of a SYSTEM worker") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let lock = marker_path_in(&pd);
+            let folder = lock.parent().unwrap().to_path_buf();
+            signal_connected_in(&pd).expect("written");
+            let body = fs::read_to_string(&lock).unwrap();
+            assert!(
+                body.ends_with('\n') && body.trim_end().parse::<u64>().is_ok(),
+                "{body:?}"
+            );
+            assert!(sealed_readable(&sddl(&folder), true), "{}", sddl(&folder));
+            assert!(sealed_readable(&sddl(&lock), false), "{}", sddl(&lock));
+            signal_connected_in(&pd).expect("written again");
+            assert!(snapshot_in(&pd).fresh);
+            signal_disconnected_in(&pd).expect("removed");
+            assert!(!lock.exists(), "removed");
+            assert!(signal_disconnected_in(&pd).is_ok(), "nothing to remove");
+
+            let elsewhere = root.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join(LOCK_FILE), b"theirs").unwrap();
+            fs::remove_dir(&folder).unwrap();
+            junction(&folder, &elsewhere);
+            let _ = signal_disconnected_in(&pd);
+            let _ = signal_connected_in(&pd);
+            assert_eq!(entries_of(&elsewhere), [LOCK_FILE]);
+            assert_eq!(
+                fs::read(elsewhere.join(LOCK_FILE)).unwrap(),
+                b"theirs",
+                "nothing is written or removed where the junction leads"
+            );
+        }
+
+        /// The lock's folder, when an account that is not an administrator
+        /// owns it, is moved aside whole and a sealed one made.
+        #[test]
+        fn a_lock_folder_another_account_owns_is_moved_aside() {
+            if !elevated_or_skip("the lock's folder another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let folder = pd.join(LOCK_FOLDER);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("theirs.txt"), b"theirs").unwrap();
+            let other = local_guest().unwrap_or_else(|| USERS.to_string());
+            assert!(icacls(&folder, &["/setowner", &format!("*{other}")]));
+            signal_connected_in(&pd).expect("written");
+            let names = entries_of(&pd);
+            assert!(
+                names.len() == 2
+                    && names[0] == LOCK_FOLDER
+                    && names[1].starts_with(&format!("{LOCK_FOLDER}.moved-")),
+                "{names:?}"
+            );
+            let aside = pd.join(&names[1]);
+            assert_eq!(fs::read(aside.join("theirs.txt")).unwrap(), b"theirs");
+            assert_eq!(entries_of(&folder), [LOCK_FILE]);
+            assert!(sealed_readable(&sddl(&folder), true), "{}", sddl(&folder));
+        }
+
+        /// The lock's folder, when Administrators own it, is sealed in place:
+        /// the lock it holds is sealed, and a file of another name keeps what
+        /// it had.
+        #[test]
+        fn a_lock_folder_administrators_own_is_sealed_in_place() {
+            if !elevated_or_skip("the lock's folder Administrators own") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let folder = pd.join(LOCK_FOLDER);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(LOCK_FILE), b"1\n").unwrap();
+            fs::write(folder.join("other.txt"), b"other").unwrap();
+            for path in [&folder, &folder.join(LOCK_FILE), &folder.join("other.txt")] {
+                assert!(icacls(path, &["/setowner", "*S-1-5-32-544"]));
+            }
+            let other_before = sddl(&folder.join("other.txt"));
+            signal_connected_in(&pd).expect("written");
+            assert_eq!(entries_of(&pd), [LOCK_FOLDER], "nothing moved aside");
+            assert!(sealed_readable(&sddl(&folder), true), "{}", sddl(&folder));
+            let lock = folder.join(LOCK_FILE);
+            assert!(sealed_readable(&sddl(&lock), false), "{}", sddl(&lock));
+            assert_eq!(sddl(&folder.join("other.txt")), other_before);
+        }
+
+        /// The status reads the lock and makes nothing, and never reads it
+        /// through a link.
+        #[test]
+        fn the_status_reads_the_lock_and_makes_nothing() {
+            if !elevated_or_skip("the status of the lock") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let none = snapshot_in(&pd);
+            assert!(
+                !none.exists && !none.fresh && none.age.is_none(),
+                "{none:?}"
+            );
+            assert!(entries_of(&pd).is_empty(), "nothing made");
+
+            let folder = pd.join(LOCK_FOLDER);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(LOCK_FILE), b"1\n").unwrap();
+            let some = snapshot_in(&pd);
+            assert!(
+                some.exists && some.fresh && some.age.is_some_and(|a| a <= PRESENCE_MAX_AGE),
+                "{some:?}"
+            );
+            assert_eq!(entries_of(&folder), [LOCK_FILE], "nothing made");
+
+            let elsewhere = root.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join(LOCK_FILE), b"1\n").unwrap();
+            fs::remove_file(folder.join(LOCK_FILE)).unwrap();
+            fs::remove_dir(&folder).unwrap();
+            junction(&folder, &elsewhere);
+            let linked = snapshot_in(&pd);
+            assert!(
+                !linked.exists && !linked.fresh && linked.error.is_some(),
+                "never read through a link: {linked:?}"
+            );
+        }
     }
 }
 // RETIRED-NAME-ANCHOR-END

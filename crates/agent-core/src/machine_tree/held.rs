@@ -380,17 +380,68 @@ impl HeldPath {
     /// the machine's `ProgramData` is refused.
     pub fn machine(target: &Path, seal: Seal) -> Result<Self, Refusal> {
         let base = crate::appdirs::machine_program_data();
-        let names = names_of(target, &base)?;
-        let mut held = Self::base(&base)?;
+        Self::machine_from(&base, target, Some(seal), false).map(|held| held.expect("made"))
+    }
+
+    /// FR-145 P3a — the walk of a writer of the machine folder's own files
+    /// and of its parent's (the machine config, the attempt record, the
+    /// machine attention file, the companion's launch marker): from `base`,
+    /// the machine's `%ProgramData%` (or a test's stand-in), down to
+    /// `target` as [`HeldPath::machine`] walks, and the parent and the
+    /// machine folder must each be owned by an administrator of this
+    /// computer (SYSTEM, Administrators, TrustedInstaller, or a member's own
+    /// account). One owned by another account is refused
+    /// ([`Why::Foreign`]) where the walk meets it, before anything is made,
+    /// sealed, moved or written in it.
+    pub fn machine_owned(base: &Path, target: &Path, seal: Seal) -> Result<Self, Refusal> {
+        Self::machine_from(base, target, Some(seal), true).map(|held| held.expect("made"))
+    }
+
+    /// FR-145 P3a — [`HeldPath::machine_owned`] for a removal: it makes
+    /// nothing. `Ok(None)`: a folder on the way, or `target`, is not there.
+    pub fn machine_owned_if_there(base: &Path, target: &Path) -> Result<Option<Self>, Refusal> {
+        Self::machine_from(base, target, None, true)
+    }
+
+    /// The machine walk: `seal` makes what is not there (and gives the last
+    /// name below the machine folder the leaf policy); `None` makes
+    /// nothing. `owned`: the parent and the machine folder must each be an
+    /// administrator's.
+    fn machine_from(
+        base: &Path,
+        target: &Path,
+        seal: Option<Seal>,
+        owned: bool,
+    ) -> Result<Option<Self>, Refusal> {
+        let names = names_of(target, base)?;
+        let mut held = Self::base(base)?;
         for (i, name) in names.iter().enumerate() {
-            let step = if i + 1 == names.len() && i >= 2 {
-                Step::Leaf(seal)
-            } else {
-                Step::Make(seal)
+            let step = match seal {
+                Some(seal) if i + 1 == names.len() && i >= 2 => Step::Leaf(seal),
+                Some(seal) => Step::Make(seal),
+                None => Step::Open { through: false },
             };
-            held = held.step(name, step)?.ok_or_else(|| absent(&held, name))?;
+            held = match held.step(name, step)? {
+                Some(next) => next,
+                None if seal.is_none() => return Ok(None),
+                None => return Err(absent(&held, name)),
+            };
+            if owned && i < 2 {
+                held.owned_by_an_administrator()?;
+            }
         }
-        Ok(held.ready())
+        Ok(Some(held.ready()))
+    }
+
+    /// This folder's owner, read through its handle, is an administrator of
+    /// this computer ([`win::is_administrator`]); otherwise [`Why::Foreign`].
+    fn owned_by_an_administrator(&self) -> Result<(), Refusal> {
+        let sd = win::read_sd(self.handle()).map_err(|e| self.refuse(Why::Io(e)))?;
+        if win::is_administrator(&sd.owner) {
+            Ok(())
+        } else {
+            Err(self.refuse(Why::Foreign { owner: sd.owner }))
+        }
     }
 
     /// `base(base)`, then [`HeldPath::walk`] down the names of `dir` below it.
