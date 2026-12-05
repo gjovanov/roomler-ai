@@ -8043,7 +8043,7 @@ to-activate, so the browser never sees a bait-and-switch.
   |---|---|---|
   | `roomlerd-system-capture` | capture open | `worker_main`, `agents/roomlerd/src/system_context/capture_pump.rs:441` |
   | `roomlerd-layout-set` | `rc:layout.set` | `spawn_set_layout`, `agents/roomlerd/src/input/layout.rs:366` |
-  | `roomlerd-system-input` | process | `SystemContextInjector::new`, `agents/roomlerd/src/input/system_context_backend.rs:117` |
+  | `roomlerd-system-input` | process | `SystemContextInjector::new`, `agents/roomlerd/src/input/system_context_backend.rs:125` |
   | `roomlerd-system-cursor` | cursor channel | `InputDesktop::on_this_thread`, `agents/roomlerd/src/system_context/cursor_follow.rs:113` |
 
   `DesktopThread::start` puts the process on `WinSta0` once a process,
@@ -8064,7 +8064,12 @@ to-activate, so the browser never sees a bait-and-switch.
   `gpu-cross` proof's child binds on its own: a one-thread process that
   exits after its one run. The cells count each thread kind's handles in
   a process of their own (`handle_cell::alone`), since beside the other
-  tests a leak of one handle a run once read as none.
+  tests a leak of one handle a run once read as none. A cell counts only
+  where its test's user opens the input desktop; elsewhere it prints a
+  `skipped:` line and passes, so its `ok` says only that it built and did
+  not fail. CI's two Windows test lanes run the cells again with their
+  output, and each step fails unless every cell printed its count (#4858;
+  [testing.md](testing.md), "CI & special lanes").
 - **Clipboard DC** (0.1.32): thread-pinned `arboard::Clipboard` worker;
   JSON protocol `clipboard:read` / `clipboard:write` /
   `clipboard:content` / `clipboard:error` with `req_id` round-trip
