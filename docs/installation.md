@@ -194,7 +194,7 @@ downcasting each, never by reading its text, and the words follow from it
 | `name_not_resolved` | `NameNotResolved`, from the wizard's own resolver (`crates/roomler-setup-core/src/http.rs:105`) |
 | `secure_connection_failed` | `native_tls::Error`, raised in the handshake: an untrusted certificate, or a handshake a middlebox cut, so the words name the usual cause rather than claim one (`failure.rs:313`) |
 | `connection_refused`, `timed_out` | the `io::Error` kind under a request, `reqwest::Error::is_timeout()`; an enroll that ran out after it was sent says that its token may have been used (#4815, below) |
-| `status` | `HttpStatus` (`http.rs:155`), the enroll's `EnrollRejected`, `reqwest::Error::status()` |
+| `status` | `HttpStatus` (`crates/roomler-setup-core/src/http.rs:155`), the enroll's `EnrollRejected`, `reqwest::Error::status()` |
 | `bad_answer`, `unreachable` | an answer that does not decode, any other request error |
 | `local_file` | an `io::Error` no request raised |
 | `refused` | a `package_step::Refusal`, or words with no cause under them (`Said`) |
@@ -224,7 +224,7 @@ Now the one builder takes the bound: `wizard_shared::http::builder(bound)`
 request, from the connect to the end of the answer's body) and its
 `connect_timeout` (the name, the TCP connect, a proxy's tunnel and the TLS
 handshake). A `Bound` is made only by `Bound::new(total, connect)`
-(`http.rs:66`), which refuses a connect phase with no time, one longer than the
+(`crates/roomler-setup-core/src/http.rs:66`), which refuses a connect phase with no time, one longer than the
 whole, and a whole longer than an hour (`Bound::LONGEST`). Each bound is a
 `const` beside its request, so a refused one fails the build. There is no
 unbounded `Bound`: a request that truly must not time out would have to add one,
@@ -242,9 +242,10 @@ and on a `timeout`, `connect_timeout` or `read_timeout` set anywhere but there.
 | The installer's download | `DOWNLOAD`, `asset_resolver.rs:39` | 15 min | 30 s |
 
 Two requests the wizard makes through the daemon's crate build their clients
-there, each with a bound of its own: the pairing's start and poll (20 s,
-`crates/agent-core/src/pairing.rs:48`) and the removal of a refused ephemeral
-row (3 s, `crates/agent-core/src/enrollment.rs:663`).
+there, on that crate's own builder with a bound of their own (#4865, below):
+the pairing's start and poll (`REQUEST_BOUND`, 20 s,
+`crates/agent-core/src/pairing.rs:53`) and the removal of a refused ephemeral
+row (`UNENROLL`, 3 s, `crates/agent-core/src/enrollment.rs:44`).
 
 **The enroll's 60 s comes from a measurement.** When it was chosen, the slowest
 successful enroll step the wizard's opt-in diagnostics had recorded over 90 days
@@ -289,6 +290,84 @@ made (`crates/modules/fleet/src/agent.rs:404-410`). The server does not answer a
 repeat of a spent token as it answered the first: without a binding to the
 client that sent the first request, a spent token would work again for anyone
 who holds it and knows the machine id, which is no secret.
+
+### Every request the daemon's crate sends has a bound (#4865)
+
+Up to #4865 the enrollment that `roomler-node-core` sends for the daemon and
+the companion had no timeout either: its client was `reqwest::Client::new()`.
+On a network that accepts the connection and never answers, `roomlerd enroll`
+and `roomlerd re-enroll` waited, with no words, for as long as the person did;
+the companion's Enroll and Re-enroll stayed on their spinner; and a join an
+administrator pushed (Add to another organization) never ended on a device
+without the one-row lock.
+
+Now that crate builds every client one way, as the wizard does:
+`roomler_node_core::http::builder(bound)` (`crates/agent-core/src/http.rs:90`)
+sets reqwest's `timeout` and `connect_timeout` from a `Bound` (`crates/agent-core/src/http.rs:41`),
+made only by `Bound::new(total, connect)` (`crates/agent-core/src/http.rs:59`) with the same three
+refusals as the wizard's. The two crates do not depend on each other, so each
+has its own. The test `request_gate`
+(`crates/agent-core/src/request_gate.rs`) parses the crate's source and fails
+on a reqwest client built anywhere but the builder and on a `timeout`,
+`connect_timeout` or `read_timeout` set anywhere but there. On the code before
+#4865 it named nine such sites, in the enrollment, the removal, the pairing's
+two calls and the log upload.
+
+| Request | Its bound | Whole | Connect phase |
+|---|---|---|---|
+| Every enrollment the daemon and the companion send: `roomlerd enroll` (with a token or `--pair`), `roomlerd re-enroll`, a pushed join, the companion's Enroll and Re-enroll | `ENROLL`, `crates/agent-core/src/enrollment.rs:38` | 60 s | 30 s |
+| A pushed join while it holds the one-row lock (root's daemon on a Mac, FR-155 P3b) | `JOIN_EXCHANGE`, `agents/roomlerd/src/one_row/write.rs:53` | 30 s | 15 s |
+| The pairing's start and poll, the wizard's and `roomlerd enroll --pair`'s | `REQUEST_BOUND`, `crates/agent-core/src/pairing.rs:53` | 20 s | 20 s |
+| The removal of a row: an ephemeral device's at its stop, a refused ephemeral row's (#4352) | `UNENROLL`, `enrollment.rs:44` | 3 s | 3 s |
+| A batch of log lines | `UPLOAD_BOUND`, `crates/agent-core/src/logs_upload.rs:422` | 30 s | 30 s |
+
+Only the enrollment's bound is new. The others keep the whole they had, and
+their connect phase may take all of it. The enrollment's 60 s is the wizard's
+`ENROLL`, from the measurement above: the daemon and the companion send the
+same request to the same route. A pushed join under the one-row lock was bounded
+before, by a timer around the whole exchange (30 s), which could not tell a
+request that was sent from one that was not; its bound is now the request's own
+(`agents/roomlerd/src/org_join.rs:150`).
+
+**What a timed-out enrollment says.** Each caller names where the enrollment was
+asked for (`Asked`, `enrollment.rs:347`), and `explained` (`enrollment.rs:433`)
+puts that place's words on an enrollment that ran out of its bound: the server
+did not answer in time, and what to do there. It reads the error's causes for
+reqwest's own timeout (`RanOut::of`, `crates/agent-core/src/http.rs:111`), never their text. When the
+request ran out after its connect phase (`!reqwest::Error::is_connect()`), the
+words add #4815's sentence on the single-use token, in that place's terms. A
+refusal, a refused connection and a name that does not resolve read as before.
+
+| Where | Ran out before the request was sent | Added once it was sent |
+|---|---|---|
+| `roomlerd enroll` (`agents/roomlerd/src/app.rs:3017`) | `Error: enrollment failed`, caused by "the server did not answer in time. Check this computer's network or proxy, then run `roomlerd enroll` again." | "The server may have used the enrollment token before its answer was lost: if `roomlerd enroll` then says the token was already used, get a new one (or pair again) and run it again." |
+| `roomlerd re-enroll` (`app.rs:3523`) | `Error: re-enrollment failed`, caused by the same words, ending "then run `roomlerd re-enroll` again." | "… if `roomlerd re-enroll` then says the token was already used, get a new one and run it again." |
+| a pushed join (`agents/roomlerd/src/org_join.rs:174`), in the device's log as `rc:agent.join_org failed` | "exchanging the pushed enrollment token: the server did not answer in time. Add the device to that organization again (Add to another organization)." | "The server may have used the pushed enrollment token before its answer was lost: if that organization then lists the device as already added, remove it on that organization's Devices page and add it again." |
+| the companion's Enroll (`agents/roomler-desktop/src/commands.rs:752`) | "Enrollment failed: the server did not answer in time. Check this computer's network or proxy, then try again." | "The server may have used the enrollment token before its answer was lost: if trying again says the token was already used, get a new one and enroll with it." |
+| the companion's Re-enroll (`commands.rs:825`) | "Re-enrollment failed: …", the same words | "… get a new one and re-enroll with it." |
+
+Each is followed by its causes, from `POST /api/agent/enroll` to reqwest's
+own. The companion's page puts "Enrollment failed: " or "Re-enrollment failed: "
+before what its command returns (`agents/roomler-desktop/src/front/onboarding.js:201`,
+`:177`), so the command no longer says it too. The server refuses a second use
+of a token with 401 "This enrollment token has already been used"
+(`crates/core/src/error.rs:178`), and an enrollment with a new token for the same
+machine finds the row the lost answer made (`crates/modules/fleet/src/agent.rs:404-410`),
+so a new token is all `roomlerd enroll` and the companion need. A pushed join has
+no token the device could send again: each push mints a new one, and the
+picker greys out an organization that already holds the device's live row
+(`crates/modules/fleet/src/agent_org.rs:366-373`,
+`ui/src/components/admin/AgentsSection.vue:2820-2822`), so that row is removed
+before the next push.
+
+```mermaid
+flowchart LR
+  R["an enrollment:<br/>roomlerd, a pushed join, the companion"] --> C{"connected within 30 s?<br/>15 s for a join under the one-row lock"}
+  C -->|"no"| N["the server did not answer in time:<br/>nothing was sent, the token is unused"]
+  C -->|"yes: the request is sent"| A{"answered within 60 s?<br/>30 s for a join under the one-row lock"}
+  A -->|"yes"| E["enrolled, or the server's refusal, as before"]
+  A -->|"no"| S["the server did not answer in time,<br/>and the token may have been used"]
+```
 
 ## Enrollment — what every path does
 
@@ -366,7 +445,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4289`, `crates/agent-core/src/config.rs:4861`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4293`, `crates/agent-core/src/config.rs:4861`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1016`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -559,7 +638,7 @@ sequenceDiagram
 | | What it does |
 |---|---|
 | the channel (`crates/roomler-setup-core/src/step_channel.rs:166`) | a named pipe the wizard makes before the prompt, named after the step's random stage folder: the first and only instance, local clients only, and SYSTEM and Administrators alone may open it. The wizard takes one connection, the step's: its process id must be the one the shell returned (`:188`). The step opens it with identification as its security quality of service (`:255`), so the wizard can tell who connected and never act as it |
-| what crosses | the server's answer to the enroll (`Issued`, `crates/agent-core/src/enrollment.rs:230`: the server, the device and organization ids, the agent token, the machine id and name, ephemeral) and the five Advanced options, nothing else. The step builds the config with the one literal `enroll` uses (`Issued::into_config`), folds it into the machine config it read itself, and writes only the machine path: no path and no other key is on the wire (`machine_write.rs:583`, `:721`) |
+| what crosses | the server's answer to the enroll (`Issued`, `crates/agent-core/src/enrollment.rs:257`: the server, the device and organization ids, the agent token, the machine id and name, ephemeral) and the five Advanced options, nothing else. The step builds the config with the one literal `enroll` uses (`Issued::into_config`), folds it into the machine config it read itself, and writes only the machine path: no path and no other key is on the wire (`machine_write.rs:583`, `:721`) |
 | who writes | `ConfigWriter::new` (`machine_write.rs:323`): the step's channel when there is one; an elevated wizard in its own process; and a limited wizard never, which stops the install instead (nothing enrolled, the token unused) |
 | a wizard that goes away | the step reads the end of the channel and exits without writing. The service is installed and waits for a machine enrollment ([the SystemContext checklist](operator-systemcontext-smoke.md), step 2a); Setup run again writes it |
 | a step that does not finish | it ends itself after 20 minutes, never in the middle of the write (`machine_write.rs:517`) |
@@ -664,9 +743,9 @@ file is a *normal* answer for that caller.
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
 line and without its run marks, so the next start counts no crash (`agents/roomlerd/src/app/config_at_start.rs:52`,
-`agents/roomlerd/src/app.rs:4111-4116`). With no copy, or one that does not load or holds no enrollment, it stops with
+`agents/roomlerd/src/app.rs:4115-4120`). With no copy, or one that does not load or holds no enrollment, it stops with
 *"no config found"* before the lock, as before. An unenrolled one-row Mac's screen worker never restores at its start: it writes the
-person a new file with no enrollment (`agents/roomlerd/src/app.rs:4261-4273`). Nor does the macOS supervisor's enrolled worker
+person a new file with no enrollment (`agents/roomlerd/src/app.rs:4265-4277`). Nor does the macOS supervisor's enrolled worker
 (`run --supervised` without `--unenrolled`): it ends as before, with exit 78, because on a one-row Mac an earlier release converted, the person's `config.toml.prev` can still hold the enrollment that moved to root (#4184; a conversion now keeps its new file there).
 Since #4379 that worker restores no copy when its `config.toml` is there and does not load either: it ends with exit 78 and its own
 line, *"the config at … does not load (…), and this worker does not restore its last good copy"*, both files left as they are
@@ -1715,7 +1794,7 @@ install's update, which has no service, logs nothing about the switch, #3889),
 and otherwise KeepSystemContext follows the record of the last
 `enable-system-context` or `disable-system-context`. A carried switch never
 overrides that decision, so `set-service-env-var` says to use those two verbs for
-it (`agents/roomlerd/src/app.rs:6726`). A block larger than 64 KiB is not carried
+it (`agents/roomlerd/src/app.rs:6730`). A block larger than 64 KiB is not carried
 (`carry.rs:47`). An entry with no `=` after its name is left out alone, because
 the restore refuses any block that holds one, and the log names it by the name
 characters it starts with, never what follows (`carry.rs:219`, `carriable`).
@@ -1784,7 +1863,7 @@ restore writes only the new entry's `Environment`.
 **The one new way an upgrade can fail.** An entry the old release ran with but
 the new one cannot start with used to be dropped, and the upgrade succeeded. Now
 it is carried, and every SystemContext action restarts the service and waits up
-to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6593`,
+to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6597`,
 `agents/roomlerd/src/win_service/environment.rs:409`):
 
 | The run | The action that runs | What that entry does to the upgrade |
@@ -2037,7 +2116,7 @@ One function decides which commands take the installer role: `is_installer_step`
 (`agents/roomlerd/src/app.rs:1468`). It gives the role to `service install` and
 `service uninstall` with `--as-service`, to `cleanup-legacy-install --target-flavour perMachine`,
 and to the three SystemContext verbs. `the_installer_role_is_what_each_msi_runs_as_local_system`
-(`agents/roomlerd/src/app.rs:8309`) reads every custom action with an `ExeCommand` in both WiX
+(`agents/roomlerd/src/app.rs:8313`) reads every custom action with an `ExeCommand` in both WiX
 files, parses the command with the CLI's own parser, and holds `Impersonate='no'` to the
 installer role and `Impersonate='yes'` to none, so a verb added to either MSI cannot miss it.
 
@@ -2053,7 +2132,7 @@ whole stack with no level, which tracing reads as TRACE in every daemon that kee
 and `init_keeps_the_level_of_the_default_filter` keeps one out. With no log folder it can
 write, the console keeps them too. One line moved:
 `service uninstall --as-service` logs `Companion login start removed.` rather than printing it
-(`agents/roomlerd/src/app.rs:6506`), and its answer stays `Service deregistered`.
+(`agents/roomlerd/src/app.rs:6510`), and its answer stays `Service deregistered`.
 
 Read the log with `roomler logs --source installer` on the device, or through `roomler exec`
 ([Fleet RPC](fleet-rpc.md)). One table names every service role's log, `ServiceLogRole::ALL`
@@ -2073,8 +2152,8 @@ step shows what it always showed (`crates/agent-core/src/logging.rs:2245`). A da
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2288`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2024`). In `roomlerd`,
-`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8403`) and
-`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8436`)
+`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8407`) and
+`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8440`)
 pin the role per command and the end line of a failure.
 
 ### Where a step on the service account finds its folders (#3702)
@@ -2166,7 +2245,7 @@ profile, or the machine's data folder) or is reached through a link below it (`k
   daemon, which runs unelevated, merges at its next start, so the merge never runs above the
   integrity level of the folder owner's own processes. When the token cannot be read, the merge
   is left too (`DataMerge`, `crates/agent-core/src/appdirs.rs:1543`;
-  `agents/roomlerd/src/app.rs:8027`). A data folder whose NEW folder is not there still moves by
+  `agents/roomlerd/src/app.rs:8031`). A data folder whose NEW folder is not there still moves by
   one rename.
 - Every run writes a note that names what it moved, what it kept beside, and what it left for
   the next start (`crates/agent-core/src/appdirs.rs:1656`).
@@ -2688,11 +2767,11 @@ sequenceDiagram
     | a config that does not load, with no usable `.prev` | *"written fresh: the config here could not be read and had no usable last good copy (kept as …`.unreadable`)"* | `:58-65` |
     | a config that does not load, whose `.prev` loads and holds no enrollment | *"written into the config's last good copy, which held no enrollment (its settings kept); the config here could not be read (kept as …`.unreadable`)"* | `:66-73` |
     | Windows, the machine-global config, not private to its administrators (#3609) | *"written fresh: the config here was not private to this computer's administrators, so nothing of it was carried over"* | `:74-76` |
-    | an enrolled config | the words it always had: refreshed, replaced, refreshed org, appended | `agents/roomlerd/src/app.rs:3364-3371` |
+    | an enrolled config | the words it always had: refreshed, replaced, refreshed org, appended | `agents/roomlerd/src/app.rs:3366-3373` |
 
     The record is made where the read is matched
-    (`agents/roomlerd/src/app.rs:3283-3313`) and the words are chosen at
-    `:3363`. A copy that could not be kept says why instead of where, and the
+    (`agents/roomlerd/src/app.rs:3285-3315`) and the words are chosen at
+    `:3365`. A copy that could not be kept says why instead of where, and the
     WARNING above it is unchanged.
   - A system scope's machine id is **derived from the host name** (the person
     cannot read the one in root's config). On a renamed host, or a VM cloned
@@ -3473,7 +3552,7 @@ console user are skipped and every root row runs as on any install
   (`crates/agent-core/src/appdirs.rs:346`). The person's `live.roomler.roomler`
   is made by the person's own processes. On a Mac where an earlier root step made
   it, the screen worker's config write fails with an error that names the folder,
-  its owner and its mode (`agents/roomlerd/src/app.rs:4067`, `:4268`). The
+  its owner and its mode (`agents/roomlerd/src/app.rs:4071`, `:4272`). The
   macOS release build (`viewer-indicator-macos`,
   `.github/workflows/release-agent.yml:2915`) runs the AppKit `main`
   (`agents/roomlerd/src/app.rs:1320`), which cannot return the error for std
@@ -3822,7 +3901,7 @@ described above.
 ⚠️ **A stopped (`SIGSTOP`) worker cannot stand in for an old one.** When its
 daemon dies, the worker's process group becomes orphaned with a stopped member,
 so the kernel sends the whole group SIGHUP and then SIGCONT (POSIX). roomlerd
-handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3865`), so
+handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3869`), so
 the worker is gone before the next daemon's reap looks. That exit is abrupt, and
 the next worker counts it as a crash (`crash_count=1`). This is harmless while
 `last_known_good_version` is the running release: `should_rollback` never rolls
@@ -4601,7 +4680,7 @@ Macs on 2026-11-24 ([field log](fr/FR-151-mac-update-waits-for-live-work.md#fiel
 **What `roomlerd self-update` says (#4423).** The person's ask is a `roomlerd
 self-update` run as the console person. The companion's "Install update" runs it
 and shows what it prints in the Updates card (`cmd_apply_update`,
-`agents/roomler-desktop/src/commands.rs:2533`). Once it has woken the helper, it
+`agents/roomler-desktop/src/commands.rs:2549`). Once it has woken the helper, it
 prints one line about what the helper does with the ask, and that depends on
 whether the Mac has a root half. The helper's own reading of that half is out of
 a person's reach: `/var/run/roomler` is root's alone, and the person socket never
@@ -4611,7 +4690,7 @@ keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
 (`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6012-6025`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
-`self_update_cmd` (`agents/roomlerd/src/app.rs:6864-6885`), and the lines are
+`self_update_cmd` (`agents/roomlerd/src/app.rs:6868-6889`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
 
 | The ask | What the look finds | The line | Why it holds |

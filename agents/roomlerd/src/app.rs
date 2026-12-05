@@ -3013,6 +3013,8 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
         ),
     })
     .await
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    .map_err(|e| enrollment::explained(e, enrollment::Asked::Enroll))
     .context("enrollment failed")?;
 
     // Multi-org P1 dispatch: fresh install → write as-is; same (server,
@@ -3517,6 +3519,8 @@ async fn re_enroll_cmd(
         ),
     })
     .await
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    .map_err(|e| enrollment::explained(e, enrollment::Asked::ReEnroll))
     .context("re-enrollment failed")?;
 
     // The refreshed token must resolve to the SAME org — a token for a

@@ -43,6 +43,9 @@ pub mod files_dir;
 /// #3702 — `appdirs` is the one module that reads a folder variable.
 #[cfg(test)]
 mod folder_gate;
+/// #4865 — the one place this crate builds an HTTP client, and the bound
+/// every request it sends has.
+pub mod http;
 pub mod logging;
 pub mod logs_upload;
 pub mod machine;
@@ -61,6 +64,10 @@ pub mod pairing;
 /// `--pair-org` for a terminal that has none.
 pub mod pairing_terminal;
 pub mod recording_dir;
+/// #4865 — the gate on how this crate builds an HTTP client: by the one
+/// builder, which takes a bound.
+#[cfg(test)]
+mod request_gate;
 /// macOS privacy-permission probes. Here rather than in `roomlerd`
 /// because the desktop companion needs them too and deliberately does NOT
 /// depend on the agent (P3e lever E) — the whole point of that split is that
