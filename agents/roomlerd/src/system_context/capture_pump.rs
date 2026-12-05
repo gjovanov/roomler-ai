@@ -14,9 +14,10 @@
 //! 1. [`SystemContextCapture::primary`] spawns a dedicated OS thread
 //!    (because both [`DxgiDupBackend`] and [`GdiBackend`] are `!Send`
 //!    on Windows — D3D11 / GDI handles have thread affinity).
-//! 2. The thread first calls [`super::desktop_rebind::attach_to_winsta0`]
-//!    (idempotent — required so `OpenDesktopW` for `Default` /
-//!    `Winlogon` is reachable from the SCM-spawned worker).
+//! 2. The thread starts as every desktop thread of the worker does
+//!    ([`super::desktop_rebind::DesktopThread::start`], #4858): the process
+//!    goes to `WinSta0`, once a process, so `OpenDesktopW` for `Default` /
+//!    `Winlogon` is reachable from the SCM-spawned worker.
 //! 3. Then [`super::desktop_rebind::try_change_desktop`] binds the
 //!    thread to whichever desktop currently receives input — usually
 //!    `Default` at startup, may flip to `Winlogon` after a `Win+L`.
@@ -24,7 +25,10 @@
 //! 4. Builds a [`DxgiDupBackend`] against the primary monitor.
 //! 5. Loops on capture commands from the async side (via
 //!    `oneshot::Sender<Answer>`) until the channel is dropped. Each answer,
-//!    and the ready ack, names the arm that gave it (FR-135 R4b).
+//!    and the ready ack, names the arm that gave it (FR-135 R4b). The
+//!    backend drops, then the guard step 2 took: the thread goes back to the
+//!    desktop it started on and closes the input desktop's handle, which it
+//!    kept open until the worker exited before, one a capture open.
 //!
 //! ## BackendBail routing (matches RustDesk's
 //! `video_service.rs:851-856` trip-wire convention):
@@ -332,7 +336,13 @@ impl SystemContextCapture {
         thread::Builder::new()
             .name("roomlerd-system-capture".into())
             .spawn(move || {
-                worker_main(ready_tx, cmd_rx, worker_readback, open);
+                worker_main(
+                    ready_tx,
+                    cmd_rx,
+                    worker_readback,
+                    open,
+                    build_initial_backend,
+                );
             })
             .map_err(|e| anyhow!("spawning system-context capture thread: {e}"))?;
 
@@ -432,22 +442,24 @@ impl ScreenCapture for SystemContextCapture {
 }
 
 /// Worker thread main. Owns the `!Send` capture backend; receives
-/// oneshot-wrapped capture commands from the async side.
+/// oneshot-wrapped capture commands from the async side. `build`:
+/// [`build_initial_backend`], or a cell's own (one that needs no capture
+/// device).
 fn worker_main(
     ready_tx: std_mpsc::Sender<WorkerReady>,
     cmd_rx: std_mpsc::Receiver<CaptureCmd>,
     readback: Arc<ReadbackTotals>,
     open: Open,
+    build: fn(Open) -> Result<ActiveBackend>,
 ) {
-    // 1. Bootstrap window-station attachment. Skipped under user-mode
-    //    test runs (already on WinSta0); idempotent on the real
-    //    SYSTEM-context worker. Warn but don't fail — the SCM-service
-    //    container has WinSta0 on its DACL by default for LocalSystem;
-    //    the only environment that fails this is a stripped-down CI
-    //    runner where we couldn't reach a real desktop anyway.
-    if let Err(e) = desktop_rebind::attach_to_winsta0() {
-        tracing::warn!(%e, "attach_to_winsta0 failed at worker startup — capture may not see Default/Winlogon desktops");
-    }
+    // 1. #4858 — the desktop thread's start (`DesktopThread::start`): the
+    //    process goes to WinSta0, once a process, and this thread, connected
+    //    to a desktop, takes it as its home. DECLARED FIRST, so it drops
+    //    last, after the backend: the thread then goes home and closes the
+    //    input desktop's handle, which stayed open one a capture open. A
+    //    WinSta0 that fails says so there, and capture goes on as before:
+    //    step 2 then fails, and the frame path retries the rebind.
+    let _desktop = desktop_rebind::DesktopThread::start();
 
     // 2. Bind to the current input desktop. On a logged-in user this
     //    is `Default`; on a freshly-locked machine it flips to
@@ -491,7 +503,7 @@ fn worker_main(
 
     // 3. Build the primary backend. Prefer DXGI; fall back to GDI if
     //    DXGI fails to initialise (no GPU, driver missing, etc.).
-    let mut backend = match build_initial_backend(open) {
+    let mut backend = match build(open) {
         Ok(b) => b,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -1716,5 +1728,52 @@ mod tests {
         };
         let rung = capture.rung();
         assert!(rung.starts_with("dxgi-") || rung == "gdi", "{rung}");
+    }
+
+    /// #4858 — the capture thread, one per capture open, closes its desktop
+    /// handle as it ends. Each run is the real thread: the function `primary`
+    /// spawns (`worker_main`), on a thread named as `primary` names it, with a
+    /// GDI backend in place of the DXGI-first build so that no capture device
+    /// is needed, and it ends as a dropped capture ends it, its command
+    /// channel closed. `primary` detaches its thread, so the cell spawns it the
+    /// same way and joins it. The handle count does not grow with them. Red
+    /// with the thread's old start back (`attach_to_winsta0` and a rebind,
+    /// with no guard): one handle a capture open. It counts alone
+    /// (`handle_cell::alone`): beside the other tests, that leak once read 0.
+    #[test]
+    fn a_capture_thread_closes_its_desktop_handle_as_it_ends() {
+        super::super::desktop_rebind::handle_cell::alone(
+            module_path!(),
+            "a_capture_thread_closes_its_desktop_handle_as_it_ends_alone",
+        );
+    }
+
+    #[test]
+    #[ignore = "a_capture_thread_closes_its_desktop_handle_as_it_ends runs it in a process of its own"]
+    fn a_capture_thread_closes_its_desktop_handle_as_it_ends_alone() {
+        use super::super::desktop_rebind::handle_cell;
+        fn gdi(_: Open) -> Result<ActiveBackend> {
+            let gdi = GdiBackend::primary().map_err(|e| anyhow!("GDI: {e}"))?;
+            Ok(ActiveBackend::Gdi(gdi))
+        }
+        if let Err(e) = handle_cell::input_desktop_opens() {
+            eprintln!("skipped: the input desktop does not open for this test's user: {e:#}");
+            return;
+        }
+        handle_cell::does_not_grow("capture threads", || {
+            let (ready_tx, ready_rx) = std_mpsc::channel();
+            let (cmd_tx, cmd_rx) = std_mpsc::channel::<CaptureCmd>();
+            // No frame asked: the thread ends once its open is done.
+            drop(cmd_tx);
+            thread::Builder::new()
+                .name("roomlerd-system-capture".into())
+                .spawn(move || worker_main(ready_tx, cmd_rx, Arc::default(), false.into(), gdi))
+                .expect("the thread")
+                .join()
+                .expect("the thread");
+            let (width, height, _, _) = ready_rx.recv().expect("the open's ack")?;
+            anyhow::ensure!(width > 0 && height > 0, "a {width}x{height} capture");
+            Ok(())
+        });
     }
 }

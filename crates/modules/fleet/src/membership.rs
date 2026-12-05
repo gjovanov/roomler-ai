@@ -26,6 +26,10 @@
 //! and stopping would leave the person in a live call and on the room fan-out
 //! because of it. A key the hook could not revoke still enrolls nothing while
 //! its minter is not a member, and its first refused use revokes it.
+//!
+//! FR-163 P2 — the same hooks end a person's Fleet RPC calls in flight on the
+//! org's devices ([`crate::access`]): a removal at once, and a change of
+//! roles or rights (`org_roles_changed`) in one pass per org at a time.
 
 use async_trait::async_trait;
 use bson::oid::ObjectId;
@@ -33,14 +37,24 @@ use roomler_core::MembershipLifecycle;
 use tracing::{error, warn};
 
 use crate::FleetState;
+use crate::access;
 
 /// The `alert` field of every log line about an enrollment key that a
 /// membership's end, or a use refused for it, could not revoke.
 pub(crate) const ALERT: &str = "membership_key_revoke";
 
-/// Fleet's [`MembershipLifecycle`]: the hook `Module::hooks` registers.
+/// Fleet's [`MembershipLifecycle`]: the hook `Module::hooks` registers. FR-163
+/// P2 — the passes a change of roles or rights asks for go to the pod's one
+/// queue per org (`FleetState::exec_org_passes`), the one an exec allow-list
+/// edit uses too.
 pub struct FleetMembershipHooks {
     pub state: FleetState,
+}
+
+impl FleetMembershipHooks {
+    pub fn new(state: FleetState) -> Self {
+        Self { state }
+    }
 }
 
 #[async_trait]
@@ -66,7 +80,16 @@ impl MembershipLifecycle for FleetMembershipHooks {
                 "fr-51: could not revoke the enrollment keys of a member who left the org"
             ),
         }
+        // FR-163 P2 — the person's Fleet RPC calls on the org's devices end:
+        // on this pod at once, and on the others they are asked to.
+        access::member_removed(&self.state, tenant_id, user_id).await;
         // Never `Err`: see the module doc.
         Ok(())
+    }
+
+    /// FR-163 P2 — every Fleet RPC call on the org's devices is decided
+    /// again, on this pod and then on the others: scheduled, never inline.
+    async fn org_roles_changed(&self, tenant_id: ObjectId) {
+        access::roles_changed(&self.state, tenant_id);
     }
 }

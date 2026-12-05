@@ -706,10 +706,16 @@ async fn run_install_inner(
         }
         None => roomlerd::machine::derive_machine_id(&config_path),
     };
-    let issued =
-        crate::enroll_step::enroll_issued(&machine_id, &server, &token, &device_name, install)
-            .await
-            .map_err(|e| steps.fail(enroll_error_code(&e), e))?;
+    let issued = crate::enroll_step::enroll_issued(
+        &machine_id,
+        &server,
+        &token,
+        &device_name,
+        install,
+        crate::enroll_step::ENROLL,
+    )
+    .await
+    .map_err(|e| steps.fail(enroll_error_code(&e), e))?;
     // The fold, a fresh install's defaults and the boxes, the machine folder
     // taken for Administrators on the background-service role, and the save:
     // here, or in the step.

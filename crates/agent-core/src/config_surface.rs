@@ -1907,6 +1907,15 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-99 - lock this computer when the last remote session ends: never (default) | auto (lock if the session began on a locked screen or with nobody at the computer) | always. A new Windows service install starts at auto. Windows and Linux. With always, a per-user install cannot unlock the screen remotely afterwards: someone must sign in at the computer. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
     },
     KeyMeta {
+        key: "lock_from_session",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        // LIVE: re-seeded after every local set; every lock reading reads it.
+        live: true,
+        kind: "tribool",
+        description: "FR-164 - how this device reads whether its screen is locked: from the session's own lock state first, and from the name of the desktop that has the input only where that cannot answer (default on). Off is the kill switch: each part of this device reads the lock as it did before. Windows. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_FROM_SESSION (wins when set).",
+    },
+    KeyMeta {
         key: "display_match",
         group: Group::RemoteDesktop,
         tier: Tier::Standard,
@@ -2258,6 +2267,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "keep_busy_enabled" => Some(fmt_bool(cfg.keep_busy_enabled)),
         "privacy_mode_allowed" => Some(fmt_bool(cfg.privacy_mode_allowed)),
         "lock_on_end" => Some(fmt_lock_on_end(cfg.lock_on_end)),
+        "lock_from_session" => cfg.lock_from_session.map(fmt_bool),
         "display_match" => Some(fmt_display_match(cfg.display_match)),
         "peer_auth" => Some(fmt_peer_auth(cfg.peer_auth)),
         "rc_clipboard" => Some(fmt_feature_policy(cfg.rc_clipboard)),
@@ -2315,6 +2325,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "keep_busy_enabled" => cfg.keep_busy_enabled = parse_bool_or(value, true)?,
         "privacy_mode_allowed" => cfg.privacy_mode_allowed = parse_bool_or(value, false)?,
         "lock_on_end" => cfg.lock_on_end = parse_lock_on_end(value)?,
+        "lock_from_session" => cfg.lock_from_session = parse_tribool(value)?,
         "display_match" => cfg.display_match = parse_display_match(value)?,
         "peer_auth" => cfg.peer_auth = parse_peer_auth(value)?,
         // FR-101 P2b — cleared means the default, `on`; a value is read
@@ -3493,6 +3504,9 @@ mod tests {
             "rc_files",
             "rc_audio",
             "lock_on_end",
+            // FR-164 — re-seeded after every local `ConfigSet`; every lock
+            // reading reads it.
+            "lock_from_session",
             "display_match",
             // FR-100 P1c — re-seeded by `adopt_local`; every offer reads it.
             "peer_auth",
@@ -3959,6 +3973,28 @@ mod tests {
         apply(&mut cfg, "overlay_relay_tls", None).unwrap();
         assert_eq!(cfg.overlay_relay_tls, None);
         assert!(apply(&mut cfg, "overlay_relay_tls", Some("maybe")).is_err());
+    }
+
+    /// FR-164 — `lock_from_session` is a tribool: set, echoed, cleared to the
+    /// built-in, anything else refused; a LIVE key the person at the screen
+    /// owns, never pushed.
+    #[test]
+    fn lock_from_session_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.lock_from_session, None);
+        apply(&mut cfg, "lock_from_session", Some("false")).unwrap();
+        assert_eq!(cfg.lock_from_session, Some(false));
+        let entry = entry_for(&cfg, "lock_from_session").unwrap();
+        assert_eq!(entry.value.as_deref(), Some("false"));
+        assert!(!entry.restart_required, "LIVE");
+        apply(&mut cfg, "lock_from_session", None).unwrap();
+        assert_eq!(cfg.lock_from_session, None);
+        assert!(apply(&mut cfg, "lock_from_session", Some("maybe")).is_err());
+        assert_eq!(
+            cfg.lock_from_session, None,
+            "a refused value changes nothing"
+        );
+        assert_eq!(owner_for("lock_from_session", ""), Owner::Session);
     }
 
     /// FR-99 P3 — `lock_on_end` takes its three words in any case, echoes them,
@@ -5060,6 +5096,7 @@ mod tests {
             "keep_busy_enabled",
             "privacy_mode_allowed",
             "lock_on_end",
+            "lock_from_session",
             "display_match",
             "peer_auth",
             "rc_clipboard",
