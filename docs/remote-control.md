@@ -1474,10 +1474,10 @@ reading the same way before a session goes live. The signalling loop waits for t
 first and `auto`'s, 5 s at most (`READ_BOUND`,
 [`lock_state.rs:96`](../agents/roomlerd/src/lock_state.rs#L96)): past it the monitor starts on a failed
 probe's row and its next poll reads again, `auto` reads nothing answered and so locks at the end, each logs one WARN
-with the bound and the caller, and the read is left to finish on its own. A poll's read in flight past 5 s logs one
-WARN, and the poll waits on for it. Consent's notice still reads on the signalling loop's own thread, as before
-FR-164. One lock or unlock can log two `lock_state: transition observed` lines and force two keyframes about one poll
-apart, when WTS and the input desktop flip on different polls. That is not a flap.
+with the bound and the caller, and the read is left to finish on its own. A poll's read in flight past 5 s logs a
+WARN, once per run of slow reads, and the poll waits on for it. Consent's notice still reads on the signalling loop's
+own thread, as before FR-164. One lock or unlock can log two `lock_state: transition observed` lines and force two
+keyframes about one poll apart, when WTS and the input desktop flip on different polls. That is not a flap.
 
 **Reading it in the field.** These lines name the reading's source: `lock_on_end: decided at the session's start`
 (`lock=` and `source=`), `keep-busy: state` (`lock=`, `source=`), `display-match: not switched`, `display-match:
@@ -1500,7 +1500,7 @@ the service's environment (#3814). A change is logged as `lock_state: the consol
 
 **The guard.** Every raw probe is private to `lock_state`, and so are the pure functions that read their answers;
 `no_code_outside_lock_state_reads_a_raw_probe`
-([`lock_state.rs:2702`](../agents/roomlerd/src/lock_state.rs#L2702)) fails when any other file of the
+([`lock_state.rs:2898`](../agents/roomlerd/src/lock_state.rs#L2898)) fails when any other file of the
 crate, or a file a `#[path]` or an `include!` pulls in from outside `src`, names one, the WTS session query or its
 session flags outside a comment, so a new caller cannot pick the other reading by accident. It stops at a line it
 cannot read that way, so no file escapes it unread.

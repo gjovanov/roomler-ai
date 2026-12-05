@@ -1198,7 +1198,9 @@ where
     P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
 {
     let probe = std::sync::Arc::new(probe);
-    let mut failing = false;
+    // A run of reads whose probe panicked, and a run of polls whose read was
+    // in flight past its bound: each WARNs once.
+    let (mut failing, mut slow) = (false, false);
     // The session's start waits here: a first read past the bound is left to
     // finish on its own (its handle drops with the timeout), and the monitor
     // starts on a failed probe's row.
@@ -1261,7 +1263,7 @@ where
             let (current, observed_name) = tokio::select! {
                 biased;
                 _ = until.cancelled() => return,
-                read = read_off_runtime(&probe, system, &mut failing, pace.bound) => read,
+                read = read_off_runtime(&probe, system, &mut failing, &mut slow, pace.bound) => read,
             };
             if current.desktop != last.desktop || current.console.state() != last.console.state() {
                 tracing::info!(
@@ -1285,13 +1287,15 @@ where
 
 /// FR-164 — one of the monitor's polls, through `spawn_blocking`, so a slow
 /// answer from WTS parks a thread of the blocking pool, never a runtime
-/// worker thread. A read in flight longer than `bound` WARNs once, and the
-/// poll waits on for it: it starts no second read. What it comes to is
-/// [`came_to`]'s.
+/// worker thread. A read in flight longer than `bound` WARNs, once per run
+/// of slow reads (`slow`; a read that returns within its bound ends the
+/// run), and the poll waits on for it: it starts no second read. What it
+/// comes to is [`came_to`]'s.
 async fn read_off_runtime<P>(
     probe: &std::sync::Arc<P>,
     system: bool,
     failing: &mut bool,
+    slow: &mut bool,
     bound: Duration,
 ) -> (Observed, String)
 where
@@ -1300,14 +1304,19 @@ where
     let mut read = spawn_read(probe, system);
     let in_time = tokio::time::timeout(bound, &mut read).await;
     let joined = match in_time {
-        Ok(joined) => joined,
+        Ok(joined) => {
+            *slow = false;
+            joined
+        }
         Err(_) => {
-            tracing::warn!(
-                bound_ms = bound.as_millis() as u64,
-                caller = ?Caller::Monitor,
-                "lock_state: a poll's lock reading has been in flight longer than its bound; \
-                 the poll waits for it"
-            );
+            if !std::mem::replace(slow, true) {
+                tracing::warn!(
+                    bound_ms = bound.as_millis() as u64,
+                    caller = ?Caller::Monitor,
+                    "lock_state: a poll's lock reading has been in flight longer than its bound; \
+                     the poll waits for it, and says so once per run of slow reads"
+                );
+            }
             read.await
         }
     };
@@ -2316,7 +2325,11 @@ mod tests {
         )
         .await
         .expect("the monitor started within its bound, though its first read did not return");
-        assert_eq!(*rx.borrow(), failed_read(false).0);
+        // What the switch another module's cell flips leaves alone: the
+        // desktop reading, and what holds.
+        let started = *rx.borrow();
+        assert_eq!(started.desktop, failed_read(false).0.desktop, "{started:?}");
+        assert_eq!(started.holds(), cfg!(target_os = "windows"), "{started:?}");
         let text = heard.text();
         assert_eq!(
             text.matches("first lock reading did not return within its bound")
@@ -2400,6 +2413,63 @@ mod tests {
             .unwrap();
     }
 
+    /// FR-164 — the slow-read WARN is said once per run of slow reads: a
+    /// second poll in a row whose read is past its bound says nothing, and a
+    /// read that returns within its bound ends the run, so the next slow one
+    /// says it again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run() {
+        const TICK: Duration = Duration::from_millis(10);
+        const BOUND: Duration = Duration::from_millis(200);
+        const SAID: &str = "has been in flight longer than its bound";
+        let (heard, _log) = hear();
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&reads);
+        // Read 0 is the first, before the polls. Polls 1 and 2 are a run of
+        // slow reads, 3 to 5 return at once, and 6 is slow again.
+        let probe = move |system: bool| {
+            if matches!(counted.fetch_add(1, Ordering::Relaxed), 1 | 2 | 6) {
+                stuck.wait();
+            }
+            calm(system)
+        };
+        let pace = Pace {
+            bound: BOUND,
+            ..at(TICK)
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (_rx, monitor) = spawn_monitor_with(pace, until.clone(), false, probe).await;
+        let said = || heard.text().matches(SAID).count();
+        async fn by(done: impl Fn() -> bool, what: &str) {
+            tokio::time::timeout(stand_in::WITHIN, async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        }
+        by(|| said() == 1, "the first slow read WARNs").await;
+        let_go.send(()).expect("the first slow read waits");
+        by(|| reads.load(Ordering::Relaxed) == 3, "the next poll reads").await;
+        // The second slow read in a row, several bounds on: no second WARN.
+        tokio::time::sleep(BOUND * 3).await;
+        assert_eq!(said(), 1, "{}", heard.text());
+        let_go.send(()).expect("the second slow read waits");
+        by(
+            || said() == 2,
+            "a slow read after a read within its bound WARNs again",
+        )
+        .await;
+        let_go.send(()).expect("the third slow read waits");
+        until.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
+    }
+
     /// FR-164 — a probe that keeps panicking does not panic at every poll:
     /// after a read whose probe panicked the next waits its own while, the
     /// row stays a failed probe's, and the run of them WARNs once.
@@ -2438,7 +2508,9 @@ mod tests {
                 pair[1] - pair[0]
             );
         }
-        assert_eq!(*rx.borrow(), failed_read(false).0);
+        let held = *rx.borrow();
+        assert_eq!(held.desktop, failed_read(false).0.desktop, "{held:?}");
+        assert_eq!(held.holds(), cfg!(target_os = "windows"), "{held:?}");
         let text = heard.text();
         assert_eq!(
             text.matches("a lock reading did not return").count(),
@@ -2585,6 +2657,97 @@ mod tests {
         rest.split_once('"').map(|(path, _)| path)
     }
 
+    /// The lines of code as the guard reads what they pull in, each with the
+    /// index of the line it starts on: an attribute a line leaves open
+    /// (`cargo fmt` wraps a long one) is read on to the line that closes it,
+    /// as one text. An attribute's brackets count from its `#[` or `#![` to
+    /// the `]` that closes it, outside a string, a raw string or a character
+    /// literal, which span lines as [`code_lines`] keeps them.
+    fn logical_lines(lines: &[String]) -> Vec<(usize, String)> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum In {
+            Code,
+            Str,
+            Raw(usize),
+        }
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut out: Vec<(usize, String)> = Vec::new();
+        let (mut state, mut depth) = (In::Code, 0usize);
+        for (n, line) in lines.iter().enumerate() {
+            match out.last_mut() {
+                Some((_, text)) if depth > 0 => {
+                    text.push(' ');
+                    text.push_str(line.trim());
+                }
+                _ => out.push((n, line.clone())),
+            }
+            let c: Vec<char> = line.chars().collect();
+            let before = |k: usize| k.checked_sub(1).map(|j| c[j]);
+            // An `r` that opens a raw string, as [`code_lines`] reads one.
+            let raw_prefix = |k: usize| match before(k) {
+                None => true,
+                Some('b' | 'c') => before(k - 1).is_none_or(|p| !ident(p)),
+                Some(p) => !ident(p),
+            };
+            let mut i = 0;
+            while i < c.len() {
+                let ch = c[i];
+                match state {
+                    In::Str if ch == '\\' => i += 1,
+                    In::Str if ch == '"' => state = In::Code,
+                    In::Raw(hashes)
+                        if ch == '"'
+                            && c.get(i + 1..i + 1 + hashes)
+                                .is_some_and(|s| s.iter().all(|&h| h == '#')) =>
+                    {
+                        i += hashes;
+                        state = In::Code;
+                    }
+                    In::Str | In::Raw(_) => {}
+                    In::Code => match ch {
+                        '"' => state = In::Str,
+                        'r' if raw_prefix(i) => {
+                            let hashes = c[i + 1..].iter().take_while(|&&h| h == '#').count();
+                            if c.get(i + 1 + hashes) == Some(&'"') {
+                                i += 1 + hashes;
+                                state = In::Raw(hashes);
+                            }
+                        }
+                        // A character literal is skipped whole; a lifetime
+                        // or a label has no closing quote.
+                        '\'' => {
+                            let len = if c.get(i + 1) == Some(&'\\') {
+                                c.get(i + 3..)
+                                    .and_then(|s| s.iter().position(|&q| q == '\''))
+                                    .map(|p| p + 4)
+                            } else if c.get(i + 2) == Some(&'\'') {
+                                Some(3)
+                            } else {
+                                None
+                            };
+                            if let Some(len) = len {
+                                i += len - 1;
+                            }
+                        }
+                        '#' if depth == 0 && c.get(i + 1) == Some(&'[') => {
+                            depth = 1;
+                            i += 1;
+                        }
+                        '#' if depth == 0 && c.get(i + 1..i + 3) == Some(&['!', '['][..]) => {
+                            depth = 1;
+                            i += 2;
+                        }
+                        '[' if depth > 0 => depth += 1,
+                        ']' if depth > 0 => depth -= 1,
+                        _ => {}
+                    },
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// What a line of code pulls into the crate, for the guard to read too.
     #[derive(Debug, PartialEq, Eq)]
     enum Pulls<'a> {
@@ -2600,11 +2763,16 @@ mod tests {
 
     /// What `code` pulls in. A line the guard cannot read that way is an
     /// error, so no file escapes it unread: an attribute that names a
-    /// `path =` other than the one-line `#[path = "…"]`, or an `include!` of
-    /// anything but a literal path or a generated one.
+    /// `path =` other than `#[path = "…"]`, or an `include!` of anything but
+    /// a literal path or a generated one. An attribute comes whole
+    /// ([`logical_lines`]), and an `include!` with any of its brackets.
     fn pulls(code: &str) -> Result<Pulls<'_>, &'static str> {
-        if let Some((_, rest)) = code.split_once("include!(") {
-            let rest = rest.trim_start();
+        if let Some((_, after)) = code.split_once("include!") {
+            let rest = after
+                .trim_start()
+                .strip_prefix(|c: char| matches!(c, '(' | '[' | '{'))
+                .ok_or("an include! whose path the guard cannot read")?
+                .trim_start();
             if let Some(literal) = rest.strip_prefix('"') {
                 return literal
                     .split_once('"')
@@ -2627,10 +2795,12 @@ mod tests {
 
     /// FR-164 — the guard reads each file a line pulls into the crate, and
     /// stops at a line it cannot read that way: an attribute that names a
-    /// `path =` other than the one-line `#[path = "…"]`, or an `include!` of
-    /// anything but a literal path or a generated one.
+    /// `path =` other than `#[path = "…"]`, read whole across the lines
+    /// `cargo fmt` wraps it on, or an `include!` (with any of its brackets)
+    /// of anything but a literal path or a generated one.
     #[test]
     fn the_guard_reads_each_file_a_line_pulls_in_or_stops() {
+        let mut wrong = Vec::new();
         for (code, read) in [
             (
                 r#"#[path = "../../x/src/y.rs"]"#,
@@ -2650,9 +2820,34 @@ mod tests {
             (r#"#[ path = "y.rs"]"#, None),
             ("include!(y!());", None),
             ("include!(", None),
+            // `cargo fmt` wraps a long attribute: read whole, its `path =`
+            // stops the guard.
+            (
+                "#[cfg_attr(\n    windows,\n    path = \"../../x/src/y.rs\"\n)]\nmod y;",
+                None,
+            ),
+            // A wrapped attribute is read to the `]` that closes it, and a
+            // bracket inside a string closes nothing.
+            (
+                "#[doc = \"a [b\"]\n#[cfg(all(\n    windows,\n    test\n))]\nlet path = 1;",
+                Some(Pulls::Nothing),
+            ),
+            (r#"include! ["y.rs"];"#, Some(Pulls::File("y.rs"))),
+            ("include!{y!()}", None),
         ] {
-            assert_eq!(pulls(code).ok(), read, "{code}");
+            // What the text pulls in as the guard reads it: the first of its
+            // lines that pulls a file in or stops the guard.
+            let lines = logical_lines(&code_lines(code));
+            let got = lines
+                .iter()
+                .map(|(_, line)| pulls(line))
+                .find(|p| *p != Ok(Pulls::Nothing))
+                .unwrap_or(Ok(Pulls::Nothing));
+            if got.as_ref().ok() != read.as_ref() {
+                wrong.push(format!("{code:?}: {got:?}, not {read:?}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The guard's reader: a `//` or a `/*` starts a comment only outside a
@@ -2693,8 +2888,9 @@ still */ g();"##;
     /// pure classifiers are private, so the compiler holds every path to them,
     /// a brace or a glob import included; this holds the names. It reads every
     /// source of the crate but this file, and each file a `#[path]` or an
-    /// `include!` pulls in from outside `src` (it stops at a line it cannot
-    /// read that way, [`pulls`]), with comments left out: a `//` or a `/*` inside a
+    /// `include!` pulls in from outside `src` (an attribute read whole,
+    /// [`logical_lines`]; it stops at a line it cannot read that way,
+    /// [`pulls`]), with comments left out: a `//` or a `/*` inside a
     /// string or a character literal starts no comment ([`code_lines`]). A
     /// name planted anywhere else turns this red with its file and line. The
     /// names are assembled at run time, so this file's own text cannot match.
@@ -2737,18 +2933,22 @@ still */ g();"##;
             let path = files[i].clone();
             i += 1;
             let text = std::fs::read_to_string(&path).expect("a readable source");
-            for (n, code) in code_lines(&text).iter().enumerate() {
+            let lines = code_lines(&text);
+            for (n, line) in lines.iter().enumerate() {
                 for b in &banned {
-                    if code.contains(b.as_str()) {
+                    if line.contains(b.as_str()) {
                         let rel = path.strip_prefix(&src).unwrap_or(&path);
                         found.push(format!("{}:{}: {b}", rel.display(), n + 1));
                     }
                 }
-                // A file a `#[path]` or an `include!` pulls in from outside
-                // `src` is compiled into this crate too (FR-150's launcher
-                // ends, in the tests), so it is read as one of its own. A
-                // line the guard cannot read that way stops it ([`pulls`]).
-                match pulls(code) {
+            }
+            // A file a `#[path]` or an `include!` pulls in from outside `src`
+            // is compiled into this crate too (FR-150's launcher ends, in the
+            // tests), so it is read as one of its own. An attribute is read
+            // whole, on every line it is wrapped on ([`logical_lines`]), and a
+            // line the guard cannot read that way stops it ([`pulls`]).
+            for (n, code) in logical_lines(&lines) {
+                match pulls(&code) {
                     Ok(Pulls::File(to)) => {
                         let target = path.parent().expect("a source's folder").join(to);
                         let target = target.canonicalize().unwrap_or_else(|e| {

@@ -118,13 +118,14 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 
 The arm is read inside `lock_state` (`system_arm`, `lock_state.rs:781`), as `peer.rs` reads it. The
 monitor's lines keep their words and fields, and add `console=` and `source=` (`lock_state: monitor starting`,
-`lock_state.rs:1223`; `lock_state: transition observed`, `:1273`).
+`lock_state.rs:1225`; `lock_state: transition observed`, `:1275`).
 
 **The one visible change:** under SystemContext a UAC prompt no longer shows the locked chip. The viewer sees the
 prompt itself, as before.
 
 **The monitor's and `auto`'s readings: off the runtime's threads, and bounded.** Each of the monitor's reads, the
-first one included, runs through `spawn_blocking` (`read_off_runtime`, `lock_state.rs:1291`): it asks WTS, a call
+first one included, runs through `spawn_blocking` (`spawn_read`, `lock_state.rs:1328`): the first under the bound
+(`lock_state.rs:1207`), and a poll's through `read_off_runtime` (`lock_state.rs:1294`). A read asks WTS, a call
 into the session manager that can answer slowly while sessions change, and a runtime worker thread must not wait on
 it. A read whose probe panics reads as a failed probe, D1's row for a probe error (`failed_read`,
 `lock_state.rs:838`), with one WARN for a run of them, and the monitor goes on. After a read whose probe panicked
@@ -135,11 +136,12 @@ start: the signalling loop awaits the reading before the session goes live (`rea
 `lock_on_end.rs:344`), so no end can come between the reading and the record.
 
 A session's start so awaits two readings inside the signalling loop, the monitor's first read
-(`lock_state.rs:1205`) and `auto`'s (`lock_on_end.rs:219`), and each waits `READ_BOUND`, 5 s, at most
+(`lock_state.rs:1207`) and `auto`'s (`lock_on_end.rs:219`), and each waits `READ_BOUND`, 5 s, at most
 (`lock_state.rs:96`). Past it the monitor starts on a failed probe's row and its next poll reads again, and
 `auto` reads nothing answered, so it locks at the end. Each logs one WARN that names the bound and the caller, and
-the read is left to finish on its own: nothing waits on it. A poll's read in flight past the bound logs one WARN, and
-the poll waits on for it; it starts no second read. Consent's notice still reads on the signalling loop's own thread,
+the read is left to finish on its own: nothing waits on it. A poll's read in flight past the bound logs a WARN, once
+per run of slow reads (a read that returns within the bound ends the run), and the poll waits on for it; it starts no
+second read. Consent's notice still reads on the signalling loop's own thread,
 as it did before FR-164 (`signaling.rs:5772`).
 
 ### A person's idle time (AC3)
@@ -168,13 +170,14 @@ person's, comes before any move of keep busy's. No person's input known is never
 Every raw probe is private to `lock_state`, in its module `win` (`lock_state.rs:904`,
 `:978`), and so are the pure functions that read their answers (`classify`, `classify_session_flags`,
 `lock_state.rs:141`, `:176`), so the compiler holds every path to them. A test,
-`no_code_outside_lock_state_reads_a_raw_probe` (`:2702`), reads every source file of the crate but `lock_state.rs`,
+`no_code_outside_lock_state_reads_a_raw_probe` (`:2898`), reads every source file of the crate but `lock_state.rs`,
 and each file a `#[path]` or an `include!` pulls in from outside `src`, with comments left out, and fails on the name
 of a raw probe, of the WTS session query or of its session flags anywhere in them. A `//` or a `/*` inside a string
-or a character literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:2662`).
-It stops at a line it cannot read that way: an attribute that names a `path =` other than the one-line
-`#[path = "…"]`, or an `include!` of anything but a literal path or a generated one
-(`the_guard_reads_each_file_a_line_pulls_in_or_stops`, `lock_state.rs:2633`). The crate's sources hold no
+or a character literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:2857`).
+It stops at a line it cannot read that way: an attribute that names a `path =` other than `#[path = "…"]`, read
+whole on every line `cargo fmt` wraps it on (`logical_lines`, `lock_state.rs:2666`), or an `include!`, with any
+of its brackets, of anything but a literal path or a generated one
+(`the_guard_reads_each_file_a_line_pulls_in_or_stops`, `lock_state.rs:2802`). The crate's sources hold no
 `include!` today. It has no allowlist.
 
 ### The kill switch: `lock_from_session` (D4)
@@ -203,18 +206,19 @@ It stops at a line it cannot read that way: an attribute that names a `path =` o
 
 | Cell | Where | Shows |
 |---|---|---|
-| `the_session_s_own_state_answers_before_the_desktop_name` | `lock_state.rs:1641` | AC1: WTS answers first, `source=wts`, whatever the name would say |
-| `the_desktop_name_answers_only_when_the_session_s_state_cannot` | `lock_state.rs:1671` | AC1: each fallback, `source=desktop` |
-| `neither_answers_off_the_interactive_station_or_after_a_failed_probe` | `lock_state.rs:1697` | AC1, D3: `source=none` |
-| `wts_is_asked_about_the_session_the_device_shows` | `lock_state.rs:1801` | AC1: WTS is asked about the session the device shows, its own or, from session 0, the console's; no session to ask reads as no console, an own session it cannot read as unread |
-| `under_the_switch_consent_asks_about_the_console_session` | `lock_state.rs:1844` | D4's reach: consent's notice and the cross-adapter trigger ask about the console session, as before |
-| `the_kill_switch_gives_each_caller_the_reading_it_had`, `under_the_switch_every_row_reads_the_desktop_name` | `lock_state.rs:1750`, `:2119` | D4's reach |
-| `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:1884` | D4: the variable and the key, every row |
-| `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:2028`, `:2047`, `:2073`, `:2093` | D1's rows |
-| `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:2219`, `:2228` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
-| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:2238`, `:2274` | D1 for a reading whose probe panicked |
-| `a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe`, `a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it` | `lock_state.rs:2297`, `:2348` | the bound: a first read past it starts the monitor on a failed probe's row with one WARN, and the next poll reads again; a poll's read past it WARNs once and the poll waits on, with no second read |
-| `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:2407` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
+| `the_session_s_own_state_answers_before_the_desktop_name` | `lock_state.rs:1650` | AC1: WTS answers first, `source=wts`, whatever the name would say |
+| `the_desktop_name_answers_only_when_the_session_s_state_cannot` | `lock_state.rs:1680` | AC1: each fallback, `source=desktop` |
+| `neither_answers_off_the_interactive_station_or_after_a_failed_probe` | `lock_state.rs:1706` | AC1, D3: `source=none` |
+| `wts_is_asked_about_the_session_the_device_shows` | `lock_state.rs:1810` | AC1: WTS is asked about the session the device shows, its own or, from session 0, the console's; no session to ask reads as no console, an own session it cannot read as unread |
+| `under_the_switch_consent_asks_about_the_console_session` | `lock_state.rs:1853` | D4's reach: consent's notice and the cross-adapter trigger ask about the console session, as before |
+| `the_kill_switch_gives_each_caller_the_reading_it_had`, `under_the_switch_every_row_reads_the_desktop_name` | `lock_state.rs:1759`, `:2128` | D4's reach |
+| `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:1893` | D4: the variable and the key, every row |
+| `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:2037`, `:2056`, `:2082`, `:2102` | D1's rows |
+| `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:2228`, `:2237` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
+| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:2247`, `:2283` | D1 for a reading whose probe panicked |
+| `a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe`, `a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it` | `lock_state.rs:2306`, `:2361` | the bound: a first read past it starts the monitor on a failed probe's row with one WARN, and the next poll reads again; a poll's read past it WARNs once and the poll waits on, with no second read |
+| `slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run` | `lock_state.rs:2421` | the slow-read WARN, once per run of slow reads: a second poll in a row whose read is past the bound says nothing, and a read that returns within the bound ends the run |
+| `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:2477` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
 | `lock_edge_fires_on_either_reading` | `encode/kf_policy.rs:451` | D1 row 7c in the FFmpeg pump's gate |
 | `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:553` | D3, D5 for `auto` |
 | `keep_busy_s_moves_alone_leave_the_console_unattended` | `lock_on_end.rs:573` | AC3 |
@@ -222,15 +226,15 @@ It stops at a line it cannot read that way: an attribute that names a `path =` o
 | `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:800` | the bound: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:193`, `:210` | D3, D5 for keep busy |
 | `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:648` | D3, D5 for presence |
-| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:2702` | AC2: the guard |
-| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2662` | AC2: the guard's reader of comments, strings and `#[path]` |
-| `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:2633` | AC2: each file a `#[path]` or an `include!` pulls in, and a stop at a line the guard cannot read that way |
-| `off_windows_the_monitor_reads_nothing` | `lock_state.rs:2145` | AC6: off Windows the monitor reads nothing |
+| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:2898` | AC2: the guard |
+| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2857` | AC2: the guard's reader of comments, strings and `#[path]` |
+| `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:2802` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, and a stop at a line the guard cannot read that way |
+| `off_windows_the_monitor_reads_nothing` | `lock_state.rs:2154` | AC6: off Windows the monitor reads nothing |
 | `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4747` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3982` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13216` | D4: the console gate |
 
-The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:1357`), never a
+The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:1366`), never a
 live probe.
 
 ## Phases
@@ -314,6 +318,13 @@ Open read for P2: what WTS reports as the lock state of a session that shows the
 as the console session does on a client edition once a Remote Desktop connection has moved the person's session off
 it. A service install's worker sits in the console session and asks about that session then; locked, unlocked and
 unknown each read as the caller table says, and P2 reads which one Windows gives.
+
+Known limit, for P2: nothing caps the reads that a WTS which does not answer leaves parked across session starts.
+While it does not answer, each session's start can leave up to three threads of the blocking pool parked: the
+monitor's first read past its bound, the poll's read after it, which the session's end leaves in flight, and
+`auto`'s read past its bound. The daemon keeps tokio's default blocking pool, which other blocking work shares. The
+planned fix is a process-wide in-flight flag per kind of read, so a read that finds one in flight answers failed at
+once.
 
 | Date | Version | Read | Result |
 |---|---|---|---|
