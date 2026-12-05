@@ -36,7 +36,8 @@ use super::{
     Unopened, WindowCalls,
 };
 use crate::media_train::beside::{
-    Beside, BesideStep, Ended, Event, Events, Exit, Exited, Given, Probed, Seen, padding_budget,
+    Beside, BesideStep, Ended, Event, Events, Exit, Exited, Given, Noise, Probed, Seen,
+    judged_span, padding_budget,
 };
 use crate::media_train::{Pacing, Stop};
 
@@ -564,6 +565,9 @@ impl Schedule {
             least,
             top_bps: top,
             delivered,
+            // FR-148 F1 (R8): the task's own read at rest ([`RestNoise`]),
+            // which it sets before the probe starts ([`run`]).
+            noise: None,
         };
         let exempt = set.has(Want::Open) && !self.open_spent;
         // R2 under D95: the plan the probe itself makes (`Beside::new`),
@@ -603,6 +607,115 @@ impl Schedule {
             Moved::Held => self.interval = (self.interval * 2).min(INTERVAL_MAX),
             Moved::Lowered | Moved::None => {}
         }
+    }
+}
+
+/// FR-148 F1 (R8) — the spans at rest the path's noise is the median of: the
+/// last this many.
+pub const NOISE_SPANS: usize = 64;
+/// FR-148 F1 (R8) — the fewest spans at rest the path's noise is read from:
+/// under this many a probe has none, and the slack of one message.
+pub const NOISE_SPANS_MIN: usize = 16;
+
+/// FR-148 F1 (R8) — the path's noise, N, as the task reads it at rest: the
+/// least sample of each span of [`judged_span`] over the least, the median
+/// over the last [`NOISE_SPANS`]. At rest a span holds the stream's frames
+/// alone, and its least sample is a frame's first pair or a lone packet,
+/// which waited in no queue of the probe's: what it stands over the least
+/// is the path's own noise. A step's sample is the least of the gauges' two
+/// delays that changed since the step before, the in-flight budget's rule
+/// (`media_inflight::Budget`), read with a peek: the delivery sampler's
+/// take stays the one take at rest (FR-148 P0). A probe cuts the span it
+/// finds open, and the first step after it only reads where the gauges
+/// stand, so no sample of a probe or of its drain is in a span; a carrier
+/// move forgets every span. Plain values in, so the cells drive it.
+#[derive(Debug, Default, Clone)]
+pub struct RestNoise {
+    /// The span being read: its start, its length, and its least sample so
+    /// far.
+    open: Option<(Instant, Duration, Option<Duration>)>,
+    /// The least sample of each closed span, oldest first.
+    spans: VecDeque<Duration>,
+    /// The gauges' two delays at the last step, `ack_delay` and
+    /// `ack_delay_min`; `None` before the first step, and after a probe or
+    /// a carrier move.
+    seen: Option<(Option<Duration>, Option<Duration>)>,
+    carrier_gen: u64,
+}
+
+impl RestNoise {
+    /// One step at rest at `now`, on the gauges as a peek reads them, and
+    /// the session's least, which sets a span's length (none before it).
+    pub fn step(
+        &mut self,
+        now: Instant,
+        g: &webrtc::sctp::association::gauges::Gauges,
+        least: Option<Duration>,
+    ) {
+        let sample = self.seen.and_then(|(delay, min)| {
+            let fresh = |v: Option<Duration>, was| v.filter(|&v| Some(v) != was);
+            fresh(g.ack_delay, delay)
+                .into_iter()
+                .chain(fresh(g.ack_delay_min, min))
+                .min()
+        });
+        self.seen = Some((g.ack_delay, g.ack_delay_min));
+        self.note(now, sample, least);
+    }
+
+    /// A step's least sample at `now`, `None` where no SACK gave one since
+    /// the step before. It counts in the span it closes.
+    pub fn note(&mut self, now: Instant, sample: Option<Duration>, least: Option<Duration>) {
+        if let (Some((_, _, l)), Some(s)) = (self.open.as_mut(), sample) {
+            *l = Some(l.map_or(s, |l| l.min(s)));
+        }
+        if let Some((start, length, l)) = self.open
+            && now.saturating_duration_since(start) >= length
+        {
+            self.open = None;
+            if let Some(l) = l {
+                if self.spans.len() == NOISE_SPANS {
+                    self.spans.pop_front();
+                }
+                self.spans.push_back(l);
+            }
+        }
+        if let (None, Some(least)) = (self.open, least) {
+            self.open = Some((now, judged_span(least), None));
+        }
+    }
+
+    /// A probe starts: the span open is cut, and the first step after the
+    /// probe reads where the gauges stand before it counts a sample.
+    pub fn cut(&mut self) {
+        self.open = None;
+        self.seen = None;
+    }
+
+    /// The carrier as the terms count its moves: a move forgets every span.
+    pub fn carrier(&mut self, carrier_gen: u64) {
+        if carrier_gen != self.carrier_gen {
+            self.carrier_gen = carrier_gen;
+            self.spans.clear();
+            self.cut();
+        }
+    }
+
+    /// The spans read so far, at most [`NOISE_SPANS`].
+    pub fn spans(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// N: the median of the spans' least samples over `least`, the probe's,
+    /// the lower of the two middle ones; `None` under [`NOISE_SPANS_MIN`]
+    /// spans.
+    pub fn noise(&self, least: Duration) -> Option<Duration> {
+        if self.spans.len() < NOISE_SPANS_MIN {
+            return None;
+        }
+        let mut over: Vec<Duration> = self.spans.iter().map(|s| s.saturating_sub(least)).collect();
+        over.sort_unstable();
+        Some(over[(over.len() - 1) / 2])
     }
 }
 
@@ -909,6 +1022,8 @@ pub struct Ran {
     pub written: u64,
     pub wire_bytes: u64,
     pub rounds: u32,
+    /// FR-148 F1 (R8) — the path's noise the probe was given.
+    pub noise: Noise,
     pub duration_ms: u64,
 }
 
@@ -961,6 +1076,7 @@ pub fn emit(line: &ProbeLine) {
             written = r.written,
             wire_bytes = r.wire_bytes,
             rounds = r.rounds,
+            noise = %r.noise,
             duration_ms = r.duration_ms,
             interval_s,
             "{LINE}"
@@ -982,6 +1098,42 @@ async fn control_idle<L: Link>(link: &L) -> bool {
     }
 }
 
+/// FR-148 F1 (R8) — the task's wait between two reads of the terms,
+/// [`IDLE_TICK`]: while the association's handles are ready, a step of the
+/// path's noise ([`RestNoise`]) each [`TICK`], on the gauges as a peek reads
+/// them. `Err` once the session ended.
+async fn rest<L: Link>(
+    link: &L,
+    life: &Lifetime,
+    noise: &mut RestNoise,
+    least: Option<Duration>,
+) -> Result<(), End> {
+    let meters = match link.handles() {
+        Reach::Ready(handles) => Some(handles.meters),
+        Reach::Gone | Reach::NotYet => None,
+    };
+    let until = Instant::now() + IDLE_TICK;
+    loop {
+        let now = Instant::now();
+        if now >= until {
+            return Ok(());
+        }
+        let wait = if meters.is_some() {
+            TICK.min(until - now)
+        } else {
+            until - now
+        };
+        tokio::select! {
+            biased;
+            end = life.cancelled() => return Err(end),
+            () = tokio::time::sleep(wait) => {}
+        }
+        if let Some(meters) = &meters {
+            noise.step(Instant::now(), &meters.peek(), least);
+        }
+    }
+}
+
 /// FR-148 P3-3 — the session's probe task after the open: at each
 /// [`IDLE_TICK`] it reads the terms the sampler published and asks the
 /// [`Schedule`]; a probe runs beside the stream ([`beside`]), and its reading
@@ -999,11 +1151,11 @@ pub(super) async fn run<L: Link>(
     let mut schedule = Schedule::new();
     let mut said: Option<Instant> = None;
     let mut owed: Option<ProbeLine> = None;
+    let mut noise = RestNoise::default();
+    let mut least = None;
     let end = loop {
-        tokio::select! {
-            biased;
-            end = life.cancelled() => break end,
-            () = tokio::time::sleep(IDLE_TICK) => {}
+        if let Err(end) = rest(link, life, &mut noise, least).await {
+            break end;
         }
         if !link.alive() {
             break End::Gone;
@@ -1020,6 +1172,8 @@ pub(super) async fn run<L: Link>(
         let Some(terms) = state.terms() else {
             continue;
         };
+        least = terms.least;
+        noise.carrier(terms.carrier_gen);
         let now = Instant::now();
         let control_idle = control_idle(link).await;
         let line = |wants, interval, form| ProbeLine {
@@ -1038,6 +1192,13 @@ pub(super) async fn run<L: Link>(
                 }
             }
             Decision::Probe(given, wants) => {
+                // FR-148 F1 (R8): N from the spans read at rest, fixed for
+                // the probe's life; the span open is cut.
+                let given = Given {
+                    noise: noise.noise(given.least),
+                    ..given
+                };
+                noise.cut();
                 match beside(link, state, life, &mut writer, given, &terms).await {
                     Err(end) => break end,
                     Ok(None) => {
@@ -1071,6 +1232,7 @@ pub(super) async fn run<L: Link>(
                                 written: probed.padding_bytes,
                                 wire_bytes: probed.wire_bytes,
                                 rounds: probed.rounds,
+                                noise: Noise::of(given.noise),
                                 duration_ms: super::whole_ms(took),
                             }),
                         ));

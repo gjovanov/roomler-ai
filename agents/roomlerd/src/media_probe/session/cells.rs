@@ -655,6 +655,7 @@ fn the_line_names_the_probe_and_stays_small() {
             written: 524_288,
             wire_bytes: 600_000,
             rounds: 64,
+            noise: Noise::Capped,
             duration_ms: 2_500,
         }),
     };
@@ -673,6 +674,7 @@ fn the_line_names_the_probe_and_stays_small() {
         "lent_bps=",
         "written=524288",
         "wire_bytes=600000",
+        "noise=capped",
         "interval_s=64",
     ] {
         let at = rest
@@ -714,6 +716,7 @@ fn no_room_is_a_frame_that_waits_under_the_cap() {
         least: 80 * MS,
         top_bps: 6_000_000,
         delivered: (375_000, Duration::from_secs(1)),
+        noise: None,
     };
     let machine = Beside::new(1_200, given);
     let (cap, msg) = (machine.cap(), machine.message_len() as u64);
@@ -759,6 +762,7 @@ fn a_span_ends_when_what_the_probe_wrote_is_acknowledged() {
                 least,
                 top_bps: 6_000_000,
                 delivered: (RATE, Duration::from_secs(1)),
+                noise: None,
             },
         );
         let floor = frame.max(machine.message_len() as u64);
@@ -823,4 +827,90 @@ fn a_span_ends_when_what_the_probe_wrote_is_acknowledged() {
             "{closed:?} ms after the exit at {least_ms} ms"
         );
     }
+}
+
+/// FR-148 F1 (R8): the least of the spans' cells, 60 ms: a span is 50 ms
+/// (half the least is under EARLY_SPAN).
+const LEAST: Duration = Duration::from_millis(60);
+
+/// One span at rest from `from` for each of `overs`, its one sample that
+/// far over [`LEAST`]: a step 10 ms in, and the step that closes it. A span
+/// is open at the end, from the returned instant.
+fn rest_spans(r: &mut RestNoise, from: Instant, overs: &[Duration]) -> Instant {
+    let mut at = from;
+    r.note(at, None, Some(LEAST));
+    for &over in overs {
+        r.note(at + 10 * MS, Some(LEAST + over), Some(LEAST));
+        at += judged_span(LEAST);
+        r.note(at, None, Some(LEAST));
+    }
+    at
+}
+
+/// FR-148 F1 (R8) item 2: under 16 spans at rest a probe has no N, today's
+/// slack, and its line says `none`; the 16th gives one. A carrier move
+/// forgets them all.
+#[test]
+fn under_sixteen_spans_at_rest_a_probe_has_no_noise() {
+    let mut r = RestNoise::default();
+    let at = rest_spans(&mut r, Instant::now(), &[2 * MS; NOISE_SPANS_MIN - 1]);
+    assert_eq!(r.spans(), NOISE_SPANS_MIN - 1);
+    assert_eq!(r.noise(LEAST), None);
+    assert_eq!(Noise::of(r.noise(LEAST)).to_string(), "none");
+    // A span with no sample, a still screen's, is no span.
+    r.note(at + judged_span(LEAST), None, Some(LEAST));
+    assert_eq!(r.spans(), NOISE_SPANS_MIN - 1);
+    rest_spans(&mut r, at + judged_span(LEAST), &[2 * MS]);
+    assert_eq!(r.spans(), NOISE_SPANS_MIN);
+    assert_eq!(r.noise(LEAST), Some(2 * MS));
+    r.carrier(1);
+    assert_eq!((r.spans(), r.noise(LEAST)), (0, None));
+}
+
+/// FR-148 F1 (R8) item 1: a probe's samples never feed N. The span open
+/// when it starts is cut; after it, the gauges hold its own least sample
+/// and its drain's, and the first step only reads where they stand, so
+/// neither counts; the next SACK at rest does.
+#[test]
+fn spans_during_a_probe_are_not_counted() {
+    let gauges = |delay: Duration, min: Duration| webrtc::sctp::association::gauges::Gauges {
+        ack_delay: Some(delay),
+        ack_delay_min: Some(min),
+        ..Default::default()
+    };
+    let mut r = RestNoise::default();
+    let at = rest_spans(&mut r, Instant::now(), &[2 * MS; 20]);
+    r.note(at + 10 * MS, Some(LEAST), Some(LEAST));
+    r.cut();
+    // Two seconds of probe and drain: the task steps the probe, not this.
+    let after = at + Duration::from_secs(2);
+    let probe = gauges(LEAST + 30 * MS, LEAST + MS / 10);
+    for k in 0..200 {
+        r.step(after + k * MS, &probe, Some(LEAST));
+    }
+    assert_eq!(r.spans(), 20);
+    assert_eq!(r.noise(LEAST), Some(2 * MS));
+    // A SACK at rest after it: a fresh `ack_delay`, 3 ms over the least.
+    let rest = gauges(LEAST + 3 * MS, LEAST + MS / 10);
+    for k in 200..300 {
+        r.step(after + k * MS, &rest, Some(LEAST));
+    }
+    assert_eq!(r.spans(), 21);
+    assert_eq!(r.noise(LEAST), Some(2 * MS));
+}
+
+/// FR-148 F1 (R8) item 1: N is the median of the last 64 spans at rest, the
+/// lower middle one, over the least the probe is given; the oldest span
+/// goes out first.
+#[test]
+fn the_noise_is_the_median_of_the_last_sixty_four_spans_the_oldest_out() {
+    let mut r = RestNoise::default();
+    let overs: Vec<Duration> = (1..=64).map(|k| k * MS).collect();
+    let at = rest_spans(&mut r, Instant::now(), &overs);
+    assert_eq!(r.spans(), NOISE_SPANS);
+    assert_eq!(r.noise(LEAST), Some(32 * MS));
+    rest_spans(&mut r, at, &[100 * MS]);
+    assert_eq!(r.spans(), NOISE_SPANS);
+    assert_eq!(r.noise(LEAST), Some(33 * MS));
+    assert_eq!(r.noise(LEAST - 5 * MS), Some(38 * MS));
 }
