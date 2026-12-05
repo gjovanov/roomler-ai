@@ -45,13 +45,14 @@
 //!   kill switch: off, nothing is recorded and nothing ends. Who a new forward
 //!   admits does not depend on it.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bson::oid::ObjectId;
+use dashmap::DashMap;
 use roomler_ai_mod_fleet::access::{Cause, Ended, ended};
 use roomler_ai_mod_fleet::hub::{FlowKey, FlowTold, Hub};
 use roomler_ai_remote_control::error::Result as RcResult;
@@ -1025,16 +1026,16 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
 }
 
 /// This pod's re-check: the flows of every session it holds no part of go
-/// (its reply path, its exit's set or its kept entry), then every flow left
-/// is decided again.
+/// ([`holds_a_part`]), then every flow left is decided again.
 pub(crate) async fn recheck_here(state: &NetworkState) -> usize {
     let gone = state.tunnel_flows.sweep(|session_id, s| {
-        state.tunnel_clients_by_session.contains_key(&session_id)
-            || state.tunnel_kept.contains_key(&session_id)
-            || state
-                .tunnel_sessions_by_target_agent
-                .get(&s.exit)
-                .is_some_and(|set| set.contains(&session_id))
+        holds_a_part(
+            &state.tunnel_clients_by_session,
+            &state.tunnel_kept,
+            &state.tunnel_sessions_by_target_agent,
+            session_id,
+            s.exit,
+        )
     });
     if gone > 0 {
         debug!(
@@ -1043,6 +1044,22 @@ pub(crate) async fn recheck_here(state: &NetworkState) -> usize {
         );
     }
     pass_here(state, Scope::Held, Cause::Recheck).await
+}
+
+/// Whether this pod holds a part of `session`, whose exit is `exit`: the
+/// session's reply path (`replies`), its kept entry (`kept`), or its place
+/// in its exit's set (`by_exit`). A kept session's exit may be away, its set
+/// gone with its socket, while the session waits to resume.
+fn holds_a_part<R, K>(
+    replies: &DashMap<ObjectId, R>,
+    kept: &DashMap<ObjectId, K>,
+    by_exit: &DashMap<ObjectId, HashSet<ObjectId>>,
+    session: ObjectId,
+    exit: ObjectId,
+) -> bool {
+    replies.contains_key(&session)
+        || kept.contains_key(&session)
+        || by_exit.get(&exit).is_some_and(|set| set.contains(&session))
 }
 
 /// The flows a report names that the session's record takes: TCP and UDP

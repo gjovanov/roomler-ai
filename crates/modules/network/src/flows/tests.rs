@@ -615,6 +615,37 @@ fn the_sweep_drops_the_flows_of_a_session_this_pod_holds_no_part_of() {
     assert_eq!(flows.sweep(|sid, _| sid == held), 0);
 }
 
+/// FR-163 — the re-check's sweep, over the predicate `recheck_here` runs
+/// ([`holds_a_part`]), keeps the flows of a kept session while its exit is
+/// away: the session has no reply path and its exit no set, and its kept
+/// entry holds it. The control: a session this pod holds no part of is
+/// swept, while another session in its exit's set and one with a reply path
+/// stay.
+#[test]
+fn a_kept_sessions_flows_survive_the_sweep_while_its_exit_is_away() {
+    let (away, here) = (Org::new(), Org::new());
+    let flows = Flows::default();
+    let [kept_sid, gone_sid, in_set, replying] = [(); 4].map(|()| ObjectId::new());
+    flows.record(kept_sid, away.device_session(), 1, true, HOST, PORT);
+    flows.record(gone_sid, away.device_session(), 1, false, HOST, PORT);
+    flows.record(in_set, here.device_session(), 1, false, HOST, PORT);
+    flows.record(replying, here.device_session(), 1, false, HOST, PORT);
+    let replies: DashMap<ObjectId, ()> = DashMap::from_iter([(replying, ())]);
+    let kept: DashMap<ObjectId, ()> = DashMap::from_iter([(kept_sid, ())]);
+    let by_exit: DashMap<ObjectId, HashSet<ObjectId>> =
+        DashMap::from_iter([(here.exit, HashSet::from([in_set]))]);
+
+    let gone = flows.sweep(|sid, s| holds_a_part(&replies, &kept, &by_exit, sid, s.exit));
+
+    assert!(
+        flows.holds(kept_sid, 1, true),
+        "the kept session's flow stays while its exit is away"
+    );
+    assert_eq!(gone, 1, "the control: only the session held nowhere goes");
+    assert!(!flows.holds(gone_sid, 1, false));
+    assert!(flows.holds(in_set, 1, false) && flows.holds(replying, 1, false));
+}
+
 /// A flow lives while the forward gate admits it: the owner a policy names,
 /// while a member; the device a policy names, whoever owns it; a role the
 /// owner holds. Anything else ends it, another destination included.
