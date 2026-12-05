@@ -125,7 +125,7 @@ flowchart LR
 |---|---|
 | The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:616`; `NodeStatus.last_install`, `:490` |
 | The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:2155`), its pure half `summarize` (`:2174`) |
-| The startup line and its level | `log_at_startup` (`:1829`), `startup_level` (`:1813`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4563`) |
+| The startup line and its level | `log_at_startup` (`:1829`), `startup_level` (`:1813`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4567`) |
 | The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1182`) |
 | The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2987`), printed under `version` (`:2575`) |
 
@@ -227,7 +227,7 @@ flowchart LR
 | Piece | Where |
 |---|---|
 | The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2197`), `CrashHealth` (`:2267`), spellings locked by `the_health_word_spellings_are_locked` |
-| Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5506`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2914`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:213`) |
+| Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5510`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2914`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:213`) |
 | Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9033`, `:9034`); the beat compares `Announced` whole (`:8992`) |
 | Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:649`, `:628`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:3080`) takes out `gui_worker` alone |
 | Shown beside presence, never instead of it | `ui/src/utils/deviceHealth.ts`; `ui/src/components/admin/AgentsSection.vue` (the table `:306`, `:321`; the cards `:728`, `:739`); the crash marker opens `AgentCrashesDialog.vue` |
