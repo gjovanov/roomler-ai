@@ -2349,26 +2349,26 @@ jobs:
       - name: "The machine tree is repaired and checked, the anchor key's check, and the machine folder by handle (#3073, #3609, #3737, FR-145)"
         if: ${{ !cancelled() }}
         run: cargo test -p roomler-node-core --lib -- machine_tree::tests machine_key::tests config::tests::a_save_never_writes_into_a_file_it_did_not_make config::tests::machine_merge_base config::tests::machine_copy config::tests::machine_load crash_recorder::tests machine_tree::held::tests logging::held_logs::tests machine::tests::a_windows_machine_ notify::tests::in_the_machine_folder --nocapture
-      # Runs even when the unit step failed: the two prove different halves
-      # (the child's integrity, the daemon's impersonation), and one red must
-      # not hide the other's evidence.
+      # Runs even when the unit step failed: the two prove different halves (the child's integrity, the daemon's impersonation), and one red must not hide the other's evidence.
       - name: The identity rule — the recorder launched as the person, end to end
         if: ${{ !cancelled() }}
         run: cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test recorder -- process::an_elevated process::the_manager_records_as_the_person --nocapture
-      # FR-85 P1d — the pointer's Windows half sits in code no lane compiled:
-      # WGC, the live cursor tracker and scrap's DXGI path are built only by
-      # release-agent.yml, at tag time. `wgc-capture`, `mf-encoder` and
-      # `scrap-capture` bring them in. The units: a recording's WGC session
-      # draws the pointer and the live one does not (unless
-      # ROOMLERD_WGC_CURSOR=1), and the pointer's placement.
-      # FR-118 P2-1 — and the GPU frame (`capture::gpu_frame`): a texture on a
-      # WARP device reads back the bytes it holds, once, on any thread, and
-      # goes back to its pool. The same features compile it. #4813 — `system-context` (a marker, no dependencies) adds the SYSTEM service's capture arm, `system_context::dxgi_direct`, which no other PR lane compiles; its one test that needs a desktop is ignored.
+      # FR-85 P1d — the pointer's Windows half sits in code no lane compiled: WGC, the live cursor tracker and scrap's DXGI path are built only by release-agent.yml, at tag time. `wgc-capture`, `mf-encoder` and `scrap-capture` bring them in.
+      # The units: a recording's WGC session draws the pointer and the live one does not (unless ROOMLERD_WGC_CURSOR=1), and the pointer's placement. FR-118 P2-1 — and the GPU frame (`capture::gpu_frame`): a texture on a WARP device reads back the bytes it holds, once, on any thread, and goes back to its pool.
+      # The same features compile it. #4813 — `system-context` (a marker, no dependencies) adds the SYSTEM service's capture arm, `system_context::dxgi_direct`, which no other PR lane compiles; its one test that needs a desktop is ignored.
       - name: The recorder's pointer — Windows capture compiles, lints, and its units pass
         if: ${{ !cancelled() }}
         run: |
           cargo clippy -p roomlerd --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context --tests -- -D warnings
           cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::pointer capture::wgc_backend::tests::only_a_recording_or_the_escape_hatch_bakes_the_pointer capture::wgc_backend::tests::the_mta_outlives_a_wgc_worker capture::gpu_frame system_context::dxgi_direct
+      # #4870 — FR-135's capture cells compile only with `system-context`, `mf-encoder` and `scrap-capture`, and the filter above names other modules, so no lane ran them: the same build runs them. One test at a time, with its output, so a cell that finds no D3D12 on WARP says so beside its name.
+      - name: FR-135's capture cells — the CPU pool, D3D12, the gpu-cross child's rules and the COPY queue's readback (#4870)
+        if: ${{ !cancelled() }}
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::cpu_pool system_context::d3d12 system_context::gpu_cross system_context::copy_readback --nocapture --test-threads=1
+      # #4870 — keep busy's Windows host (`keep_busy::host_win`: FR-92, and FR-164's wait on a lock or a secure desktop) compiles only with `enigo-input`, which no other Windows test lane builds: the features above and `enigo-input`, so roomlerd's tests build once more, with enigo and its `windows` crate.
+      - name: Keep busy's Windows host — its units, built with enigo-input (#4870)
+        if: ${{ !cancelled() }}
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- keep_busy::host_win
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.

@@ -754,7 +754,7 @@ At the machine-global location, an elevated save (Setup, `roomlerd enroll
 the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
-(`crates/agent-core/src/config.rs:4035`; `open_config` and `may_fold`,
+(`crates/agent-core/src/config.rs:4038`; `open_config` and `may_fold`,
 `crates/agent-core/src/machine_tree.rs:1686`, `:1737`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
@@ -783,7 +783,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5403`; `may_load`,
+(`crates/agent-core/src/config.rs:5406`; `may_load`,
 `crates/agent-core/src/machine_tree.rs:1815`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
@@ -795,7 +795,7 @@ start would restore it from (#4176).
 
 On the same host, the desktop companion of a machine-wide service uses the
 machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
-`read_machine_config`, `crates/agent-core/src/config.rs:5335`) only when it
+`read_machine_config`, `crates/agent-core/src/config.rs:5338`) only when it
 judged that file the machine's as found, by the same rule, read through the same
 open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
 (that switch is the service's). Choosing and reading the machine config repairs
@@ -990,8 +990,8 @@ as it is only after a check of its own shape:
 | Logged as it is | The check it passed |
 |---|---|
 | an upload's id (`files:end`, `files:cancel`, `files:resume`, a chunk) | `transfer_id` (above) |
-| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11728`) |
-| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11028`) |
+| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11749`) |
+| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11049`) |
 
 The daemon's own ids (`anative-N`, `ahtml-N`, `aimg-N`, `ev-N`) and an error the
 host returns (its clipboard's, a socket's) hold nothing a viewer sent, and are

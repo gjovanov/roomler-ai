@@ -1262,12 +1262,15 @@ pub struct AgentConfig {
     /// Env `ROOMLERD_VIDEO_DEADLINE`, read once per pump. Local only.
     #[serde(default)]
     pub video_deadline: Option<String>,
-    /// FR-148 P0 step 4b (D37) — the open-time train's switch: `off` (unset;
-    /// the default) or `open`. `open` writes a line at each session entry
-    /// point that runs no train, saying why (4b-7); a later step runs the
-    /// train beside the open of a session that leads its FFmpeg data-channel
-    /// pipeline. Env `ROOMLERD_PATH_PROBE`, read once per pump and at each
-    /// entry point. Local only.
+    /// FR-148 P0 step 4b (D37) and P3 (D94) — the path probe's switch: `off`
+    /// (unset; the default), `open` or `session`. `open` runs the train
+    /// beside the open of a session that leads its FFmpeg data-channel
+    /// pipeline, and writes a line at each session entry point that runs no
+    /// train, saying why (4b-7, 4b-8). `session` (P3-3) is `open`, and probes
+    /// in the session on both data-channel pumps that move only the shadow
+    /// model's bracket; an agent before P3-3 reads it as `off`. Env
+    /// `ROOMLERD_PATH_PROBE`, read once per pump and at each entry point.
+    /// Local only.
     #[serde(default)]
     pub path_probe: Option<String>,
     /// Bitrate ceiling for a CONSTRAINED (relay) remote-control transport,
