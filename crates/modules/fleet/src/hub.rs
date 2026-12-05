@@ -421,6 +421,11 @@ pub struct ConnectedAgent {
     /// connections below the generation it makes
     /// ([`Hub::end_below_generation`]).
     pub generation: u32,
+    /// FR-163 P2 — whether this connection ends a grant's sessions on
+    /// `rc:ssh.revoke` (`ssh-revoke`, [`Hub::set_agent_ssh_revoke`]), and the
+    /// grants it was told to end ([`Hub::tell_ssh_revoke`]). Per CONNECTION,
+    /// like every word above: a new connection is told again.
+    pub ssh_revoke: access::SshRevokeConn,
 }
 
 /// #4670 — how long after a removal's kick the removed device's connection
@@ -1125,6 +1130,8 @@ impl Hub {
             // only ([`Hub::set_agent_tunnel_resume`]).
             tunnel_window: None,
             generation,
+            // FR-163 P2 — its word is set right after registration.
+            ssh_revoke: access::SshRevokeConn::default(),
         };
         // FR-138 — a row created before this instant belongs to an earlier
         // connection: the registration read's line.
