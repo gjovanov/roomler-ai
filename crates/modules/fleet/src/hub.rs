@@ -767,9 +767,10 @@ impl Drop for ExecWaiterGuard {
 /// nobody answered) or the service's result route landing here. A result
 /// posted to another pod is in the shared `exec_pending` row instead, which
 /// the caller polls. Dropping it deregisters the waiter, exactly as
-/// `exec_on_agent` does.
+/// `exec_on_agent` does. FR-163 P2: it resolves too when the person's access
+/// ends ([`ExecAnswer::Ended`]).
 pub struct StartedExec {
-    pub rx: oneshot::Receiver<ExecOutcome>,
+    pub rx: oneshot::Receiver<ExecAnswer>,
     _guard: ExecWaiterGuard,
 }
 
@@ -3389,11 +3390,14 @@ impl Hub {
     ///
     /// The tenant re-check mirrors [`Self::send_to_agent_in_tenant`]: a device
     /// borrowed by a second org must not be reachable from a first org's
-    /// request just because both know its id.
+    /// request just because both know its id. `user_id` is the person who
+    /// asked: an end of their access answers the caller with
+    /// [`Error::AccessEnded`] (FR-163 P2, [`Self::end_exec_for_access`]).
     pub async fn exec_on_agent(
         &self,
         agent_id: ObjectId,
         tenant_id: ObjectId,
+        user_id: ObjectId,
         request_id: String,
         msg: ServerMsg,
         deadline: std::time::Duration,
@@ -3422,7 +3426,8 @@ impl Hub {
             }
         }
 
-        let rx = self.inner.exec_waiters.park(request_id.clone(), agent_id);
+        let call = ExecCall::new(agent_id, tenant_id, user_id, false);
+        let rx = self.inner.exec_waiters.park(request_id.clone(), call);
         // Deregister on EVERY exit from here on, so an early error or an
         // expired deadline can't leave a slot a later id would deliver into.
         let _guard = ExecWaiterGuard {
@@ -3433,7 +3438,8 @@ impl Hub {
         self.send_to_agent(agent_id, msg)?;
 
         match tokio::time::timeout(deadline, rx).await {
-            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Ok(ExecAnswer::Result(outcome))) => Ok(outcome),
+            Ok(Ok(ExecAnswer::Ended(reason))) => Err(Error::AccessEnded(reason)),
             // The waiter slot was dropped without a result — the agent's WS
             // died mid-command.
             Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
@@ -3449,6 +3455,7 @@ impl Hub {
         &self,
         agent_id: ObjectId,
         tenant_id: ObjectId,
+        user_id: ObjectId,
         request_id: String,
         msg: ServerMsg,
     ) -> Result<StartedExec> {
@@ -3469,7 +3476,8 @@ impl Hub {
                 return Err(Error::ExecUnsupported(agent_id.to_hex()));
             }
         }
-        let rx = self.inner.exec_waiters.park(request_id.clone(), agent_id);
+        let call = ExecCall::new(agent_id, tenant_id, user_id, true);
+        let rx = self.inner.exec_waiters.park(request_id.clone(), call);
         let guard = ExecWaiterGuard {
             hub: self.clone(),
             request_id,
@@ -4015,10 +4023,34 @@ struct ExecWaiters(DashMap<String, ExecWaiter>);
 
 /// A caller parked on its command's `rc:rpc.result`.
 struct ExecWaiter {
+    /// Whom the command is for, on which device ([`ExecCall`]).
+    call: ExecCall,
+    tx: oneshot::Sender<ExecAnswer>,
+}
+
+/// Whom a parked caller's command is for, on which device.
+#[derive(Debug, Clone, Copy)]
+struct ExecCall {
     /// The device the command went to. An agent id is one device's row in one
     /// org, so the id alone names the device.
     agent_id: ObjectId,
-    tx: oneshot::Sender<ExecOutcome>,
+    /// FR-163 P2 — the device's org and the person who asked: what an access
+    /// end decides the call by ([`Hub::exec_holders`]).
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    /// FR-94 — the device's SYSTEM service runs the command.
+    via_service: bool,
+}
+
+impl ExecCall {
+    fn new(agent_id: ObjectId, tenant_id: ObjectId, user_id: ObjectId, via_service: bool) -> Self {
+        Self {
+            agent_id,
+            tenant_id,
+            user_id,
+            via_service,
+        }
+    }
 }
 
 /// #4676 — what [`Hub::deliver_exec_result`] did with a `rc:rpc.result`.
@@ -4036,11 +4068,12 @@ pub enum ExecDelivery {
 }
 
 impl ExecWaiters {
-    /// Park the caller of the command `request_id` sent to `agent_id`: the
-    /// receiver resolves with that device's answer.
-    fn park(&self, request_id: String, agent_id: ObjectId) -> oneshot::Receiver<ExecOutcome> {
+    /// Park the caller of the command `request_id`, for `call`: the receiver
+    /// resolves with the answer of the device the command went to, or with
+    /// the end of the person's access.
+    fn park(&self, request_id: String, call: ExecCall) -> oneshot::Receiver<ExecAnswer> {
         let (tx, rx) = oneshot::channel();
-        self.0.insert(request_id, ExecWaiter { agent_id, tx });
+        self.0.insert(request_id, ExecWaiter { call, tx });
         rx
     }
 
@@ -4057,11 +4090,11 @@ impl ExecWaiters {
     fn deliver(&self, from: ObjectId, request_id: &str, outcome: ExecOutcome) -> ExecDelivery {
         let mut not_the_target = false;
         let taken = self.0.remove_if(request_id, |_, waiter| {
-            not_the_target = waiter.agent_id != from;
+            not_the_target = waiter.call.agent_id != from;
             !not_the_target
         });
         match taken {
-            Some((_, waiter)) => match waiter.tx.send(outcome) {
+            Some((_, waiter)) => match waiter.tx.send(ExecAnswer::Result(outcome)) {
                 Ok(()) => ExecDelivery::Resolved,
                 // Its caller left between its deadline and its guard.
                 Err(_) => ExecDelivery::Unknown,
@@ -4098,7 +4131,7 @@ impl CancelReason {
 // person controls as a member, and the end of one the remote module's
 // decision refuses. At the end of the file so no anchor above moves.
 mod access;
-pub use access::{AccessHolder, LIMIT_ACCESS_ENDED};
+pub use access::{AccessHolder, ExecAnswer, ExecHolder, LIMIT_ACCESS_ENDED};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -8669,6 +8702,7 @@ mod tests {
             h.exec_on_agent(
                 agent_id,
                 tenant,
+                ObjectId::new(),
                 "req-1".into(),
                 exec_msg("req-1"),
                 std::time::Duration::from_secs(5),
@@ -8719,6 +8753,7 @@ mod tests {
             .exec_on_agent(
                 agent_id,
                 tenant,
+                ObjectId::new(),
                 "req-2".into(),
                 exec_msg("req-2"),
                 std::time::Duration::from_secs(5),
@@ -8766,6 +8801,7 @@ mod tests {
             .exec_on_agent(
                 agent_id,
                 tenant,
+                ObjectId::new(),
                 "req-p1".into(),
                 as_person("req-p1"),
                 std::time::Duration::from_secs(5),
@@ -8783,6 +8819,7 @@ mod tests {
             h.exec_on_agent(
                 agent_id,
                 tenant,
+                ObjectId::new(),
                 "req-p2".into(),
                 as_person("req-p2"),
                 std::time::Duration::from_secs(5),
@@ -8820,6 +8857,7 @@ mod tests {
             .exec_on_agent(
                 agent_id,
                 ObjectId::new(), // …asked for by another
+                ObjectId::new(),
                 "req-3".into(),
                 exec_msg("req-3"),
                 std::time::Duration::from_secs(5),
@@ -8848,6 +8886,7 @@ mod tests {
             .exec_on_agent(
                 agent_id,
                 tenant,
+                ObjectId::new(),
                 "req-4".into(),
                 exec_msg("req-4"),
                 std::time::Duration::from_millis(50),
@@ -8905,8 +8944,16 @@ mod tests {
         let h = hub.clone();
         let waiter = tokio::spawn(async move {
             let msg = exec_msg("req-t1");
-            h.exec_on_agent(target, tenant, "req-t1".into(), msg, Duration::from_secs(5))
-                .await
+            let who = ObjectId::new();
+            h.exec_on_agent(
+                target,
+                tenant,
+                who,
+                "req-t1".into(),
+                msg,
+                Duration::from_secs(5),
+            )
+            .await
         });
         assert!(matches!(
             target_rx.recv().await,
@@ -8930,7 +8977,13 @@ mod tests {
 
         // FR-94's insert holds its target the same way.
         let started = hub
-            .start_exec(target, tenant, "req-t2".into(), exec_msg("req-t2"))
+            .start_exec(
+                target,
+                tenant,
+                ObjectId::new(),
+                "req-t2".into(),
+                exec_msg("req-t2"),
+            )
             .expect("pushed");
         assert_eq!(
             hub.deliver_exec_result(second, "req-t2", said("second")),
@@ -8940,7 +8993,10 @@ mod tests {
             hub.deliver_exec_result(target, "req-t2", said("target")),
             ExecDelivery::Resolved
         );
-        assert_eq!(started.rx.await.expect("resolved").stdout, "target");
+        match started.rx.await.expect("resolved") {
+            ExecAnswer::Result(out) => assert_eq!(out.stdout, "target"),
+            other => panic!("expected the device's answer, got {other:?}"),
+        }
     }
 
     /// #4676 — an answer that does not come from the target leaves the
@@ -8974,8 +9030,16 @@ mod tests {
         let h = hub.clone();
         let waiter = tokio::spawn(async move {
             let msg = exec_msg("req-w1");
-            h.exec_on_agent(target, tenant, "req-w1".into(), msg, Duration::from_secs(5))
-                .await
+            let who = ObjectId::new();
+            h.exec_on_agent(
+                target,
+                tenant,
+                who,
+                "req-w1".into(),
+                msg,
+                Duration::from_secs(5),
+            )
+            .await
         });
         assert!(matches!(
             target_rx.recv().await,
@@ -9030,8 +9094,16 @@ mod tests {
         let h = hub.clone();
         let waiter = tokio::spawn(async move {
             let msg = exec_msg("req-u1");
-            h.exec_on_agent(target, tenant, "req-u1".into(), msg, Duration::from_secs(5))
-                .await
+            let who = ObjectId::new();
+            h.exec_on_agent(
+                target,
+                tenant,
+                who,
+                "req-u1".into(),
+                msg,
+                Duration::from_secs(5),
+            )
+            .await
         });
         assert!(matches!(
             target_rx.recv().await,
@@ -9093,6 +9165,7 @@ mod tests {
             h.exec_on_agent(
                 target,
                 tenant,
+                ObjectId::new(),
                 "req-d1".into(),
                 msg,
                 Duration::from_millis(200),
@@ -9116,7 +9189,13 @@ mod tests {
         );
 
         let started = hub
-            .start_exec(target, tenant, "req-d2".into(), exec_msg("req-d2"))
+            .start_exec(
+                target,
+                tenant,
+                ObjectId::new(),
+                "req-d2".into(),
+                exec_msg("req-d2"),
+            )
             .expect("pushed");
         assert_eq!(
             hub.deliver_exec_result(second, "req-d2", said("second")),
@@ -9497,5 +9576,294 @@ mod tests {
             .expect("the sweep wakes a loop parked on its cancel")
             .expect("the parked loop's task");
         assert_eq!(woke, Some("shutdown"), "the parked loop's disconnect line");
+    }
+
+    // ─── FR-163 P2: Fleet RPC calls and an access end ────────────────
+
+    use roomler_ai_remote_control::models::ExecDenyReason;
+
+    /// A device registered for Fleet RPC in `tenant`, with its frames.
+    fn exec_device(
+        hub: &Hub,
+        tenant: ObjectId,
+    ) -> (
+        ObjectId,
+        mpsc::Receiver<ServerMsg>,
+        ClientTx,
+        Arc<AgentCancel>,
+    ) {
+        let agent = ObjectId::new();
+        let (tx, cancel, rx) = hub.register_agent(
+            agent,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        (agent, rx, tx, cancel)
+    }
+
+    /// The holders are every caller parked here, with whom it is for, on
+    /// which device and org; narrowed to one org when asked; and a caller
+    /// that left is not among them.
+    #[tokio::test]
+    async fn the_exec_holders_are_the_callers_parked_here() {
+        let hub = test_hub().await;
+        let (org, other_org) = (ObjectId::new(), ObjectId::new());
+        let (device, _rx, _tx, _c) = exec_device(&hub, org);
+        let (elsewhere, _rx2, _tx2, _c2) = exec_device(&hub, other_org);
+        let (me, them) = (ObjectId::new(), ObjectId::new());
+
+        let direct = {
+            let h = hub.clone();
+            tokio::spawn(async move {
+                let msg = exec_msg("req-h1");
+                h.exec_on_agent(
+                    device,
+                    org,
+                    me,
+                    "req-h1".into(),
+                    msg,
+                    Duration::from_secs(5),
+                )
+                .await
+            })
+        };
+        let started = hub
+            .start_exec(
+                elsewhere,
+                other_org,
+                them,
+                "req-h2".into(),
+                exec_msg("req-h2"),
+            )
+            .expect("pushed");
+        for _ in 0..200 {
+            if hub.exec_holders(None).len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut all = hub.exec_holders(None);
+        all.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        assert_eq!(
+            all,
+            vec![
+                ExecHolder {
+                    request_id: "req-h1".into(),
+                    agent_id: device,
+                    tenant_id: org,
+                    user_id: me,
+                    via_service: false,
+                },
+                ExecHolder {
+                    request_id: "req-h2".into(),
+                    agent_id: elsewhere,
+                    tenant_id: other_org,
+                    user_id: them,
+                    via_service: true,
+                },
+            ]
+        );
+        let in_org = hub.exec_holders(Some(org));
+        assert_eq!(in_org.len(), 1);
+        assert_eq!(in_org[0].request_id, "req-h1");
+
+        drop(started);
+        assert_eq!(
+            hub.exec_holders(Some(other_org)),
+            vec![],
+            "a caller that left"
+        );
+        assert_eq!(
+            hub.deliver_exec_result(device, "req-h1", said("done")),
+            ExecDelivery::Resolved
+        );
+        direct.await.unwrap().expect("answered");
+        assert!(hub.exec_holders(None).is_empty());
+    }
+
+    /// An end that comes first answers the caller with its reason, once; the
+    /// device's answer after it finds nothing.
+    #[tokio::test]
+    async fn an_end_before_the_devices_answer_is_the_callers_answer() {
+        let hub = test_hub().await;
+        let org = ObjectId::new();
+        let (device, mut device_rx, _tx, _c) = exec_device(&hub, org);
+        let me = ObjectId::new();
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-e1");
+            h.exec_on_agent(
+                device,
+                org,
+                me,
+                "req-e1".into(),
+                msg,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+        assert!(matches!(
+            device_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        let holder = hub.exec_holders(Some(org)).pop().expect("parked");
+
+        assert!(hub.end_exec_for_access(&holder, ExecDenyReason::NoPermission));
+        let err = waiter.await.unwrap().expect_err("ended");
+        assert!(
+            matches!(err, Error::AccessEnded(ExecDenyReason::NoPermission)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            hub.deliver_exec_result(device, "req-e1", said("late")),
+            ExecDelivery::Unknown,
+            "the device's answer after the end finds nothing"
+        );
+        assert!(
+            !hub.end_exec_for_access(&holder, ExecDenyReason::NoPermission),
+            "ended once"
+        );
+
+        // FR-94's waiter is ended the same way.
+        let started = hub
+            .start_exec(device, org, me, "req-e2".into(), exec_msg("req-e2"))
+            .expect("pushed");
+        let holder = hub.exec_holders(Some(org)).pop().expect("parked");
+        assert!(holder.via_service);
+        assert!(hub.end_exec_for_access(&holder, ExecDenyReason::CallerNotAllowed));
+        assert!(matches!(
+            started.rx.await,
+            Ok(ExecAnswer::Ended(ExecDenyReason::CallerNotAllowed))
+        ));
+    }
+
+    /// The device's answer that comes first is the caller's answer; an end
+    /// after it finds nothing, and so does nothing.
+    #[tokio::test]
+    async fn the_devices_answer_before_an_end_is_the_callers_answer() {
+        let hub = test_hub().await;
+        let org = ObjectId::new();
+        let (device, mut device_rx, _tx, _c) = exec_device(&hub, org);
+        let me = ObjectId::new();
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-e3");
+            h.exec_on_agent(
+                device,
+                org,
+                me,
+                "req-e3".into(),
+                msg,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+        assert!(matches!(
+            device_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        let holder = hub.exec_holders(Some(org)).pop().expect("parked");
+
+        assert_eq!(
+            hub.deliver_exec_result(device, "req-e3", said("ran")),
+            ExecDelivery::Resolved
+        );
+        assert!(
+            !hub.end_exec_for_access(&holder, ExecDenyReason::NoPermission),
+            "an end after the answer finds nothing"
+        );
+        assert_eq!(waiter.await.unwrap().expect("answered").stdout, "ran");
+    }
+
+    /// An end names the call's person and device: a holder that names
+    /// another person, or another device, ends nothing, and the call still
+    /// waits for its device's answer.
+    #[tokio::test]
+    async fn an_end_takes_only_the_call_it_names() {
+        let hub = test_hub().await;
+        let org = ObjectId::new();
+        let (device, _rx, _tx, _c) = exec_device(&hub, org);
+        let me = ObjectId::new();
+        let started = hub
+            .start_exec(device, org, me, "req-e4".into(), exec_msg("req-e4"))
+            .expect("pushed");
+        let holder = hub.exec_holders(Some(org)).pop().expect("parked");
+
+        let someone_else = ExecHolder {
+            user_id: ObjectId::new(),
+            ..holder.clone()
+        };
+        let another_device = ExecHolder {
+            agent_id: ObjectId::new(),
+            ..holder.clone()
+        };
+        assert!(!hub.end_exec_for_access(&someone_else, ExecDenyReason::NoPermission));
+        assert!(!hub.end_exec_for_access(&another_device, ExecDenyReason::NoPermission));
+        assert_eq!(hub.exec_holders(Some(org)), vec![holder]);
+        assert_eq!(
+            hub.deliver_exec_result(device, "req-e4", said("ran")),
+            ExecDelivery::Resolved
+        );
+        assert!(matches!(started.rx.await, Ok(ExecAnswer::Result(_))));
+    }
+
+    /// The caller of a command the device's SYSTEM service claimed, whose
+    /// first waiter the worker's answer took, is parked again: a pass lists
+    /// the call and its end answers the caller; or the row's result takes it
+    /// as it took the first; and a caller that leaves takes it along.
+    #[tokio::test]
+    async fn a_service_call_parked_again_is_listed_and_ends() {
+        let hub = test_hub().await;
+        let org = ObjectId::new();
+        let (device, _rx, _tx, _c) = exec_device(&hub, org);
+        let me = ObjectId::new();
+        let worker_gave_up = |id: &str| {
+            let mut started = hub
+                .start_exec(device, org, me, id.into(), exec_msg(id))
+                .expect("pushed");
+            assert_eq!(
+                hub.deliver_exec_result(device, id, said("gave up")),
+                ExecDelivery::Resolved
+            );
+            assert!(matches!(started.rx.try_recv(), Ok(ExecAnswer::Result(_))));
+            assert!(hub.exec_holders(Some(org)).is_empty());
+            hub.park_service_exec_again(&mut started, device, org, me);
+            started
+        };
+
+        let started = worker_gave_up("req-p1");
+        let holder = hub.exec_holders(Some(org)).pop().expect("parked again");
+        assert_eq!(
+            holder,
+            ExecHolder {
+                request_id: "req-p1".into(),
+                agent_id: device,
+                tenant_id: org,
+                user_id: me,
+                via_service: true,
+            }
+        );
+        assert!(hub.end_exec_for_access(&holder, ExecDenyReason::NoPermission));
+        assert!(matches!(
+            started.rx.await,
+            Ok(ExecAnswer::Ended(ExecDenyReason::NoPermission))
+        ));
+
+        let started = worker_gave_up("req-p2");
+        assert_eq!(
+            hub.deliver_exec_result(device, "req-p2", said("ran")),
+            ExecDelivery::Resolved
+        );
+        assert!(matches!(started.rx.await, Ok(ExecAnswer::Result(_))));
+
+        let started = worker_gave_up("req-p3");
+        assert_eq!(hub.exec_holders(Some(org)).len(), 1);
+        drop(started);
+        assert!(hub.exec_holders(Some(org)).is_empty());
     }
 }

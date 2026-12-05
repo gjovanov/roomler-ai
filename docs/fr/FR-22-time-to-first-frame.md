@@ -18,9 +18,10 @@ read with a released agent and by P5a's 7-day read. The lab read is green: on `0
 FR stays open for it. Part 6, the path wake (after a dial with no HTTP answer, the control
 socket's reconnect wait ends once another socket of the daemon has reached the server), is on
 master since 2026-12-01 (#4752, `9a253a47b`) and runs on the corporate laptops since agent
-`0.4.243` reached them on 2026-12-02. Their first day held no return it could wake. The read of
-2026-12-04 found 4 returns on 2 laptops, each woken loop's hello 0.8 to 1.3 s after the relay
-socket's (16.6 to 31.0 s before Part 6), so one more return is owed.** Tracking issue: `FR-22` (#819). Reader-facing doc:
+`0.4.243` reached them on 2026-12-02. Their first day held no return it could wake. The reads of
+2026-12-04 found 5 returns on 2 laptops (4 on `0.4.243`, 1 on `0.4.244`), each woken loop's hello
+0.80 to 1.45 s after the relay socket's (16.6 to 31.0 s before Part 6), so Part 6's box is
+ticked.** Tracking issue: `FR-22` (#819). Reader-facing doc:
 `docs/remote-control.md` §12.1, the hand-over in §12.1.8, the path wake in `docs/real-time.md`.
 UX rather than picture quality — but it is the first thing every session is judged on,
 and the quality work is invisible to someone still looking at a blank stage.
@@ -295,7 +296,7 @@ leaves a warning with no ending.
       *(Read on master on 2026-11-30: `docs/remote-control.md` §12.1.8, the record's full field
       list in `docs/real-time.md` "The control socket at a network change", and the
       `docs/README.md` row for `remote-control.md`, which names §12.1.8.)*
-- [ ] **Part 6, the path wake (P6).** The read ahead of the change is the one of 2026-12-01 on
+- [x] **Part 6, the path wake (P6).** The read ahead of the change is the one of 2026-12-01 on
       0.4.241 (§ Field log): on corporate laptops whose path to the server returned with no MAJOR
       change, the control socket's hello followed the relay socket's by 16.6, 26.1 and 31.0 s.
       With P6 on the same host class, over at least 5 such returns from at least 2 hosts, read
@@ -303,6 +304,11 @@ leaves a warning with no ending.
       the loop's last dial began 10 s or more ahead of it, and by under 12 s otherwise; each such
       return carries the `(FR-22 P6)` line; and while no socket of the daemon could connect, the
       loop's dials are the ladder's own, with no P6 line among them.
+      *(Read on 2026-12-04 from the laptops' own logs: 5 returns from 2 corporate laptops, 4 on
+      `0.4.243` and 1 on `0.4.244`. Every loop Part 6 woke said hello 0.80 to 1.45 s after the
+      relay socket's connect, and the one loop that came back by its own ladder dial did so at
+      1.85 s. Every `(FR-22 P6)` line belongs to a return, with no failed dial between it and its
+      hello. § Field log, the two rows of 2026-12-04.)*
 - [x] **Part 6, docs.** `docs/real-time.md` ("The control socket at a network change") says what
       the path wake is, when it fires and what it never does, with the key, the log line and
       `file:line` anchors, and the key stands beside `ws_flat_redial` wherever that key is
@@ -388,6 +394,7 @@ leaves a warning with no ending.
 | 2026-12-02 | released `0.4.243` on three corporate laptops from the evening; their own daemon logs, read through device exec (no database read) | **Part 6's first day: no return it could wake.** The day's logs of all three hold no `(FR-22 P6)` line. One laptop's own update was followed by five minutes in which every control dial ended in a TLS close before any HTTP answer (19:16:55Z to 19:22:00Z). Both of its org loops dialed in lockstep on the same ladder, 1, 2, 4, 8, 16, 32 and then 60 s, every dial of both failed the same way, and both connected together at 19:22:01Z; its relay socket came back 21 s after them. While no socket of the daemon could connect, the loops' dials were the ladder's own with no P6 line among them, as the box wants. On a fresh start the loops dial together and fail together, so neither can wake the other: the wake needs another socket of the daemon (the relay's, or another org's) to reach the server while a loop waits. The box wants at least 5 such returns from 2 hosts, so its read goes on |
 | 2026-12-03 | released `0.4.243`; one lab guest against production with FR-162's socket budget at `act` | **The hand-over still passes under the socket budget (FR-162 AC5).** The same cell, with the device's key at `act`: one move and one return, 130 s apart, both green. The replacement's hello came 2.00 s after the daemon saw the change (2.76 s after the move), each record reads a hand-over that acted and was not wrong with no hold, and the server replaced the old connection at that hello. The budget ended no socket ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7376551317)) |
 | 2026-12-04 | released `0.4.243` on three corporate laptops (two on `0.4.244` since 2026-12-03 20:24Z and 2026-12-04 00:19Z); their own daemon logs over 2026-12-02 to 2026-12-04, read through device exec (no database read) | **Part 6's first returns: 4 from 2 laptops, every woken loop's hello 0.8 to 1.3 s after the relay socket's.** On the 2026-12-02 evening one laptop with two control loops had three returns (21:20Z, 22:17Z and 22:53Z), and a second laptop had one at 00:08Z on 2026-12-04, still on `0.4.243`. Each return carries the `(FR-22 P6)` line, and the relay socket's upgrade woke every loop in the same millisecond. Six loops came back. The five that Part 6 woke, whose last dial had begun 10.7 to 49.9 s ahead, said hello 0.80, 0.94, 1.0, 1.2 and 1.34 s after the relay's connect (the bound is 3 s; before Part 6 it was 16.6 to 31.0 s), and the wake moved their dials ahead of the ladder by 0.95 to 32.4 s. The sixth, whose last dial had begun 6.75 s ahead, came back by its own ladder dial at 1.85 s (the bound is 12 s). While no socket of the daemon could connect, for two minutes before the 22:17Z return and 26 s before the 22:53Z one, every dial ended in a TLS close on the ladder's own steps, with no P6 line among them. The third laptop logged no P6 line, and no return has come on `0.4.244` yet. The box wants 5 returns from 2 hosts, so one more is owed ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7397112905)) |
+| 2026-12-04 | released `0.4.244` on the same three corporate laptops; their own daemon logs for 2026-12-04, read through device exec (no database read) | **Part 6's fifth return, the first on `0.4.244`: the box is met with 5 returns from 2 laptops.** At 18:09Z, three minutes after the server's pods were replaced, the laptop with two control loops came back, and the relay socket's upgrade woke both loops in the same millisecond. Their last dials had begun 45.9 and 57.9 s ahead, on the ladder's 60 s step, and they said hello 0.94 and 1.45 s after the relay's connect (the bound is 3 s); the wake moved their dials ahead of the ladder's by 14.0 and 1.5 s. From the old pods' end (18:06:13Z and 18:06:25Z) to 18:09:08Z, every control dial and every relay dial of that laptop ended in a TLS close before any HTTP answer, with no P6 line among them. The relay's own dials came about 10.4 s apart in that outage, so the wake can come up to one such step after the path is back. With the four returns of the row above, every loop Part 6 woke said hello 0.80 to 1.45 s after the relay's connect, and every `(FR-22 P6)` line belongs to a return. Part 6's box is ticked on it ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7423555067)) |
 
 ## Field-verification — 2026-10-06 (prod `0.4.116`) — the stall traced end to end
 
@@ -506,7 +513,7 @@ flowchart LR
 
 Only three marks have a server record, via `remote_audit` (`event.kind`, 90 d TTL):
 `session_created` ≈ `consent_prompted`, `ready` ≈ `consent_granted`, `answer` ≈
-`session_started` (stamped when the hub forwards the SDP answer — `crates/modules/fleet/src/hub.rs:2722`,
+`session_started` (stamped when the hub forwards the SDP answer — `crates/modules/fleet/src/hub.rs:2723`,
 `crates/remote_control/src/audit.rs:204`). Everything blue is server-visible; everything grey
 is **browser-only and unpersisted**:
 
@@ -972,4 +979,4 @@ socket at a network change"), which follows the code.
 
 | Phase | What ships | Switch | Done when |
 |---|---|---|---|
-| P6 | the signal, the note at the dial, the wake and the key | `ws_path_wake`, on by default; `off` is today's ladder | **built and unit-locked 2026-12-01, on master the same day (#4752, `9a253a47b`); it rides agent `0.4.243`**. No host has run it. Owed: the read on the corporate-laptop class (the criterion above) |
+| P6 | the signal, the note at the dial, the wake and the key | `ws_path_wake`, on by default; `off` is today's ladder | **built and unit-locked 2026-12-01, on master the same day (#4752, `9a253a47b`); on the corporate laptops from agent `0.4.243` (2026-12-02); read on that class on 2026-12-04: 5 returns from 2 laptops, the criterion met** (§ Field log) |

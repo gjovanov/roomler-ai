@@ -646,13 +646,13 @@ is announced as `ROOMLER_CAPS_PROGRESS:gpu-cross:<step>` before it runs, so a de
 | `duplicate` | a D3D11 device on the panel's adapter (the DXGI-direct arm's rule, `find_primary_output`), `DuplicateOutput`, one BGRA8 frame within 5 s | `could_not_try:duplicate:<HRESULT> (<call>)` |
 | `reference` | D3D11's copy and `Map` of that frame. It must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:315`) | `could_not_try:reference:…`, a frame of one colour's included: `a uniform frame proves nothing` |
 | `readback` | `copy_readback`: the panel's COPY queue waits on the D3D11 context's fence, copies to a READBACK buffer, and the rows are compared without their padding | `copy_readback` refused, naming the D3D12 step (`panel_device`, `surface_open`, `fence_late`, `bytes`, …) |
-| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:664`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
-| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:760`) | that cell's `cross_adapter` refused |
+| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:674`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
+| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:770`) | that cell's `cross_adapter` refused |
 
 **`carry` is the session's route** (R17 PR 3): the same `d3d12::Route` and `Landed::land`, a
 landing texture from a pool made by the session's `landing_maker` on the device the `gpu`
 phase proved NVENC on, and that device's `released` signal at the take (`carry`,
-`agents/roomlerd/src/system_context/gpu_cross.rs:664`). So the proof covers the code a session's
+`agents/roomlerd/src/system_context/gpu_cross.rs:674`). So the proof covers the code a session's
 frames take ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 
 **A copy that may still run is kept until the child exits.** After a fence refused or late
@@ -715,17 +715,19 @@ would start a child at every consented session, the pattern such products escala
 
 **When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:133`).
 In the SYSTEM worker, at a consented session's start
-(`agents/roomlerd/src/peer.rs:1719`, right after the session's
+(`agents/roomlerd/src/peer.rs:1725`, right after the session's
 `rc:media-plan` starts), and only:
 
 - when the session's `cross_adapter` or `copy_readback` is on, from the device's
   `rc_media_canary`, and a pushed `rc_media_legacy` names neither
   (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:50`);
 - on a thread of its own, which the session never waits for;
-- on `Default`. It reads the console's lock state through WTS and the input desktop's name
-  once a second (`OpenInputDesktop` with `GENERIC_READ`, as the lock-state probe opens it, then
-  its name and `CloseDesktop`, nothing bound), and waits while either says otherwise
-  (`console_on_default`, `agents/roomlerd/src/system_context/gpu_cross.rs:429`).
+- on `Default`. Once a second it reads the console's lock as every part of the agent reads it
+  (`lock_state::console_lock`, FR-164: the session the device shows, its own state through WTS first,
+  the input desktop's name only where WTS cannot answer), then the input desktop's name
+  (`OpenInputDesktop` with `GENERIC_READ`, then its name and `CloseDesktop`, nothing bound), and
+  waits while either says otherwise or neither can read the lock (`console_on_default`,
+  `agents/roomlerd/src/system_context/gpu_cross.rs:432`).
   WTS is there because, until the session's capture attaches the worker to `WinSta0`, the
   worker's own station is the service's, whose `Default` reads unlocked whatever the console
   shows (`lock_state.rs`, FR-34 P3b). While it waits the session shows
@@ -772,7 +774,7 @@ diagnostic's own environment to prove a `cross_adapter` form, even on a device w
 turns `zero_copy` on. The diagnostic loads no config (its dispatch,
 `agents/roomlerd/src/app.rs:2158-2168`), unlike `encoder-smoke`, `capture-smoke` and
 `input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
-`agents/roomlerd/src/app.rs:7549`). A child gets the config's switches only from the fallbacks
+`agents/roomlerd/src/app.rs:7553`). A child gets the config's switches only from the fallbacks
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
@@ -1176,10 +1178,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L8809)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L8875)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L8835)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L8901)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L8960)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L8986)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -1187,7 +1189,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L8937)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L8963)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session
@@ -2020,7 +2022,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10579-10612`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10562-10595`):
 
 | Field | Meaning |
 |---|---|
@@ -2033,7 +2035,7 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:7094`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7098`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
@@ -2047,11 +2049,11 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:7355`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7359`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7384`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7388`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst
@@ -2097,7 +2099,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10067`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10050`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2190,7 +2192,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8368-8458`) and captures after it (`:8513`), and its
+(`agents/roomlerd/src/peer.rs:8350-8440`) and captures after it (`:8495`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2357-2362`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2204,7 +2206,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:4891-5303`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5651-5654`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5635-5638`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -2666,7 +2668,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
 - **#3472 — a frame fed again carries its own time.** libvpx's one-pass CBR
   reads its frame rate off the gaps between timestamps and grants each encode
   `target ÷ that rate`. The VP9 4:4:4 data-channel pump's idle keepalive
-  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4194`): the same
+  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4187`): the same
   `Arc<Frame>`, so the same `monotonic_us`. That repeated pts added no time
   and still took a grant, so a damage-gated screen spent about twice its
   target: 2.0–2.4× in the field, 1.76× at 800×600 and 2.05× at 1920×1080
@@ -2683,7 +2685,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   made; `media_deadline::Pump::layering`,
   `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:4979`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:4963`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:932`): it refreshes no reference slot and
@@ -2701,9 +2703,9 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
   chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2745`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5419`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5403`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:274`; `peer.rs:5364`, `:5370`, `:5399`, `:5451`). The layers
+  (`layering.rs:274`; `peer.rs:5348`, `:5354`, `:5383`, `:5435`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience

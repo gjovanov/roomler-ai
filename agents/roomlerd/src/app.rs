@@ -5467,6 +5467,10 @@ async fn run_cmd(
     // FR-99 P3 — the owner's lock-on-end policy, live from here on (a local
     // `ConfigSet` re-seeds it; the server cannot reach it).
     roomlerd::lock_on_end::set_device_policy(cfg.lock_on_end);
+    // FR-164 — how the console's lock is read, live from here on (a local
+    // `ConfigSet` re-seeds it; the server cannot reach it), and before
+    // presence's first reading, which reads the lock through it.
+    roomlerd::lock_state::adopt_from_session(cfg.lock_from_session);
     // FR-108 — the owner's display-match policy, likewise device-only, and the
     // presence sampler from here on (Windows), so a request mid-session can
     // tell the controller's input from a person's.

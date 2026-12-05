@@ -697,11 +697,15 @@ fn run_with<H: Host>(
             let snap = engine.snapshot(Instant::now());
             if (snap.phase, snap.reason) != last_logged {
                 last_logged = (snap.phase, snap.reason);
+                // FR-164 — and the lock reading behind it, with its source.
+                let (lock, source) = host.lock_words();
                 tracing::info!(
                     on = snap.on,
                     phase = snap.phase.wire(),
                     reason = snap.reason.map(Reason::wire).unwrap_or("-"),
                     paused_by = snap.paused_by.map(engine::Source::wire).unwrap_or("-"),
+                    lock = %lock,
+                    source = %source,
                     "keep-busy: state"
                 );
             }

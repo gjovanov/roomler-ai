@@ -174,6 +174,24 @@ pub enum RebuildVerdict {
     CoolingDown,
 }
 
+/// FR-164 D1 — the lock readings the edge detector compares: the
+/// lock-state monitor's two (`lock_state::Observed::readings`: the desktop
+/// question, the console's lock), or a single one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockReadings([bool; 2]);
+
+impl From<[bool; 2]> for LockReadings {
+    fn from(readings: [bool; 2]) -> Self {
+        Self(readings)
+    }
+}
+
+impl From<bool> for LockReadings {
+    fn from(locked: bool) -> Self {
+        Self([locked, false])
+    }
+}
+
 /// One per pump instance. See the module docs.
 pub struct KeyframeGate {
     /// When the oldest unanswered forced keyframe was requested.
@@ -188,19 +206,20 @@ pub struct KeyframeGate {
     chain_broken: bool,
     /// The frames the chain rule withheld since the pump started.
     chain_withheld: u64,
-    /// Last observed lock state, for the edge detector.
-    was_locked: bool,
+    /// Last observed lock readings, for the edge detector.
+    was_locked: LockReadings,
 }
 
 impl KeyframeGate {
-    pub fn new(initially_locked: bool) -> Self {
+    /// `initially_locked`: the lock readings at the pump's start.
+    pub fn new(initially_locked: impl Into<LockReadings>) -> Self {
         Self {
             pending_since: None,
             last_force_rebuild: None,
             backstop_logged: false,
             chain_broken: false,
             chain_withheld: 0,
-            was_locked: initially_locked,
+            was_locked: initially_locked.into(),
         }
     }
 
@@ -209,8 +228,10 @@ impl KeyframeGate {
     /// clears. The edge is CONSUMED even if the pump has no encoder to
     /// force this iteration (preserved pre-extraction semantics: a
     /// transition landing mid-rebuild loses its IDR; the viewer-request
-    /// path covers the visible cases).
-    pub fn lock_edge(&mut self, locked_now: bool) -> bool {
+    /// path covers the visible cases). FR-164 D1 — the pump passes the
+    /// monitor's two readings: a move of either is an edge.
+    pub fn lock_edge(&mut self, locked_now: impl Into<LockReadings>) -> bool {
+        let locked_now = locked_now.into();
         let changed = locked_now != self.was_locked;
         self.was_locked = locked_now;
         changed
@@ -421,6 +442,20 @@ mod tests {
         assert!(!g.lock_edge(true), "steady state is quiet");
         assert!(g.lock_edge(false), "unlock transition");
         assert!(!g.lock_edge(false));
+    }
+
+    /// FR-164 D1 — an edge of either reading fires: the desktop question
+    /// alone (a secure desktop over an unlocked console), and the console's
+    /// lock alone.
+    #[test]
+    fn lock_edge_fires_on_either_reading() {
+        let mut g = KeyframeGate::new([false; 2]);
+        assert!(g.lock_edge([true, false]), "the desktop question alone");
+        assert!(!g.lock_edge([true, false]));
+        assert!(g.lock_edge([false, false]));
+        assert!(g.lock_edge([false, true]), "the console's lock alone");
+        assert!(!g.lock_edge([false, true]));
+        assert!(g.lock_edge([true, false]), "both moved");
     }
 
     // FR-148 P4b-6 step 6f — the chain rule.

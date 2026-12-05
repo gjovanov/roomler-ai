@@ -27,6 +27,17 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::http::Bound;
+
+/// #4815 — a metadata request: the installer's health JSON, or a release
+/// list. A small answer: 30 seconds for the whole, as before.
+const METADATA: Bound = Bound::new(Duration::from_secs(30), Duration::from_secs(30));
+
+/// #4815 — the installer's download: 15 minutes for the whole, for a slow
+/// corporate network, as before. Its connect phase has a metadata request's
+/// bound: the metadata went through the same network a moment before.
+const DOWNLOAD: Bound = Bound::new(Duration::from_secs(15 * 60), Duration::from_secs(30));
+
 /// Unified mirror of the backend's installer-health JSON. The agent
 /// endpoint (`agent_release.rs`) returns the discriminator as
 /// `flavour`, the tunnel endpoint (`tunnel_release.rs`) as
@@ -71,9 +82,8 @@ pub async fn resolve(
     version: &str,
     user_agent: &str,
 ) -> Result<ArtifactHealth> {
-    let client = crate::http::builder()
+    let client = crate::http::builder(METADATA)
         .user_agent(user_agent)
-        .timeout(Duration::from_secs(30))
         .build()
         .context("building reqwest client")?;
     resolve_on(&client, base, target, version).await
@@ -138,9 +148,8 @@ pub async fn download<F: FnMut(u64)>(
             .with_context(|| format!("creating staging dir {}", parent.display()))?;
     }
 
-    let client = crate::http::builder()
+    let client = crate::http::builder(DOWNLOAD)
         .user_agent(spec.user_agent)
-        .timeout(Duration::from_secs(15 * 60)) // 15 min for slow corp networks
         .build()
         .context("building reqwest client")?;
     let resp = client
@@ -224,9 +233,8 @@ pub async fn find_release_asset(
     suffix: &str,
     user_agent: &str,
 ) -> Result<Option<ReleaseAsset>> {
-    let client = crate::http::builder()
+    let client = crate::http::builder(METADATA)
         .user_agent(user_agent)
-        .timeout(Duration::from_secs(30))
         .build()
         .context("building reqwest client")?;
     let resp = client
