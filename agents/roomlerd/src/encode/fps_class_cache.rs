@@ -276,4 +276,36 @@ mod tests {
             "a proven class keeps its week"
         );
     }
+
+    /// FR-145 P3b-2 — a process that holds its `service-logs` records a
+    /// verdict there by handle, with the probe cache's write
+    /// (`caps_cache::write_atomic`). With the folder swapped for a junction,
+    /// the file lands in a sealed `service-logs` made again, nothing where
+    /// the junction leads, and the verdict reads back. At its seam the
+    /// record goes by path. In a child, elevated.
+    #[cfg(windows)]
+    #[test]
+    fn a_verdict_goes_by_handle_below_the_held_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, parent, swap_for_junction,
+        };
+        let Some(Case { dir, elsewhere, .. }) = child(true) else {
+            let root = tempfile::tempdir().unwrap();
+            let case = "a_verdict_goes_by_handle_below_the_held_folder";
+            return parent(module_path!(), case, root.path());
+        };
+        let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
+        let at = path().expect("the held folder");
+        assert_eq!(at, dir.join(FILE_NAME));
+        let k = key("b");
+        swap_for_junction(&dir, &elsewhere);
+        record(&at, &k, class("av1_nvenc", 120), Verdict::Proven, 10).unwrap();
+        assert!(empty(&elsewhere), "recorded where the junction leads");
+        assert_eq!(
+            verdict_for(&load(&at, &k, 11), &class("av1_nvenc", 120)),
+            Some(Verdict::Proven),
+            "read back"
+        );
+        println!("{CHECKED}");
+    }
 }

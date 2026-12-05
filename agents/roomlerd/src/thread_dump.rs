@@ -751,6 +751,34 @@ Binary Images:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// FR-145 P3b-2 — where the OS offers no source, so no report is ever
+    /// written (Windows), a capture removes nothing from the folder it is
+    /// given: the log dir, which in a process with a service role is the
+    /// machine's `service-logs`. At its seam it prunes there as on Linux and
+    /// macOS.
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_that_writes_no_report_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names: Vec<String> = [100, 300, 200, 500, 400]
+            .into_iter()
+            .map(|unix| report_name(unix, 1))
+            .collect();
+        names.push("roomlerd.log.2026-10-28".to_string());
+        names.sort();
+        for name in &names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert!(capture(dir.path(), Duration::from_millis(10)).is_none());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, names, "a capture removed what the folder held");
+    }
+
     #[test]
     fn the_stat_state_survives_a_name_with_parentheses() {
         assert_eq!(stat_state("1234 (tokio-runtime-w) S 1 2 3"), Some('S'));

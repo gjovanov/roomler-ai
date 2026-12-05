@@ -186,6 +186,40 @@ fn a_panic_file_is_written_below_the_held_folder() {
     println!("{CHECKED}");
 }
 
+/// FR-145 P3b-2 — a removal goes below the held folder by handle: a file
+/// there goes, a second removal finds nothing, and with the folder swapped
+/// for a junction, a file of the same name where it leads stays as it was.
+/// At its seam the removal goes by path.
+#[test]
+fn a_removal_goes_by_handle_never_where_a_junction_leads() {
+    let Some(Case { dir, elsewhere, .. }) = child(true) else {
+        return elevated("a_removal_goes_by_handle_never_where_a_junction_leads");
+    };
+    let logs = held_dir(&dir).expect("the folder is held");
+    logs.write_file("gpu-clock-pin.active", b"pinned\n")
+        .unwrap();
+    assert!(logs.remove_file("gpu-clock-pin.active").unwrap(), "removed");
+    assert!(!dir.join("gpu-clock-pin.active").exists());
+    assert!(
+        !logs.remove_file("gpu-clock-pin.active").unwrap(),
+        "not there"
+    );
+
+    swap_for_junction(&dir, &elsewhere);
+    std::fs::write(elsewhere.join("gpu-clock-pin.active"), b"theirs\n").unwrap();
+    let _ = logs.remove_file("gpu-clock-pin.active");
+    assert_eq!(
+        names_in(&elsewhere),
+        ["gpu-clock-pin.active"],
+        "the removal deleted where the junction leads"
+    );
+    assert_eq!(
+        std::fs::read(elsewhere.join("gpu-clock-pin.active")).unwrap(),
+        b"theirs\n"
+    );
+    println!("{CHECKED}");
+}
+
 /// AC3 — stderr goes to the day's log by handle (#3292, #3438): with the
 /// folder swapped for a junction, the next day's file is opened in a sealed
 /// `service-logs` made again, and nothing where the junction leads. Its

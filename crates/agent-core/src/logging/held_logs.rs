@@ -113,6 +113,17 @@ impl HeldLogDir {
         self.act(|held| held.rename_file(from, held, to, true))
     }
 
+    /// The file `name` deleted. `Ok(false)`: it is not there.
+    ///
+    /// FR-145 P3b-2 seam: by path, as the GPU clock pin's marker is removed.
+    pub fn remove_file(&self, name: &str) -> io::Result<bool> {
+        match std::fs::remove_file(self.dir.join(name)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The prune: [`super::is_pruned`]'s names older than `cutoff`, read
     /// from the folder's listing and deleted by their own handles. A folder
     /// or a link is never one.
