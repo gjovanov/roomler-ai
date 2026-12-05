@@ -591,6 +591,8 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         // FR-99 — off until the device's owner allows it.
         privacy_mode_allowed: false,
         lock_on_end: Default::default(),
+        // FR-164 — the console session's own lock state answers first.
+        lock_from_session: None,
         // FR-108 — display match only while nobody is using the screen.
         display_match: Default::default(),
         // FR-100 P1c — check every browser that offers a session; refuse none.

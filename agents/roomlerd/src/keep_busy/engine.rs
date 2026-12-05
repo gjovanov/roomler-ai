@@ -334,6 +334,11 @@ pub trait Host {
     fn blind(&self) -> bool {
         false
     }
+    /// FR-164 — the last lock reading's words for the state line: its state
+    /// and its source (`lock_state`). `("-", "-")` on a host that reads none.
+    fn lock_words(&self) -> (&'static str, &'static str) {
+        ("-", "-")
+    }
 }
 
 /// What someone asked for, and who.

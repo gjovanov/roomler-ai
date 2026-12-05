@@ -5752,27 +5752,28 @@ async fn handle_server_msg(
                 // sound flow (unlock proves presence, then approve; 5-minute
                 // window since P4) — but the controller has no way to know it
                 // is locked, so its "awaiting consent" wait looks like a hang.
-                // Tell it. Advisory + best-effort; `probe_lock_state()` is
-                // Unlocked on every non-Windows host, so this only fires where
-                // a lock screen exists.
+                // Tell it. Advisory + best-effort; off Windows only a Mac's
+                // lock hint can say locked, so this only fires where a lock
+                // screen hides the panel.
                 // FR-34 P3b — detect the lock from the SERVICE context.
                 // This consent code runs on the SCM service window
                 // station (the daemon only switches to WinSta0
                 // per-session, when input is wired, AFTER consent), so
-                // the `OpenInputDesktop`-based `probe_lock_state()` reads
+                // the `OpenInputDesktop`-based desktop probe reads
                 // the service station's own `Default` and ALWAYS reports
                 // Unlocked here — the emit could never fire on a
                 // perMachine/SYSTEM host (field-confirmed on CORPLAP-1,
-                // 0.4.22). `probe_lock_state_service()` asks WTS about the
-                // console session directly, from any station; fall back to
-                // the desktop probe (correct for a perUser/attended daemon
-                // already on WinSta0) when WTS is unavailable / UNKNOWN.
-                let host_locked = crate::lock_state::probe_lock_state_service()
-                    .unwrap_or_else(crate::lock_state::probe_lock_state)
-                    == crate::lock_state::LockState::Locked;
-                if host_locked {
+                // 0.4.22). WTS answers about the console session directly,
+                // from any station. FR-164 — the one answer every caller
+                // reads (`lock_state::console_lock`): WTS first, the desktop
+                // name (right for a perUser/attended daemon already on
+                // WinSta0) only where WTS cannot answer. When neither can,
+                // no notice: it is advisory.
+                let lock = crate::lock_state::console_lock(crate::lock_state::Caller::Consent);
+                if lock.is_locked() {
                     info!(
                         session = %session_hex,
+                        source = %lock.source_word(),
                         "consent prompt on a LOCKED host — signalling the controller to unlock + approve"
                     );
                     let _ = outbound_tx.try_send(ClientMsg::ConsentPending {
@@ -6198,9 +6199,9 @@ async fn handle_server_msg(
             // Disconnect the desktop companion shows. Deferred to here from
             // request time so it never shows while consent is still pending —
             // "Being viewed by X" is only true once pixels actually flow.
-            // FR-99 P3b — the device's lock ask first: `show_session_full`
-            // takes the lock decision, and the ask is part of it.
-            crate::lock_on_end::set_session_ask(session_id, lock_ask);
+            // FR-99 P3b, FR-164 — the start first, with the device's lock ask
+            // and `auto`'s reading off the runtime: `show_session_full` takes it.
+            crate::lock_on_end::read_start(session_id, lock_ask).await;
             indicator.show_session_full(
                 session_id,
                 banner_name,
