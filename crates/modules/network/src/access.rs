@@ -26,10 +26,11 @@
 //!   device's worker holds once per connection, and a new connection is told
 //!   again; a grant its SYSTEM service holds at every pass that refuses it,
 //!   so the service ends it within one re-check period of that pass while the
-//!   device stays connected. A device without the verb is sent nothing. A
-//!   refused grant of the device's SYSTEM service also has its pending row
-//!   withdrawn. The first time this pod tells a grant it writes one INFO
-//!   line, `rc access ended`, with the grant (`ssh_grant`).
+//!   device stays connected. A grant the service has not claimed has no
+//!   granted row and no pass names it; the first pass after its claim tells
+//!   it, and every pass after that while it is refused. A device without the
+//!   verb is sent nothing. The first time this pod tells a grant it writes one
+//!   INFO line, `rc access ended`, with the grant (`ssh_grant`).
 //! * **When**: a removal from the org queues a pass over the person's grants
 //!   on this pod; a change of roles or rights in the org, and an edit of a
 //!   device's SSH allow-list in its users or roles, queue one over the org's
@@ -55,7 +56,7 @@ use roomler_ai_mod_fleet::pass_queue::{PASS_DELAY, PassQueue};
 use roomler_ai_remote_control::models::{SshGates, ssh_limits};
 use roomler_ai_services::dao::base::DaoError;
 use roomler_ai_services::dao::ssh_audit::{GrantedPair, GrantedRow};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::NetworkState;
 
@@ -358,17 +359,6 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
             let Some(r) = by_id.get(grant.as_str()) else {
                 continue;
             };
-            // A grant of the device's SYSTEM service that the service has not
-            // claimed is withdrawn, so no claim after this can take it.
-            if r.via_service {
-                match state.ssh_pending.cancel(grant, tenant).await {
-                    Ok(withdrawn) => {
-                        debug!(%agent, ssh_grant = %grant, withdrawn, "rc access: the service's pending SSH grant")
-                    }
-                    Err(e) => warn!(%agent, ssh_grant = %grant, %e,
-                        "rc access: the SSH grant could not be withdrawn from the device's SYSTEM service queue"),
-                }
-            }
             if state.ssh_access.first_told(grant) {
                 ended(r.user, agent, Ended::SshGrant(grant), cause, r.why);
             }

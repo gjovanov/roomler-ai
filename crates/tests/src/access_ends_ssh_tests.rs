@@ -5,9 +5,8 @@
 //! device's SSH allow-list. The pod that holds the device sends it one
 //! `rc:ssh.revoke` naming the person's grants and no one else's, within
 //! FR-163's bound; a refused grant the device's SYSTEM service claimed is
-//! named again at every pass that refuses it; a grant of the device's SYSTEM
-//! service that the service has not claimed is withdrawn; a device that does
-//! not say `ssh-revoke` is sent nothing.
+//! named at the change's pass and again at every pass that refuses it; a
+//! device that does not say `ssh-revoke` is sent nothing.
 //!
 //! The device is a RAW agent socket (the `ssh_grant_ack_tests` harness): the
 //! test crate builds the agent without `ssh-server`, and what these lock is
@@ -21,12 +20,11 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use bson::doc;
 use bson::oid::ObjectId;
 use futures::StreamExt;
 use roomler_ai_db::models::role::permissions;
 use roomler_ai_mod_network::access::SshAccessPasses;
-use roomler_ai_remote_control::models::{SshAuditEvent, SshPending, ssh_limits};
+use roomler_ai_remote_control::models::{SshAuditEvent, ssh_limits};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -426,83 +424,12 @@ async fn claimed_by_the_service(
     grant_id
 }
 
-/// A grant of `user`'s through the device's SYSTEM service that the service
-/// has not claimed. Both of its rows are written directly: its decision, as
-/// granted, and its pending row, as the service left it. Its id.
-async fn unclaimed_service_grant(
-    app: &TestApp,
-    seeded: &SeededTenant,
-    agent_id: ObjectId,
-    user: &SeededUser,
-) -> String {
-    let network = app.state.network();
-    let grant_id = ObjectId::new().to_hex();
-    let tenant_id = oid(&seeded.tenant_id);
-    let now = bson::DateTime::now();
-    let later = |secs: i64| bson::DateTime::from_millis(now.timestamp_millis() + secs * 1000);
-    network
-        .ssh_pending
-        .insert(&SshPending {
-            id: None,
-            grant_id: grant_id.clone(),
-            tenant_id,
-            agent_id,
-            public_key: SESSION_KEY.to_string(),
-            caller: user.username.clone(),
-            account_mode: "daemon".to_string(),
-            expires_at_ms: now.timestamp_millis() as u64 + 60_000,
-            session_secs: 3600,
-            consent_mode: None,
-            state: SshPending::PENDING.to_string(),
-            created_at: now,
-            claim_by: later(600),
-            expires_at: later(1200),
-            claimed_at: None,
-        })
-        .await
-        .unwrap();
-    network
-        .ssh_audit
-        .record(SshAuditEvent {
-            id: None,
-            tenant_id,
-            agent_id,
-            user_id: oid(&user.id),
-            origin_agent_id: None,
-            grant_id: Some(grant_id.clone()),
-            source: "api".to_string(),
-            caller: user.username.clone(),
-            account_mode: Some("daemon".to_string()),
-            session_secs: Some(3600),
-            at: now,
-            denied: None,
-            ran_as: Some("system".to_string()),
-        })
-        .await
-        .unwrap();
-    grant_id
-}
-
-/// The state of `grant_id`'s pending row.
-async fn pending_state(app: &TestApp, grant_id: &str) -> String {
-    app.state
-        .network()
-        .ssh_pending
-        .base
-        .find_one(doc! { "grant_id": grant_id })
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("the pending row of {grant_id}"))
-        .state
-}
-
-/// A refused grant of the device's SYSTEM service is named to the device in
-/// the same `rc:ssh.revoke` as the person's other grant there, and one the
-/// service has not claimed is withdrawn, so no claim takes it after the end.
-/// A row the service claimed stays claimed. The control: the owner's
-/// unclaimed grant, decided in the same pass, stays pending.
+/// A refused grant that the device's SYSTEM service claimed is named to the
+/// device by the change's own pass, the only pass this cell runs. The
+/// control: the owner's grant through the service, decided in the same pass,
+/// is not named.
 #[tokio::test]
-async fn a_refused_grant_of_the_system_service_is_named_and_withdrawn() {
+async fn a_refused_grant_of_the_system_service_is_named_at_the_change() {
     let app = TestApp::spawn_with_settings(|s| s.rc.access_recheck_secs = NO_RECHECK_SECS).await;
     let seeded = app.seed_tenant("fr163p2sshsvc").await;
     enable_org_ssh(&app, &seeded).await;
@@ -518,9 +445,7 @@ async fn a_refused_grant_of_the_system_service_is_named_and_withdrawn() {
     )
     .await;
     let claimed = claimed_by_the_service(&app, &seeded, &mut dev, &seeded.member).await;
-    let agent = oid(&dev.agent_id);
-    let unclaimed = unclaimed_service_grant(&app, &seeded, agent, &seeded.member).await;
-    let owners = unclaimed_service_grant(&app, &seeded, agent, &seeded.admin).await;
+    claimed_by_the_service(&app, &seeded, &mut dev, &seeded.admin).await;
     let org = held_for(
         &|| passes(&app).org.load(Ordering::SeqCst),
         Duration::from_secs(2),
@@ -530,7 +455,7 @@ async fn a_refused_grant_of_the_system_service_is_named_and_withdrawn() {
     set_mask(&app, &seeded, &role, permissions::VIEW_SSH_AUDIT).await;
     told(
         &mut dev.ws,
-        &[claimed.clone(), unclaimed.clone()],
+        std::slice::from_ref(&claimed),
         "the member's right taken",
     )
     .await;
@@ -540,21 +465,6 @@ async fn a_refused_grant_of_the_system_service_is_named_and_withdrawn() {
         "the change's pass",
     )
     .await;
-    assert_eq!(
-        pending_state(&app, &unclaimed).await,
-        SshPending::CANCELLED,
-        "the member's grant the service has not claimed is withdrawn"
-    );
-    assert_eq!(
-        pending_state(&app, &claimed).await,
-        SshPending::CLAIMED,
-        "the member's grant the service claimed"
-    );
-    assert_eq!(
-        pending_state(&app, &owners).await,
-        SshPending::PENDING,
-        "the owner's grant"
-    );
 }
 
 /// A refused grant that the device's SYSTEM service claimed is told again at
