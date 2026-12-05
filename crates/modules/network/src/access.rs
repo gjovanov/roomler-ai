@@ -579,7 +579,8 @@ pub struct SshAccessPasses {
     /// The flow ends this pod's passes sent, one per connection told.
     pub flows_told: AtomicU64,
     /// The refused flows a pass sent nothing for, because the device does
-    /// not advertise `tunnel-flow-end`, one per device and pass.
+    /// not advertise `tunnel-flow-end`: one per refused flow and device, at
+    /// every pass that refuses the flow.
     pub flows_unsent: AtomicU64,
 }
 

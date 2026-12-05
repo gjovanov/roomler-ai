@@ -106,8 +106,10 @@ impl MembershipLifecycle for MembershipHooks {
         // the org's overlay rules are compiled again, as at a role change.
         self.refan(tenant_id);
         // FR-163 P2 — and the person's SSH grants on the org's devices end,
-        // and so do the live flows of their forwards that the forward gate
-        // does not admit ([`crate::access::ssh_member_removed`]).
+        // and each live flow of their forwards that the forward gate does not
+        // admit is sent its end at its exit, and at its origin when the origin
+        // is a device; a device that advertises `tunnel-flow-end` ends it
+        // ([`crate::access::ssh_member_removed`]).
         crate::access::ssh_member_removed(&self.state, tenant_id, user_id);
         // Never `Err`: see the module doc.
         Ok(())

@@ -1774,7 +1774,7 @@ person `act` ends the idle seat open longest for one page more
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1991`, `:2091`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2283`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3368`, `:3429`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3417`, `:3478`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:364`, `:487`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`) |
 
 ```mermaid
@@ -1861,7 +1861,7 @@ stateDiagram-v2
   while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:384`), in the
   read of each frame (`:409`), and ahead of each wait of its start, where it asks and
   never cuts a wait already begun: the upgrade asks once the read of the client's row has
-  answered, ahead of the socket's task (`:3522`), and the task asks ahead of its presence
+  answered, ahead of the socket's task (`:3571`), and the task asks ahead of its presence
   (`:200`) and ahead of the read of the client's row for its audit (`:205`). Each of
   those gives back what the socket took by then, its permit and, past the presence, its
   presence seat, and writes nothing.
@@ -1957,7 +1957,7 @@ stateDiagram-v2
   that predates its client's removal, get `rc:tunnel.revoked` and the close frame 4003
   from the upgrade. The read of the client's row that decides it does not hear the
   budget's end, and the budget's end is asked once that read has answered and neither
-  goodbye was due (`crates/modules/network/src/tunnel.rs:3522`).
+  goodbye was due (`crates/modules/network/src/tunnel.rs:3571`).
 - **The level a pod runs at is the setting's** (`from_setting`,
   `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
