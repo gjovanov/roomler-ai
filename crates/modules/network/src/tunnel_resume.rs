@@ -1994,7 +1994,7 @@ async fn admitted(state: &NetworkState, row: &TunnelSessionRecord, owner: Object
         }
     };
     let subject = match crate::tunnel::forward_subject(
-        state,
+        &mut crate::tunnel::GateReads(state),
         &policies,
         row.tenant_id,
         owner,

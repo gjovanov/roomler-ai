@@ -1508,39 +1508,88 @@ pub(crate) fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
     })
 }
 
-/// The subject a forward's policies are matched against. FR-158 P2b: the
-/// claim that resumes a kept session builds the same one
+/// FR-163 — what a forward's subject is built from: the roles the
+/// originator's owner holds in the org whose policies decide, and whether the
+/// owner is a member of it. The gate and FR-158's claim read them through the
+/// shared handle ([`GateReads`]); FR-163's access pass reads them on the
+/// primary, once a pass ([`crate::flows`]).
+pub(crate) trait SubjectReader {
+    /// Why a read failed.
+    type Error: std::fmt::Display;
+
+    /// The live roles `user` holds in `tenant`.
+    fn roles(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = Result<Vec<ObjectId>, Self::Error>> + Send;
+
+    /// Whether `user` is a member of `tenant`.
+    fn is_member(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;
+}
+
+/// The reads of the forward gate and of FR-158's claim, made when the forward
+/// or the claim is decided, through the shared handle.
+pub(crate) struct GateReads<'a>(pub &'a NetworkState);
+
+impl SubjectReader for GateReads<'_> {
+    type Error = DaoError;
+
+    fn roles(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = DaoResult<Vec<ObjectId>>> + Send {
+        self.0.tenants.member_live_role_ids(tenant, user)
+    }
+
+    fn is_member(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = DaoResult<bool>> + Send {
+        self.0.tenants.is_member(tenant, user)
+    }
+}
+
+/// The subject a forward's policies are matched against, built from what
+/// `reads` answers. The one builder: the gate on each forward request
+/// ([`GateReads`]); FR-158 P2b's claim that resumes a kept session
 /// ([`crate::tunnel_resume`]), so a claim is admitted by what admits a
-/// forward. `Err` when the owner's membership, which a `UserId` subject
-/// naming the owner needs, could not be read: the caller refuses that
-/// forward, or that claim, and nothing else.
-pub(crate) async fn forward_subject(
-    state: &NetworkState,
+/// forward; and FR-163's access pass, which decides a live flow again
+/// ([`crate::flows`]). `Err` when the owner's membership, which a `UserId`
+/// subject naming the owner needs, could not be read: the gate refuses that
+/// forward, the claim that claim, and a pass decides nothing for that flow.
+pub(crate) async fn forward_subject<R: SubjectReader>(
+    reads: &mut R,
     policies: &[TunnelPolicy],
     policy_tenant: ObjectId,
     owner: ObjectId,
     principal: Principal,
-) -> Result<ResolvedSubject, roomler_ai_services::dao::base::DaoError> {
+) -> Result<ResolvedSubject, R::Error> {
     let origin = match principal {
         Principal::TunnelClient(id) | Principal::Agent(id) => id,
     };
     // The roles a `RoleId` subject is matched against: those the originator's
-    // owner holds in `policy_tenant`, read now, on this forward (#3635).
-    let tenants = &state.tenants;
+    // owner holds in `policy_tenant`, read now (#3635).
+    let role_reads = &mut *reads;
     let role_ids = forward_role_ids(
         policies,
-        move || tenants.member_live_role_ids(policy_tenant, owner),
+        move || role_reads.roles(policy_tenant, owner),
         origin,
     )
     .await;
     // `UserId` subjects match the originator's owner: the person who enrolled
     // the tunnel client, or the device's owner, read when the device's socket
     // connected. FR-163 — only while that owner is a member of
-    // `policy_tenant`, read now, on this forward, when a live policy names
-    // the owner: one indexed read.
+    // `policy_tenant`, read now, when a live policy names the owner: one
+    // indexed read.
     let user_id = if names_person(policies, owner) {
-        state
-            .tenants
+        reads
             .is_member(policy_tenant, owner)
             .await?
             .then_some(owner)
@@ -1709,7 +1758,7 @@ async fn handle_forward_request(
     };
 
     let subject = match forward_subject(
-        state,
+        &mut GateReads(state),
         &policies,
         policy_tenant,
         orig.owner_user_id,

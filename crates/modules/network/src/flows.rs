@@ -16,8 +16,10 @@
 //!   no pass ends it.
 //! * **The decision** ([`decide`]): each flow again through the forward gate,
 //!   on durable state read from the database: the origin's row and the
-//!   exit's, the org's live policies, the owner's membership and roles, and
-//!   the subject match ([`check_forward_request`]). Never on the server's end
+//!   exit's, the org's live policies, the owner's membership and roles, the
+//!   subject the gate's own builder makes of them
+//!   ([`crate::tunnel::forward_subject`]), and the subject match
+//!   ([`check_forward_request`]). Never on the server's end
 //!   of a connection, a socket's presence, a kept session's hold or resume
 //!   window, or a rate limit. Every read goes to the primary, each is made once
 //!   per pass, and a read that fails decides nothing for the flows that need
@@ -61,6 +63,7 @@ use tunnel_core::policy::{
 
 use crate::NetworkState;
 use crate::access::{Scope, SshAccessPasses};
+use crate::tunnel::SubjectReader;
 use crate::tunnel_admission::{self, NotAdmitted};
 
 /// The most flows of one session this pod records, and the most of one
@@ -620,14 +623,73 @@ const ORIGIN_GONE: &str = "origin refused: its row is gone";
 /// The gate's words for an exit whose row is not there.
 const EXIT_GONE: &str = "device row vanished";
 
+/// The pass's reads of a flow's subject, the owner's roles and membership,
+/// each made once a pass on the primary ([`Reads`]). Roles that could not be
+/// read are answered as none, as the gate answers them, and kept, so a flow
+/// that the subject without them does not admit is not decided.
+struct PassReads<'a, R> {
+    reads: &'a mut Reads,
+    reader: &'a R,
+    /// Why the owner's roles could not be read, when they could not.
+    roles_failed: Option<String>,
+}
+
+impl<R: FlowReader> SubjectReader for PassReads<'_, R> {
+    type Error = String;
+
+    async fn roles(&mut self, tenant: ObjectId, user: ObjectId) -> Result<Vec<ObjectId>, String> {
+        match self.reads.roles(self.reader, tenant, user).await {
+            Ok(roles) => Ok(roles),
+            Err(why) => {
+                self.roles_failed = Some(why);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn is_member(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.reads.member(self.reader, tenant, user)
+    }
+}
+
+/// The subject `s`'s flows are matched against under `policies`: the one the
+/// gate builds ([`crate::tunnel::forward_subject`]), from the pass's reads.
+/// With it, why the owner's roles could not be read, when they could not.
+/// `Err` when the owner's membership, which a `UserId` subject naming the
+/// owner needs, could not be read.
+async fn subject<R: FlowReader>(
+    reads: &mut Reads,
+    reader: &R,
+    policies: &[TunnelPolicy],
+    s: &FlowSession,
+) -> Result<(ResolvedSubject, Option<String>), String> {
+    let mut pass_reads = PassReads {
+        reads,
+        reader,
+        roles_failed: None,
+    };
+    let subject = crate::tunnel::forward_subject(
+        &mut pass_reads,
+        policies,
+        s.policy_tenant,
+        s.owner,
+        s.principal,
+    )
+    .await?;
+    Ok((subject, pass_reads.roles_failed))
+}
+
 /// The forward gate's answer for `row`, read again on durable state: the
 /// origin's row by the rule its own socket applies (a tunnel client's with
 /// its owner's membership), the exit's row, the org's live policies, the
-/// subject the gate builds ([`crate::tunnel::forward_subject`]) and
-/// [`check_forward_request`]. The server's end of the origin's connection is
-/// not durable and is not read. A read that fails is
-/// [`FlowDecision::Unknown`]; the owner's roles, which the gate
-/// reads as none when they fail, decide nothing then unless the flow is
+/// subject the gate builds ([`subject`]) and [`check_forward_request`]. The
+/// server's end of the origin's connection is not durable and is not read. A
+/// read that fails is [`FlowDecision::Unknown`]; the owner's roles, which the
+/// gate reads as none when they fail, decide nothing then unless the flow is
 /// admitted without them.
 async fn decide<R: FlowReader>(
     row: &FlowRow,
@@ -688,26 +750,9 @@ async fn decide<R: FlowReader>(
         Err(why) => return FlowDecision::Unknown(why),
         Ok(policies) => policies,
     };
-    let (role_ids, roles_failed) = if crate::tunnel::names_a_role(&policies) {
-        match reads.roles(reader, s.policy_tenant, s.owner).await {
-            Ok(roles) => (roles, None),
-            Err(why) => (Vec::new(), Some(why)),
-        }
-    } else {
-        (Vec::new(), None)
-    };
-    let user_id = if crate::tunnel::names_person(&policies, s.owner) {
-        match reads.member(reader, s.policy_tenant, s.owner).await {
-            Err(why) => return FlowDecision::Unknown(why),
-            Ok(member) => member.then_some(s.owner),
-        }
-    } else {
-        Some(s.owner)
-    };
-    let subject = ResolvedSubject {
-        user_id,
-        role_ids,
-        principal: s.principal,
+    let (subject, roles_failed) = match subject(reads, reader, &policies, &s).await {
+        Err(why) => return FlowDecision::Unknown(why),
+        Ok(built) => built,
     };
     match check_forward_request(
         s.origin_tenant,

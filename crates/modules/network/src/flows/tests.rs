@@ -1079,3 +1079,207 @@ async fn a_reported_flow_is_decided_by_the_gate() {
         .await;
     assert_eq!(sent, 2);
 }
+
+/// The forward gate's reads of a subject, answered by a [`Reader`]: the gate
+/// reads through the shared handle what a pass reads on the primary, and a
+/// read that fails fails with the DAO's error.
+struct GateLike<'a>(&'a Reader);
+
+impl crate::tunnel::SubjectReader for GateLike<'_> {
+    type Error = DaoError;
+
+    fn roles(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl Future<Output = DaoResult<Vec<ObjectId>>> + Send {
+        FlowReader::roles(self.0, tenant, user)
+    }
+
+    fn is_member(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl Future<Output = DaoResult<bool>> + Send {
+        FlowReader::is_member(self.0, tenant, user)
+    }
+}
+
+/// A subject as the gate matches it: the person, the roles, the principal.
+type Built = (Option<ObjectId>, Vec<ObjectId>, Principal);
+
+/// What one side built for a flow, `Err` when it built nothing, and the reads
+/// it made, in order.
+type Side = (Result<Built, ()>, Vec<&'static str>);
+
+/// A policy of `org` naming a subject of `kind`'s variant, and a session of
+/// `org` that the subject can match. Every variant has an arm and a cell of
+/// its own below.
+fn naming(org: Org, kind: &PolicySubject) -> (FlowSession, TunnelPolicy) {
+    match kind {
+        PolicySubject::UserId { .. } => (org.device_session(), names_owner(org)),
+        PolicySubject::RoleId { role_id } => (org.device_session(), names_role(org, *role_id)),
+        PolicySubject::TunnelClientId { .. } => (
+            org.client_session(),
+            policy(
+                org,
+                vec![PolicySubject::TunnelClientId {
+                    tunnel_client_id: org.client,
+                }],
+            ),
+        ),
+        PolicySubject::AgentId { .. } => (org.device_session(), names_device(org)),
+        PolicySubject::AllUsers => (org.device_session(), all_users(org)),
+    }
+}
+
+/// What the forward gate ([`crate::tunnel::forward_subject`]) and a pass
+/// ([`subject`]) build for `org`'s flow under a policy naming `kind`, each
+/// from its own reader, in each case: the owner a member holding the role, not
+/// a member, holding no role, and each of the two reads failing. The two
+/// sides are asserted equal; the gate's side is returned, one a case.
+async fn built_alike(org: Org, kind: PolicySubject) -> Vec<Side> {
+    let role = match kind {
+        PolicySubject::RoleId { role_id } => role_id,
+        _ => ObjectId::new(),
+    };
+    let (session, policy) = naming(org, &kind);
+    let policies = std::slice::from_ref(&policy);
+    let mut gates = Vec::new();
+    for (case, member, roles, failing) in [
+        ("a member holding the role", true, vec![role], None),
+        ("not a member", false, vec![role], None),
+        ("holding no role", true, vec![], None),
+        ("the roles unread", true, vec![role], Some("roles")),
+        ("the membership unread", true, vec![role], Some("member")),
+    ] {
+        let answers = || {
+            let reader = Reader {
+                roles: roles.clone(),
+                members: if member {
+                    HashSet::from([(org.tenant, org.owner)])
+                } else {
+                    HashSet::new()
+                },
+                ..Reader::default()
+            };
+            match failing {
+                Some(read) => reader.failing(read),
+                None => reader,
+            }
+        };
+        let built = |s: &ResolvedSubject| (s.user_id, s.role_ids.clone(), s.principal);
+        let asked = |r: &Reader| r.asked.lock().unwrap().clone();
+
+        let gate_reader = answers();
+        let gate = crate::tunnel::forward_subject(
+            &mut GateLike(&gate_reader),
+            policies,
+            session.policy_tenant,
+            session.owner,
+            session.principal,
+        )
+        .await;
+        let gate: Side = (gate.as_ref().map(built).map_err(drop), asked(&gate_reader));
+
+        let pass_reader = answers();
+        let pass = subject(&mut Reads::default(), &pass_reader, policies, &session).await;
+        let pass: Side = (
+            pass.as_ref().map(|(s, _)| built(s)).map_err(drop),
+            asked(&pass_reader),
+        );
+
+        assert_eq!(
+            gate, pass,
+            "{kind:?}, {case}: the gate's side, then the pass's"
+        );
+        gates.push(gate);
+    }
+    gates
+}
+
+/// FR-163 — a `UserId` subject: the gate and a pass build the same subject
+/// from the same reads, the membership read when a policy names the owner.
+#[tokio::test]
+async fn the_gate_and_a_pass_build_a_user_subject_alike() {
+    let org = Org::new();
+    let p = Principal::Agent(org.device);
+    let member = (Ok((Some(org.owner), vec![], p)), vec!["member"]);
+    assert_eq!(
+        built_alike(org, PolicySubject::UserId { user_id: org.owner }).await,
+        vec![
+            member.clone(),
+            (Ok((None, vec![], p)), vec!["member"]),
+            member.clone(),
+            member,
+            (Err(()), vec!["member"]),
+        ]
+    );
+}
+
+/// FR-163 — a `RoleId` subject: the gate and a pass build the same subject
+/// from the same reads, the roles read when a policy names a role.
+#[tokio::test]
+async fn the_gate_and_a_pass_build_a_role_subject_alike() {
+    let org = Org::new();
+    let role = ObjectId::new();
+    let p = Principal::Agent(org.device);
+    let holds = (Ok((Some(org.owner), vec![role], p)), vec!["roles"]);
+    let none = (Ok((Some(org.owner), vec![], p)), vec!["roles"]);
+    assert_eq!(
+        built_alike(org, PolicySubject::RoleId { role_id: role }).await,
+        vec![holds.clone(), holds.clone(), none.clone(), none, holds]
+    );
+}
+
+/// FR-163 — a `TunnelClientId` subject: the gate and a pass build the same
+/// subject from the same reads, and read neither the roles nor the
+/// membership.
+#[tokio::test]
+async fn the_gate_and_a_pass_build_a_tunnel_client_subject_alike() {
+    let org = Org::new();
+    let p = Principal::TunnelClient(org.client);
+    let alike = (Ok((Some(org.owner), vec![], p)), vec![]);
+    assert_eq!(
+        built_alike(
+            org,
+            PolicySubject::TunnelClientId {
+                tunnel_client_id: org.client
+            }
+        )
+        .await,
+        vec![alike; 5]
+    );
+}
+
+/// FR-163 — an `AgentId` subject: the gate and a pass build the same subject
+/// from the same reads, and read neither the roles nor the membership.
+#[tokio::test]
+async fn the_gate_and_a_pass_build_a_device_subject_alike() {
+    let org = Org::new();
+    let p = Principal::Agent(org.device);
+    let alike = (Ok((Some(org.owner), vec![], p)), vec![]);
+    assert_eq!(
+        built_alike(
+            org,
+            PolicySubject::AgentId {
+                agent_id: org.device
+            }
+        )
+        .await,
+        vec![alike; 5]
+    );
+}
+
+/// FR-163 — an `AllUsers` subject: the gate and a pass build the same subject
+/// from the same reads, and read neither the roles nor the membership.
+#[tokio::test]
+async fn the_gate_and_a_pass_build_an_all_users_subject_alike() {
+    let org = Org::new();
+    let p = Principal::Agent(org.device);
+    let alike = (Ok((Some(org.owner), vec![], p)), vec![]);
+    assert_eq!(
+        built_alike(org, PolicySubject::AllUsers).await,
+        vec![alike; 5]
+    );
+}
