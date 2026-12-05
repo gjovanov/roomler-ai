@@ -21,14 +21,19 @@
 //!
 //! ```text
 //! panel D3D11 context --acquire fence--> panel COPY queue: surface -> buffer --copy fence--> CPU: ReleaseFrame
-//!                                                                              \-> encoder COPY queue: buffer -> landing texture --landed fence--> CPU: the frame goes out
+//!                                                                              \-> encoder COPY queue, after released: buffer -> landing texture --landed fence--> CPU: the frame goes out
 //! ```
 //!
 //! R17's first PR built these pieces, and the `gpu-cross` probe child
 //! ([`super::gpu_cross`]) runs them, to prove them on one real frame. PR 2's
 //! `copy_readback` ([`super::copy_readback`]) reads a session's frames through
-//! the COPY queue's readback where that proof passed. The cross-adapter pieces
-//! still run in the child alone.
+//! the COPY queue's readback where that proof passed. PR 3's `cross_adapter`
+//! ([`super::cross_adapter`]) carries a session's frames across, on a host in
+//! its class where that proof passed. Its landing textures come from a pool on
+//! the encoder's device, each opened in D3D12 once, when it is made
+//! ([`landing_maker`]). A `released` signal on the encoder's D3D11 context,
+//! given at each take, orders a landing copy after every D3D11 read of the
+//! texture it writes ([`Landed::land`]).
 //!
 //! ## D3D12 is resolved at run time
 //!
@@ -42,6 +47,8 @@
 //! ## Every step that can be refused has a name
 //!
 //! See [`Step`]. When the child refuses a form, its verdict names the step.
+//! When a session's readback or route refuses one, its warn line and its
+//! ladder entry name it.
 //!
 //! ## The shapes, each from S2b part 2b
 //!
@@ -72,7 +79,8 @@ use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
-    ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
@@ -325,16 +333,17 @@ impl CopyQueue {
         }
     }
 
-    /// Record `copy`, run it once the GPU has seen `after` (a fence and its
-    /// value) if there is one, then signal `done`. It returns once the copy is
-    /// submitted, and the caller waits for `done`.
+    /// Record `copy`, run it once the GPU has seen each of `after` (a fence and
+    /// its value), then signal `done`. It returns once the copy is submitted,
+    /// and the caller waits for `done`. R17 PR 3: the route's landing copy
+    /// waits for two, the panel's copy and the landing context's `released`.
     ///
     /// The previous run must have finished, its `done` seen, because the
     /// allocator is reset here. Every resource `copy` names must outlive that
     /// wait.
     pub(crate) fn run(
         &self,
-        after: Option<(&ID3D12Fence, u64)>,
+        after: &[(&ID3D12Fence, u64)],
         copy: impl FnOnce(&ID3D12GraphicsCommandList),
         done: (&ID3D12Fence, u64),
     ) -> Result<(), Refusal> {
@@ -351,7 +360,7 @@ impl CopyQueue {
                 .map_err(refuse)?;
             copy(&self.list);
             self.list.Close().map_err(refuse)?;
-            if let Some((fence, value)) = after {
+            for &(fence, value) in after {
                 self.queue.Wait(fence, value).map_err(fence_refused)?;
             }
             let list: ID3D12CommandList = self.list.cast().map_err(refuse)?;
@@ -473,6 +482,43 @@ pub(crate) struct D3d11Signal {
     context: ID3D11DeviceContext4,
 }
 
+/// FR-135 R17 PR 3 — a D3D11 device's multithread lock, held for its life: the
+/// landing device's, whose immediate context the encoder's thread uses too.
+struct Locked(ID3D11Multithread);
+
+impl Locked {
+    fn enter(context: &impl Interface) -> Result<Self, Refusal> {
+        let lock: ID3D11Multithread = context.cast().map_err(|e| Refusal::new(Step::Fence, e))?;
+        // SAFETY: the device's own critical section, left once, in Drop.
+        unsafe { lock.Enter() };
+        Ok(Self(lock))
+    }
+}
+
+/// FR-135 R17 PR 3 — `f`, under the multithread lock of the device whose
+/// immediate context is `context`: a run of calls another thread's calls on
+/// that context do not come between.
+pub(crate) fn locked<T>(
+    context: &ID3D11DeviceContext,
+    f: impl FnOnce() -> T,
+) -> Result<T, Refusal> {
+    let _locked = Locked::enter(context)?;
+    Ok(f())
+}
+
+/// How many landing textures this thread opened in D3D12 (tests).
+#[cfg(test)]
+pub(crate) fn landings_opened() -> usize {
+    LANDINGS_OPENED.with(std::cell::Cell::get)
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // SAFETY: entered once in `enter`.
+        unsafe { self.0.Leave() };
+    }
+}
+
 impl D3d11Signal {
     pub(crate) fn new(device12: &ID3D12Device, device11: &ID3D11Device) -> Result<Self, Refusal> {
         use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_SHARED;
@@ -515,6 +561,15 @@ impl D3d11Signal {
             self.context.Flush();
         }
         Ok(())
+    }
+
+    /// FR-135 R17 PR 3 — [`Self::signal`] under the D3D11 device's
+    /// multithread lock, for a device another thread uses too: the landing
+    /// device, whose context the encoder converts landed frames on. Everything
+    /// that thread gave the context before the lock was taken comes first.
+    pub(crate) fn signal_locked(&self, value: u64) -> Result<(), Refusal> {
+        let _locked = Locked::enter(&self.context)?;
+        self.signal(value)
     }
 }
 
@@ -714,10 +769,10 @@ impl CrossBuffer {
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 
-    /// The encoder's half: record the copy of the buffer into the landing
-    /// texture.
-    pub(crate) fn record_out(&self, list: &ID3D12GraphicsCommandList, landing: &Landing) {
-        let to = subresource(&landing.in_d3d12, 0);
+    /// The encoder's half: record the copy of the buffer into a landing
+    /// texture, opened in the encoder's D3D12 device.
+    pub(crate) fn record_out(&self, list: &ID3D12GraphicsCommandList, landing: &ID3D12Resource) {
+        let to = subresource(landing, 0);
         let from = placed(&self.on_encoder, self.layout.footprint);
         // SAFETY: as in `Readback::record`.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
@@ -774,15 +829,332 @@ impl Landing {
         .map_err(refuse)?;
         let opened = open_shared::<ID3D12Resource>(device12, handle);
         close(handle);
+        #[cfg(test)]
+        LANDINGS_OPENED.with(|n| n.set(n.get() + 1));
         Ok(Self {
             texture,
             in_d3d12: opened.map_err(refuse)?,
         })
     }
+}
 
-    /// The texture, as the encoder's D3D11 device sees it.
-    pub(crate) fn texture(&self) -> &ID3D11Texture2D {
-        &self.texture
+#[cfg(test)]
+thread_local! {
+    /// How many landing textures this thread opened in D3D12 ([`Landing::new`]).
+    static LANDINGS_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// ---------------------------------------------------------------------------
+// FR-135 R17 PR 3: the route a session's frames land on NVENC's adapter by.
+
+/// Where a landing texture keeps its D3D12 open: its own private data, under
+/// a GUID of our own ([`landing_maker`], [`landing_of`]).
+const LANDING_IN_D3D12: GUID = GUID::from_u128(0x3e71_c2a4_8d05_4b6f_b1c9_5a2e_0f84_d713);
+
+/// FR-135 R17 PR 3 — how the landing pool makes its textures
+/// (`capture::gpu_frame::TexturePool::with_maker`): each is a [`Landing`] on
+/// `device12`, the landing adapter's D3D12 device, opened in D3D12 as it is
+/// made and never at a take (S13's trap), and it keeps that open in its private
+/// data for its life ([`landing_of`]).
+pub(crate) fn landing_maker(device12: ID3D12Device) -> crate::capture::gpu_frame::Maker {
+    std::sync::Arc::new(move |device11: &ID3D11Device, width: u32, height: u32| {
+        let landing = Landing::new(device11, &device12, width, height)
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        // SAFETY: the texture holds a reference to the resource until it is
+        // destroyed, and gives one back to each `landing_of`.
+        unsafe {
+            landing
+                .texture
+                .SetPrivateDataInterface(&LANDING_IN_D3D12, &landing.in_d3d12)
+        }
+        .map_err(|e| anyhow::anyhow!("SetPrivateDataInterface: {e}"))?;
+        Ok(landing.texture)
+    })
+}
+
+/// The D3D12 open a landing texture keeps ([`landing_maker`]).
+pub(crate) fn landing_of(texture: &ID3D11Texture2D) -> Result<ID3D12Resource, Refusal> {
+    let refuse = |e: windows::core::Error| Refusal::new(Step::Landing, e);
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    // SAFETY: room for one interface pointer. Data set as an interface comes
+    // back as one, with a reference that `from_raw` takes over.
+    unsafe {
+        texture
+            .GetPrivateData(
+                &LANDING_IN_D3D12,
+                &mut size,
+                Some(std::ptr::from_mut(&mut raw).cast()),
+            )
+            .map_err(refuse)?;
+        if raw.is_null() || size as usize != std::mem::size_of::<*mut c_void>() {
+            return Err(Refusal::new(
+                Step::Landing,
+                "a texture this route did not make",
+            ));
+        }
+        windows::core::IUnknown::from_raw(raw)
+            .cast::<ID3D12Resource>()
+            .map_err(refuse)
+    }
+}
+
+/// FR-135 R17 PR 3 — the route a session's frames land on NVENC's adapter by:
+/// the copies the `gpu-cross` child's `carry` proves, kept for a session. The
+/// panel adapter's COPY queue copies each duplicated surface into a buffer in a
+/// cross-adapter heap ([`Self::cross`]); once the CPU has seen that, the frame
+/// can go back (`ReleaseFrame`); then the landing adapter's COPY queue copies
+/// the buffer into a texture of the landing pool ([`land`]). One route serves
+/// one pair of D3D12 devices, with a buffer for the size it last carried.
+pub(crate) struct Route {
+    panel: ID3D12Device,
+    landing: ID3D12Device,
+    panel_queue: CopyQueue,
+    landing_queue: CopyQueue,
+    /// Signalled by the panel's queue after a copy in: shared across adapters.
+    crossed: Fence,
+    /// `crossed`, opened on the landing device, for its queue to wait on.
+    crossed_there: Fence,
+    /// Signalled by the landing queue after a copy out.
+    landed: Fence,
+    /// The value `crossed` was last given, one per frame.
+    crossed_at: u64,
+    /// The value `landed` was last given, one per landed frame.
+    landed_at: u64,
+    /// The buffer, and the size it was laid out for.
+    buffer: Option<((u32, u32), CrossBuffer)>,
+}
+
+impl Route {
+    pub(crate) fn new(panel: &ID3D12Device, landing: &ID3D12Device) -> Result<Self, Refusal> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAG_SHARED, D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
+        };
+        let crossed = Fence::new(
+            panel,
+            D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
+        )?;
+        let crossed_there = Fence::wrap(open_fence(panel, crossed.fence(), landing)?)?;
+        Ok(Self {
+            panel: panel.clone(),
+            landing: landing.clone(),
+            panel_queue: CopyQueue::new(panel)?,
+            landing_queue: CopyQueue::new(landing)?,
+            crossed,
+            crossed_there,
+            landed: Fence::new(landing, D3D12_FENCE_FLAG_NONE)?,
+            crossed_at: 0,
+            landed_at: 0,
+            buffer: None,
+        })
+    }
+
+    /// The panel's half of one frame: copy `surface`, the duplication's, opened
+    /// on the panel's device, into the buffer once the GPU has seen `ready`
+    /// (the panel's D3D11 context's signal), and wait for that copy for at most
+    /// `within`. The frame can go back once this is `Ok`. A buffer of another
+    /// size is let go first: every copy's fence was seen before its frame went
+    /// out.
+    pub(crate) fn cross(
+        &mut self,
+        ready: (&ID3D12Fence, u64),
+        surface: &ID3D12Resource,
+        (width, height): (u32, u32),
+        within: Duration,
+    ) -> Result<(), Refusal> {
+        if self.buffer.as_ref().map(|(dims, _)| *dims) != Some((width, height)) {
+            self.buffer = None;
+            let layout = Layout::bgra(&self.panel, width, height);
+            let buffer = CrossBuffer::new(&self.panel, &self.landing, layout)?;
+            self.buffer = Some(((width, height), buffer));
+        }
+        let Some((_, buffer)) = self.buffer.as_ref() else {
+            return Err(Refusal::new(Step::Heap, "no buffer"));
+        };
+        let value = self.crossed_at + 1;
+        self.panel_queue.run(
+            &[ready],
+            |list| buffer.record_in(list, surface),
+            (self.crossed.fence(), value),
+        )?;
+        self.crossed_at = value;
+        self.crossed.wait(value, within)
+    }
+
+    /// The size of the buffer the last frame crossed in (tests).
+    #[cfg(test)]
+    pub(crate) fn buffer_dims(&self) -> Option<(u32, u32)> {
+        self.buffer.as_ref().map(|(dims, _)| *dims)
+    }
+
+    /// Whether every copy this route was given has finished, or a device is
+    /// gone (D3D12 then reads every fence as `u64::MAX`).
+    pub(crate) fn idle(&self) -> bool {
+        // SAFETY: reads of live fences.
+        unsafe {
+            self.crossed.fence().GetCompletedValue() >= self.crossed_at
+                && self.landed.fence().GetCompletedValue() >= self.landed_at
+        }
+    }
+
+    /// Wait for every copy this route was given, for at most `within` in all.
+    pub(crate) fn wait_idle(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        self.crossed.wait(self.crossed_at, within).is_ok()
+            && self
+                .landed
+                .wait(
+                    self.landed_at,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .is_ok()
+    }
+}
+
+/// What the landing queue waits for before its copy, in the order it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// The panel's copy of this frame into the buffer (`crossed`, as the
+    /// landing device opened it).
+    Crossed(u64),
+    /// The landing device's D3D11 context, at the take of the texture the copy
+    /// writes: every D3D11 read of that texture given before (an encoder's
+    /// conversion, a frame's readback, the box scale) comes first.
+    Released(u64),
+}
+
+/// FR-135 R17 PR 3 — one landing's steps, which [`land`] puts in order: a
+/// route's ([`Landed`]), or a test's recorder.
+pub(crate) trait Lands {
+    type Texture;
+    /// A texture from the landing pool: a new one, or one a consumer gave back.
+    fn take(&mut self) -> Result<Self::Texture, Refusal>;
+    /// Signal `released` at `value` on the landing device's immediate
+    /// context, under its multithread lock.
+    fn release(&mut self, value: u64) -> Result<(), Refusal>;
+    /// Submit the copy of the buffer into `texture` once the landing queue has
+    /// seen each of `after`, then signal `landed` at `value`.
+    fn copy(&mut self, after: &[Wait], texture: &Self::Texture, value: u64) -> Result<(), Refusal>;
+    /// Wait for `landed` to reach `value`.
+    fn wait(&mut self, value: u64) -> Result<(), Refusal>;
+}
+
+/// FR-135 R17 PR 3 — land the frame the route's buffer holds (crossed at
+/// `crossed`) in a texture of the landing pool: take, then signal `released`
+/// at `released` (so a texture a consumer gave back is not written before the
+/// D3D11 reads of it given before), then the copy, which waits for the panel's
+/// copy and for `released`, then `landed` at `landed`. The pool's newest free
+/// texture comes back first, so without `released` a copy could overwrite a
+/// frame an encoder has not read yet. `released` counts on the landing
+/// device's fence, which outlives a route rebuilt for a moved panel, so its
+/// value is never `landed`'s.
+pub(crate) fn land<L: Lands>(
+    steps: &mut L,
+    crossed: u64,
+    released: u64,
+    landed: u64,
+) -> Result<L::Texture, NotLanded<L::Texture>> {
+    let texture = steps.take().map_err(|refusal| NotLanded {
+        refusal,
+        texture: None,
+    })?;
+    let copied = steps
+        .release(released)
+        .and_then(|()| {
+            steps.copy(
+                &[Wait::Crossed(crossed), Wait::Released(released)],
+                &texture,
+                landed,
+            )
+        })
+        .and_then(|()| steps.wait(landed));
+    match copied {
+        Ok(()) => Ok(texture),
+        Err(refusal) => Err(NotLanded {
+            texture: refusal.in_flight().then_some(texture),
+            refusal,
+        }),
+    }
+}
+
+/// What [`land`] refused, and the texture its copy may still write: kept when
+/// the refusal came once the copy was submitted, so it is not freed (or given
+/// back to the pool) under that copy (N1).
+pub(crate) struct NotLanded<T> {
+    pub(crate) refusal: Refusal,
+    pub(crate) texture: Option<T>,
+}
+
+/// A route's landing ([`Lands`]): the landing half's pool, its `released`
+/// signal and the value that signal last reached, and the route's landing
+/// queue and buffer.
+pub(crate) struct Landed<'a> {
+    pub(crate) route: &'a mut Route,
+    pub(crate) pool: &'a crate::capture::gpu_frame::TexturePool,
+    pub(crate) released: &'a D3d11Signal,
+    pub(crate) released_at: &'a mut u64,
+    pub(crate) dims: (u32, u32),
+    pub(crate) within: Duration,
+}
+
+impl Landed<'_> {
+    /// [`land`], on this route: the texture the buffer's frame landed in.
+    pub(crate) fn land(&mut self) -> Result<ID3D11Texture2D, NotLanded<ID3D11Texture2D>> {
+        let crossed = self.route.crossed_at;
+        let released = *self.released_at + 1;
+        let landed = self.route.landed_at + 1;
+        land(self, crossed, released, landed)
+    }
+}
+
+impl Lands for Landed<'_> {
+    type Texture = ID3D11Texture2D;
+
+    fn take(&mut self) -> Result<ID3D11Texture2D, Refusal> {
+        let (width, height) = self.dims;
+        self.pool
+            .take(width, height)
+            .map_err(|e| Refusal::new(Step::Landing, e))
+    }
+
+    fn release(&mut self, value: u64) -> Result<(), Refusal> {
+        self.released.signal_locked(value)?;
+        *self.released_at = value;
+        Ok(())
+    }
+
+    fn copy(
+        &mut self,
+        after: &[Wait],
+        texture: &ID3D11Texture2D,
+        value: u64,
+    ) -> Result<(), Refusal> {
+        let target = landing_of(texture)?;
+        let route = &mut *self.route;
+        let Some((dims, buffer)) = route.buffer.as_ref() else {
+            return Err(Refusal::new(Step::Heap, "no buffer"));
+        };
+        if *dims != self.dims {
+            return Err(Refusal::new(Step::Heap, "the buffer holds another size"));
+        }
+        let waits: Vec<(&ID3D12Fence, u64)> = after
+            .iter()
+            .map(|wait| match *wait {
+                Wait::Crossed(at) => (route.crossed_there.fence(), at),
+                Wait::Released(at) => (self.released.fence(), at),
+            })
+            .collect();
+        route.landing_queue.run(
+            &waits,
+            |list| buffer.record_out(list, &target),
+            (route.landed.fence(), value),
+        )?;
+        route.landed_at = value;
+        Ok(())
+    }
+
+    fn wait(&mut self, value: u64) -> Result<(), Refusal> {
+        self.route.landed.wait(value, self.within)
     }
 }
 
@@ -1025,6 +1397,115 @@ mod tests {
             align_up(16_384_000, 65536),
             16_384_000_u64.div_ceil(65536) * 65536
         );
+    }
+
+    /// A recorder of [`land`]'s steps, with a refusal planted at one of them.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Vec<String>,
+        refuse: Option<(&'static str, Refusal)>,
+    }
+
+    impl Recorder {
+        fn step(&mut self, name: &'static str, call: String) -> Result<(), Refusal> {
+            self.calls.push(call);
+            match &self.refuse {
+                Some((at, refusal)) if *at == name => Err(refusal.clone()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Lands for Recorder {
+        type Texture = &'static str;
+        fn take(&mut self) -> Result<&'static str, Refusal> {
+            self.step("take", "take".into()).map(|()| "texture")
+        }
+        fn release(&mut self, value: u64) -> Result<(), Refusal> {
+            self.step("release", format!("signal released {value}"))
+        }
+        fn copy(
+            &mut self,
+            after: &[Wait],
+            texture: &&'static str,
+            value: u64,
+        ) -> Result<(), Refusal> {
+            let mut call = String::new();
+            for wait in after {
+                match wait {
+                    Wait::Crossed(c) => call.push_str(&format!("wait crossed {c}; ")),
+                    Wait::Released(r) => call.push_str(&format!("wait released {r}; ")),
+                }
+            }
+            call.push_str(&format!("copy into {texture}; signal landed {value}"));
+            self.step("copy", call)
+        }
+        fn wait(&mut self, value: u64) -> Result<(), Refusal> {
+            self.step("wait", format!("cpu waits landed {value}"))
+        }
+    }
+
+    /// T11 (FR-135 R17 PR 3), red first: a landing takes its texture, signals
+    /// `released` on the landing device's context, and only then submits the
+    /// copy, which waits for the panel's copy AND for `released`, so a texture
+    /// an encoder gave back is not written before the reads of it given before.
+    /// Each counter keeps its own value. Red: the copy without
+    /// `Wait::Released`.
+    #[test]
+    fn a_landing_copy_waits_for_its_texture_s_release() {
+        let mut steps = Recorder::default();
+        let landed = land(&mut steps, 7, 3, 12).ok().expect("lands");
+        assert_eq!(landed, "texture");
+        assert_eq!(
+            steps.calls,
+            [
+                "take",
+                "signal released 3",
+                "wait crossed 7; wait released 3; copy into texture; signal landed 12",
+                "cpu waits landed 12",
+            ]
+        );
+
+        // Refused before the copy was submitted: nothing writes the texture,
+        // which goes back. Refused after: the texture is kept for the copy that
+        // may still run (N1).
+        for (at, refusal, kept) in [
+            ("take", Refusal::new(Step::Landing, "pool"), false),
+            ("release", Refusal::new(Step::Fence, "signal"), false),
+            ("copy", Refusal::new(Step::Queue, "run"), false),
+            (
+                "copy",
+                Refusal::new(Step::Fence, "done").after_submit(),
+                true,
+            ),
+            (
+                "wait",
+                Refusal::new(Step::FenceLate, "at 11, waiting for 12").after_submit(),
+                true,
+            ),
+        ] {
+            let mut steps = Recorder {
+                refuse: Some((at, refusal.clone())),
+                ..Recorder::default()
+            };
+            let Err(not) = land(&mut steps, 7, 3, 12) else {
+                panic!("{at}: landed through a refusal");
+            };
+            assert_eq!(not.refusal, refusal, "{at}");
+            assert_eq!(not.texture.is_some(), kept, "{at}: {refusal}");
+            let last = steps.calls.last().cloned().unwrap_or_default();
+            assert!(
+                steps.calls.len()
+                    == match at {
+                        "take" => 1,
+                        "release" => 2,
+                        "copy" => 3,
+                        _ => 4,
+                    },
+                "{at}: stops at its refusal: {:?} (last {last})",
+                steps.calls
+            );
+        }
     }
 
     /// The runtime resolves `D3D12CreateDevice` from System32 when asked, and
