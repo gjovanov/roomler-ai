@@ -2462,7 +2462,7 @@ is theirs.
 
 | id | what it is | who sends it |
 |---|---|---|
-| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1522`) | every client; every server keys by it |
+| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1587`) | every client; every server keys by it |
 | `instance_id` | 32 lowercase hex characters the install made at random and keeps on its machine ([FR-159](fr/FR-159-tunnel-client-identity.md) D1) | an FR-159 client, beside `machine_id` (D2): `roomler enroll` and the setup wizard from FR-159's P2 on ([below](#a-tunnel-clients-own-id-fr-159)) |
 
 The `machine_id` is a guess at the machine. Where `HOSTNAME` is not set, two machines
@@ -2596,9 +2596,9 @@ function, `enroll_ids` (`agents/roomler-cli/src/identity.rs:90`). The wizard pas
 tunnel dependency.
 
 - **`machine_id`** is the legacy hash, byte for byte (`legacy_machine_id`,
-  `agents/roomler-cli/src/cli.rs:1533`), pinned by a test to values computed from the
+  `agents/roomler-cli/src/cli.rs:1598`), pinned by a test to values computed from the
   derivation before FR-159. Its two environment reads stay in `cli.rs` (`hostname_lossy`,
-  `:1552`), by design: they are part of the hash.
+  `:1617`), by design: they are part of the hash.
 - **`instance_id`** is kept in a file of its own beside the config,
   `<config file name>.instance-id` (`id_file_path`, `identity.rs:73`): `config.toml.instance-id`,
   or beside the path `--config` names. Not inside `config.toml`: every released writer of that
@@ -2959,7 +2959,7 @@ every OS, which drops a line whose reader has gone (`unless_epipe`, `cli.rs:1026
 `println!` panics on such a line once the signal is ignored, and on Windows, which has
 no SIGPIPE, it panicked already (exit 101). Where its stdout or stderr is not a
 terminal, `self-update`'s `.deb` install gives dpkg a pipe in its place and says dpkg's
-lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:610`;
+lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:652`;
 `write_line`, `cli.rs:1054`), so dpkg runs to its end when that reader has gone. Every
 other command, the `--daemon` forms included, ends quietly on a closed pipe, as a Unix
 tool does.
@@ -2967,7 +2967,7 @@ tool does.
 The mesh (`roomler socks5` without `--agent`) runs one proxy per device it is asked
 for. A refusal of the client itself ends the process the same way; a refused device,
 a device id of another org named as the SOCKS host, ends that device's proxy only
-(`get_or_spawn_proxy`, `agents/roomler-cli/src/mesh.rs:394`).
+(`get_or_spawn_proxy`, `agents/roomler-cli/src/mesh.rs:449`).
 
 **The daemon's re-arm.** A flow stopped on `origin_revoked` is not stopped for good:
 it opens once more at the next control socket the daemon is given (`Stop`,
@@ -3346,7 +3346,7 @@ client; a second use answers 401 `This enrollment token has already been used`, 
 a retryable 503 means the server could not check, with the token still good. The
 client's `machine_id` is a hash of `--name`, the `HOSTNAME` environment variable
 (`COMPUTERNAME` on Windows, `unknown` where it is not set), the OS and the
-architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1522`), so running
+architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1587`), so running
 `enroll` again with the same name, in the same environment, re-enrolls the same client.
 The variable is often not set on Linux and macOS, and two machines enrolled there under
 one name then send one id, so the server takes the second for the first (#4479);
@@ -3363,6 +3363,127 @@ enrolls the machine under a different `--name` as a new client. The server side 
 [above](#how-a-tunnel-client-enrolls-3328-fr-159), with the id of its own that an FR-159
 client sends beside the hash, and in [api.md](api.md#authentication) and
 [security-baseline.md](security-baseline.md#an-enrollment-token-is-spent-once-through-one-owner-3328).
+
+### Every request the CLI sends has a bound (#4869)
+
+Up to #4869 three of the CLI's requests had no timeout: the enrollment, the
+mesh's roster fetch and the self-update, each on a client of its own
+(`reqwest::Client::new()`, or a builder with a User-Agent alone). On a network
+that accepts the connection and never answers (a TLS-inspecting middlebox, a
+proxy that keeps the connection, a path whose far end is gone), `roomler enroll`
+and `roomler self-update` waited with no words for as long as the person did,
+and the mesh (`roomler socks5` without `--agent`) bound its port and served
+nobody, because its start waited for that first roster fetch.
+
+Now every HTTP request the CLI sends goes out on a client from the daemon's
+shared builder, `roomler_node_core::http::builder` (`crates/agent-core/src/http.rs:90`),
+with a `Bound` stated in a `const` beside the request: how long the whole request
+may take, and how long its connect phase may (the name, the TCP connect, a proxy's
+tunnel and the TLS handshake). The section on the daemon's crate in
+[installation.md](installation.md#every-request-the-daemons-crate-sends-has-a-bound-4865)
+has the builder and its refusals.
+
+| Request | Its bound | Whole | Connect phase | Before |
+|---|---|---|---|---|
+| `roomler enroll`: `POST /api/tunnel-client/enroll` | `ENROLL`, `agents/roomler-cli/src/cli.rs:1503`: every enrollment's (`crates/agent-core/src/enrollment.rs:38`) | 60 s | 30 s | none |
+| The mesh's roster: `GET /api/tunnel-client/agents` | `ROSTER`, `agents/roomler-cli/src/mesh.rs:72` | 10 s | 10 s | none |
+| `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:267` | 30 s | 30 s | none |
+| `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:278` | 600 s | 30 s | none |
+| The token renewal before `forward` and `socks5` connect: `POST /api/tunnel-client/renew` | `RENEW`, `agents/roomler-cli/src/credential.rs:191` | 20 s | 20 s | 20 s for the whole |
+
+- **One rule sets the values.** A request whose whole is a minute or less lets
+  its connect phase take all of it, as the daemon's crate does. The enrollment
+  keeps its two phases apart, because its words need them apart (below). The
+  download connects within 30 s, as the setup wizard's download does, so a
+  handshake that never finishes ends in half a minute, not ten.
+- **The self-update keeps the daemon's own wholes**: 30 s for its update check
+  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:950`) and 600 s for its
+  download (`download_asset`, `:1445`). The largest tunnel artifact, the macOS
+  tarball (13.0 MiB at tunnel-v0.4.215), arrives within 600 s at an average of
+  23 KB/s.
+- **The roster's is the shortest**, because a connection waits on it: a SOCKS
+  connection that names a device by its name, or a LAN address that no route
+  of the table covers yet, waits for one fetch. The answer is one page of at
+  most 500 devices (`list_tenant_agents`,
+  `crates/modules/network/src/routes/tunnel.rs:532`).
+- **The forwarder's WebSocket dial** is no HTTP client, and keeps the 30 s bound
+  it has (`WS_DIAL_TIMEOUT`, `agents/roomler-cli/src/forward.rs:491`).
+
+**What a timed-out `roomler enroll` says.** The token is single-use, so a
+request that was sent before its time ran out may have spent it: the server may
+have used the token and lost its answer, and nothing on this side can tell.
+`late_enrollment` (`cli.rs:1548`) reads the error's causes for reqwest's own
+timeout (`RanOut::of`, `crates/agent-core/src/http.rs:111`), never their text,
+and words it as the daemon's `explained` does, in the CLI's terms. The command
+then exits 1, and no config is written.
+
+| How it ended | `Error:` says, above its causes |
+|---|---|
+| Ran out in its connect phase: nothing was sent | ``the server did not answer in time. Check this computer's network or proxy, then run `roomler enroll` again.`` |
+| Ran out after the request was sent | the same, then ``The server may have used the enrollment token before its answer was lost: if `roomler enroll` then says the token was already used, get a new one and run it again.`` |
+| Failed another way: a refusal, a refused connection, a name that does not resolve | what it said before |
+
+The causes follow, from `POST <server>/api/tunnel-client/enroll` to reqwest's
+own `operation timed out`. A token the server did spend is refused at its second
+use with 401 "This enrollment token has already been used", and a new token
+minted by the client's owner revives the row the lost answer made (above).
+
+```mermaid
+flowchart LR
+  R["roomler enroll"] --> C{"connected within 30 s?"}
+  C -->|"no"| N["the server did not answer in time:<br/>nothing was sent, the token is unused"]
+  C -->|"yes: the request is sent"| A{"answered within 60 s?"}
+  A -->|"yes"| E["enrolled, or the server's refusal, as before"]
+  A -->|"no"| S["the server did not answer in time,<br/>and the token may have been used"]
+```
+
+**The mesh serves at once.** Its first roster fetch runs beside the accept loop,
+never before it (`serve`, `mesh.rs:132`; `first_fetch`, `:223`), and a fetch that
+fails logs its causes, so one that ran out says so. A raw 24-hex agent id needs
+no roster. A device name, or a LAN address the table does not cover, waits for
+one fetch of its own within `ROSTER` and resolves to nothing when that fetch fails
+(`resolve_target`, `:508`): a lookup waits for one bounded fetch at most. Each
+fetch has a client of its own (`fetch_roster`, `:573`), never a connection a pool
+kept, which a middlebox may have left half-open.
+
+```mermaid
+sequenceDiagram
+    participant A as an app
+    participant M as the mesh
+    participant S as server
+    M->>M: bind the port, start the accept loop
+    M->>S: the first roster fetch, beside the loop, within ROSTER
+    A->>M: SOCKS5 CONNECT to a raw agent id
+    M-->>A: served at once: an id needs no roster
+    A->>M: SOCKS5 CONNECT to a device name the table does not hold yet
+    M->>S: one fetch of its own, within ROSTER
+    S-->>M: the roster, or no answer within 10 s
+    M-->>A: the device, or a failure with its cause logged
+```
+
+**The gate.** `request_gate` (`crates/agent-core/src/request_gate.rs`) parses the
+CLI's source too (`CLI_FOLDER`, `:48`) and fails on a reqwest client built anywhere
+in it and on a `timeout`, `connect_timeout` or `read_timeout` set anywhere in it
+(`every_client_the_tunnel_cli_builds_comes_from_the_one_builder`, `:288`). The CLI
+has no parser of its own, so the gate runs in the daemon's crate's tests. Test code
+is left out: a `#[cfg(test)]` item, and a test module in a file of its own, such as
+the tests' server (`the_gate_reads_every_file_the_tunnel_cli_ships_and_no_test_file`,
+`:337`). On the code before #4869 it named five sites: the enrollment's client, the
+roster fetch's, the self-update's, and the renewal's client and its timeout.
+
+The tests run each request against a local server that takes the connection and
+never answers (`agents/roomler-cli/src/silent.rs`), with a bound of 2 s whose
+connect phase is 1 s:
+
+| Test | Shows |
+|---|---|
+| `cli::tests::enroll_bound::an_enrollment_that_gets_no_answer_ends_at_its_bound` | `roomler enroll` over `http://` ends within 2 to 7 s as a request that was sent, with both sentences above its causes, and writes no config |
+| `cli::tests::enroll_bound::an_enrollment_whose_handshake_never_finishes_ends_at_the_connect_bound` | over `https://`, a TLS handshake that never finishes ends within 1 to 2 s, in the connect phase, with no word of the token, and no config |
+| `cli::tests::enroll_bound::a_late_enrollment_says_so_in_the_clis_terms` | the words name `roomler enroll`; any other failure comes back as it was |
+| `mesh::tests::a_roster_fetch_that_gets_no_answer_ends_at_its_bound` | the roster fetch ends within 2 to 7 s as a timeout |
+| `mesh::tests::the_mesh_serves_while_its_first_roster_fetch_hangs` | the mesh answers a SOCKS5 greeting while its first fetch gets no answer |
+| `mesh::tests::a_lookup_waits_for_one_bounded_roster_fetch_at_most` | a raw id resolves with no fetch; a name and an uncovered LAN address each make one fetch, which ends at the bound |
+| `update::tests::a_release_lookup_that_gets_no_answer_ends_at_its_bound` | `self-update --check` ends within 2 to 7 s, naming `GET /api/tunnel/latest-release` |
 
 ## Corporate-network behaviour
 
