@@ -1468,7 +1468,7 @@ question needs:
 | display match's re-decision (`presence_released_since`) | the falling edge of what presence reads | the same |
 
 Each of the monitor's reads runs off the runtime's threads (`spawn_blocking`), the first one included, since WTS can
-answer slowly while sessions change; a read that does not return reads as a failed probe, with one WARN for a run of
+answer slowly while sessions change; a read whose probe panics reads as a failed probe, with one WARN for a run of
 them, and the monitor goes on, its next read 30 s on when the probe panicked. `lock_on_end`'s `auto` awaits its
 reading the same way before a session goes live. The signalling loop waits for those two readings, the monitor's
 first and `auto`'s, 5 s at most (`READ_BOUND`,

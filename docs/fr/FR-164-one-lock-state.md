@@ -126,7 +126,7 @@ prompt itself, as before.
 **The monitor's and `auto`'s readings: off the runtime's threads, and bounded.** Each of the monitor's reads, the
 first one included, runs through `spawn_blocking` (`read_off_runtime`, `lock_state.rs:1291`): it asks WTS, a call
 into the session manager that can answer slowly while sessions change, and a runtime worker thread must not wait on
-it. A read that does not return reads as a failed probe, D1's row for a probe error (`failed_read`,
+it. A read whose probe panics reads as a failed probe, D1's row for a probe error (`failed_read`,
 `lock_state.rs:838`), with one WARN for a run of them, and the monitor goes on. After a read whose probe panicked
 the next waits `AFTER_A_PANIC`, 30 s (`lock_state.rs:101`), so a probe that keeps panicking does not panic at
 every poll; the row stays a failed probe's meanwhile. `lock_on_end`'s `auto` reads the same way at a session's
@@ -212,7 +212,7 @@ It stops at a line it cannot read that way: an attribute that names a `path =` o
 | `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:1884` | D4: the variable and the key, every row |
 | `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:2028`, `:2047`, `:2073`, `:2093` | D1's rows |
 | `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:2219`, `:2228` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
-| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:2238`, `:2274` | D1 for a reading that did not return |
+| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:2238`, `:2274` | D1 for a reading whose probe panicked |
 | `a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe`, `a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it` | `lock_state.rs:2297`, `:2348` | the bound: a first read past it starts the monitor on a failed probe's row with one WARN, and the next poll reads again; a poll's read past it WARNs once and the poll waits on, with no second read |
 | `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:2407` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
 | `lock_edge_fires_on_either_reading` | `encode/kf_policy.rs:451` | D1 row 7c in the FFmpeg pump's gate |
