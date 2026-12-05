@@ -2,7 +2,7 @@
 
 Every enrolled device and every `roomler` tunnel client holds a long-lived credential the server issued. This page is what each one is, how it stays alive without hands on the machine (FR-103), and how it ends.
 
-> **The short version.** A device's agent token lives a year. The device renews it itself, 180 days early. A device that was off across its expiry renews within a 90-day grace when it comes back. Removing a device ends every token it was ever given, even if the same machine enrolls again and revives the row, and the revived row starts from a new device's settings (#3627). A device connected at its removal is told at once and stops (#2267), and the server ends its control socket within 5 s (#4670).
+> **The short version.** A device's agent token lives a year. The device renews it itself, 180 days early. A device that was off across its expiry renews within a 90-day grace when it comes back. Removing a device ends every token it was ever given, even if the same machine enrolls again and revives the row, and the revived row starts from a new device's settings (#3627). A device connected at its removal is told at once and stops (#2267), and the server ends its control socket within 5 s (#4670). A one-row conversion on a Mac gives each enrollment it moves a token of the row's next generation, and the earlier generation stops working ([§5](#5-a-one-row-conversion-gives-each-moved-enrollment-new-credentials-fr-155)).
 
 ## 1. The credentials
 
@@ -11,7 +11,7 @@ Every enrolled device and every `roomler` tunnel client holds a long-lived crede
 | **Enrollment token** | an admin (`POST /api/tenant/{tid}/agent/enroll-token`) | 10 min, **single use** | — | used, or 10 min pass; refused, unspent, while its admin may not enroll devices in the org | pasted once; never stored |
 | **Ephemeral enrollment key** (FR-51) | an admin (`POST /api/tenant/{tid}/agent/enroll-key`) | 30 days by default, at most 90; 100 uses by default, at most 10 000 | — | revoked, expired or used up, or its admin leaves the org; refused while they may not enroll devices there | a CI secret store; shown once, never stored by the server ([`ephemeral-nodes.md`](ephemeral-nodes.md#ephemeral-enrollment-keys)) |
 | **Tunnel enrollment token** | a member (`POST /api/tenant/{tid}/tunnel-client/enroll-token`) | 10 min, **single use** (#3328) | — | used, or 10 min pass; refused, unspent, once its member has left the org | pasted once into `roomler enroll`; never stored |
-| **Agent token** (`aud = agent`) | `POST /api/agent/enroll` | 365 days (`rc.agent_token_ttl_secs`) | **the device** (`POST /api/agent/self/renew`) | the device is removed (generation), or it lapses past the grace | the daemon's `config.toml` (`agent_token`, or `[[orgs]].agent_token`) |
+| **Agent token** (`aud = agent`) | `POST /api/agent/enroll` | 365 days (`rc.agent_token_ttl_secs`) | **the device** (`POST /api/agent/self/renew`) | the device is removed (generation), a one-row conversion's re-key rotates it (generation, [§5](#5-a-one-row-conversion-gives-each-moved-enrollment-new-credentials-fr-155)), or it lapses past the grace | the daemon's `config.toml` (`agent_token`, or `[[orgs]].agent_token`) |
 | **Tunnel-client token** (`aud = tunnel-client`) | `POST /api/tunnel-client/enroll` | 365 days | **the `roomler` CLI** (`POST /api/tunnel-client/renew`) | the client is removed (generation), or it lapses past the grace | the CLI's `config.toml`, `0600` |
 | **Service credential** (`AgentService`, FR-94) | `POST /api/agent/anchor`, elevated | 365 days | the SYSTEM service (`POST /api/agent/service/renew`) | the device is un-anchored, re-anchored or removed | the registry key `HKLM\SOFTWARE\Roomler\ExecService`, value `Anchor`: SYSTEM + Administrators only, nobody else may read it (#3737, [`fleet-rpc.md`](fleet-rpc.md#where-the-anchor-lives-3737)) |
 
@@ -29,6 +29,7 @@ stateDiagram-v2
   Expired --> Live: renewed within 90 days (the grace)
   Expired --> Dead: more than 90 days past exp
   Live --> Dead: the device is removed (token_gen + 1)
+  Live --> Dead: a one-row conversion's re-key rotates it (token_gen + 1, the next generation's token given in the same answer)
   Dead --> Live: re-enrollment mints at the new generation
 ```
 
@@ -265,7 +266,109 @@ So a quarantine reaches a connected device within one period and 5 s, as a remov
 
 The cells. Unit (`crates/modules/fleet/src/generation_check.rs`, on paused time where a bound passes): `a_live_rows_connection_is_never_ended_by_a_round`, `a_removed_rows_connection_ends_with_the_removals_goodbye_once_the_bound_passes`, `a_quarantined_rows_connection_ends_with_the_upgrades_goodbye_as_quarantined`, `with_the_removal_goodbye_off_a_removed_rows_connection_ends_untold`, `a_row_not_returned_ends_its_connection_at_the_second_read_not_the_first`, `a_failed_read_ends_nothing`, `an_entry_replaced_after_the_read_is_left_alone`, `with_the_rotation_on_an_entry_below_its_rows_generation_ends_as_rotated`, `a_row_of_another_tenant_keeps_its_connection` and `the_round_is_spawned_while_either_of_its_parts_runs`, beside the verdict's own cells. On real servers (`crates/tests/src/agent_row_round_tests.rs`), with a round of 5 s: `a_removed_rows_socket_ends_within_one_round_and_the_removals_bound` and `a_quarantined_rows_socket_ends_with_the_upgrades_goodbye_and_close`, each with the token rotation off and on; `a_row_not_returned_ends_its_socket_at_the_second_round_not_the_first`; `a_live_rows_socket_stays_served_through_the_rounds`; `an_entry_below_its_rows_generation_ends_as_the_rotations_with_the_row_check_off_or_on`; and at the DAO, `a_heartbeat_sets_a_live_offline_row_online_and_hands_back_the_row_as_it_was` and `a_quarantined_or_removed_row_keeps_its_status_through_the_four_presence_writes`.
 
-## 5. Kill switches and knobs
+## 5. A one-row conversion gives each moved enrollment new credentials (FR-155)
+
+`sudo roomlerd one-row` moves each enrollment of a person's file into root's `[[orgs]]` on a Mac ([installation.md](installation.md#macos), "What a conversion does to credentials"). Each moved enrollment then gets new credentials from its own server: an agent token of the row's next generation, for the same row, and a new WireGuard key through FR-40's order. The row, its overlay node and its overlay address stay the same, and root's own enrollments keep theirs. So the token the person's file held stops working: from the commit on, a token of an earlier generation is refused wherever an agent token is checked ([§4](#4-a-removal-ends-every-earlier-token)), and every connection admitted under one ends. Root's daemon carries the re-key, after the conversion has committed.
+
+```mermaid
+sequenceDiagram
+    participant D as root's daemon, the moved enrollment's loop
+    participant P as pod that takes the request
+    participant Q as every other pod
+    participant N as network module, the hook
+    participant R as regional DERP relays
+    D->>D: no live work, the one-row lock taken, the entry requested with a new rotation key, on disk first
+    D->>P: POST /api/agent/self/rotate (the token at G, the rotation key)
+    P->>P: one conditional update - token_gen G to G+1, token_rotation recorded
+    Note over P: the work runs in a task of its own, to its end
+    P->>P: the device's control sockets below G+1 end (by=rotated, no goodbye), a floor kept
+    P->>Q: control event end_below_generation (the agent, G+1)
+    Q->>Q: control sockets and DERP registrations below G+1 end, a floor kept
+    P->>P: audit row first
+    P->>N: hook agent_credentials_rotated
+    N->>N: overlay node Offline, DERP registrations below G+1 end on this pod
+    N->>R: a floor at G+1 for the node's keys, pushed before the answer
+    N->>N: key order queued (trigger credential_rotation)
+    P->>P: the row's mark (token_rotation.settled_at)
+    P-->>D: 200, the agent token at G+1
+    D->>D: saved (generations compared), the entry done, the slot, the lock let go
+    D->>P: connect at G+1
+    P-->>D: rc:agent.key_rotate, the queued order
+    D->>D: new WireGuard key and epoch saved, reported, reconnect
+```
+
+### The route: `POST /api/agent/self/rotate`
+
+The device trades its agent token for one of the row's next generation (`self_rotate`, `crates/modules/fleet/src/agent.rs:994`, routed at `crates/modules/fleet/src/lib.rs:624`). Its body is `{"rotation_key": "<base64 of 32 random bytes>"}`, of which the server keeps only the sha256. Admission is a path of its own (`authenticate_for_rotation`, `crates/modules/fleet/src/auth_agent.rs:154`): the agent audience and the signature, `exp` with no grace (an expired token renews first), a live row that is not quarantined, then the call's kind (`rotation_admission`, `:231`):
+
+| The call | What the server does | Answer |
+|---|---|---|
+| a **first call**: the token's generation is the row's `token_gen` | one conditional update moves the row from G to G+1 and records `token_rotation` (the generation, the key's sha256, the time), only while the row's last rotation is more than an hour old (`AgentDao::rotate_token`, `crates/services/src/dao/agent.rs:1462`). One rotation per generation | **200** `{agent_token, expires_at}` at G+1, the renewal's shape, once the work below has ended (`crates/modules/fleet/src/agent.rs:1137-1173`) |
+| a first call within the hour of the row's last rotation | nothing: the row stays as it is (`ROTATION_INTERVAL_MS`, `crates/modules/fleet/src/agent.rs:907`; the read again, `:1215-1229`) | **429** `rate_limited` |
+| **asked again**: the token one generation below the row's, with the key of the rotation that made the row's generation | nothing: the answer to a rotation whose answer was lost, minted at the row's generation, after the work of its commit has ended, waited for at most 10 s (`answer_again`, `crates/modules/fleet/src/agent.rs:1247`). The hour does not apply | **200** at the row's generation |
+| anything else: an expired token, another generation, another key, a removed or quarantined row; a key that is not the base64 of 32 bytes | nothing | **401**; **400** for the key |
+| a first call while `rc.agent_token_rotation` is off; any call while `rc.token_generation_check` is off | nothing: a rotation that retires nothing must never read as done on a device | **404** |
+
+Every decision is a `token_rotation_audit` row with the caller's address and the generations (`first`, `replay`, `refused` with its reason, `rate_limited`, `unsupported`, `hook_failed`). Every answer is in [api.md](api.md). A token of a generation a rotation retired is refused with the rotation's own words, distinct from a removal's (`generation_refusal`, `crates/modules/fleet/src/auth_agent.rs:103`), so a field read does not look for a removal that never happened.
+
+### What the commit ends
+
+The work a commit starts runs in a task of its own, to its end, whatever becomes of the request, and the route answers once it has ended (`rotation_work::run`, `crates/modules/fleet/src/rotation_work.rs:144-230`): this pod's end, the control event for every other pod, the `first` row, the hook, and last the row's mark. An answer asked again waits for that work, on the pod that committed by the task's end and on any other by the mark, at most `REPLAY_WAIT_SECS` (`:73`, 10 s, under the device's 20 s request limit).
+
+| A connection admitted below G+1 | On the pod that commits | On every other pod | A late one |
+|---|---|---|---|
+| the control socket | it leaves the hub and its cancel fires `by=rotated`, with no goodbye, since `AgentDeleted` would stop the daemon (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:184`) | the control event `end_below_generation` carries the agent and G+1, and each pod ends the same (`crates/modules/fleet/src/ctrl.rs:284`) | each pod keeps a floor for 600 s that refuses a registration below it (`ROTATION_FLOOR_SECS`, `crates/modules/fleet/src/hub/rotation.rs:88`); the registration reads the row and each pod's round ends an entry below its row's generation ([§4](#4-a-removal-ends-every-earlier-token)) |
+| a DERP registration on an app pod | the hook's second step (`DerpGenerations::end_below_generation`, `crates/modules/network/src/derp_rotation.rs:240`) | the same control event (`apply_rc_ctrl_on`, `crates/modules/fleet/src/ctrl.rs:324`), through the sync hook `end_below_generation` (`crates/core/src/hooks.rs:225`) | a floor, the registration's read ([§4](#4-a-removal-ends-every-earlier-token)) and each pod's check (`spawn_check`, `crates/modules/network/src/derp_rotation.rs:342`) |
+| a registration on a regional DERP relay | the hook's third step: a floor at G+1 for each key a ticket below it can name, stored where every pod reads it and pushed to every relay that takes floors, 3 s at most, before the route answers (`FLOOR_PUSH_SECS`, `crates/core/src/relay_floors.rs:48`) | — | every poll pushes the live floors again; a relay refuses a ticket below its key's floor, ends a connection below one that arrives, and keeps its floors in a file across a restart |
+
+All of it runs only while `rc.agent_token_rotation` is on ([§6](#6-kill-switches-and-knobs)).
+
+### The hook and the overlay key order
+
+Fleet calls the core hook `agent_credentials_rotated` once, on the pod that commits (`crates/core/src/hooks.rs:208`). The network module answers it in four steps (`run`, `crates/modules/network/src/credential_rotation.rs:95`):
+
+1. the overlay node goes Offline, as at a leave, and its peers drop it;
+2. its DERP registrations below G+1 end on this pod;
+3. the regional relays' floor at G+1 (the table above);
+4. an FR-40 key order with the trigger `credential_rotation`, queued for the device's next connection, which is at G+1. One the per-device limiter refuses is placed once more after 61 s (`ORDER_AGAIN_AFTER_SECS`, `crates/modules/network/src/credential_rotation.rs:51`).
+
+A module that fails is logged, counted (`credential_rotation_hook_failed_total` in `GET /api/cluster/status`) and audited (`hook_failed`), and the new token is answered all the same: it is the row's only working credential. The connect-time reconcile delivers the order; the device mints the key, saves it and its epoch first, reports and reconnects, and the join under the new key writes the old key to the network's ledger with the reason `rotate`. The node keeps its id and its address. A moved entry's overlay starts off, so that join waits until `roomlerd org overlay` turns it on; on such an entry the order itself waits while the Mac holds live work ([overlay-key-rotation.md](overlay-key-rotation.md)).
+
+### The device: root's daemon carries the re-key
+
+**The record** is `/etc/roomler/one-row/rekey.json`, one of root's one-row records, mode 600 and replaced whole at each write, under the one-row lock (`RekeyEntry`, `agents/roomlerd/src/one_row.rs:358`). The conversion writes it before root's file, one `pending` entry per moved enrollment whose token's generation reads; root's daemon's start writes it for a Mac an earlier release converted ([installation.md](installation.md#macos), "New credentials for what an earlier release moved"). What `--revert` gives back is there too.
+
+| `state` (`RekeyState`, `agents/roomlerd/src/one_row.rs:379`) | Means | `credentials` in `Status` |
+|---|---|---|
+| `pending` | recorded; not asked for | `rekey_pending` |
+| `requested` | asked for with the entry's rotation key, which is on disk before the request goes; no answer saved yet | `rekey_pending` |
+| `done` | root's file holds a token above the entry's `from_gen` | `current` |
+| `refused` | the server answered 401; the enrollment goes on with its current token | `rekey_refused` |
+| `moot` | root's file no longer holds the enrollment, or a `--revert` began while the entry was `pending` | `current` |
+
+**When it asks.** Each `[[orgs]]` loop of root's daemon on a Mac looks at its own entry (`agents/roomlerd/src/credential_rotation.rs`):
+
+- before each connect attempt that dials (`before_connect`, `agents/roomlerd/src/credential_rotation.rs:424`): a `pending` entry whose look is due, or a `requested` one, with the one-row lock tried once, never waited for;
+- while connected, on a poll every 10 s while the loop's `credentials` reads `rekey_pending` and every 60 s otherwise (`POLL_WAITING`, `agents/roomlerd/src/credential_rotation.rs:44`, `POLL_IDLE`, `:47`, `poll_every`, `:1054-1059`): once a look is due and the lock is free, the loop ends its own connection on purpose and the look runs before the next one (`reconnect_due`, `:739`).
+
+**Live work waits.** A first request is made only while the Mac holds no live work as FR-156 counts it (remote-control sessions, with those the loop's own table holds, SSH connections, tunnel flows, exec runs and transfers), with the switch on, its look due, and a token that is not due for renewal: the renewal goes first (`may_ask`, `agents/roomlerd/src/credential_rotation.rs:361-367`). There is no budget: a re-key never cuts live work, and the planned reconnect waits until it has ended. A `requested` entry is asked again with its own key before every connect attempt with no live work, and with live work once the server has refused the token in use. Each request carries root's file's token of `from_gen` and the entry's key, follows no redirect, and gets 20 s (`REQUEST_TIMEOUT`, `:56`), which bounds the look's hold of the lock.
+
+| The answer (`agents/roomlerd/src/credential_rotation.rs:596-709`) | The entry | The next look |
+|---|---|---|
+| 200 with a token above `from_gen` | the token saved, comparing generations and never bytes, since a renewal changes the bytes at the same generation (`persist_rotated_token`, `agents/roomlerd/src/remote_config.rs:976`); then `done`, and the slot takes it | — |
+| 401 | `refused` | — |
+| 404 to a first request | back to `pending`, the key dropped | after the renewal's interval, 12 h, as the renewal reads its own 404 (`agents/roomlerd/src/token_renewal.rs:57`) |
+| 429 or 400 to a first request | back to `pending`, the key dropped | after the retry period, 1 h (`agents/roomlerd/src/token_renewal.rs:60`) |
+| 404, 429 or 400 to a request asked again | `requested`, with its key | after the retry period |
+| no answer, a 5xx, a 403, a 2xx that carries no later generation | `requested`, with its key: the server may have committed | after the retry period; the next connect attempt sends the same key |
+
+**What `Status` says.** `credentials` (`OrgStatus.credentials`, `crates/localapi/src/lib.rs:803-809`) is the cell each loop writes at each look (`StatusCell`, `agents/roomlerd/src/credential_rotation.rs:189-214`), and `roomler status` prints it ([§7](#7-seeing-it)). It is what the loop's last look read: an entry written while the loop is connected, as root's daemon's start writes one past its five-minute gate, shows at the loop's next poll, up to 60 s later. Only `[[orgs]]` loops carry the re-key; the primary's `credentials` is not reported.
+
+**The switches.** `rc.agent_token_rotation` on the server, and `ROOMLERD_CREDENTIAL_ROTATION` and `ROOMLERD_ONE_ROW_REKEY_EXISTING` on the device ([§6](#6-kill-switches-and-knobs)).
+
+Read in the field on the published 0.4.244, on lab Mac guests converted fresh, with one person and with two: each moved row online at the next generation, root's own rows at theirs, the server unreachable and back, the switch both ways, and a re-key that waited for an open SSH connection ([FR-155's field log](fr/FR-155-one-row-new-credentials.md#field-log)).
+
+## 6. Kill switches and knobs
 
 | Where | Switch | Default | Off means |
 |---|---|---|---|
@@ -279,21 +382,23 @@ The cells. Unit (`crates/modules/fleet/src/generation_check.rs`, on paused time 
 | device | `ROOMLERD_TOKEN_RENEW_BEFORE_DAYS=N` | unset | renew exactly *N* days before expiry (testing) |
 | device | `ROOMLERD_CREDENTIAL_ROTATION=0` | on | root's daemon on a one-row Mac makes no first request for a moved enrollment's new credentials: its `rekey.json` entry stays `pending` and visible, and one already `requested` is asked again with its key (FR-155 P3); and its start records none for a Mac an earlier release converted, until a start with it on (FR-155 P4) |
 | device | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | on | root's daemon on a one-row Mac an earlier release converted reads and records nothing at its start, so no `rekey.json` is written and its moved enrollments keep the credentials they have (FR-155 P4) |
+| device | `ROOMLERD_ONE_ROW_SPLICE=0` | on | in the environment of `sudo roomlerd one-row --revert`: a revert that would give a person's half root's current credentials is refused before anything changes, and its line says to run it again without the switch. It fails closed: no half gets back credentials the server may no longer admit (FR-155 P2) |
+| device | `ROOMLERD_ONE_ROW_WRITE_LOCK=0` | on | root's daemon on a Mac writes its config under its own config write lock alone, as before FR-155 P3b, and a root verb closes no `rekey.json` entry |
 
 > ⚠️ On an attended Windows install the signalling loop runs in the per-user **worker**, which does not inherit a service's environment. To set a device knob there, set a machine-wide environment variable and restart the machine.
 
-## 6. Seeing it
+## 7. Seeing it
 
 - **`roomler status`** prints `credential  expires in N days` for the primary enrollment, and one line per enrollment on a multi-org device. It is read from the token in use, so it moves the moment a renewal lands. An expired token says how much grace is left.
-- **`roomler status`** also prints `credentials <word>` under each `[[orgs]]` enrollment of root's daemon on a one-row Mac, in the words `Status` carries: `current` (nothing pending), `rekey_pending` (root's daemon asks for the moved enrollment's new credentials once no live work holds the device and the server answers) or `rekey_refused` (the server refused them; the enrollment goes on with its current token). A word this release does not know prints as `?`. Every other daemon reports none, and none is printed (FR-155 P3-2, `agents/roomlerd/src/credential_rotation.rs`).
+- **`roomler status`** also prints `credentials <word>` under each `[[orgs]]` enrollment of root's daemon on a one-row Mac, in the words `Status` carries: `current` (nothing pending), `rekey_pending` (root's daemon asks for the moved enrollment's new credentials once no live work holds the device and the server answers) or `rekey_refused` (the server refused them; the enrollment goes on with its current token). A word this release does not know prints as `?`. Every other daemon reports none, and none is printed (FR-155 P3-2, `agents/roomlerd/src/credential_rotation.rs`; each word against its `rekey.json` entry: [§5](#the-device-roots-daemon-carries-the-re-key)).
 - **The dashboard** stays quiet for a healthy device. A device within 60 days of expiry gets an amber "credential expires in N d" chip in its Status cell (it is not renewing: an agent too old, or a refused renewal). An expired one gets a red chip that says whether the grace still covers it.
 - **The device row** records the `exp` of the newest token the device holds (`token_exp`), and the API returns it as `token_expires_at`. A renewal records it at once: the device keeps its socket and presents the new token only when it reconnects, which can be weeks away. Every connect then records the token actually presented, so a device that lost a renewal's answer is corrected at its next connect (`agent.rs` `self_renew`, `socket.rs` at the upgrade).
 
-## 7. Related
+## 8. Related
 
 - [`fleet-rpc.md`](fleet-rpc.md) — the anchor and the service credential.
 - [`ephemeral-nodes.md`](ephemeral-nodes.md) — the FR-51 ephemeral enrollment key.
 - [`security-baseline.md`](security-baseline.md) — the device plane.
 - [`multi-org.md`](multi-org.md) — one token per enrollment.
 - `docs/fr/FR-103-device-credentials-renew-themselves.md` — the spec, decisions and field log.
-- `docs/fr/FR-155-one-row-new-credentials.md` — a one-row conversion's new credentials: root's daemon carries the re-key (P3), and a Mac an earlier release converted gets its record at root's daemon's start (P4).
+- `docs/fr/FR-155-one-row-new-credentials.md` — a one-row conversion's new credentials ([§5](#5-a-one-row-conversion-gives-each-moved-enrollment-new-credentials-fr-155)): the rotate route and what its commit ends (P1), `--revert`'s splice (P2), root's daemon carries the re-key (P3), and a Mac an earlier release converted gets its record at root's daemon's start (P4); the spec, its decisions and its field log.

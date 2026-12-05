@@ -7,11 +7,19 @@ starts), P1e-2 merged (#4568, the regional relays), P1f merged (#4748, the switc
 one-row lock), P3-2 merged (#4691: root's daemon carries the re-key), P3-3 merged (#4708: a key order waits for live
 work on an entry whose overlay is off) and P3-4 merged (#4724: the conversion writes `rekey.json` and says what is
 true); P3b merged (#4735: root's daemon and root's verbs write root's file under the one-row lock, and a verb that
-takes a label `rekey.json` names closes its entry); and P4 merged (#4744: a Mac converted by an earlier release gets
-its `rekey.json` at root's daemon's start).
+takes a label `rekey.json` names closes its entry); P4 merged (#4744: a Mac converted by an earlier release gets
+its `rekey.json` at root's daemon's start); and P5 in review (the docs, and the field reads of 2026-12-05).
 D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2), and P3's split and the rules of
 its PRs on 2026-11-29, and P4's rules on 2026-11-30; D4 was decided on 2026-12-04, after the count of 2026-12-02:
-nothing to build.
+nothing to build. AC3's wording was settled on 2026-12-05, from F3's measured window.
+
+**Owed field reads,** before FR-155 can close. They are planned as one field pass on a lab Mac guest, at a rotation
+committed for it, read while the app pods' logs still hold that commit:
+
+- **AC7:** F8's remote-control half.
+- **AC24:** F11.
+- **AC9 and AC13 to AC19:** the server's side of that commit, as each criterion's line names it.
+
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
 [FR-147](FR-147-root-out-of-homes-macos.md) (root's records, the person's child),
 [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation),
@@ -1287,95 +1295,177 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 | P3-4 | Device: the conversion writes `rekey.json` before root's file, one `pending` entry per moved label whose token's generation reads; holds the lock to its report, waits 90 s at most (D6) and names what is true after the wait, label by label; the undo removes `rekey.json` first; root's daemon looks again after the renewal's interval (12 h), not the retry period, once a first request is answered 404 (step 1.7); the release notes' line on `--revert` | `ROOMLERD_CREDENTIAL_ROTATION=0`: a conversion writes no `rekey.json` | MERGED (#4724) |
 | P3b | Device: every write root's daemon makes to its config takes the one-row lock first, then its config write lock (D2). While another run holds it: a key order or a pushed setting waits and is carried out once it is free; a renewal's save, the start's saves and the clean-run promotion are tried again every 5 s; a join waits 5 min at most before it uses its token; a local change waits 10 s, then is refused with nothing changed, and each refusal for the lock names the three kinds of work that take it; a stop's mark waits within its 2 s budget, then is left out, and a start that finds the lock held counts no crash. A read of the config writes nothing. The root verbs (`enroll`, `adopt-enrollment`, `re-enroll`, `org`) on root's file, by any path that names it, take the lock as a conversion does; a verb's write that takes the label a `rekey.json` entry names marks that entry `moot` in the same write path, under the lock, or is refused with nothing changed on the device while that entry is `requested` and the write keeps its enrollment there, which under `enroll` and `re-enroll` says the token is used; `--revert` waits only for a `requested` entry whose enrollment root's file still holds | `ROOMLERD_ONE_ROW_WRITE_LOCK=0`: every write takes the config write lock alone, as before P3b, and a root verb marks nothing; back-out, the PR reverted | MERGED (#4735) |
 | P4 | Device: a Mac converted by an earlier release gets its `rekey.json` at root's daemon's start, past #4379's clean-run gate and before its sweep: one `pending` entry for each moved enrollment root's records name (a person's kept config, else what root's kept file does not hold; neither: nothing, D4), never root's primary, one root's kept file held or one whose token's generation does not read; once, under the one-row lock, read again under it and written create-only; nothing while a `--revert` has begun, on a file it cannot read, with the lock file unusable or with `ROOMLERD_CREDENTIAL_ROTATION=0`, and the next start looks again. The undo's line says that a Mac it leaves one row is recorded again. D4's count is the operator's | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`: a start reads and records nothing | MERGED (#4744) |
-| P5 | Docs: `docs/device-credentials.md` (a rotation section, the commit's sequence as a mermaid diagram), `docs/installation.md` (the one-row Mac: what a conversion does to credentials, and `--revert`), `docs/README.md`'s rows | none | — |
+| P5 | Docs: `docs/device-credentials.md` (a rotation section, the commit's sequence as a mermaid diagram), `docs/installation.md` (the one-row Mac: what a conversion does to credentials, and `--revert`), `docs/api.md`'s route, `docs/README.md`'s rows, and this spec's field log | none | in review |
 
 ## Acceptance criteria
 
-- [ ] **AC1** (P3, F1): after a conversion, each moved row is online at the next token generation, and root's file
+The test record the criteria below cite: on master `84d564d3e` (2026-12-05), every cell of the Tests section passes
+in the lane it names, in CI run [47475736435](https://github.com/gjovanov/roomler-ai/actions/runs/47475736435)
+(`rust-unit`, `rust-agent`, `macos-overlay-check` and `windows-agent-sessions`) and integration-tests run
+[47475736460](https://github.com/gjovanov/roomler-ai/actions/runs/47475736460) (its four shards). Each cell's read
+before its change is its phase's, as the Tests section gives it. The field reads are the field log's rows of
+2026-12-05, on the published 0.4.244, unless a line names another.
+
+- [x] **AC1** (P3, F1): after a conversion, each moved row is online at the next token generation, and root's file
   holds for it a token, a key epoch and a WireGuard secret that differ from root's kept record of the person's
   file, compared as digests on the host.
-- [ ] **AC2** (P1d, P3, F1, F2): each moved row keeps its overlay node id and address, and its `credential_rotation`
+  Read by F1 with one person and with two: each moved row online at the next generation; on the host, for each
+  moved identity, the token `different` and its generation `higher (+1)`, the key epoch `higher (+1)`, and the
+  WireGuard secret `different` for each of the two whose kept record held one.
+- [x] **AC2** (P1d, P3, F1, F2): each moved row keeps its overlay node id and address, and its `credential_rotation`
   order reads reported. After the first join with the overlay on, the network's ledger holds the key root's kept
   record names, with the reason `rotate`.
-- [ ] **AC3** (P3, F3): with the server unreachable after a conversion, the row stays online and reaches the next
-  generation within one retry period of the server's return.
-- [ ] **AC4** (P2, F4): `--revert` after a re-key brings the person's half online on the same row with root's current
+  Read by F1 and F2: the same node id and address after the conversion and after the first join, which a peer's
+  ping to that address crossed (5 of 5); the order reported `rotated`; and after the join, one retired key in the
+  ledger, with the reason `rotate`, equal to the key the order named before the conversion. The server's read after
+  F8 found each moved row's last order `rotated`, and the newest retired key's reason `rotate`.
+- [x] **AC3** (P3, F3): with the server unreachable after a conversion, the row reaches the next generation within
+  one retry period of the server's return, with one planned reconnect: the commit ends the connection below the new
+  generation (P1b), and the row is online at the next generation from then on (Decisions, 2026-12-05).
+  Read by F3: no offline sample in the 85 s the server was unreachable; the new credentials 4.6 s after its
+  return; one offline sample 5.5 s after it, the planned reconnect; online at the next generation 11.6 s after it
+  and at every sample from then on.
+- [x] **AC4** (P2, F4): `--revert` after a re-key brings the person's half online on the same row with root's current
   credentials, and changes no generation.
+  Read by F4: the person's half online on the same row; its restored token `equal` to root's before the revert and
+  `different` from the kept record; the moved row's generation still 1. The splice's key and epoch by M1 and M2.
 - [x] **AC5** (P4, F5): a Mac converted by an earlier release reaches the next generation once for each moved row
   that its root records name (rules 1 and 2; D4 decides the rest), after its first clean run. A second start changes
   no generation.
-- [ ] **AC6** (P3, F1, F7): every moved row of every person gets its own next generation, and root's own rows keep
+- [x] **AC6** (P3, F1, F7): every moved row of every person gets its own next generation, and root's own rows keep
   theirs.
+  Read by F1 with one person and with two, F7, and the server's read after F8: on the host, each moved identity's
+  generation `higher (+1)` at its re-key; on the server, each moved row of both people at 2 after F1's re-key and
+  F8's, and root's own rows at 0 (F7, and the read after F8).
 - [ ] **AC7** (Q1, P3, F8): a re-key never ends a live remote-control session or SSH connection. It waits while the
   moved row holds one, and completes after it ends.
-- [ ] **AC8** (P1, T1 to T8, T12, T13): one rotation per generation, and at most one first rotation an hour per
+  The SSH half read by F8: a roomler SSH connection on the moved row, opened within the clean-run threshold and held
+  past it, was not cut; `roomler status` read `rekey_pending` while it lived, and the re-key began 1.6 s after its
+  session closed. The remote-control half is owed (the header's list).
+- [x] **AC8** (P1, T1 to T8, T12, T13): one rotation per generation, and at most one first rotation an hour per
   device (429 above it, a replay exempt); a lost answer is recovered with its rotation key; the connections of
   earlier generations end on every pod, and none registers after the rotation; the node goes offline, and a
   `credential_rotation` order is queued and delivered at the next connect; every decision is audited with the
   caller's IP.
+  Tests green on master `84d564d3e`: T1 to T8, T12, T13. In the field: the ceiling, by F8 (a first rotation asked
+  41 min after the row's last one was answered 429, and the next look, an hour later, had the new credentials);
+  the node not online after the commit, and the order delivered at the next connect and reported `rotated`, by F1,
+  F2 and the server's read after F8.
 - [ ] **AC9** (Q2, P1a, T11): a token of a generation a rotation retired is refused with its own reason, distinct
   from a removal's.
-- [ ] **AC10**: each phase's switch is proven both ways: P1's by T6 (P1c's parts by T15 to T17 on, and T18 off;
+  Tests green on master `84d564d3e`: T11, T1. The field has shown nothing of it yet: the passes read no request
+  with a retired generation's token. The reading owed: a pod's refusal of such a token (`refusing agent WS: token of
+  another generation`, or `refusing agent-authed request: token of another generation` on an HTTP route), with its
+  reason.
+- [x] **AC10**: each phase's switch is proven both ways: P1's by T6 (P1c's parts by T15 to T17 on, and T18 off;
   P1d's DERP half by T19 to T21 on, and T22 off; P1e-1 by T24 and T25 on, and T6's replay off; P1e-2 by T26 to T31
   on, and T32 off), P2's by M5, P3's by F6 and M40, P3b's by M72, P4's by M21.
-- [ ] **AC11**: the test cells above, M6, M16, M26, T14, T18, T22, T32 and T1's P1b half aside, fail on master before
-  their PR, and every cell passes in the lane named. M27 and M28 come with P2b's change, since `RootFile::Next` is new
-  in it, M35 with P3-1's, since `InstanceLock::keep_mode` is new in it, and M15 with P3-2's, since
-  `OrgStatus.credentials` is new in it.
-- [ ] **AC12** — Docs updated in house style (tables, the commit's sequence as a mermaid diagram, `file:line`
+  F6 read both ways: with `ROOMLERD_CREDENTIAL_ROTATION=0` in root's daemon's environment the conversion's line read
+  pending and root's daemon asked nothing; without it, root's daemon asked once at its reload and had the new
+  credentials. The cells green on master `84d564d3e`.
+- [x] **AC11**: the test cells above, M6, M16, M26, M59, T14, T18, T22, T32, T36 and T1's P1b half aside, fail on
+  master before their PR, and every cell passes in the lane named. M27 and M28 come with P2b's change, since
+  `RootFile::Next` is new in it, M35 with P3-1's, since `InstanceLock::keep_mode` is new in it, and M15 with P3-2's,
+  since `OrgStatus.credentials` is new in it.
+  Every cell passes in its lane on master `84d564d3e` (the record above), and each phase's PR reads its cells
+  failing before its change (the Tests section). M59 and T36 are among the cells aside, as the Tests section names
+  them: each is a control that passes before its change.
+- [x] **AC12** — Docs updated in house style (tables, the commit's sequence as a mermaid diagram, `file:line`
   anchors): `docs/device-credentials.md`'s rotation section, `docs/installation.md`'s one-row Mac (what a
   conversion does to credentials, and `--revert`), `docs/api.md`'s route, this spec's field log, and a row in
   `docs/README.md`'s index.
+  P5: [device-credentials.md §5](../device-credentials.md#5-a-one-row-conversion-gives-each-moved-enrollment-new-credentials-fr-155),
+  [installation.md's one-row Mac](../installation.md#macos) (what a conversion does to credentials, and what
+  `--revert` gives back), [api.md's route](../api.md) (`POST /api/agent/self/rotate`), the field log below, and the
+  rows in [docs/README.md](../README.md).
 - [ ] **AC13** (P1c, A, T15, T16, T18): while the switch is on, a registration admits only the device's current
   generation, whatever the timing: a socket of an earlier generation is refused at its hello and writes nothing,
   no Offline included, and when a registration below the entry it would replace is refused, the entry stays and
   hears nothing. With the switch off, a registration is admitted as before.
+  Tests green on master `84d564d3e`: T15, T16, T18. The field has shown the admitted path only: each moved row
+  registered at its next generation after each commit. The reading owed: a pod's refusal at the hello below the
+  generation it admits (`refusing agent WS: below the generation this pod admits for the device`), with the entry
+  in place staying.
 - [ ] **AC14** (P1c, B, T17, T18): while the switch is on, every pod ends a registered entry below its row's current
   `token_gen` within N, one period of `rc.presence_sweep_secs` (30 s by default) plus one read, also a pod that the
   commit's control event does not reach. With the switch off, no check runs.
+  Tests green on master `84d564d3e`: T17, T18. The field has shown nothing of it as such. The reading owed: on each
+  pod, the end of an entry below the row's generation within N of the commit, by its `by=rotated` disconnect line
+  or by the round's `agent generation check: entries below their row's generation ended`.
 - [ ] **AC15** (P1d, A for DERP, T19, T20, T22, T23): while the switch is on, a DERP registration admits only the
   device's current generation, whatever the timing: a socket of an earlier generation is refused at its
   registration frame and writes nothing, and when a registration below the one in place for its key is refused,
   the one in place stays and keeps relaying. With the switch off, a registration is admitted as before.
+  Tests green on master `84d564d3e`: T19, T20, T22, T23. The field has shown nothing of it: no pass read the moved
+  row's DERP registrations. The reading owed: a pod's `derp: registration REFUSED` line below the generation it
+  admits, with the registration in place still relaying.
 - [ ] **AC16** (P1d, B for DERP, T4's DERP half, T21, T22): while the switch is on, every pod ends a DERP
   registration below its row's current `token_gen` within N, one period of `rc.presence_sweep_secs` (30 s by
   default) plus one read, also a pod that the commit's control event does not reach; the pod that commits, and a
   pod the event reaches, end it within 5 s. With the switch off, no check runs.
+  Tests green on master `84d564d3e`: T4's DERP half, T21, T22. The field has shown nothing of it. The reading owed:
+  on each pod, the end of the moved row's DERP registration below its generation at the commit, within 5 s, or by
+  the round's `derp generation check: connections below their row's generation ended` within N.
 - [ ] **AC17** (P1e-2, A at the relays, T26, T28, T29, T30, T32): while the switch is on, a regional relay admits a
   registration only at the device's current generation, whatever the timing: a ticket below its key's floor is
   refused at the upgrade and at the registration and writes nothing, so the registration in place stays and keeps
   relaying; while the relay holds a live set, a registration below the one in place for its key is refused; and a
   relay that restarts holds its floors before any push. A relay before P1e verifies a ticket that carries the
   generation. With the switch off, no relay is told a floor.
+  Tests green on master `84d564d3e`: T26, T28, T29, T30, T32. The field has shown each regional relay reporting
+  `floors`, kept in a file (the 2026-12-01 relays row), before any rotation. The reading owed: each regional relay's
+  `GET /stats` holding the moved row's key at its new generation after the commit.
 - [ ] **AC18** (P1e-2, B at the relays, T27, T31, T32): while the switch is on, every regional relay the API reaches
   ends a registration below the device's current generation within N, one period of `relay.stats_poll_secs` (30 s
   by default) plus the poll's reads of the relays' `/stats` and the push's bound (4 s); a relay the commit's push
   reaches holds the floor before the route answers. A relay keeps each floor at least as long as a ticket below it
   lives. With the switch off, no relay is told a floor.
+  Tests green on master `84d564d3e`: T27, T31, T32. The field has shown nothing of it. The reading owed: the API's
+  `fr-155: the regional relays are told the device's generation floor` before the route's answer, and each relay's
+  `floors` holding it within N of the commit.
 - [ ] **AC19** (P1e-1, T24, T25): while the switch is on, the work a rotation's commit starts runs to its end, also
   when the request that committed drops: the `first` row, the node Offline, the `credential_rotation` order queued
   and the control event's end on every other pod. An answer asked again, on the pod that committed or on any other,
   is given once that work has ended, and at the latest after 10 s. With the switch off, a replay is answered at once.
-- [ ] **AC20** (P2b, M22 to M28): a stop or an error at any point of `--revert`'s step 2, for any person and either
+  Tests green on master `84d564d3e`: T24, T25. The field has shown the normal path only: at each commit, the node
+  not online and the order queued, delivered and reported `rotated`. The reading owed: the row's
+  `token_rotation.settled_at` after the commit, and `credential_rotation_replay_unsettled_total` in
+  `GET /api/cluster/status`.
+- [x] **AC20** (P2b, M22 to M28): a stop or an error at any point of `--revert`'s step 2, for any person and either
   kind of splice, leaves a state from which `--revert` again gives every person their half with root's current
   credentials, the same as a run that never stopped; no record of a converted person is removed; the line says what
   is left and what a run again does; and `ROOMLERD_ONE_ROW_SPLICE=0` still refuses a revert that would splice, before
   anything changes.
-- [ ] **AC21** (P3-1, M19, M29 to M35): `--revert` is refused before anything changes while an entry of `rekey.json`
+  A stop or an error in the middle of step 2 is reached only by a fault a test injects, so this criterion is ticked
+  on its cells: M22 to M28, green on master `84d564d3e`. `--revert`'s normal path ran in the field in F4, and before
+  F8's second conversion.
+- [x] **AC21** (P3-1, M19, M29 to M35): `--revert` is refused before anything changes while an entry of `rekey.json`
   is `requested`, or while the file is one this release cannot read, and it removes `rekey.json` after root's other
   records; a conversion run again names `rekey.json` among the leftovers. The conversion and `--revert` never apply
   at the same time: `--revert` holds the one-row lock from before its read to its end, and the conversion from
   before its read to its report (P3-4), and one that finds it held for 60 s is refused with nothing changed. The
   lock file is root's, mode 600. A rotation key never shows in a `Debug` of the record.
-- [ ] **AC22** (P3-4, M7, M8, M14, M39, M50 to M57, F1, F3, F6): a conversion writes `rekey.json` before root's
+  A `requested` entry met by `--revert`, a file this release cannot read, the lock held for 60 s and a record's
+  `Debug` are reached only by a test, so this criterion is ticked on its cells: M19 and M29 to M35, green on master
+  `84d564d3e`. `--revert`'s normal path ran in the field in F4, and before F8's second conversion.
+- [x] **AC22** (P3-4, M7, M8, M14, M39, M50 to M57, F1, F3, F6): a conversion writes `rekey.json` before root's
   file, one `pending` entry for each moved enrollment, and none with `ROOMLERD_CREDENTIAL_ROTATION=0`, where it
   converts as before P3; no undo leaves one; it lets go of the one-row lock once its report is said and waits
   90 s at most; its last lines name each moved label, "in place" only once root's daemon has written `done`, and
   otherwise pending, refused, or that `roomler status` shows it; whatever the wait reads, the conversion stands
   and exits with success.
-- [ ] **AC23** (P3-4, M13, M58, M59, F9): a 404 to a first request leaves the entry `pending`, with its next look
+  Read by F1 (`new credentials, in place` for each moved label), F3 (pending while the server was away, and success),
+  F6 (pending while root's daemon held the switch), F10 (the lock let go after the report) and F8 (a conversion
+  with the switch in its own environment left the record to root's daemon's start past its gate, P4). The other
+  clauses by M7, M8, M14, M39 and M50 to M57, green on master `84d564d3e`.
+- [x] **AC23** (P3-4, M13, M58, M59, F9): a 404 to a first request leaves the entry `pending`, with its next look
   12 h away: the renewal's interval, as the renewal reads its own 404. A 429 or a 400, and a 404 to a replay, look
   again after the retry period.
+  Read in the field: a 404 to a first request by the 2026-12-02 F5 row before P1f (F9's lines on 0.4.242: each start
+  asked once, was answered 404 and logged its next look after the renewal's interval, 12 h, with no re-key line
+  after either 404 in the 59 and 47 min read after them); a 429 by F8 (the next look after the retry period, an
+  hour, which had the new credentials). A 400 and a 404 to a replay are reached only by a test, so those clauses are
+  ticked on M13 and M59, green on master `84d564d3e`, as is M58.
 - [ ] **AC24** (P3b, M41, M42, M60 to M83, F10, F11): on a Mac, each write root's daemon makes to its config takes the
   one-row lock before its config write lock. While another run holds it, nothing reaches root's file, every write the
   daemon defers lands once the lock is free, a local change is refused with nothing changed, and a start that finds it
@@ -1384,6 +1474,9 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   that takes a label `rekey.json` names marks that entry `moot` after root's file is written, or is refused with
   nothing changed on the device while the entry is `requested` and the write keeps its enrollment there, and under
   `enroll` and `re-enroll` that refusal says the token is used.
+  F10 read: a remote-config save that came while a conversion held the lock was parked and written once the lock was
+  free, after the report. F11 (a local change refused while another run holds the lock) is owed (the header's list);
+  the other clauses' cells are green on master `84d564d3e`.
 - [x] **AC25** (P4, M20, M21, M84 to M96, F5): at root's daemon's start on a converted Mac with no `rekey.json`, once
   the daemon has run `CLEAN_RUN_THRESHOLD_SECS`, one `pending` entry is written for each moved enrollment its root
   records name, by the first rule whose record is there, under the one-row lock and never over a `rekey.json` that
@@ -1534,6 +1627,14 @@ Decided on 2026-12-04, after the count of 2026-12-02:
   writes its own `rekey.json` (with `ROOMLERD_CREDENTIAL_ROTATION=0`, P4 records it at the first start with it on), so
   such a Mac is never D4's.
 
+Decided on 2026-12-05, from F3's read:
+
+- **AC3 reads the planned reconnect at the next generation, as F3 measured it.** A commit ends the device's
+  connections below the new generation (P1b), so after the server's return the row reconnects once, under its new
+  credentials. F3 read no offline sample while the server was unreachable, one offline sample 5.5 s after its
+  return, and the row online at the next generation 11.6 s after it and from then on. AC3 said "stays online",
+  which one planned reconnect does not meet as written; it now says that property, and is ticked by F3.
+
 ## Open decisions
 
 - **D4, Macs whose root records cannot show a conversion by an earlier release:** decided on 2026-12-04
@@ -1580,3 +1681,13 @@ Decided on 2026-12-04, after the count of 2026-12-02:
 | 2026-12-02 | P1f (#4748) on production | `hosted-20261202-c72b92c`, built from P1f's merge, served on every app pod from 22:53:33Z, when the second of the two was ready; the image it replaced predates P1f. The roll was dispatched at 22:51:32Z, after a read found no remote-control session in use or starting and no call in progress, and promote.yml's run ended in `success` at 23:03:28Z. Read after the roll: 24 agents online across the two new pods and none offline at 22:55:34Z, and 0 errors and 0 panics in their logs |
 | 2026-12-02 | F5, read once P1f is on, on the published 0.4.242 (AC5) | the lab Mac guest of the F5 row before P1f, halted since that read, was booted once P1f served (the row above), and root's daemon started at 22:57:29Z. Its version read 0.4.242 at every read, and no update ran. At that start, before the moved row's first connect of the boot, root's daemon asked for new credentials for the one moved enrollment. The first ask got no answer, as its request could not be sent (the updater's check just before it had failed a DNS lookup), and the key stayed for the next look. The next ask, a second later, was answered: new credentials were in use at 22:57:34Z, with no 404, no refusal and no `re-key: ending this connection` line, and the key order that followed was reported `rotated`. On the host, root's token for that label against the kept record (the person's kept config, by rule 1) read `different` and its generation `higher` (+1), its key epoch `higher` and its WireGuard secret `different`; the `rekey.json` entry read `done` and `Status` read `current`. Root's primary asked nothing, and its token against root's kept file read `equal`. The moved row was online from the 22:57:40Z poll and at each of the 178 polls from it to 23:15:38Z. The second start, at 23:00:10Z, past its gate, logged that it recorded no new credentials, as `rekey.json` is there, so what each moved enrollment gets was decided before; it asked nothing, and root's token and generation for that label read `equal` against the boot's read. The bounded database read that the row before P1f owed, made once at 23:14:31Z with its client outside the database's pod, read the token generation 1 on the moved row and 0 on root's primary and on the person's retired primary; a database read before P1f, at 20:00:30Z, had read 0 on all three. The guest was then halted from inside and kept. Not read here: F8, a re-key held by a live session |
 | 2026-12-02 | D4's count, read-only | one bounded read of the server's device rows at 20:00:30Z, in the same call as F5's database read before P1f, with its client outside the database's pod. It matched every Mac row, not removed, whose daemon last reported the Mac as one row (FR-157's `gui_worker.one_row`): two rows, both offline, both on 0.4.242 and, by their names, both of the lab Mac guest of the F5 rows, root's primary and the moved row. No Mac outside the lab read as one row. Neither row was online, so no Mac was read on the host. The count sees only a daemon that reports `gui_worker`, which the server has stored since FR-157 P2 (2026-11-27): a Mac made one row whose daemon is too old to report it, or whose last report came before the server stored it, is not in it |
+| 2026-12-05 | F1, F7 and F10, read on the published 0.4.244 on a fresh conversion (AC1, AC2, AC6, AC22, AC24) | a lab Mac guest, enrolled fresh: root's daemon in a lab tenant, a person's primary in the same tenant, and the person's `[[orgs]]` entry in a second lab tenant with its overlay on. `sudo roomlerd one-row --yes` retired the primary and moved the `[[orgs]]` entry, and its last line for the moved label read `new credentials, in place`. On the host, root's entry against the kept record's: token `different`, token generation `higher (+1)`, key epoch `higher (+1)`, WireGuard secret `different`. The moved row was online at 01:21:14Z, and its overlay node read not online, with the same id and address. On the server, the moved row's generation read 1 (it was enrolled at 0), its `credential_rotation` order read reported `rotated`, and root's own row in the first tenant kept generation 0 (F7). F10: a remote-config save for root's row landed 0.75 s into the conversion. Root's daemon parked it (`another run holds the one-row lock and this push differs`) and wrote it once the lock was free (`the one-row lock is free: the parked push is written now`), after the report. Root's file then held the moved entry, and the pushed key read `equal` to the saved value. The device's answer read `applied` for that revision. |
+| 2026-12-05 | F2, after F1: the moved org's overlay turned on by `roomlerd org overlay` and a daemon restart (AC2) | the same node id and address, online at 01:23:56Z. The network's ledger held one retired key with the reason `rotate`, equal to the key the order named before the conversion. A peer's ping was not read: no second overlay node was up in that tenant at the time. |
+| 2026-12-05 | F4 and F11 on one `sudo roomlerd one-row --revert` after F1 (AC4, AC24) | the person's half came back online on the same row (read at 01:29:05Z). Its restored token against root's token before the revert read `equal`, and against the kept record `different`; the moved row's generation stayed 1. F11 was not read: the set, started 1.0 s into the revert, reached root's daemon while the revert was restarting it (no socket yet), so no refusal could name the lock; the daemon held the lock for about 0.5 s of the revert's 3.0 s. The key read absent in root's file after the revert, as before; set again after the revert, it was applied, and root's file held the revert's result and the new value. |
+| 2026-12-05 | F3: the server unreachable from the guest right after the verify, by one firewall rule inside the guest, removed at the conversion's end (AC3, AC22) | the rule was in place 0.06 s after the report's first line, and the server's answer read unreachable. The conversion's last line for the moved label read pending (`root's daemon finishes them once the server gives them`), and it exited with success. Root's daemon asked three times while the rule held (20 s per request); the third was still in flight when the rule went at 02:29:17.2Z, and was answered: root's daemon had the new credentials at 02:29:21.8Z (4.6 s later), and `Status` read `current`. The server read the moved row online at every 6 s sample while the rule held (its last-seen time did not move: the server heard nothing from it for 85 s), offline at one sample 5.5 s after the rule went (the planned reconnect at the next generation), and online again 11.6 s after the server's return, at every sample from then to the read. The generation read 1 only after the server was back. |
+| 2026-12-05 | F6: `ROOMLERD_CREDENTIAL_ROTATION=0` in root's daemon's environment (its LaunchDaemon plist, reloaded), then removed and the daemon reloaded again (AC10, AC22) | with it, the running daemon's environment held the switch (also after the conversion's own restart of the daemon), and the conversion's last line read pending. The row was online, `Status` read `rekey_pending`, root's daemon asked nothing, and on the host the token generation read `equal`. Without it, at the reload at 03:15:58.35Z, root's daemon asked once and had the new credentials at 03:15:58.99Z: the generation read `higher (+1)` on the host and 1 on the server. The plist read equal to the copy kept before the change. |
+| 2026-12-05 | F1 with two people, read on the published 0.4.244 on a fresh conversion (AC1, AC6, AC22) | a lab Mac guest, enrolled fresh: root's daemon in a lab tenant; a first person with a primary in the same tenant and an `[[orgs]]` entry in a second lab tenant; a second person, signed in through the desktop, with a per-user primary in a third lab tenant, and signed out again before the conversion. `sudo roomlerd one-row --yes` retired the first person's primary and moved both other enrollments, the second person's primary under its server's label. Its last line for each moved label read `new credentials, in place`. On the host, for each moved identity, root's token against the kept record's read `different` and the token's generation `higher (+1)`; the first person's key epoch read `higher (+1)` and its WireGuard secret `different`, and the second person's key epoch `higher (+1)` (its kept record held no WireGuard secret to compare). Both moved rows were online at 04:45:33Z. |
+| 2026-12-05 | F2's ping: after F1, the moved org's overlay turned on by `roomlerd org overlay` and a daemon restart, then a peer in the same tenant pings the moved row's address (AC2) | the peer was a second lab Mac guest, enrolled in the moved row's tenant with its overlay on (an OS tunnel). Its system `ping` got 5 of 5 echo requests answered (04:49Z). The moved entry's userspace stack answers echo itself, so each reply crossed the tunnel both ways. The moved row kept its node id and address. |
+| 2026-12-05 | F8, its SSH half: F5's shape (a second conversion, after a `--revert`, with `ROOMLERD_CREDENTIAL_ROTATION=0` in the conversion's own environment only), and a roomler SSH connection from the peer to the first person's moved row, opened within the clean-run threshold and held past it (AC7) | the connection opened at 05:06:48Z, inside the clean-run threshold of root's daemon's start at 05:05:53Z. Past the threshold, `one-row.log` held one recorded line for each moved label (05:10:58Z). `roomler status` read `rekey_pending` for the moved label at every read from 05:11:55Z to 05:18:48Z, while the daemon's live work counted one SSH connection and the client was alive (05:12:42Z, 05:19:12Z). A first read at 05:11:31Z, 33 s after the record, still read `current`; the status showed the record by the next read, 56 s after it, so that first read is not counted. The connection was not cut: root's log had no re-key line for that label while it was open. The client was stopped at 05:19:39Z, and root's daemon closed the session at 05:21:42Z. 1.6 s later the re-key began (`re-key: ending this connection`, the label's own connection to the server) and asked for new credentials. The server answered 429: the first conversion had rotated this row 41 min earlier, and a device gets at most one first rotation an hour. The entry went back to `pending` for an hour, as the spec says. The next look, at 06:21:45Z, had them: the label's `credential rotation: new credentials in use` at 06:21:46Z, and `Status` then read `current`. Root's token against the kept record read `different`, its generation `higher (+1)`; the second person's moved label likewise, at 06:21:56Z. The remote-control half was not read in this run. |
+| 2026-12-05 | the server's side of F1's second person and F8: one bounded database read after both guests ended (AC2, AC6, AC7) | every row was enrolled fresh at generation 0. Each moved row read 2 (F1's re-key and F8's), root's own row 0 and the peer's row 0. The last `credential_rotation` order of the moved row F8 drove read `rotated`, answering that order; the second person's moved row's order read `rotated` too. The first person's moved row's overlay node was found, and its ledger's newest retired key carried the reason `rotate`. |
+| 2026-12-05 | a finding of F8's read: `Status`'s `credentials` after a record root's daemon writes while it runs | the word is a value each moved enrollment's loop sets at a look: step 1 before the connect, and step 2's poll on the open connection, every 60 s while the word reads `current` and every 10 s while it reads `rekey_pending`. A conversion's own record is written before it restarts root's daemon, so the first look reads it. P4's record is written past the start's 300 s gate, while the loops are connected, so `Status` reads `current` until the loop's next poll, up to a minute after the record, although the entry is `pending` and the word's own definition gives `current` only when nothing is left to do. F8 read `current` 33 s after such a record and `rekey_pending` 56 s after it. Only the word lags: the re-key's own first look is that same poll, as the design has it. |
