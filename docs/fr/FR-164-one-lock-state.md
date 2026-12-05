@@ -94,7 +94,7 @@ Every caller that asks "is the console locked": what its own documentation says 
 | presence's sampler (FR-108) | `presence.rs:345` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:504`); the tracker records no lock (`lock_seen`, `:363`) |
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5772` | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock` | no notice: it is advisory |
-| the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:435` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
+| the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:432` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
 | the capture path's monitor (M3's Z-path) | `lock_state.rs:1177`, started at `peer.rs:1191` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
 
 Every caller that asks WTS now asks it about the session the device shows. Under the kill switch consent's notice and
@@ -160,7 +160,7 @@ person's, comes before any move of keep busy's. No person's input known is never
 | `keep-busy: state` (`keep_busy/mod.rs:709`) | `lock=` and `source=` from the gate's last reading |
 | `display-match: not switched`, `display-match: switched host display mode`, `display-match: the screen is handed back` (`display_match.rs:1432`, `:1445`, `:1692`) | `lock=` and `source=` of presence's reading; `-` when the decision read none |
 | consent's `consent prompt on a LOCKED host` (`signaling.rs:5772`) | `source=` |
-| the cross-adapter trigger's wait (`gpu_cross.rs:435`) | `(source=wts)` or `(source=desktop)` in its words, and `(source=none)` when neither answered |
+| the cross-adapter trigger's wait (`gpu_cross.rs:432`) | `(source=wts)` or `(source=desktop)` in its words, and `(source=none)` when neither answered |
 | `lock_state: monitor starting`, `lock_state: transition observed` | `console=` and `source=` |
 | `input: lock_state=Locked — suppressing input` | `source=` |
 | new: `lock_state: the monitor's first lock reading did not return within its bound`, `lock_state: a poll's lock reading has been in flight longer than its bound`, `lock_on_end: the lock reading at a session's start did not return within its bound` | `bound_ms=` and `caller=` |

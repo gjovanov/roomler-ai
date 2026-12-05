@@ -59,8 +59,13 @@ pub enum MediaPath {
     RecordingDoor,
     /// R12 — the high-refresh ladder and gate.
     HighRefresh,
-    /// R17 — the frame carried across adapters to NVENC's (PR 3). In this
-    /// build its new code is the `gpu-cross` proof run alone.
+    /// R17 — the frame carried across adapters to NVENC's (PR 3): the
+    /// `gpu-cross` proof run, and, on a host in the route's class with
+    /// `zero_copy` on, the SYSTEM arm's frames landed on the NVIDIA adapter's
+    /// device where that proof passed (`system_context::cross_adapter`). A
+    /// session it claims hands out no GPU frame on the panel's adapter. Old
+    /// code: the panel adapter's frames, which every cell there refuses as GPU
+    /// input, read back on that adapter.
     CrossAdapter,
     /// R17 — the COPY queue's readback of a SYSTEM-context DXGI frame (PR 2):
     /// the `gpu-cross` proof run, and the DXGI-direct arm's native CPU frames
@@ -179,8 +184,9 @@ impl Rules {
     /// turns on the `gpu-cross` proof run at a consented session's start
     /// (`encode::gpu_cross::trigger`). `copy_readback` also turns on the
     /// SYSTEM arm's COPY-queue readback where that proof passed (PR 2,
-    /// `system_context::copy_readback`); the route (PR 3) comes later under
-    /// `cross_adapter`.
+    /// `system_context::copy_readback`), and `cross_adapter` the route across
+    /// adapters there, on a host in its class (PR 3,
+    /// `system_context::cross_adapter`).
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()

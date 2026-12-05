@@ -47,10 +47,11 @@ use webrtc::data_channel::RTCDataChannel;
 const MAX_LADDER: usize = 24;
 /// The most characters of a backend's error text, in `why` and `detail`.
 const MAX_WHY: usize = 160;
-/// FR-135 R17 PR 2 — the most readback form moves ([`capture_step`]) one
-/// session's ladder carries. The SYSTEM arm's readback refused at every retry
-/// moves twice a minute, and must not fill the ladder the session's other steps
-/// need; the capture's own line still names every refusal.
+/// FR-135 R17 PR 2 — the most form moves ([`capture_step`]) one session's
+/// ladder carries: the SYSTEM arm's readback (PR 2) and its route across
+/// adapters (PR 3) together. A form refused at every retry moves twice a
+/// minute, and must not fill the ladder the session's other steps need; the
+/// capture's own line still names every refusal.
 #[cfg(any(
     test,
     all(
@@ -565,11 +566,15 @@ pub(crate) fn gpu_cross(session_id: ObjectId, state: &str) {
 }
 
 /// FR-135 R17 PR 2 (§6.9) — the capture moved its frames from one form to
-/// another during the session: an arrow marked `capture`. Its one writer here is
-/// the SYSTEM-context DXGI arm's CPU readback (`system_context::copy_readback`),
-/// `from` and `to` `map` or `copy_readback`, and `why` `gpu_cross:proven`,
-/// `retry`, the step refused, or `gpu_cross:<why not>`. Bounded per session
-/// ([`MAX_CAPTURE_STEPS`]), and as an error's text is.
+/// another during the session: an arrow marked `capture`. Its two writers here
+/// are the SYSTEM-context DXGI arm's CPU readback
+/// (`system_context::copy_readback`), `from` and `to` `map` or `copy_readback`
+/// and `why` `gpu_cross:proven`, `retry`, the step refused, or
+/// `gpu_cross:<why not>`; and its route across adapters (R17 PR 3,
+/// `system_context::cross_adapter`), between `cross_adapter` and the arm's CPU
+/// form, with `why` `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or
+/// `gpu_cross:<why not>`. Bounded per session ([`MAX_CAPTURE_STEPS`]), both
+/// writers together, and as an error's text is.
 #[cfg(all(
     target_os = "windows",
     feature = "system-context",
