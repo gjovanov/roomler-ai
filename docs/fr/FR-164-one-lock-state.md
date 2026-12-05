@@ -126,22 +126,24 @@ prompt itself, as before.
 
 **Every lock reading: one in flight per kind, off the runtime's threads, and bounded (P2a, AC8).** Each kind of lock
 read, one per caller (`Caller::kind`, `lock_state.rs:383`), has one read in flight in the process at most, across
-sessions (`Slot`, `lock_state.rs:1813`; `join_or_start`, `:1928`). A read asks WTS, a call into the session manager
+sessions (`Slot`, `lock_state.rs:1814`; `join_or_start`, `:1949`). A read asks WTS, a call into the session manager
 that can answer slowly while sessions change, so no runtime worker thread waits on it: a kind's reads run one at a
-time on its reader, one thread named `lock-read` that is reused from read to read (`hand_over`, `lock_state.rs:1990`;
-`read_on`, `:1887`). A reader that has had no read for `IDLE`, 30 s (`lock_state.rs:1652`), ends, and the kind's next
+time on its reader, one thread named `lock-read` that is reused from read to read (`hand_over`, `lock_state.rs:2013`;
+`read_on`, `:1902`). A reader that has had no read for `IDLE`, 30 s (`lock_state.rs:1653`), ends, and the kind's next
 read starts a new one: a kind that reads holds one thread, and a kind that has stopped reading holds none. A reader
 decides to end only under its kind's lock, once it finds no read waiting, and a read is handed to it under that same
 lock, so no read is lost to a reader that is ending. A read that finds a fresh one of its kind in flight joins it and
 takes its answer. Each caller waits `READ_BOUND`, 5 s, at most (`lock_state.rs:116`): on its own thread (`read_here`,
-`lock_state.rs:2195`), or on the runtime with no thread held (`read_soon`, `:2225`). Past the bound a caller reads
+`lock_state.rs:2250`), or on the runtime with no thread held (`read_soon`, `:2280`). Past the bound a caller reads
 what it reads when nothing answered, D3's `source=none` by its own rule (`ConsoleLock::NOTHING`,
 `lock_state.rs:278`), and the read finishes on its kind's reader. A caller that does not WARN in words of its own says
-so once per run of reads past the bound, and a read that answers within its bound ends the run (`say`,
-`lock_state.rs:2068`). A read whose probe panics answers failed to every caller that waits on it, with one WARN for a
+so once per run of reads past the bound (`say`, `lock_state.rs:2099`). Only a reading that answers within the bound of
+its own start ends the run, decided as it returns, against its starter's bound, which every caller of a kind shares
+on a device (`returned`, `:2062`): a caller that joins a slow reading late and takes its answer within its
+own bound ends none. A read whose probe panics answers failed to every caller that waits on it, with one WARN for a
 run of them, and the next read starts a new one, on the same reader. A read whose kind's reader cannot start, because
 the OS gives no thread, reads as before P2a, that read alone: on the blocking pool when a runtime is current, else on
-its caller's thread (`as_before`, `lock_state.rs:2145`). A run of such reads WARNs once, and the next reader that starts
+its caller's thread (`as_before`, `lock_state.rs:2173`). A run of such reads WARNs once, and the next reader that starts
 ends the run. The callers that read on a thread wait the same bound: presence's sampler and its first sample at the
 daemon's start, display match through presence (its `spawn_blocking`, which runs the mode switch, stays), keep busy's
 gate and the cross-adapter trigger.
@@ -149,13 +151,13 @@ gate and the cross-adapter trigger.
 The monitor's first read waits the bound (`first_read`, `lock_state.rs:1479`): past it the monitor starts on a failed
 probe's row, D1's row for a probe error (`failed_read`, `lock_state.rs:1023`), with one WARN, and its polls join the
 read still in flight. At its kind's cap (below) no read starts: the monitor starts on that row with no line of its
-own, and the cap's line says so. A poll (`read_off_runtime`, `lock_state.rs:1533`) logs one WARN per run of reads past
+own, and the cap's line says so. A poll (`read_off_runtime`, `lock_state.rs:1534`) logs one WARN per run of reads past
 the bound (a read that ends within its bound ends the run, a panicked one too) and waits on for its read, with no
 thread held, up to the read's ceiling (below); meanwhile the row keeps its last value. After a read whose probe
 panicked the next waits `AFTER_A_PANIC`, 30 s (`lock_state.rs:121`), so a probe that keeps panicking does not panic at
 every poll; the row stays a failed probe's meanwhile. Monitors of either arm can join one read: `observe` reads WTS and
 the input desktop's name the same way for both (`lock_state.rs:982`), only `Observed::system` differs
-(`observed_from`, `:1002`), and each monitor sets its own on the answer it takes (`as_arm`, `:1621`). Off Windows the
+(`observed_from`, `:1002`), and each monitor sets its own on the answer it takes (`as_arm`, `:1622`). Off Windows the
 monitor's reading is a constant (AC6): it is read on the monitor's own task, with no read in flight and no thread,
 whatever the switch (`Pace::inline`, `lock_state.rs:137`).
 
@@ -173,23 +175,23 @@ signalling loop goes on at once, and the notice follows when the console reads l
 bound, after a read whose probe panicked, or at its kind's cap, there is no notice: it is advisory. A late notice is
 harmless, since the viewer takes it only while it awaits consent and the server relays it to a live session only.
 
-**A read that never returns** (D6). A read in flight longer than `STALE`, 30 s (`lock_state.rs:1641`), takes no more
+**A read that never returns** (D6). A read in flight longer than `STALE`, 30 s (`lock_state.rs:1642`), takes no more
 joiners: it stays in flight, parked, with its reader, which the park retires, and the next read of its kind starts
-another on a new reader. At most `STALE_CAP`, 2 (`lock_state.rs:1648`), parked reads stay in flight per kind. With
+another on a new reader. At most `STALE_CAP`, 2 (`lock_state.rs:1649`), parked reads stay in flight per kind. With
 that many, and the kind's own read past its ceiling too, no read starts until one of them returns: each caller reads
-nothing answered at once (`Came::Capped`, `lock_state.rs:1693`), the monitor's poll keeps its row, and the cap says so
+nothing answered at once (`Came::Capped`, `lock_state.rs:1694`), the monitor's poll keeps its row, and the cap says so
 once per run, the one line at the cap. A parked read that returns frees its place and lands for the callers still
 waiting on it, so a caller that joined it before the park takes its answer within its own bound; then its reader ends
-(`returned`, `lock_state.rs:2035`). So a kind whose reads answer holds one thread, an idle kind none, and a WTS that
+(`returned`, `lock_state.rs:2062`). So a kind whose reads answer holds one thread, an idle kind none, and a WTS that
 never answers holds at most 1 + `STALE_CAP` busy threads per kind. A kind stops reading only while all of its 1 +
 `STALE_CAP` reads are stuck, and it reads again as soon as any of them returns. The monitor's poll stops waiting on a
-read at its ceiling (`Flight::ceiling`, `lock_state.rs:1805`), and its next poll starts or joins a fresh one.
+read at its ceiling (`Flight::ceiling`, `lock_state.rs:1806`), and its next poll starts or joins a fresh one.
 
 **Its kill switch** is the device's own key `lock_one_flight` (D6; `adopt_one_flight`, `lock_state.rs:532`): off,
 every read is a read of its own, never joined, as before P2a, no reader starts and no kind's slot is touched. A read
-asked on a thread then runs on that thread, as long as it takes (`read_here`, `lock_state.rs:2195`). The monitor's
-first read and its polls, `auto`'s and consent's run on the blocking pool (`spawn_read`, `lock_state.rs:1610`;
-`on_the_pool`, `:2263`), as P1's monitor and `auto` did: each is waited for its bound, and the monitor's poll waits on
+asked on a thread then runs on that thread, as long as it takes (`read_here`, `lock_state.rs:2250`). The monitor's
+first read and its polls, `auto`'s and consent's run on the blocking pool (`spawn_read`, `lock_state.rs:1611`;
+`on_the_pool`, `:2318`), as P1's monitor and `auto` did: each is waited for its bound, and the monitor's poll waits on
 for its read as long as it takes, with no ceiling. With no run kept, consent's notice WARNs for each of its reads past
 the bound.
 
@@ -213,11 +215,11 @@ person's, comes before any move of keep busy's. No person's input known is never
 | `lock_state: monitor starting`, `lock_state: transition observed` | `console=` and `source=` |
 | `input: lock_state=Locked — suppressing input` | `source=` |
 | new: `lock_state: the monitor's first lock reading did not return within its bound`, `lock_state: a poll's lock reading has been in flight longer than its bound`, `lock_on_end: the lock reading at a session's start did not return within its bound`; none of them at a kind's cap, where no read started | `bound_ms=` and `caller=` |
-| P2a, past a caller's bound: `lock_state: a lock reading has been in flight longer than its caller's bound` (`lock_state.rs:2095`), once per run of such reads; a read that answers within its bound ends the run | `caller=` and `bound_ms=` |
-| P2a, a probe that panicked: `lock_state: a lock reading did not return; read as nothing answered until one does` (`lock_state.rs:2102`), once per run | `caller=` |
-| P2a, past a ceiling: `lock_state: a lock reading has been in flight past its ceiling` (`lock_state.rs:1964`), and when that read returns, at INFO, `lock_state: a lock reading past its ceiling returned` (`:2054`) | `caller=`, `after_ms=` and `parked=` |
-| P2a, at the cap: `lock_state: this kind's lock readings past their ceiling are at their cap; no reading starts, and each reads as nothing answered, until one of them returns` (`lock_state.rs:1949`), once per run, the one line at the cap: each caller does what the caller table's `source=none` column says, and the monitor's poll keeps its row | `caller=`, `parked=` and `stale_ms=` |
-| P2a, no reader: `lock_state: a lock reading could not start its kind's reader` (`lock_state.rs:2014`), once per run, which the next reader that starts ends | `caller=` and `error=` |
+| P2a, past a caller's bound: `lock_state: a lock reading has been in flight longer than its caller's bound` (`lock_state.rs:2119`), once per run of such reads, which only a reading that answers within the bound of its own start ends: a WTS that answers every call in about 6 s logs it once per kind, however many callers join its readings | `caller=` and `bound_ms=` |
+| P2a, a probe that panicked: `lock_state: a lock reading did not return; read as nothing answered until one does` (`lock_state.rs:2126`), once per run | `caller=` |
+| P2a, past a ceiling: `lock_state: a lock reading has been in flight past its ceiling` (`lock_state.rs:1986`), and when that read returns, at INFO, `lock_state: a lock reading past its ceiling returned` (`:2085`) | `caller=`, `after_ms=` and `parked=` |
+| P2a, at the cap: `lock_state: this kind's lock readings past their ceiling are at their cap; no reading starts, and each reads as nothing answered, until one of them returns` (`lock_state.rs:1971`), once per run, the one line at the cap: each caller does what the caller table's `source=none` column says, and the monitor's poll keeps its row | `caller=`, `parked=` and `stale_ms=` |
+| P2a, no reader: `lock_state: a lock reading could not start its kind's reader` (`lock_state.rs:2037`), once per run, which the next reader that starts ends | `caller=` and `error=` |
 | P2a's kill switch: `lock_state: each kind of lock reading shares one reading in flight`, `lock_state: every lock reading is a reading of its own, as before P2a (the kill switch)` (`lock_state.rs:541`, `:543`) | `lock_one_flight=` and `from_env=` |
 
 ### The guard
@@ -225,14 +227,14 @@ person's, comes before any move of keep busy's. No person's input known is never
 Every raw probe is private to `lock_state`, in its module `win` (`lock_state.rs:1089`,
 `:1163`), and so are the pure functions that read their answers (`classify`, `classify_session_flags`,
 `lock_state.rs:169`, `:204`), so the compiler holds every path to them. A test,
-`no_code_outside_lock_state_reads_a_raw_probe` (`:5187`), reads every source file of the crate but `lock_state.rs`,
+`no_code_outside_lock_state_reads_a_raw_probe` (`:5336`), reads every source file of the crate but `lock_state.rs`,
 and each file a `#[path]` or an `include!` pulls in from outside `src`, with comments left out, and fails on the name
 of a raw probe, of the WTS session query or of its session flags anywhere in them. A `//` or a `/*` inside a string
-or a character literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:5146`).
+or a character literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:5295`).
 It stops at a line it cannot read that way: an attribute that names a `path =` other than `#[path = "…"]`, read
-whole on every line `cargo fmt` wraps it on (`logical_lines`, `lock_state.rs:4916`), whatever whitespace stands
+whole on every line `cargo fmt` wraps it on (`logical_lines`, `lock_state.rs:5065`), whatever whitespace stands
 between its `#`, `!` and `[`, or an `include!`, with any of its brackets, of anything but a literal path or a
-generated one (`the_guard_reads_each_file_a_line_pulls_in_or_stops`, `lock_state.rs:5073`). An attribute still open
+generated one (`the_guard_reads_each_file_a_line_pulls_in_or_stops`, `lock_state.rs:5222`). An attribute still open
 at the end of a file stops it too. The crate's sources hold no `include!` today. It has no allowlist.
 
 ### The kill switch: `lock_from_session` (D4)
@@ -261,19 +263,19 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 
 | Cell | Where | Shows |
 |---|---|---|
-| `the_session_s_own_state_answers_before_the_desktop_name` | `lock_state.rs:2626` | AC1: WTS answers first, `source=wts`, whatever the name would say |
-| `the_desktop_name_answers_only_when_the_session_s_state_cannot` | `lock_state.rs:2656` | AC1: each fallback, `source=desktop` |
-| `neither_answers_off_the_interactive_station_or_after_a_failed_probe` | `lock_state.rs:2682` | AC1, D3: `source=none` |
-| `wts_is_asked_about_the_session_the_device_shows` | `lock_state.rs:2786` | AC1: WTS is asked about the session the device shows, its own or, from session 0, the console's; no session to ask reads as no console, an own session it cannot read as unread |
-| `under_the_switch_consent_asks_about_the_console_session` | `lock_state.rs:2829` | D4's reach: consent's notice and the cross-adapter trigger ask about the console session, as before |
-| `the_kill_switch_gives_each_caller_the_reading_it_had`, `under_the_switch_every_row_reads_the_desktop_name` | `lock_state.rs:2735`, `:3112` | D4's reach |
-| `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:2870` | D4, D6: each switch's variable and key, every row |
-| `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:3021`, `:3040`, `:3066`, `:3086` | D1's rows |
-| `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:3216`, `:3225` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
-| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:3235`, `:3272` | D1 for a reading whose probe panicked |
-| `a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe`, `a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it` | `lock_state.rs:3297`, `:3355` | the bound: a first read past it starts the monitor on a failed probe's row with one WARN, P2a's switch on or off, and with it on a poll takes that read's answer once it returns; a poll's read past it WARNs once and the poll waits on, with no second read |
-| `slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run` | `lock_state.rs:3423` | the slow-read WARN, once per run of slow reads: a second poll in a row whose read is past the bound says nothing, and a read that ends within the bound ends the run; a bound of 1 s, so a read that returns at once is within it on a busy host |
-| `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:3481` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
+| `the_session_s_own_state_answers_before_the_desktop_name` | `lock_state.rs:2681` | AC1: WTS answers first, `source=wts`, whatever the name would say |
+| `the_desktop_name_answers_only_when_the_session_s_state_cannot` | `lock_state.rs:2711` | AC1: each fallback, `source=desktop` |
+| `neither_answers_off_the_interactive_station_or_after_a_failed_probe` | `lock_state.rs:2737` | AC1, D3: `source=none` |
+| `wts_is_asked_about_the_session_the_device_shows` | `lock_state.rs:2841` | AC1: WTS is asked about the session the device shows, its own or, from session 0, the console's; no session to ask reads as no console, an own session it cannot read as unread |
+| `under_the_switch_consent_asks_about_the_console_session` | `lock_state.rs:2884` | D4's reach: consent's notice and the cross-adapter trigger ask about the console session, as before |
+| `the_kill_switch_gives_each_caller_the_reading_it_had`, `under_the_switch_every_row_reads_the_desktop_name` | `lock_state.rs:2790`, `:3167` | D4's reach |
+| `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:2925` | D4, D6: each switch's variable and key, every row |
+| `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:3076`, `:3095`, `:3121`, `:3141` | D1's rows |
+| `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:3271`, `:3280` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
+| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:3290`, `:3327` | D1 for a reading whose probe panicked |
+| `a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe`, `a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it` | `lock_state.rs:3352`, `:3410` | the bound: a first read past it starts the monitor on a failed probe's row with one WARN, P2a's switch on or off, and with it on a poll takes that read's answer once it returns; a poll's read past it WARNs once and the poll waits on, with no second read |
+| `slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run` | `lock_state.rs:3478` | the slow-read WARN, once per run of slow reads: a second poll in a row whose read is past the bound says nothing, and a read that ends within the bound ends the run; a bound of 1 s, so a read that returns at once is within it on a busy host |
+| `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:3536` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
 | `lock_edge_fires_on_either_reading` | `encode/kf_policy.rs:451` | D1 row 7c in the FFmpeg pump's gate |
 | `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:632` | D3, D5 for `auto` |
 | `keep_busy_s_moves_alone_leave_the_console_unattended` | `lock_on_end.rs:652` | AC3 |
@@ -281,36 +283,37 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:879` | the bound off Windows: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:193`, `:210` | D3, D5 for keep busy |
 | `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:674` | D3, D5 for presence |
-| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:5187` | AC2: the guard |
-| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:5146` | AC2: the guard's reader of comments, strings and `#[path]` |
-| `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5073` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
-| `off_windows_the_monitor_reads_nothing` | `lock_state.rs:3138` | AC6: off Windows the monitor reads nothing |
+| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:5336` | AC2: the guard |
+| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:5295` | AC2: the guard's reader of comments, strings and `#[path]` |
+| `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5222` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
+| `off_windows_the_monitor_reads_nothing` | `lock_state.rs:3193` | AC6: off Windows the monitor reads nothing |
 | `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4755` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3997` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13234` | D4, D6: the console gate, for both keys |
-| `each_caller_is_a_kind_of_its_own`, `a_read_past_its_bound_reads_as_nothing_answered` | `lock_state.rs:3569`, `:3588` | AC8: a kind per caller; a caller past its bound, or after a read whose probe panicked, reads nothing answered (`source=none`) |
-| `a_wts_that_does_not_answer_leaves_one_read_in_flight_per_kind` | `lock_state.rs:3604` | AC8: eight monitors, eight callers on threads and eight on the runtime, on a stand-in that never answers: one probe entry and one reader per kind, and each caller answered within its bound |
-| `joiners_take_the_answer_of_the_one_read_in_flight` | `lock_state.rs:3738` | AC8: callers that join a read take its one answer from one probe entry, and none fails; the read is let go only once every caller holds it, each counted as it is handed the read; two monitors of different arms that join one read each hold as their own arm does (D1) |
-| `a_read_that_panics_answers_failed_to_every_joiner_and_frees_its_slot` | `lock_state.rs:3832` | a read whose probe panics: every joiner reads failed, the kind's slot clears, and the next read starts a new one, on the same reader |
-| `a_read_that_never_returns_does_not_wedge_its_kind` | `lock_state.rs:3912` | AC8, D6: a first read that never returns; past the ceiling (twenty bounds) a read answers again, on a new reader, with the stuck read parked and the probe entered twice, and a monitor whose first read never returned has its polls move again; a parked read that returns frees its place, and its reader ends |
-| `stale_reads_stop_at_the_cap` | `lock_state.rs:4011` | D6: with `STALE_CAP` reads parked and the kind's own read past its ceiling, no read starts, and a caller reads nothing answered at once, said once per run; when one returns, the next read starts one. A bound of 1 s and a ceiling of 3 s, and each step waits for the read it started to be entered |
-| `with_the_switch_off_every_read_is_its_own` | `lock_state.rs:4075` | D6's kill switch: a read asked on a thread runs on that thread, as long as it takes; reads on the runtime each enter the probe on the blocking pool, none joined, each bounded; no reader starts, and the kind's slot is not touched |
-| `a_kind_s_reads_in_a_row_run_on_one_reader` | `lock_state.rs:4172` | P2a: forty reads in a row, on a thread and on the runtime, run on one thread that is not their caller's, and the kind starts one reader |
-| `a_reader_with_no_read_for_its_idle_while_ends` | `lock_state.rs:4234` | P2a: a reader idle past its while ends and clears its own place; the next read starts exactly one new reader, and the read after it reuses that one |
-| `hand_overs_racing_the_idle_exit_lose_no_read` | `lock_state.rs:4276` | P2a: a thousand reads at pauses around a 2 ms idle while, a reader ended for sure every hundredth: every read answers, with its own answer |
-| `a_park_retires_its_reader_and_the_next_read_starts_another` | `lock_state.rs:4323` | D6: past the ceiling the next read runs on a new reader, which takes the read after it, and the stuck reader ends once its read returns |
-| `a_read_whose_reader_cannot_start_reads_as_before` | `lock_state.rs:4393` | P2a: with a start that refuses every reader, a read answers on its caller's thread with no runtime, and on the blocking pool on one; one WARN for the run, and a reader that starts ends the run |
-| `a_parked_read_that_returns_lands_for_its_own_joiners` | `lock_state.rs:4482` | D6: a caller that joined a read before its park takes that read's answer when it returns within the caller's bound, while a new read answers the callers after the park |
-| `slow_reads_of_a_kind_say_so_once_per_run` | `lock_state.rs:4545` | the kind's WARN past a caller's bound, once per run: a second slow read says nothing, and a read within its bound ends the run |
-| `at_the_cap_a_monitor_starts_on_a_failed_probe_with_no_line_of_its_own` | `lock_state.rs:4599` | D6: at the cap a monitor's first read starts none, and the monitor starts on a failed probe's row with no line that says a bound was missed; the cap says so once, with `caller=Monitor` |
-| `with_the_switch_off_a_poll_waits_on_its_read_past_any_ceiling` | `lock_state.rs:4654` | D6's kill switch: the monitor's poll waits on its read past a ceiling a poll with the switch on would stop at, starts no other read, takes its answer when it returns, and touches no slot |
-| `where_a_read_is_a_constant_the_monitor_reads_it_on_its_own_task` | `lock_state.rs:4730` | AC6: where the reading is a constant, the monitor reads it on its own task, the switch on or off, with no read in flight and no reader |
+| `each_caller_is_a_kind_of_its_own`, `a_read_past_its_bound_reads_as_nothing_answered` | `lock_state.rs:3624`, `:3643` | AC8: a kind per caller; a caller past its bound, or after a read whose probe panicked, reads nothing answered (`source=none`) |
+| `a_wts_that_does_not_answer_leaves_one_read_in_flight_per_kind` | `lock_state.rs:3659` | AC8: eight monitors, eight callers on threads and eight on the runtime, on a stand-in that never answers: one probe entry and one reader per kind, and each caller answered within its bound |
+| `joiners_take_the_answer_of_the_one_read_in_flight` | `lock_state.rs:3793` | AC8: callers that join a read take its one answer from one probe entry, and none fails; the read is let go only once every caller holds it, each counted as it is handed the read; two monitors of different arms that join one read each hold as their own arm does (D1) |
+| `a_read_that_panics_answers_failed_to_every_joiner_and_frees_its_slot` | `lock_state.rs:3887` | a read whose probe panics: every joiner reads failed, the kind's slot clears, and the next read starts a new one, on the same reader |
+| `a_read_that_never_returns_does_not_wedge_its_kind` | `lock_state.rs:3967` | AC8, D6: a first read that never returns; past the ceiling (twenty bounds) a read answers again, on a new reader, with the stuck read parked and the probe entered twice, and a monitor whose first read never returned has its polls move again; a parked read that returns frees its place, and its reader ends |
+| `stale_reads_stop_at_the_cap` | `lock_state.rs:4066` | D6: with `STALE_CAP` reads parked and the kind's own read past its ceiling, no read starts, and a caller reads nothing answered at once, said once per run; when one returns, the next read starts one. A bound of 1 s and a ceiling of 3 s, and each step waits for the read it started to be entered |
+| `with_the_switch_off_every_read_is_its_own` | `lock_state.rs:4130` | D6's kill switch: a read asked on a thread runs on that thread, as long as it takes; reads on the runtime each enter the probe on the blocking pool, none joined, each bounded; no reader starts, and the kind's slot is not touched |
+| `a_kind_s_reads_in_a_row_run_on_one_reader` | `lock_state.rs:4227` | P2a: forty reads in a row, on a thread and on the runtime, run on one thread that is not their caller's, and the kind starts one reader |
+| `a_reader_with_no_read_for_its_idle_while_ends` | `lock_state.rs:4289` | P2a: a reader idle past its while ends and clears its own place; the next read starts exactly one new reader, and the read after it reuses that one |
+| `hand_overs_racing_the_idle_exit_lose_no_read` | `lock_state.rs:4333` | P2a: a thousand reads at pauses around a 2 ms idle while, a reader ended for sure every hundredth: every read answers, with its own answer; then a hook hands a read over between a reader's timeout and the kind's lock, so the race's own branch is taken on every OS, and a test-only counter shows that the reader found the read there and ran it |
+| `a_park_retires_its_reader_and_the_next_read_starts_another` | `lock_state.rs:4413` | D6: past the ceiling the next read runs on a new reader, which takes the read after it, and the stuck reader ends once its read returns |
+| `a_read_whose_reader_cannot_start_reads_as_before` | `lock_state.rs:4483` | P2a: with a start that refuses every reader, a read answers on its caller's thread with no runtime, and on the blocking pool on one; one WARN for the run, and a reader that starts ends the run |
+| `a_parked_read_that_returns_lands_for_its_own_joiners` | `lock_state.rs:4572` | D6: a caller that joined a read before its park takes that read's answer when it returns within the caller's bound, while a new read answers the callers after the park |
+| `slow_reads_of_a_kind_say_so_once_per_run` | `lock_state.rs:4635` | the kind's WARN past a caller's bound, once per run: a second slow read says nothing, and a read that answers within the bound of its own start ends the run |
+| `a_joiner_s_answer_does_not_end_a_run_of_slow_reads` | `lock_state.rs:4691` | the kind's run of slow reads ends only on a reading that answers within the bound of its own start: a joiner that takes a slow reading's answer within its own bound ends none, so the next slow read says nothing. One bound of 1 s for the starter and the joiner, as every caller of a kind waits one bound on a device, so the joiner's answer is within it on a busy host |
+| `at_the_cap_a_monitor_starts_on_a_failed_probe_with_no_line_of_its_own` | `lock_state.rs:4748` | D6: at the cap a monitor's first read starts none, and the monitor starts on a failed probe's row with no line that says a bound was missed; the cap says so once, with `caller=Monitor` |
+| `with_the_switch_off_a_poll_waits_on_its_read_past_any_ceiling` | `lock_state.rs:4803` | D6's kill switch: the monitor's poll waits on its read past a ceiling a poll with the switch on would stop at, starts no other read, takes its answer when it returns, and touches no slot |
+| `where_a_read_is_a_constant_the_monitor_reads_it_on_its_own_task` | `lock_state.rs:4879` | AC6: where the reading is a constant, the monitor reads it on its own task, the switch on or off, with no read in flight and no reader |
 | `many_auto_reads_leave_one_read_in_flight` | `lock_on_end.rs:924` | AC8 for `auto` on Windows: eight session starts, one probe entry, each nothing answered within its bound with one WARN; nothing read under `never` or `always`; a start at the cap reads nothing answered with no WARN of its own |
 | `consent_s_notice_waits_off_the_signalling_loop_s_thread` | `signaling.rs:9973` | consent's notice on a task of its own: the call returns while its read waits at a gate only a task on the runtime opens, and the notice follows; no notice after a read past its bound, a panicked read, a kind at its cap, or a console that reads unlocked |
 | `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4836` | D6: live, and only a set of the key moves it |
 | `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4019` | D6: the key on the surface |
 
-The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:2276`), never a
+The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:2331`), never a
 live probe.
 
 ## Phases
@@ -426,8 +429,8 @@ way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a 
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,
 whatever the number of sessions, and display match's `spawn_blocking` threads (the mode switch) each wait the bound
-at most. A session that starts while its kind's read is past its bound waits for that read, or for that read's
-ceiling. AC8 stays open until it is read in the field.
+at most. When a session starts while its kind's read is past its bound, its start waits its bound at most, and its
+lock row then waits for that read, or for that read's ceiling. AC8 stays open until it is read in the field.
 
 | Date | Version | Read | Result |
 |---|---|---|---|

@@ -1470,16 +1470,16 @@ question needs:
 **One read in flight per kind (P2a).** WTS can answer slowly while sessions change, and a call into it may not return
 at all. So no lock reading runs on a runtime worker thread, and each kind of reading (one per caller: `auto`, keep
 busy, presence, the monitor, consent's notice, the cross-adapter trigger) has one read in flight in the process at
-most, across sessions ([`lock_state.rs:1928`](../agents/roomlerd/src/lock_state.rs#L1928)). A kind's reads run one at
+most, across sessions ([`lock_state.rs:1949`](../agents/roomlerd/src/lock_state.rs#L1949)). A kind's reads run one at
 a time on its reader, one thread named `lock-read` that is reused from read to read
-([`lock_state.rs:1990`](../agents/roomlerd/src/lock_state.rs#L1990)). A reader with no read for 30 s (`IDLE`) ends,
+([`lock_state.rs:2013`](../agents/roomlerd/src/lock_state.rs#L2013)). A reader with no read for 30 s (`IDLE`) ends,
 and the kind's next read starts a new one, so a kind that reads holds one thread and a kind that has stopped reading
 holds none. A reader decides to end, and a read is handed to it, under the same lock, so no read is lost to a reader
 that is ending. A read that finds a fresh one of its kind joins it and takes its answer. Each caller waits 5 s at most
 (`READ_BOUND`, [`lock_state.rs:116`](../agents/roomlerd/src/lock_state.rs#L116)), on its own thread or, on the
 runtime, with no thread held, and past that reads what it reads when nothing answered; the read finishes on its kind's
 reader. A read whose kind's reader cannot start, because the OS gives no thread, reads as before P2a, that read alone
-([`lock_state.rs:2145`](../agents/roomlerd/src/lock_state.rs#L2145)).
+([`lock_state.rs:2173`](../agents/roomlerd/src/lock_state.rs#L2173)).
 
 ```mermaid
 flowchart TD
@@ -1501,20 +1501,21 @@ flowchart TD
 | Caller | It waits | Past its bound, or after a read whose probe panicked |
 |---|---|---|
 | the monitor's first read | 5 s, on the runtime ([`lock_state.rs:1479`](../agents/roomlerd/src/lock_state.rs#L1479)) | starts on a failed probe's row, with one WARN; its polls join the read still in flight. At the cap, that row with no WARN of its own |
-| the monitor's poll | 5 s, then on to the read's ceiling, on the runtime ([`lock_state.rs:1533`](../agents/roomlerd/src/lock_state.rs#L1533)) | one WARN per run of slow reads, and the row keeps its last value; at the ceiling the next poll starts or joins a fresh read; after a panicked read, a failed probe's row and a next read 30 s on |
+| the monitor's poll | 5 s, then on to the read's ceiling, on the runtime ([`lock_state.rs:1534`](../agents/roomlerd/src/lock_state.rs#L1534)) | one WARN per run of slow reads, and the row keeps its last value; at the ceiling the next poll starts or joins a fresh read; after a panicked read, a failed probe's row and a next read 30 s on |
 | `auto` at a session's start | 5 s, on the runtime ([`lock_on_end.rs:230`](../agents/roomlerd/src/lock_on_end.rs#L230)), which the signalling loop awaits before the session goes live | nothing answered: it locks when the session ends, with one WARN; at the cap, with no WARN of its own |
 | consent's notice | 5 s, on a task of its own, while the signalling loop goes on ([`signaling.rs:9934`](../agents/roomlerd/src/signaling.rs#L9934)) | no notice: it is advisory |
-| presence (and display match through it), keep busy, the cross-adapter trigger | 5 s, on their own thread ([`lock_state.rs:2195`](../agents/roomlerd/src/lock_state.rs#L2195)) | nothing answered, `source=none`: each by its own rule in the caller table above |
+| presence (and display match through it), keep busy, the cross-adapter trigger | 5 s, on their own thread ([`lock_state.rs:2250`](../agents/roomlerd/src/lock_state.rs#L2250)) | nothing answered, `source=none`: each by its own rule in the caller table above |
 
-A read in flight for `STALE`, 30 s ([`lock_state.rs:1641`](../agents/roomlerd/src/lock_state.rs#L1641)), takes no
+A read in flight for `STALE`, 30 s ([`lock_state.rs:1642`](../agents/roomlerd/src/lock_state.rs#L1642)), takes no
 more joiners: it stays parked, with its reader, and the next read of its kind starts another on a new reader. When the
 parked read returns it frees its place and lands for the callers still waiting on it, and its reader ends. At most
-`STALE_CAP`, 2 ([`lock_state.rs:1648`](../agents/roomlerd/src/lock_state.rs#L1648)), stay parked per kind; with that
+`STALE_CAP`, 2 ([`lock_state.rs:1649`](../agents/roomlerd/src/lock_state.rs#L1649)), stay parked per kind; with that
 many, and the kind's own read past its ceiling too, no read starts, and each caller reads nothing answered at once,
 until one of them returns. So a kind whose reads answer holds one thread, an idle kind none, and a WTS that never
 answers 1 + `STALE_CAP` busy threads per kind at most. A kind stops reading only while all of its 1 + `STALE_CAP` reads
-are stuck, and it reads again as soon as any of them returns. A session that starts while its kind's read is past its
-bound waits for that read, or for its ceiling. Monitors of either arm can join one read: it reads WTS and the input
+are stuck, and it reads again as soon as any of them returns. When a session starts while its kind's read is past its
+bound, its start waits its bound at most, and its lock row then waits for that read, or for its ceiling. Monitors of
+either arm can join one read: it reads WTS and the input
 desktop's name the same way for both, and each monitor sets its own arm on the answer it takes. One lock or unlock can
 log two `lock_state: transition observed` lines and force two keyframes about one poll apart, when WTS and the input
 desktop flip on different polls. That is not a flap.
@@ -1528,8 +1529,10 @@ LOCKED host` (`source=`), `lock_state: monitor starting` and `lock_state: transi
 shows as `lock_state: the monitor's first lock reading did not return within its bound`, `lock_state: a poll's lock
 reading has been in flight longer than its bound` or `lock_on_end: the lock reading at a session's start did not
 return within its bound` (`bound_ms=`, `caller=`), and for every other caller as `lock_state: a lock reading has been
-in flight longer than its caller's bound` (`bound_ms=`, `caller=`), once per run of such reads, which a read that
-answers within its bound ends. One that does not return shows as `lock_state: a lock reading has been in flight past
+in flight longer than its caller's bound` (`bound_ms=`, `caller=`), once per run of such reads, which only a reading
+that answers within the bound of its own start ends: a WTS that answers every call in about 6 s logs it once per kind,
+however many callers join its readings. One that does not return shows as `lock_state: a lock reading has been in
+flight past
 its ceiling` (`after_ms=`, `parked=`), and when a parked read returns, `lock_state: a lock reading past its ceiling
 returned` at INFO. At the cap the one line is `lock_state: this kind's lock readings past their ceiling are at their
 cap; no reading starts, and each reads as nothing answered, until one of them returns` (`caller=`, `parked=`,
@@ -1559,7 +1562,7 @@ of its own, as before P2a (the kill switch)`, so a daemon that starts with it of
 
 **The guard.** Every raw probe is private to `lock_state`, and so are the pure functions that read their answers;
 `no_code_outside_lock_state_reads_a_raw_probe`
-([`lock_state.rs:5187`](../agents/roomlerd/src/lock_state.rs#L5187)) fails when any other file of the
+([`lock_state.rs:5336`](../agents/roomlerd/src/lock_state.rs#L5336)) fails when any other file of the
 crate, or a file a `#[path]` or an `include!` pulls in from outside `src`, names one, the WTS session query or its
 session flags outside a comment, so a new caller cannot pick the other reading by accident. It stops at a line it
 cannot read that way, so no file escapes it unread.
