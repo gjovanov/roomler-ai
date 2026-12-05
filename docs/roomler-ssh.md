@@ -1682,7 +1682,7 @@ sequenceDiagram
 ```
 
 **On the device** (the arm, [`signaling.rs:7535`](../agents/roomlerd/src/signaling.rs#L7535);
-`revoke_grants`, [`ssh.rs:4124`](../agents/roomlerd/src/ssh.rs#L4124)):
+`revoke_grants`, [`ssh.rs:4141`](../agents/roomlerd/src/ssh.rs#L4141)):
 
 | A named grant | What the device does |
 |---|---|
@@ -1693,7 +1693,7 @@ sequenceDiagram
 
 - **The registry.** A granted session takes its place in a registry of live
   granted sessions as it authenticates (`register_live`,
-  [`ssh.rs:4064`](../agents/roomlerd/src/ssh.rs#L4064)) and gives it back when
+  [`ssh.rs:4079`](../agents/roomlerd/src/ssh.rs#L4079)) and gives it back when
   it ends (`Drop for Handler`, [`ssh.rs:1882`](../agents/roomlerd/src/ssh.rs#L1882)).
   It holds 1024 sessions (`MAX_LIVE_GRANT_SESSIONS`,
   [`ssh.rs:4000`](../agents/roomlerd/src/ssh.rs#L4000)); a granted session past
@@ -1769,7 +1769,12 @@ holds the two rules of `tell_ssh_revoke`. The device's end is in
 `ssh::tests::access_ends_tests` (the `ssh-server` lane): a revoke ends the
 session its grant admitted and no other, a revoked grant no session redeemed
 is dropped and its copy refused, the doorbell carries a revoke to the service,
-which answers that a grant named again ended nothing more, and a granted
+which answers that a grant named again ended nothing more, a session whose
+grant is revoked between its redemption and its registration ends as it
+authenticates
+(`a_grant_revoked_between_redemption_and_registration_ends_as_it_authenticates`),
+and so does a session past the registry's bound
+(`past_the_registry_bound_a_session_ends_as_it_authenticates`), and a granted
 session's deadline runs from the moment it authenticates.
 `signaling::announce_tests::the_revoke_word_follows_the_build_and_the_switch`
 locks the verb and its switch.
