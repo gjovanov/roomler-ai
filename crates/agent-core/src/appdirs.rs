@@ -2018,6 +2018,14 @@ fn link_then_unlink(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// FR-145 P3b-2 — the gate's deliberate red (D8, AC4): a write by path in the
+/// machine folder, which `machine_folder_gate` fails by name. The next commit
+/// removes it.
+#[cfg(target_os = "windows")]
+pub fn the_gates_deliberate_red() -> std::io::Result<()> {
+    std::fs::write(machine_global_dir().join("the-gates-red"), b"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
