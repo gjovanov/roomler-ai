@@ -969,7 +969,7 @@ something holds its pipe is a unit test with a real process on each OS.
   session on that host would run the same vendor's code in-process. With `h264` chosen it
   takes OpenH264 instead. With `av1` chosen it gets no video until #3279 lands: `av1_mf` is
   denied, an FFmpeg AV1 cell that opened still puts `av1` in `codecs`,
-  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5192) puts it first, and
+  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5198) puts it first, and
   `MfEncoder::new_av1` refuses. A report that came before the stuck child stops offering those
   cells, so the hello does not promise what a session is refused. Only a kill that landed
   within its bound keeps Media Foundation: a later kill on a thrashing host reads as "would
@@ -1113,7 +1113,7 @@ nothing has produced a stuck child in the field.
   child. It is a level, so a child that came back first costs nothing. When the cells go, the answer
   in force stops offering them, as for a fault. A session starting beside a live one, or within that
   minute, can still open them.
-- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5213)). A session picks its codec and transport
+- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5219)). A session picks its codec and transport
   at its request, before consent, and a person can take longer than that minute (`prompt_then_email`
   waits minutes). So its offer reads both against the answer in force (`answer_now`, which never
   waits for a probe, #3439): what has gone is picked again by the
@@ -1149,10 +1149,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L8835)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L8901)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L8973)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9040)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L8986)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9126)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -1160,7 +1160,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L8963)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9103)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session
@@ -1862,6 +1862,7 @@ source's CSS values.
 | — | `ROOMLERD_HW_AUTO=0` | — | `auto` becomes software-first |
 | — | `ROOMLERD_RTP_CAPTURE_WAIT=0` | — | a kill switch, not a setting: the RTP pump's capture no longer waits or floors an empty, its GDI arm no longer holds to the target, and its open no longer waits for a taken seat ([remote-control.md §5.1g](remote-control.md#51g-the-capture-waits-3272)). Read once per pump, environment only. It cannot bring back the reopen #3272 removed |
 | `rc_media_canary` holding `capture_wait` | — | unset: off | FR-135 R4a, temporary: the two DataChannel pumps wait in the capture as the RTP pump does, and no longer sleep on an empty ([remote-control.md §5.1g](remote-control.md#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)). This device only and live at the next session. A Mac and a session on GPU frames (`zero_copy`) keep their sleeps. A pushed `rc_media_legacy` holding `capture_wait` sends a session back. It goes with [#3275](https://github.com/gjovanov/roomler-ai/issues/3275)'s delete |
+| `rc_media_canary` holding `capture_wait,capture_stage` | — | unset: off | FR-135 R4b, temporary: the FFmpeg DataChannel pump's capture runs on a thread of its own, and the pump encodes the newest frame it hands over ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)). This device only and live at the next session. `capture_stage` without `capture_wait` is refused. A session that keeps its sleeps under `capture_wait` never enters the stage. A pushed `rc_media_legacy` holding either name sends a session back. It goes with [#4769](https://github.com/gjovanov/roomler-ai/issues/4769)'s delete |
 | — | `ROOMLERD_MF_SHUTDOWN=0` | — | a kill switch, not a setting: Media Foundation encoders are released without being ended, which [leaks their threads](#ending-a-media-foundation-encoder) |
 | — | `ROOMLERD_USE_FFMPEG=0` | — | no FFmpeg backends at all |
 | — | `ROOMLERD_DC_H264=0` | — | no H.264-over-DataChannel advertisement (its cells are then not probed either) |
@@ -1986,7 +1987,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10475-10508`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10574-10607`):
 
 | Field | Meaning |
 |---|---|
@@ -2063,7 +2064,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:9975`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10061`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2156,7 +2157,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8320-8405`) and captures after it (`:8452`), and its
+(`agents/roomlerd/src/peer.rs:8361-8451`) and captures after it (`:8506`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2357-2362`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds

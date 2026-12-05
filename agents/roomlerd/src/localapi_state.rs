@@ -38,10 +38,10 @@ const RTT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// by the prober task, read by [`DaemonState::peers`].
 pub type RttCache = Arc<Mutex<HashMap<String, (u32, Instant)>>>;
 
-/// The netstack ICMP backend behind the `ping` verb, abstracted so
-/// [`DaemonState`] never names the feature-gated `NetstackHandle` type. The
-/// concrete impl lives in `crate::overlay` (feature `overlay-netstack`); `None`
-/// on any node not running the userspace stack.
+/// The ICMP backend behind the `ping` verb, abstracted so [`DaemonState`]
+/// never names the feature-gated `NetstackHandle` type: the netstack's
+/// (`crate::overlay`, feature `overlay-netstack`) where the userspace stack
+/// runs, and [`OsPinger`] on every other node.
 #[async_trait]
 pub trait NetstackPinger: Send + Sync {
     /// ICMP-ping `dst` (already resolved, either family) over the netstack;
@@ -206,8 +206,8 @@ pub struct DaemonState {
     /// as an age. The process's book ([`crate::updater::ask_book`]), which the
     /// trigger forwarder writes.
     asks: Arc<crate::updater::AskBook>,
-    /// The netstack ICMP backend for the `ping` verb. `None` on a node not
-    /// running the userspace stack (OS-TUN or non-overlay build).
+    /// The ICMP backend for the `ping` verb. The daemon always passes one: the
+    /// netstack's, else [`OsPinger`] (`app.rs:5090-5099`). `None` only in tests.
     pinger: Option<Arc<dyn NetstackPinger>>,
     /// The tunnel-client hub (P3b-2 PR-C) — the same instance the signaling loop
     /// publishes its egress into. Backs the `flows` / `create_forward` /
@@ -215,8 +215,8 @@ pub struct DaemonState {
     /// its own agent WS.
     tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
     /// Per-peer RTT cache filled by the ICMP prober task (P3b-3), read by
-    /// `peers()` to populate `rtt_ms`. Empty on a node without the netstack
-    /// pinger (no prober runs) → `rtt_ms` stays `None`.
+    /// `peers()` to populate `rtt_ms`. The daemon runs the prober on every
+    /// node, with its one pinger; until a peer answers, `rtt_ms` is `None`.
     rtt_cache: RttCache,
     /// P6: the declared-route reconciler backing the `Route*` verbs.
     /// `None` in unit tests / states built without one — the verbs then
@@ -562,8 +562,9 @@ pub struct OrgRuntime {
     /// mark of each peer it lists for this org while `connected` is false.
     pub control_lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
     /// FR-155 P3-2 — where the enrollment's credentials stand against the
-    /// re-key root's daemon carries, as its loop's last look left it
-    /// (`signaling::OrgCtx::rekey`). Reads "not reported" on every daemon
+    /// re-key root's daemon carries: its loop's cell
+    /// (`signaling::OrgCtx::rekey`), whose word `status()` takes from root's
+    /// record when it is asked (#4876). Reads "not reported" on every daemon
     /// that carries none.
     pub credentials: crate::credential_rotation::StatusCell,
 }
@@ -964,6 +965,15 @@ impl LocalApiState for DaemonState {
         let companion_too_old = crate::companion::too_old_here();
         #[cfg(not(target_os = "windows"))]
         let companion_too_old = None;
+        // #4876 — root's `rekey.json`, read once for every row whose loop
+        // carries the re-key, through the first such row's reader, with no
+        // lock held: each such row's `credentials` is what the record holds
+        // now. A daemon with no such row reads nothing.
+        let rekey_reader = self.orgs.as_ref().and_then(|reg| {
+            let rows = reg.lock().ok()?;
+            rows.iter().find_map(|o| o.credentials.reader())
+        });
+        let rekey = crate::credential_rotation::Snapshot::read(rekey_reader.as_ref());
         NodeStatus {
             node_id: self.node_id.clone(),
             name: self.name.lock().map(|n| n.clone()).unwrap_or_default(),
@@ -1097,7 +1107,7 @@ impl LocalApiState for DaemonState {
                                     token_expires_at: crate::token_renewal::expires_at(
                                         &o.token.get(),
                                     ),
-                                    credentials: o.credentials.get(),
+                                    credentials: o.credentials.word(&o.label, &rekey),
                                 })
                                 .collect()
                         })
@@ -1432,17 +1442,17 @@ impl LocalApiState for DaemonState {
 
     async fn ping(&self, target: &str, timeout_ms: u64, prefer_v6: bool) -> Response {
         let Some(pinger) = self.pinger.clone() else {
-            // rc.204 — say what to do in BOTH non-netstack shapes: an OS-TUN
-            // node pings peers with the system `ping` (the old message sent
-            // operators chasing netstack when the overlay was simply off).
+            // No daemon reaches this. The daemon builds one pinger and always
+            // passes it (`app.rs:5090-5099`): the netstack's where the
+            // userspace stack runs, and the OS's ICMP (`OsPinger`) on every
+            // other node, OS-TUN or no overlay at all, so `roomler ping` pings
+            // on every node. Before that fallback (S1b) an OS-TUN node came
+            // here, and its words sent the operator to the system `ping` and
+            // to netstack mode; they stayed after the reason went.
+            // Only a test's state, built with `None`, has no pinger; its
+            // tests read only that `ping` answers an error.
             return Response::Error {
-                message: "roomler ping uses the userspace netstack, which this node isn't \
-                          running. On an OS-TUN node, use the system `ping <overlay-ip>` \
-                          instead (check `roomler status` / `roomler peers` for the IPs). If \
-                          the overlay isn't up at all, set `overlay_enabled = true` in the \
-                          node's config.toml and restart the daemon; for netstack mode, set \
-                          ROOMLERD_OVERLAY_NETSTACK_SOCKS=<port>."
-                    .into(),
+                message: "this daemon has no pinger".into(),
             };
         };
         let Some(ip) = self.resolve_overlay(target, prefer_v6) else {
@@ -2758,10 +2768,10 @@ fn apply_tunnel_override(peers: &mut [PeerInfo], tunneled: &HashSet<String>) {
 }
 
 /// Spawn the RTT prober (P3b-3): every [`RTT_PROBE_INTERVAL`], ICMP-ping each
-/// carrier-reachable peer over the userspace netstack and cache the round-trip
-/// so `peers()` can surface `rtt_ms`. Only meaningful on a netstack node (the
-/// caller spawns it only when a `pinger` exists); the cache stays empty
-/// otherwise and every peer's `rtt_ms` is `None`.
+/// carrier-reachable peer with `pinger` and cache the round-trip so `peers()`
+/// can surface `rtt_ms`. The daemon spawns it on every node, with its one
+/// pinger (the netstack's, else [`OsPinger`], P8-cosmetics); a peer that has
+/// not answered yet has no `rtt_ms`.
 ///
 /// Probes **only** `Direct`/`Relay` peers — a `Blocked`/`Offline` peer has no
 /// working carrier, so a ping just burns the full timeout and would stretch the
@@ -3072,7 +3082,7 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(true)),
             rx,
             consent_broker("ping"),
-            None, // no netstack pinger
+            None, // no pinger: a state no daemon builds
             crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
             empty_rtt_cache(),
         );
@@ -3100,7 +3110,7 @@ pub(crate) mod tests {
             Some("fd72:6f6f:6d6c::6440:9".parse().unwrap())
         );
         assert_eq!(st.resolve_overlay("ghost", false), None);
-        // With no pinger (not a netstack node) `ping` is a clean Error, not a Pong.
+        // With no pinger (a test's state only) `ping` is a clean Error, not a Pong.
         assert!(matches!(
             st.ping("peer", 0, false).await,
             Response::Error { .. }
@@ -5911,5 +5921,96 @@ pub(crate) mod tests {
             !state.enabled,
             "gate 4 must not report gate 3 — a stored password opens nothing on its own"
         );
+    }
+
+    /// #4876 — `Status` takes each `[[orgs]]` row's `credentials` from root's
+    /// `rekey.json` as it is when `Status` is asked. Two rows whose loops
+    /// carry the re-key, each loop's last look `current`: an entry recorded
+    /// for `acme` reads `rekey_pending` at the next `Status`, and `beta`
+    /// stays `current`. One read of the record a call, for both rows, made
+    /// with the rows' lock let go; the primary's row carries no re-key and is
+    /// not reported, as before.
+    #[test]
+    fn status_reads_a_recorded_rekey_at_once_with_one_read_a_call() {
+        use crate::credential_rotation::{RecordReader, StatusCell};
+        use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState};
+        use tunnel_core::localapi::Credentials;
+
+        let registry: OrgStatusRegistry = Arc::new(Mutex::new(Vec::new()));
+        let file: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        // Each read: whether the rows' lock was free as it was made.
+        let reads: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let (registry, file, reads) = (registry.clone(), file.clone(), reads.clone());
+            RecordReader::new(move || {
+                reads.lock().unwrap().push(registry.try_lock().is_ok());
+                Ok(file.lock().unwrap().clone())
+            })
+        };
+        let up = Arc::new(AtomicBool::new(true));
+        let carried = |label: &str, tenant: &str| {
+            let mut row = org_row(label, tenant, false, &up, 0);
+            row.credentials = StatusCell::reading(reader.clone());
+            // The loop's last look: nothing recorded.
+            row.credentials.set(Some(Credentials::Current));
+            row
+        };
+        registry.lock().unwrap().extend([
+            org_row("primary", "t0", true, &up, 0),
+            carried("acme", "t1"),
+            carried("beta", "t2"),
+        ]);
+        let st = probed_state("rekey", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(registry.clone());
+        let words = || -> Vec<(String, Option<Credentials>)> {
+            st.status()
+                .orgs
+                .into_iter()
+                .map(|o| (o.label, o.credentials))
+                .collect()
+        };
+        let word = |label: &str, word: Option<Credentials>| (label.to_string(), word);
+
+        assert_eq!(
+            words(),
+            [
+                word("primary", None),
+                word("acme", Some(Credentials::Current)),
+                word("beta", Some(Credentials::Current)),
+            ]
+        );
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [true],
+            "one read, with the lock let go"
+        );
+
+        *file.lock().unwrap() = Some(
+            serde_json::to_vec_pretty(&RekeyRecord {
+                v: RECORD_FORMAT,
+                entries: vec![RekeyEntry {
+                    label: "acme".into(),
+                    server_url: "https://example.invalid".into(),
+                    tenant_id: "t1".into(),
+                    agent_id: "agent-acme".into(),
+                    from_gen: 0,
+                    state: RekeyState::Pending,
+                    rotation_key: None,
+                    release: "test".into(),
+                    at: "2026-12-05T00:00:00Z".into(),
+                }],
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            words(),
+            [
+                word("primary", None),
+                word("acme", Some(Credentials::RekeyPending)),
+                word("beta", Some(Credentials::Current)),
+            ],
+            "recorded while acme's loop is connected: at once"
+        );
+        assert_eq!(*reads.lock().unwrap(), [true, true], "one read a call");
     }
 }

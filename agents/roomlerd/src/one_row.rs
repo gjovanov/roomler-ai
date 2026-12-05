@@ -13603,4 +13603,90 @@ mod tests {
             )]
         );
     }
+
+    /// #4876 — the record root's daemon's start writes past its gate for a
+    /// Mac an earlier release converted, while the loops are connected (F8):
+    /// `Status` reads `rekey_pending` for each label it records at once,
+    /// from the record. `contoso`'s loop looked before it, found nothing
+    /// recorded and read `current`, and has not looked since; `fabrikam`'s
+    /// last look read `current` too.
+    #[tokio::test(start_paused = true)]
+    async fn status_reads_the_starts_record_at_once() {
+        use crate::credential_rotation::{self as cr, testing};
+        let mut mac = converted_earlier().await;
+        let held = mac
+            .root_cfg()
+            .find_org("contoso")
+            .cloned()
+            .expect("root's file holds contoso");
+        let named = cr::Named {
+            label: held.label.clone(),
+            server_url: held.server_url.clone(),
+            tenant_id: held.tenant_id.clone(),
+            agent_id: held.agent_id.clone(),
+        };
+        let log = testing::Log::default();
+        let tokens = testing::Tokens::holding(vec![(named, held.agent_token.clone())], log.clone());
+        let server = testing::Server::new(testing::fresh(Some(1), "contoso-g1"), Vec::new(), log);
+        let slot = crate::token_slot::TokenSlot::new(held.agent_token.clone());
+        let mut contoso = cr::Carry::new(testing::carried(None));
+        let env = cr::Env {
+            records: &mut mac,
+            tokens: &tokens,
+            server: &server,
+            busy: crate::busy::Busy::IDLE,
+            now_unix: testing::NOW,
+            horizon: None,
+            settings: cr::Settings::default(),
+        };
+        cr::before_connect(&mut contoso, "contoso", &slot, env).await;
+        assert!(server.asked().is_empty(), "nothing recorded, nothing asked");
+        let fabrikam = testing::carried(Some(Credentials::Current));
+        let cells = [("contoso", &contoso.status), ("fabrikam", &fabrikam)];
+        for (label, cell) in cells {
+            assert_eq!(cell.get(), Some(Credentials::Current), "{label}: its look");
+            assert_eq!(
+                testing::word(cell, label, cr::Records::read(&mac)),
+                Some(Credentials::Current),
+                "{label}: nothing recorded"
+            );
+        }
+
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+        for (label, cell) in cells {
+            assert_eq!(
+                cell.get(),
+                Some(Credentials::Current),
+                "{label}: no look since"
+            );
+            assert_eq!(
+                testing::word(cell, label, cr::Records::read(&mac)),
+                Some(Credentials::RekeyPending),
+                "{label}: recorded while connected, at once"
+            );
+        }
+    }
+
+    /// #4876 — the record a conversion writes: `Status` reads
+    /// `rekey_pending` for each label it records at once, from the record,
+    /// whatever the label's loop last read: nothing yet, before root's
+    /// daemon's loop of it first looks, or `current`.
+    #[tokio::test]
+    async fn status_reads_the_conversions_record_at_once() {
+        use crate::credential_rotation::{self as cr, testing};
+        let mut mac = rekey_mac();
+        convert_locked(&mut mac).await.unwrap();
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+        for label in ["contoso", "fabrikam"] {
+            for last in [None, Some(Credentials::Current)] {
+                assert_eq!(
+                    testing::word(&testing::carried(last), label, cr::Records::read(&mac)),
+                    Some(Credentials::RekeyPending),
+                    "{label} after {last:?}"
+                );
+            }
+        }
+    }
 }

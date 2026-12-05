@@ -439,6 +439,11 @@ pub async fn handle_agent_socket(
     state
         .rc_hub
         .set_agent_ssh_grant_ack(agent_id, acks_ssh_grants);
+    // FR-163 P2 — whether it ends a grant's sessions on `rc:ssh.revoke`.
+    // Equality-matched: `ssh` is its prefix.
+    state
+        .rc_hub
+        .set_agent_ssh_revoke(agent_id, caps.has_rpc(RpcCap::SshRevoke));
     state.rc_hub.set_agent_record_support(agent_id, records);
     // FR-99 — whether the agent serves privacy mode (`privacy-mode`, only
     // while its owner allows it) or could (`privacy-available`).
@@ -1036,6 +1041,15 @@ pub async fn handle_agent_socket(
                                     state.rc_hub.set_agent_ssh_system_support(
                                         agent_id,
                                         caps.has_rpc(RpcCap::SshSystem),
+                                    );
+                                    // FR-163 P2 — and its revoke word. The
+                                    // device reads its switch at each
+                                    // announcement, and the switch changes
+                                    // only with the daemon's environment or
+                                    // config, so at a restart.
+                                    state.rc_hub.set_agent_ssh_revoke(
+                                        agent_id,
+                                        caps.has_rpc(RpcCap::SshRevoke),
                                     );
                                     // FR-92 — the owner re-allowed keep busy on
                                     // the device, so its word reappeared: hand it

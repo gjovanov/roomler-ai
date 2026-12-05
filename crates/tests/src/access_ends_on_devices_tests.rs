@@ -243,7 +243,7 @@ fn exec_passes(app: &TestApp) -> (u64, u64) {
 
 /// `read`'s value once it has held for `held`: every pass a setup asked for
 /// has ended. Within FR-163's bound.
-async fn held_for(read: &impl Fn() -> u64, held: Duration) -> u64 {
+pub(crate) async fn held_for(read: &impl Fn() -> u64, held: Duration) -> u64 {
     let deadline = Instant::now() + ENDS_WITHIN;
     let (mut value, mut since) = (read(), Instant::now());
     while since.elapsed() < held {

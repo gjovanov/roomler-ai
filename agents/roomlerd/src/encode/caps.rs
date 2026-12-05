@@ -4991,6 +4991,12 @@ fn rpc_caps() -> Vec<String> {
         // hold the caller for it. A property of the BUILD, like `ssh`: the
         // ack is sent even when the device refuses — that is the point.
         caps.push(RpcCap::SshGrantAck);
+        // FR-163 P2. This build ends the sessions a grant admitted, and drops
+        // a grant still pending, on `rc:ssh.revoke`, which the server sends
+        // only to a device that says this. The device's switch
+        // (`ROOMLERD_ACCESS_ENDS=0`) withdraws it at each announcement
+        // (`signaling::apply_revoke_word`).
+        caps.push(RpcCap::SshRevoke);
     }
     // FR-52 P4 — this build can ADMIT an external session: bind it to a
     // verified login, check its offer's MAC, seal its answer. The server opens

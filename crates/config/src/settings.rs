@@ -1260,10 +1260,10 @@ pub struct RcSettings {
     /// does not depend on it. Env: `ROOMLER__RC__ACCESS_ENDS`.
     #[serde(default = "default_true")]
     pub access_ends: bool,
-    /// FR-163 — how often each pod re-checks its live remote sessions, and
-    /// its Fleet RPC calls in flight, against the memberships and rights in
-    /// the database, in seconds (D2). Default **60**. Read while
-    /// `access_ends` or `device_access_ends` is on.
+    /// FR-163 — how often each pod re-checks its live remote sessions, its
+    /// Fleet RPC calls in flight and its devices' SSH grants against the
+    /// memberships and rights in the database, in seconds (D2). Default
+    /// **60**. Read while `access_ends` or `device_access_ends` is on.
     /// Env: `ROOMLER__RC__ACCESS_RECHECK_SECS`.
     #[serde(default = "default_access_recheck_secs")]
     pub access_recheck_secs: u64,
@@ -1273,16 +1273,16 @@ pub struct RcSettings {
     /// a config file.
     #[serde(skip)]
     pub access_bus_drop: bool,
-    /// FR-163 P2 — end a Fleet RPC call in flight whose caller's membership
-    /// of the device's org, right to run commands there (`EXEC_DEVICE`), or
-    /// place on the device's exec allow-list does not admit them: at a
-    /// removal from the org; at a change of roles, of a role's permissions,
-    /// or of the device's exec allow-list; on the pod that holds the call;
-    /// and at that pod's re-check every `access_recheck_secs`. The caller is
-    /// answered `no_permission` or `caller_not_allowed`, and the device is
-    /// told to cancel the command. Default **true**. `false` is the kill
-    /// switch: none of these ends a call. Who a new call admits does not
-    /// depend on it. Env: `ROOMLER__RC__DEVICE_ACCESS_ENDS`.
+    /// FR-163 P2 — end a Fleet RPC call in flight, or a roomler SSH grant's
+    /// sessions, once the person's membership of the device's org, right
+    /// there (`EXEC_DEVICE`, `SSH_DEVICE`) or place on its allow-list does
+    /// not admit them: at a removal, at a change of roles, rights or the
+    /// allow-list, on the pod that holds the device, and at its re-check
+    /// every `access_recheck_secs`. A call is answered and its command
+    /// cancelled; an SSH grant's device is told `rc:ssh.revoke`. Default
+    /// **true**. `false` is the kill switch: none of these ends anything. Who
+    /// a new call or session admits does not depend on it.
+    /// Env: `ROOMLER__RC__DEVICE_ACCESS_ENDS`.
     #[serde(default = "default_true")]
     pub device_access_ends: bool,
 }

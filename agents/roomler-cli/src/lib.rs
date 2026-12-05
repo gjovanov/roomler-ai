@@ -33,6 +33,9 @@ pub mod names;
 /// #3898 — the note the read and config verbs add when a second daemon runs:
 /// its words, and which of them (a one-row Mac's screen worker is no half).
 mod other_daemon;
+/// #4869 — the tests' server that takes a connection and never answers.
+#[cfg(test)]
+mod silent;
 pub mod sshcmd;
 pub mod update;
 

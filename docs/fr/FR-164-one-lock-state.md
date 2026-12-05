@@ -111,8 +111,8 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
 | 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:716`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3142`, `:4927` |
-| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:10897`; its first line names `source=` (`:10910`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:748`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4923`, `:9402` (`encode/kf_policy.rs:233`) |
+| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:11001`; its first line names `source=` (`:11014`) |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:748`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4923`, `:9488` (`encode/kf_policy.rs:233`) |
 | 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:723`) | what holds it | the console's lock alone | `peer.rs:1484`, `:1488` |
 | 7e display match's re-decision | `presence_released_since` (`lock_state.rs:764`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1496`, `display_match.rs:1619` |
 
@@ -186,7 +186,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   or `true` reads the session's own state first; `false` gives each caller the reading it had before. On the config
   surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1910`).
 - **Set at the device, as `lock_on_end` is, never pushed.** It is not on the server's pushable list, and a test pins
-  that (`crates/remote_control/src/models.rs:10886`). It is not on the person socket's list. On the daemon's own
+  that (`crates/remote_control/src/models.rs:10901`). It is not on the person socket's list. On the daemon's own
   endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3748`).
 - **`ROOMLERD_LOCK_FROM_SESSION` wins when set** (`0`, `false`, `no` or `off` switch it off). One pure function resolves
   the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:419`). The variable
@@ -194,7 +194,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
 - **Live.** The start seeds it (`app.rs:5477`), and a local `ConfigSet` of the key re-seeds it
-  (`localapi_state.rs:1752`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
+  (`localapi_state.rs:1762`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
   `lock_state.rs:431`).
 - **Its reach:** each caller reads exactly what it read before (`Caller::before`, `lock_state.rs:328`): the
@@ -230,7 +230,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2899` | AC2: the guard's reader of comments, strings and `#[path]` |
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:2826` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:2154` | AC6: off Windows the monitor reads nothing |
-| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4747` | D4: live, and only a set of the key moves it |
+| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4757` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3982` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13216` | D4: the console gate |
 
@@ -326,8 +326,8 @@ Known limit, for P2: nothing caps the reads that a WTS which does not answer lea
 While it does not answer, each session's start can leave up to three threads of the blocking pool parked: the
 monitor's first read past its bound, the poll's read after it, which the session's end leaves in flight, and
 `auto`'s read past its bound. Display match's presence reads (`display_match.rs:1701`) park threads the same way,
-each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11577`,
-`:11592`). The daemon keeps tokio's default blocking pool, which other blocking work shares. The planned fix is a
+each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11681`,
+`:11696`). The daemon keeps tokio's default blocking pool, which other blocking work shares. The planned fix is a
 process-wide in-flight flag per kind of read, so a read that finds one in flight answers failed at once; it covers
 display match's presence reads too. It is P2's (the phase row above), and AC8 keeps the FR open until it holds.
 

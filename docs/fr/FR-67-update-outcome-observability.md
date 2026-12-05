@@ -57,7 +57,7 @@ wait that should not exist.
 **3. Nothing reads the verdict, on any platform.** `post_install::read_outcome()`
 (`post_install.rs:385`) has **zero callers**. The module doc's claim that "the new
 binary reads `last-install.json` at startup to surface the outcome"
-(`post_install.rs:97-98`, echoed at `:10`, `:136`, `docs/remote-control.md:9345`)
+(`post_install.rs:97-98`, echoed at `:10`, `:136`, `docs/remote-control.md:9580`)
 was never wired. So even on Windows — where the staged watcher does produce a
 verdict — nothing surfaces it. **P3 wires it** (2026-10-26): the daemon reads
 the record at startup and on every `roomler status`, see the P3 section below.
@@ -92,7 +92,7 @@ It was the first design, and it was refuted:
   file — see 3), and `.output()` with no timeout on the daemon's exit path is a
   genuine fleet-freeze mode.
 - **The config kill switch is inert against that mode**: config changes are
-  `restart_required` (`docs/remote-config.md:506-529`), and the failure being
+  `restart_required` (`docs/remote-config.md:510-533`), and the failure being
   guarded blocks the very exit a restart needs.
 - **It would create a failure mode that cannot exist today**: with the watcher
   surviving, PID reuse on the daemon's freed pid makes `kill(pid,0)` keep
@@ -126,7 +126,7 @@ flowchart LR
 | The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:616`; `NodeStatus.last_install`, `:490` |
 | The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:2155`), its pure half `summarize` (`:2174`) |
 | The startup line and its level | `log_at_startup` (`:1829`), `startup_level` (`:1813`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4567`) |
-| The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1182`) |
+| The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1192`) |
 | The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2987`), printed under `version` (`:2575`) |
 
 - ⚠️ **Read on every answer, never cached at startup.** On Windows the MSI
@@ -186,9 +186,9 @@ sequenceDiagram
 
 | Piece | Where |
 |---|---|
-| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1459`) |
+| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1471`) |
 | Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:6907`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
-| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9004`, `:9020`) |
+| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9144`, `:9160`) |
 | Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2401`): a 409 on one device (`:2528`), a `refused` row with its `refused_code` in a bulk (`:2666`) |
 | Shown before the click | `ui/src/utils/updateRefusal.ts`; `AgentsSection.vue` disables "Update now" with the reason and lists those devices in the Update-all dialog |
 
@@ -226,10 +226,10 @@ flowchart LR
 
 | Piece | Where |
 |---|---|
-| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2197`), `CrashHealth` (`:2267`), spellings locked by `the_health_word_spellings_are_locked` |
-| Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5510`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2917`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:213`) |
-| Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9033`, `:9034`); the beat compares `Announced` whole (`:8992`) |
-| Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:649`, `:628`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:3080`) takes out `gui_worker` alone |
+| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2209`), `CrashHealth` (`:2279`), spellings locked by `the_health_word_spellings_are_locked` |
+| Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5510`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2917`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:265`) |
+| Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9173`, `:9174`); the beat compares `Announced` whole (`:9132`) |
+| Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:663`, `:642`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:3080`) takes out `gui_worker` alone |
 | Shown beside presence, never instead of it | `ui/src/utils/deviceHealth.ts`; `ui/src/components/admin/AgentsSection.vue` (the table `:306`, `:321`; the cards `:728`, `:739`); the crash marker opens `AgentCrashesDialog.vue` |
 
 - ⚠️ **`rolled_back` compares like for like**: the raw stored
@@ -238,7 +238,7 @@ flowchart LR
   A version is never parsed here, and the rollback mark alone reads nothing
   (`rolled_back_needs_the_last_known_good_running_not_the_mark_alone`).
 - ⚠️ **A sentinel accuses by FR-53's rule, in one place**: `notify::rollback_accuses`
-  (`crates/agent-core/src/notify.rs:222`) sits beside the writer in
+  (`crates/agent-core/src/notify.rs:274`) sits beside the writer in
   `roomler-node-core`, so another reader of the sentinels (#3373) asks the same
   question the same way.
 - ⚠️ **Three states, as in P3**: no key (an older agent) shows nothing new,
@@ -349,14 +349,14 @@ flowchart LR
   The two options this line once weighed (an additive field on
   `ClientMsg::AgentHello`, or a dedicated message) each lose to the caps: a
   heartbeat that re-announces changed caps replaces the stored blob
-  (`AgentDao::update_capabilities`, `crates/services/src/dao/agent.rs:628`), so
+  (`AgentDao::update_capabilities`, `crates/services/src/dao/agent.rs:642`), so
   a word the hello alone carries would be erased at a device's first login, and
   a message of its own would need a reader, a store and a route for what the
   caps already carry. The caps also give the re-announce a verdict landing
   after the hello needs, with no new code: the beat compares `Announced` whole
-  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:8992`; `Announced`
-  derives `PartialEq`, `:8720`), and `stub_caps` stamps both words at every
-  announcement (`:9033`, `:9034`).
+  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:9132`; `Announced`
+  derives `PartialEq`, `:8854`), and `stub_caps` stamps both words at every
+  announcement (`:9173`, `:9174`).
 - **P6 at all?** Decide from P1's field data, not in the abstract.
 
 ## Field-verification log

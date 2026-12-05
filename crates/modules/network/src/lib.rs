@@ -50,6 +50,7 @@ use roomler_core::{
 use std::collections::HashSet;
 use tokio::sync::mpsc;
 
+pub mod access;
 pub mod agent_arms;
 pub mod agent_socket;
 pub mod credential_rotation;
@@ -182,6 +183,9 @@ pub struct NetworkState {
     /// for its claim. Shared (Mongo), unlike the acks: the claim can land on
     /// any pod, and the caller waiting on another one reads it here.
     pub ssh_pending: Arc<SshPendingDao>,
+    /// FR-163 P2 — the SSH access ends on this pod: the passes a change
+    /// queues, and the grants this pod wrote its line for ([`access`]).
+    pub ssh_access: Arc<access::SshAccess>,
     /// FR-19 — per-(requesting node, relay node) mint ceiling
     /// (`peer_relay_limits::MINT_RATE_LIMIT_PER_MINUTE`), checked by the mint
     /// in [`overlay`] AFTER the identity gates so a refusal is attributable.
@@ -336,6 +340,7 @@ impl Module for NetworkState {
             ssh_rate_limiter: Arc::new(RateLimiter::new()),
             ssh_grant_acks: Arc::new(ssh_grant_acks::SshGrantAcks::new()),
             ssh_pending: Arc::new(SshPendingDao::new(db)),
+            ssh_access: Arc::new(access::SshAccess::default()),
             relay_rate_limiter: Arc::new(RateLimiter::new()),
             key_rotation_rate_limiter: Arc::new(RateLimiter::new()),
             fleet,
@@ -387,6 +392,10 @@ impl Module for NetworkState {
         // FR-158 P2 — the sweep of kept tunnel sessions nobody ended at their
         // `resume_by`. Spawned only while the tunnel window is on.
         tunnel_resume::spawn(state.clone());
+        // FR-163 P2 — the SSH access ends: this pod's answer to another's
+        // request, and its own re-check (not spawned while the switch is off).
+        access::wire_recheck(&state);
+        access::spawn_recheck(&state);
         // C-3/C-5 — the directory heartbeat for this module's classes
         // (tunnel sessions, derp registrations). The agent-presence half is
         // fleet's, spawned by its init.
