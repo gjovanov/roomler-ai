@@ -565,7 +565,7 @@ impl Schedule {
             least,
             top_bps: top,
             delivered,
-            // FR-148 F1 (R8): the task's own read at rest ([`RestNoise`]),
+            // FR-148 D96: the task's own read at rest ([`RestNoise`]),
             // which it sets before the probe starts ([`run`]).
             noise: None,
         };
@@ -610,21 +610,21 @@ impl Schedule {
     }
 }
 
-/// FR-148 F1 (R8) — the spans at rest the path's noise is the median of: the
+/// FR-148 D96 — the spans at rest the path's noise is the median of: the
 /// last this many.
 pub const NOISE_SPANS: usize = 64;
-/// FR-148 F1 (R8) — the fewest spans at rest the path's noise is read from:
+/// FR-148 D96 — the fewest spans at rest the path's noise is read from:
 /// under this many a probe has none, and the slack of one message.
 pub const NOISE_SPANS_MIN: usize = 16;
 
-/// FR-148 F1 (R8) — the path's noise, N, as the task reads it at rest: the
+/// FR-148 D96 — the path's noise, N, as the task reads it at rest: the
 /// least sample of each span of [`judged_span`] over the least, the median
 /// over the last [`NOISE_SPANS`]. At rest a span holds the stream's frames
 /// alone, and its least sample is a frame's first pair or a lone packet,
 /// which waited in no queue of the probe's: what it stands over the least
 /// is the path's own noise.
 ///
-/// FR-148 D96 (R9): a span's least is one take of the gauges' span word
+/// FR-148 D96: a span's least is one take of the gauges' span word
 /// (`GaugeReader::take_span`), the least sample of every SACK since the take
 /// before. The task takes it at each span's end, and that take opens the
 /// next span, so it wakes once a span at rest. The word is its own: the
@@ -1005,7 +1005,7 @@ pub struct Ran {
     pub written: u64,
     pub wire_bytes: u64,
     pub rounds: u32,
-    /// FR-148 F1 (R8) — the path's noise the probe was given.
+    /// FR-148 D96 — the path's noise the probe was given.
     pub noise: Noise,
     pub duration_ms: u64,
 }
@@ -1081,7 +1081,7 @@ async fn control_idle<L: Link>(link: &L) -> bool {
     }
 }
 
-/// FR-148 F1 (R8), D96 (R9) — the task's wait between two reads of the
+/// FR-148 D96 — the task's wait between two reads of the
 /// terms, [`IDLE_TICK`]: while the association's handles are ready and the
 /// session's least is known, a take of the span's word ([`RestNoise`]) at
 /// each span's end, and one at once where no span is open, which opens one.
@@ -1178,7 +1178,7 @@ pub(super) async fn run<L: Link>(
                 }
             }
             Decision::Probe(given, wants) => {
-                // FR-148 F1 (R8): N from the spans read at rest, fixed for
+                // FR-148 D96: N from the spans read at rest, fixed for
                 // the probe's life; the span open is cut.
                 let given = Given {
                     noise: noise.noise(given.least),

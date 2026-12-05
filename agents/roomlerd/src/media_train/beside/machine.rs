@@ -1948,7 +1948,7 @@ fn r1_numbers() {
     }
 }
 
-/// FR-148 F1 (R8) — a probe given `noise` at 8 Mbit/s of stream: its slack
+/// FR-148 D96 — a probe given `noise` at 8 Mbit/s of stream: its slack
 /// before any estimate is one message at 1,000,000 B/s, 1.2 ms.
 fn noisy(noise: Option<Duration>) -> Beside {
     Beside::new(
@@ -1977,7 +1977,7 @@ fn over_the_least(b: &mut Beside, over: Duration, upto: u64) -> Option<Probed> {
     None
 }
 
-/// FR-148 F1 (R8) item 3: N under one message leaves the slack one message,
+/// FR-148 D96: N under one message leaves the slack one message,
 /// and samples that stand over it still reach the plateau.
 #[test]
 fn noise_under_one_message_leaves_the_slack_one_message() {
@@ -1994,7 +1994,7 @@ fn noise_under_one_message_leaves_the_slack_one_message() {
     );
 }
 
-/// FR-148 F1 (R8) item 3: N over one message is the slack. Samples 2.5 ms
+/// FR-148 D96: N over one message is the slack. Samples 2.5 ms
 /// over the least, the harness's noise at rest, read as two full judgements
 /// with today's slack, and as clean with N at 3 ms.
 #[test]
@@ -2015,7 +2015,7 @@ fn noise_over_one_message_is_the_slack() {
     assert_eq!(Noise::of(Some(noise)).to_string(), "3.000");
 }
 
-/// FR-148 F1 (R8) item 3: N over half of STANDING takes the cap, so a queue
+/// FR-148 D96: N over half of STANDING takes the cap, so a queue
 /// of the cap and more still counts, and the plateau stays reachable; the
 /// line says `capped`.
 #[test]

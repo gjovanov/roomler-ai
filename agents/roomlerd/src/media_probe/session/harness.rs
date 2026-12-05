@@ -107,7 +107,7 @@ enum Shape {
         at: Duration,
         len: Duration,
     },
-    /// FR-148 F1 — each packet's delivery comes up to `jitter` late, both
+    /// FR-148 D96 — each packet's delivery comes up to `jitter` late, both
     /// ways, each direction its own seeded draws ([`shaped_link::Noise`]),
     /// in order: a return path that spreads as a field path's does.
     Spread {
@@ -1555,7 +1555,7 @@ async fn probe_bytes_within_budget() {
     }
 }
 
-/// FR-148 F1 — a probe on a link with room stops on `plateau` only at the
+/// FR-148 D96 — a probe on a link with room stops on `plateau` only at the
 /// link: a plateau's high edge is the full pipe's offered rate, a rate the
 /// link did not carry, so it stands at 0.95 C or over (as in
 /// [`the_bracket_converges_on_c`]). On an 8 Mbit/s link the relay's stream
@@ -1590,8 +1590,8 @@ fn no_plateau_under_the_link(r: &Run) {
     );
 }
 
-/// F1 on the harness's own link: its timer grain alone spreads a sample
-/// 0.5-2.3 ms each way (W-215).
+/// D96's case on the harness's own link: its timer grain alone spreads a sample
+/// 0.5-2.3 ms each way (measured on this harness).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
 async fn a_probe_with_room_reads_past_its_start() {
@@ -1604,7 +1604,7 @@ async fn a_probe_with_room_reads_past_its_start() {
     no_plateau_under_the_link(&r);
 }
 
-/// F1 on a return path that spreads as a field path's does: each delivery
+/// D96's case on a return path that spreads as a field path's does: each delivery
 /// up to 2 ms late, both ways, over the harness's timer grain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]

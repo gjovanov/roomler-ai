@@ -135,7 +135,7 @@ pub struct Given {
     /// ([`start_pipe`]), and the plan from the same pipe; a rate a hold or
     /// the opening keeps never enters the pipe.
     pub delivered: (u64, Duration),
-    /// FR-148 F1 (R8) — the path's noise, N: what a sample that waited in no
+    /// FR-148 D96 — the path's noise, N: what a sample that waited in no
     /// queue stands over the least on this path, the median over the
     /// session's last spans at rest of each span's least sample over the
     /// least (`media_probe::session::RestNoise`); `None` while too few were
@@ -146,18 +146,18 @@ pub struct Given {
 }
 
 /// The span a full judgement's samples stand over ([`Beside::judge`]): half
-/// the least, and [`EARLY_SPAN`] at least. FR-148 F1 (R8): the path's noise
+/// the least, and [`EARLY_SPAN`] at least. FR-148 D96: the path's noise
 /// is read over spans of the same length (`media_probe::session::RestNoise`).
 pub fn judged_span(least: Duration) -> Duration {
     (least / 2).max(EARLY_SPAN)
 }
 
-/// FR-148 F1 (R8) — the most of the path's noise the slack takes: half of
+/// FR-148 D96 — the most of the path's noise the slack takes: half of
 /// [`STANDING`]. A slack near STANDING would count a sample that stood a
 /// queue as clean, and keep a plateau from ever being reached.
 pub const NOISE_CAP: Duration = Duration::from_millis(STANDING.as_millis() as u64 / 2);
 
-/// FR-148 F1 (R8) — the path's noise as a probe's line says it: `none` with
+/// FR-148 D96 — the path's noise as a probe's line says it: `none` with
 /// no N, `capped` where N passed [`NOISE_CAP`], and N in ms otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Noise {
@@ -407,7 +407,7 @@ pub struct Beside {
     /// The J and the F of the pipe's last growth: the pipe is a message and
     /// F times J.
     grown: Option<(u64, (u64, u64))>,
-    /// FR-148 F1 (R8) — the path's noise it was given ([`Given::noise`]).
+    /// FR-148 D96 — the path's noise it was given ([`Given::noise`]).
     noise: Option<Duration>,
 }
 
@@ -549,7 +549,7 @@ impl Beside {
     /// that rate before any estimate. It judges nothing the pipe's growth
     /// needs ([`Beside::judge`]).
     ///
-    /// FR-148 F1 (R8): or the path's noise, where that is more, up to
+    /// FR-148 D96: or the path's noise, where that is more, up to
     /// [`NOISE_CAP`]. A sample whose packet waited in no queue still stands
     /// the path's own noise over the least: on the harness, its timers'
     /// grain, a span's least at rest 1.6 to 2.2 ms over the least (p50) on

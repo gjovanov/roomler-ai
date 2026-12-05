@@ -829,11 +829,11 @@ fn a_span_ends_when_what_the_probe_wrote_is_acknowledged() {
     }
 }
 
-/// FR-148 F1 (R8): the least of the spans' cells, 60 ms: a span is 50 ms
+/// FR-148 D96: the least of the spans' cells, 60 ms: a span is 50 ms
 /// (half the least is under EARLY_SPAN).
 const LEAST: Duration = Duration::from_millis(60);
 
-/// FR-148 D96 (R9): one span at rest from `from` for each of `overs`, the
+/// FR-148 D96: one span at rest from `from` for each of `overs`, the
 /// take at its end reading its least sample that far over [`LEAST`]. Where
 /// no span is open, a take at `from` opens the first, and what it reads, 100
 /// ms over, counts nothing. A span is open at the end, from the returned
@@ -851,7 +851,7 @@ fn rest_spans(r: &mut RestNoise, from: Instant, overs: &[Duration]) -> Instant {
     at
 }
 
-/// FR-148 F1 (R8) item 2: under 16 spans at rest a probe has no N, today's
+/// FR-148 D96: under 16 spans at rest a probe has no N, today's
 /// slack, and its line says `none`; the 16th gives one. No span opens before
 /// the session's least, and a carrier move forgets them all.
 #[test]
@@ -874,7 +874,7 @@ fn under_sixteen_spans_at_rest_a_probe_has_no_noise() {
     assert_eq!((r.spans(), r.noise(LEAST), r.due()), (0, None, None));
 }
 
-/// FR-148 F1 (R8) item 1, D96 (R9): a probe's samples never feed N. The span
+/// FR-148 D96: a probe's samples never feed N. The span
 /// open when it starts is cut, and no take comes while it and its drain run:
 /// the span's word then holds their least, which the first take after them
 /// reads, and that take only opens a span. The next span at rest counts.
@@ -898,7 +898,7 @@ fn spans_during_a_probe_are_not_counted() {
     assert_eq!(r.noise(LEAST), Some(2 * MS));
 }
 
-/// FR-148 F1 (R8) item 1: N is the median of the last 64 spans at rest, the
+/// FR-148 D96: N is the median of the last 64 spans at rest, the
 /// lower middle one, over the least the probe is given; the oldest span
 /// goes out first.
 #[test]
@@ -1006,9 +1006,9 @@ impl Link for RestLink {
     }
 }
 
-/// FR-148 D96 (R9): at rest the task takes the span's word once a span, at
+/// FR-148 D96: at rest the task takes the span's word once a span, at
 /// its end, and wakes for nothing else but its tick: with the least at 80
-/// ms a span is 50 ms, 20 takes a second; at 150 ms, 75 ms, 13.3 (W-216's
+/// ms a span is 50 ms, 20 takes a second; at 150 ms, 75 ms, 13.3 (an earlier
 /// read woke each 1 ms, 1,000 a second). It never takes the gauges' least,
 /// the delivery sampler's, and never peeks. No least, no take. After a
 /// probe, the first take opens a span and counts nothing: the probe's
