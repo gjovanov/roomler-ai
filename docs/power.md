@@ -201,7 +201,7 @@ sequenceDiagram
 ### 3.1 The posture
 
 `PowerBrief { policy, on_ac?, held }`
-([`models.rs:2400`](../crates/remote_control/src/models.rs#L2400)) rides the
+([`models.rs:2412`](../crates/remote_control/src/models.rs#L2412)) rides the
 heartbeat as an optional `power`
 ([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
@@ -216,7 +216,7 @@ not answered yet holds nothing (§1.1).
   stay two answers.
 - `held: false` is what **asleep by policy** means: nothing was holding the
   machine, so the OS slept it as the policy allows
-  ([`models.rs:2421`](../crates/remote_control/src/models.rs#L2421)
+  ([`models.rs:2433`](../crates/remote_control/src/models.rs#L2433)
   `by_policy`). `held: true` means it slept past the hold: a closed lid, a
   person, or the OS overruling it.
 
@@ -247,7 +247,7 @@ sleep would say hello again and erase the reason.
 ### 3.3 The server
 
 - The fleet socket treats `rc:agent.sleeping` as the goodbye
-  ([`socket.rs:886`](../crates/modules/fleet/src/socket.rs#L886)). It records the
+  ([`socket.rs:891`](../crates/modules/fleet/src/socket.rs#L891)). It records the
   notice first, then leaves its loop, so the ordinary teardown runs at once: the
   hub unregistration, the `Offline` write, and the offline transition. Without
   the goodbye the device would read online until the receive deadline reaped a
@@ -263,7 +263,7 @@ sleep would say hello again and erase the reason.
 - The next hello `$unset`s `sleep`
   ([`agent.rs:701`](../crates/services/src/dao/agent.rs#L701)), and every reader
   goes through `SleepView::of`, which shows a notice only on a device that is not
-  online ([`models.rs:2450`](../crates/remote_control/src/models.rs#L2450)). A
+  online ([`models.rs:2462`](../crates/remote_control/src/models.rs#L2462)). A
   read between the reconnect and that write never shows a stale "asleep".
 
 ### 3.4 What each surface shows
@@ -275,7 +275,7 @@ sleep would say hello again and erase the reason.
 | the dashboard's devices grid | `sleep { since, power }` ([`device.rs:123`](../crates/api/src/routes/device.rs#L123)) | an `asleep` chip with `mdi-sleep`; its title says since when, the posture, and how to keep the device reachable ([`devicePresence.ts:97`](../ui/src/utils/devicePresence.ts#L97) `sleepTitle`) |
 | the sidebar's device list | `presence` | a grey dot and a disabled row, the same as offline. It has no words, and nothing can connect to a sleeping device anyway; the grid says which it is |
 | the admin agent API | `power`, `sleep` ([`agent.rs:1400`](../crates/modules/fleet/src/agent.rs#L1400)) | the posture as last reported, and the notice on a device that is not online. ⚠️ The grid's route has `sleep` and no `power`, so a read of `power` belongs here |
-| peers (the agent-facing device list) | `asleep_since` only ([`models.rs:4000`](../crates/remote_control/src/models.rs#L4000)) | the fact and the moment, never the policy: a peer sees the netmap's view, not the fleet record |
+| peers (the agent-facing device list) | `asleep_since` only ([`models.rs:4012`](../crates/remote_control/src/models.rs#L4012)) | the fact and the moment, never the policy: a peer sees the netmap's view, not the fleet record |
 
 The dashboard's words, for a device that announced a sleep:
 

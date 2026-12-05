@@ -115,7 +115,7 @@ The same changes, and an edit of a device's exec allow-list, have the org's Flee
 calls in flight decided again, on the pod that holds each, for the person who asked: a
 call ends when they are not a member of the device's org, do not hold `EXEC_DEVICE`
 there, or are not on the device's exec allow-list, the rules a new call's gates 2 and 3
-run (`the_right`, `crates/modules/fleet/src/access.rs:219`; `the_allow_list`, `:249`;
+run (`the_right`, `crates/modules/fleet/src/access.rs:226`; `the_allow_list`, `:256`;
 [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
 
 ### Who may write a role id
@@ -168,20 +168,20 @@ member, an invite's redemption, registration with an invite) calls
 as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
 device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
 what a role or a device admits (FR-163). A removal from the org re-fans it too
-(`crates/modules/network/src/membership.rs:110`).
-The network module's hook (`crates/modules/network/src/membership.rs:85`) re-fans the
+(`crates/modules/network/src/membership.rs:106`).
+The network module's hook (`crates/modules/network/src/membership.rs:86`) re-fans the
 org 750 ms later, and only while the org's overlay ACL is `warn` or `enforce`
 (`refan_for_role_change`, `crates/modules/network/src/routes/overlay_policy.rs:346`):
 under `off` a role shapes nothing. The request never waits for the re-fan.
 
-⚠️ **One re-fan per org at a time** (`RefanQueue`, `membership.rs:136`). A re-fan
+⚠️ **One re-fan per org at a time** (`RefanQueue`, `membership.rs:148`). A re-fan
 reads on the order of N² rows for an org of N nodes, so runs that overlapped for one
 org would multiply on a shared pod. A change that arrives while a re-fan waits out
 the 750 ms joins it. Changes that arrive while one runs only mark one more run owed:
 the run in progress finishes, then exactly one more starts, whatever the number of
 changes. The mark is cleared before a run reads anything, so every change is
 followed by a run that started after it. A worker that
-panics clears its org's mark as it unwinds (`WorkerMark`, `membership.rs:206`), so
+panics clears its org's mark as it unwinds (`WorkerMark`, `membership.rs:218`), so
 the next change starts a new one.
 
 ## 2 · The managed roles
