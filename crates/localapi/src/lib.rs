@@ -800,11 +800,11 @@ pub struct OrgStatus {
     /// readable expiry: "not reported", never "does not expire".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<i64>,
-    /// FR-155 P3 — where this enrollment's credentials stand against the
-    /// re-key root's daemon carries after a one-row conversion. Absent = "not
-    /// reported": a daemon older than P3-2, one that carries no re-key (any
-    /// daemon but a Mac's root daemon), or one that has not looked yet or
-    /// cannot read its record. Never read as `current`.
+    /// FR-155 P3 — where this enrollment's credentials stand against the re-key root's
+    /// daemon carries after a one-row conversion, as its record reads when `Status` is asked.
+    /// Absent = "not reported": a daemon older than P3-2, one that carries no re-key (any
+    /// daemon but a Mac's root daemon), a record that does not read, or nothing recorded
+    /// before the loop's first look. Never read as `current`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<Credentials>,
 }
