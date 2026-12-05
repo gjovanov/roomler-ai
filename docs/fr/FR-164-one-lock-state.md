@@ -95,7 +95,7 @@ Every caller that asks "is the console locked": what its own documentation says 
 | presence's sampler (FR-108) | `presence.rs:345` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:521`); the tracker records no lock (`lock_seen`, `:380`) |
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5774`, on a task of its own (`tell_if_locked`, `:10074`, P2a) | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock`, through its form for an async caller (`console_lock_soon`, `lock_state.rs:639`) | no notice: it is advisory |
-| the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:435` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
+| the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:432` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
 | the capture path's monitor (M3's Z-path) | `lock_state.rs:1366`, started at `peer.rs:1191` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
 
 Every caller that asks WTS now asks it about the session the device shows. Under the kill switch consent's notice and
@@ -112,8 +112,8 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
 | 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:901`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3142`, `:4927` |
-| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:10897`; its first line names `source=` (`:10910`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:933`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4923`, `:9402` (`encode/kf_policy.rs:233`) |
+| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:11001`; its first line names `source=` (`:11014`) |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:933`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4923`, `:9488` (`encode/kf_policy.rs:233`) |
 | 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:908`) | what holds it | the console's lock alone | `peer.rs:1484`, `:1488` |
 | 7e display match's re-decision | `presence_released_since` (`lock_state.rs:949`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1496`, `display_match.rs:1619` |
 
@@ -211,7 +211,7 @@ person's, comes before any move of keep busy's. No person's input known is never
 | `keep-busy: state` (`keep_busy/mod.rs:709`) | `lock=` and `source=` from the gate's last reading |
 | `display-match: not switched`, `display-match: switched host display mode`, `display-match: the screen is handed back` (`display_match.rs:1432`, `:1445`, `:1692`) | `lock=` and `source=` of presence's reading; `-` when the decision read none |
 | consent's `consent prompt on a LOCKED host` (`signaling.rs:10090`) | `source=` |
-| the cross-adapter trigger's wait (`gpu_cross.rs:435`) | `(source=wts)` or `(source=desktop)` in its words, and `(source=none)` when neither answered |
+| the cross-adapter trigger's wait (`gpu_cross.rs:432`) | `(source=wts)` or `(source=desktop)` in its words, and `(source=none)` when neither answered |
 | `lock_state: monitor starting`, `lock_state: transition observed` | `console=` and `source=` |
 | `input: lock_state=Locked — suppressing input` | `source=` |
 | new: `lock_state: the monitor's first lock reading did not return within its bound`, `lock_state: a poll's lock reading has been in flight longer than its bound`, `lock_on_end: the lock reading at a session's start did not return within its bound`; none of them at a kind's cap, where no read started | `bound_ms=` and `caller=` |
@@ -251,7 +251,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
 - **Live.** The start seeds it (`app.rs:5477`), and a local `ConfigSet` of the key re-seeds it
-  (`localapi_state.rs:1755`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
+  (`localapi_state.rs:1765`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
   `lock_state.rs:485`).
 - **Its reach:** each caller reads exactly what it read before (`Caller::before`, `lock_state.rs:365`): the
@@ -287,7 +287,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:5295` | AC2: the guard's reader of comments, strings and `#[path]` |
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5222` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:3193` | AC6: off Windows the monitor reads nothing |
-| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4755` | D4: live, and only a set of the key moves it |
+| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4765` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3997` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13234` | D4, D6: the console gate, for both keys |
 | `each_caller_is_a_kind_of_its_own`, `a_read_past_its_bound_reads_as_nothing_answered` | `lock_state.rs:3624`, `:3643` | AC8: a kind per caller; a caller past its bound, or after a read whose probe panicked, reads nothing answered (`source=none`) |
@@ -310,7 +310,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `where_a_read_is_a_constant_the_monitor_reads_it_on_its_own_task` | `lock_state.rs:4879` | AC6: where the reading is a constant, the monitor reads it on its own task, the switch on or off, with no read in flight and no reader |
 | `many_auto_reads_leave_one_read_in_flight` | `lock_on_end.rs:924` | AC8 for `auto` on Windows: eight session starts, one probe entry, each nothing answered within its bound with one WARN; nothing read under `never` or `always`; a start at the cap reads nothing answered with no WARN of its own |
 | `consent_s_notice_waits_off_the_signalling_loop_s_thread` | `signaling.rs:10113` | consent's notice on a task of its own: the call returns while its read waits at a gate only a task on the runtime opens, and the notice follows; no notice after a read past its bound, a panicked read, a kind at its cap, or a console that reads unlocked |
-| `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4836` | D6: live, and only a set of the key moves it |
+| `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4846` | D6: live, and only a set of the key moves it |
 | `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4019` | D6: the key on the surface |
 
 The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:2331`), never a
@@ -424,8 +424,8 @@ The reads a WTS that does not answer leaves parked, for P2 (AC8). Before P2a not
 starts: while WTS did not answer, each session's start could leave up to three threads of the blocking pool parked
 (the monitor's first read past its bound, the poll's read after it, which the session's end left in flight, and
 `auto`'s read past its bound), and display match's presence reads (`display_match.rs:1701`) parked threads the same
-way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11577`,
-`:11592`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
+way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11681`,
+`:11696`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,
 whatever the number of sessions, and display match's `spawn_blocking` threads (the mode switch) each wait the bound

@@ -562,8 +562,9 @@ pub struct OrgRuntime {
     /// mark of each peer it lists for this org while `connected` is false.
     pub control_lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
     /// FR-155 P3-2 — where the enrollment's credentials stand against the
-    /// re-key root's daemon carries, as its loop's last look left it
-    /// (`signaling::OrgCtx::rekey`). Reads "not reported" on every daemon
+    /// re-key root's daemon carries: its loop's cell
+    /// (`signaling::OrgCtx::rekey`), whose word `status()` takes from root's
+    /// record when it is asked (#4876). Reads "not reported" on every daemon
     /// that carries none.
     pub credentials: crate::credential_rotation::StatusCell,
 }
@@ -964,6 +965,15 @@ impl LocalApiState for DaemonState {
         let companion_too_old = crate::companion::too_old_here();
         #[cfg(not(target_os = "windows"))]
         let companion_too_old = None;
+        // #4876 — root's `rekey.json`, read once for every row whose loop
+        // carries the re-key, through the first such row's reader, with no
+        // lock held: each such row's `credentials` is what the record holds
+        // now. A daemon with no such row reads nothing.
+        let rekey_reader = self.orgs.as_ref().and_then(|reg| {
+            let rows = reg.lock().ok()?;
+            rows.iter().find_map(|o| o.credentials.reader())
+        });
+        let rekey = crate::credential_rotation::Snapshot::read(rekey_reader.as_ref());
         NodeStatus {
             node_id: self.node_id.clone(),
             name: self.name.lock().map(|n| n.clone()).unwrap_or_default(),
@@ -1097,7 +1107,7 @@ impl LocalApiState for DaemonState {
                                     token_expires_at: crate::token_renewal::expires_at(
                                         &o.token.get(),
                                     ),
-                                    credentials: o.credentials.get(),
+                                    credentials: o.credentials.word(&o.label, &rekey),
                                 })
                                 .collect()
                         })
@@ -5997,5 +6007,96 @@ pub(crate) mod tests {
             !state.enabled,
             "gate 4 must not report gate 3 — a stored password opens nothing on its own"
         );
+    }
+
+    /// #4876 — `Status` takes each `[[orgs]]` row's `credentials` from root's
+    /// `rekey.json` as it is when `Status` is asked. Two rows whose loops
+    /// carry the re-key, each loop's last look `current`: an entry recorded
+    /// for `acme` reads `rekey_pending` at the next `Status`, and `beta`
+    /// stays `current`. One read of the record a call, for both rows, made
+    /// with the rows' lock let go; the primary's row carries no re-key and is
+    /// not reported, as before.
+    #[test]
+    fn status_reads_a_recorded_rekey_at_once_with_one_read_a_call() {
+        use crate::credential_rotation::{RecordReader, StatusCell};
+        use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState};
+        use tunnel_core::localapi::Credentials;
+
+        let registry: OrgStatusRegistry = Arc::new(Mutex::new(Vec::new()));
+        let file: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        // Each read: whether the rows' lock was free as it was made.
+        let reads: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let (registry, file, reads) = (registry.clone(), file.clone(), reads.clone());
+            RecordReader::new(move || {
+                reads.lock().unwrap().push(registry.try_lock().is_ok());
+                Ok(file.lock().unwrap().clone())
+            })
+        };
+        let up = Arc::new(AtomicBool::new(true));
+        let carried = |label: &str, tenant: &str| {
+            let mut row = org_row(label, tenant, false, &up, 0);
+            row.credentials = StatusCell::reading(reader.clone());
+            // The loop's last look: nothing recorded.
+            row.credentials.set(Some(Credentials::Current));
+            row
+        };
+        registry.lock().unwrap().extend([
+            org_row("primary", "t0", true, &up, 0),
+            carried("acme", "t1"),
+            carried("beta", "t2"),
+        ]);
+        let st = probed_state("rekey", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(registry.clone());
+        let words = || -> Vec<(String, Option<Credentials>)> {
+            st.status()
+                .orgs
+                .into_iter()
+                .map(|o| (o.label, o.credentials))
+                .collect()
+        };
+        let word = |label: &str, word: Option<Credentials>| (label.to_string(), word);
+
+        assert_eq!(
+            words(),
+            [
+                word("primary", None),
+                word("acme", Some(Credentials::Current)),
+                word("beta", Some(Credentials::Current)),
+            ]
+        );
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [true],
+            "one read, with the lock let go"
+        );
+
+        *file.lock().unwrap() = Some(
+            serde_json::to_vec_pretty(&RekeyRecord {
+                v: RECORD_FORMAT,
+                entries: vec![RekeyEntry {
+                    label: "acme".into(),
+                    server_url: "https://example.invalid".into(),
+                    tenant_id: "t1".into(),
+                    agent_id: "agent-acme".into(),
+                    from_gen: 0,
+                    state: RekeyState::Pending,
+                    rotation_key: None,
+                    release: "test".into(),
+                    at: "2026-12-05T00:00:00Z".into(),
+                }],
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            words(),
+            [
+                word("primary", None),
+                word("acme", Some(Credentials::RekeyPending)),
+                word("beta", Some(Credentials::Current)),
+            ],
+            "recorded while acme's loop is connected: at once"
+        );
+        assert_eq!(*reads.lock().unwrap(), [true, true], "one read a call");
     }
 }

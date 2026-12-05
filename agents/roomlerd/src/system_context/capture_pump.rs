@@ -24,7 +24,8 @@
 //!    Bound, it reads the display's refresh rate, once (FR-119 P2b-3).
 //! 4. Builds a [`DxgiDupBackend`] against the primary monitor.
 //! 5. Loops on capture commands from the async side (via
-//!    `oneshot::Sender<CaptureReply>`) until the channel is dropped. The
+//!    `oneshot::Sender<Answer>`) until the channel is dropped. Each answer,
+//!    and the ready ack, names the arm that gave it (FR-135 R4b). The
 //!    backend drops, then the guard step 2 took: the thread goes back to the
 //!    desktop it started on and closes the input desktop's handle, which it
 //!    kept open until the worker exited before, one a capture open.
@@ -210,11 +211,17 @@ enum ActiveBackend {
 
 type CaptureReply = Result<Option<Frame>>;
 
+/// What the worker sends back for one request: the capture's reply, and
+/// (FR-135 R4b) the name of the arm it captured on ([`backend_name`]), read
+/// after the call, so a fall from DXGI to GDI inside the worker, or a climb
+/// back, reaches the capture stage's ladder (§6.9).
+type Answer = (CaptureReply, &'static str);
+
 /// One capture request. Phase B — carries the pump's current effective
 /// encode box per request (race-free vs a shared cell) so a GPU-capable
 /// backend can scale BEFORE the CPU readback; `None` = deliver native.
 struct CaptureCmd {
-    reply: oneshot::Sender<CaptureReply>,
+    reply: oneshot::Sender<Answer>,
     #[cfg_attr(not(feature = "scrap-capture"), allow(dead_code))]
     output_cap: Option<(u32, u32)>,
     /// #3272 — `None`: the pump did not ask for a pace, so this capture does
@@ -298,12 +305,15 @@ pub struct SystemContextCapture {
     /// FR-119 P2b-3 — the display's refresh rate, read by the worker at the
     /// open and carried back in its ready ack.
     refresh_hz: Option<u16>,
+    /// FR-135 R4b — the arm the worker captures on, from its ready ack and
+    /// then from each answer: [`ScreenCapture::rung`].
+    rung: &'static str,
 }
 
 /// What the worker acks once, when its backend is up or has failed to come
-/// up: the captured width and height, and (FR-119 P2b-3) the display's
-/// refresh rate.
-type WorkerReady = Result<(u32, u32, Option<u16>)>;
+/// up: the captured width and height, (FR-119 P2b-3) the display's refresh
+/// rate, and (FR-135 R4b) the arm it came up on.
+type WorkerReady = Result<(u32, u32, Option<u16>, &'static str)>;
 
 impl SystemContextCapture {
     /// Spawn the worker thread + initialise DXGI (or GDI fallback).
@@ -336,7 +346,7 @@ impl SystemContextCapture {
             })
             .map_err(|e| anyhow!("spawning system-context capture thread: {e}"))?;
 
-        let (width, height, refresh_hz) = ready_rx
+        let (width, height, refresh_hz, rung) = ready_rx
             .recv()
             .map_err(|_| anyhow!("system-context capture worker never acked"))??;
 
@@ -349,6 +359,7 @@ impl SystemContextCapture {
             paced,
             target_fps,
             refresh_hz,
+            rung,
         })
     }
 
@@ -369,7 +380,7 @@ impl SystemContextCapture {
 #[async_trait::async_trait]
 impl ScreenCapture for SystemContextCapture {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
-        let (tx, rx) = oneshot::channel::<CaptureReply>();
+        let (tx, rx) = oneshot::channel::<Answer>();
         self.cmd_tx
             .send(CaptureCmd {
                 reply: tx,
@@ -378,7 +389,10 @@ impl ScreenCapture for SystemContextCapture {
             })
             .map_err(|_| anyhow!("system-context capture worker thread is gone"))?;
         match rx.await {
-            Ok(reply) => reply,
+            Ok((reply, arm)) => {
+                self.rung = arm;
+                reply
+            }
             Err(_) => Err(anyhow!(
                 "system-context capture worker dropped reply oneshot"
             )),
@@ -398,6 +412,13 @@ impl ScreenCapture for SystemContextCapture {
 
     fn backend(&self) -> &'static str {
         "system-context"
+    }
+
+    /// FR-135 R4b (§6.9) — the arm the worker answered on last: `dxgi-direct`
+    /// (or its fp16 and GPU forms), `dxgi-scrap`, or `gdi`. A fall from DXGI
+    /// to GDI inside the worker and the climb back move it; `backend` stays.
+    fn rung(&self) -> &'static str {
+        self.rung
     }
 
     /// FR-119 P2b-3 — the primary display's, read once at the open, on the
@@ -421,7 +442,7 @@ impl ScreenCapture for SystemContextCapture {
 }
 
 /// Worker thread main. Owns the `!Send` capture backend; receives
-/// oneshot-wrapped capture commands from the async side. `build`:
+/// oneshot-wrapped capture commands from the async side. `build_initial`:
 /// [`build_initial_backend`], or a cell's own (one that needs no capture
 /// device).
 fn worker_main(
@@ -429,7 +450,7 @@ fn worker_main(
     cmd_rx: std_mpsc::Receiver<CaptureCmd>,
     readback: Arc<ReadbackTotals>,
     open: Open,
-    build: fn(Open) -> Result<ActiveBackend>,
+    build_initial: fn(&Build) -> Result<ActiveBackend>,
 ) {
     // 1. #4858 — the desktop thread's start (`DesktopThread::start`): the
     //    process goes to WinSta0, once a process, and this thread, connected
@@ -480,9 +501,15 @@ fn worker_main(
     #[cfg(feature = "mf-encoder")]
     super::dxgi_util::log_adapters_and_outputs();
 
+    // FR-135 R17 PR 3 — what every DXGI backend below is built with: the
+    // session's open and, with its `cross_adapter` on, the route's home, made
+    // here on the thread it lives on and shared by each backend this worker
+    // builds. With the switch off there is no home.
+    let build = Build::new(open);
+
     // 3. Build the primary backend. Prefer DXGI; fall back to GDI if
     //    DXGI fails to initialise (no GPU, driver missing, etc.).
-    let mut backend = match build(open) {
+    let mut backend = match build_initial(&build) {
         Ok(b) => b,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -491,7 +518,10 @@ fn worker_main(
     };
 
     let (width, height) = backend_dimensions(&backend);
-    if ready_tx.send(Ok((width, height, refresh_hz))).is_err() {
+    if ready_tx
+        .send(Ok((width, height, refresh_hz, backend_name(&backend))))
+        .is_err()
+    {
         // Caller dropped the ready channel — async side already gave
         // up. Nothing to do but exit.
         return;
@@ -566,7 +596,7 @@ fn worker_main(
             start,
             &cmd,
             &readback,
-            open,
+            &build,
         );
         let took = cap_start.elapsed();
         worker_capture_us += took.as_micros() as u64;
@@ -605,20 +635,43 @@ fn worker_main(
             }
         }
         // Best-effort send; if the async side dropped its rx the next
-        // recv() above will error out and we exit cleanly.
-        let _ = cmd.reply.send(reply);
+        // recv() above will error out and we exit cleanly. FR-135 R4b — with
+        // the arm the call left this worker on.
+        let _ = cmd.reply.send((reply, backend_name(&backend)));
     }
     tracing::info!("system-context capture worker thread exiting (cmd channel closed)");
 }
 
+/// FR-135 R17 — what the worker builds each DXGI backend with: the session's
+/// open, and (PR 3) its `cross_adapter` route's home (`super::cross_adapter`).
+struct Build {
+    #[cfg_attr(
+        not(all(feature = "mf-encoder", feature = "scrap-capture")),
+        allow(dead_code)
+    )]
+    open: Open,
+    #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+    cross: Option<super::cross_adapter::Shared>,
+}
+
+impl Build {
+    fn new(open: Open) -> Self {
+        Self {
+            open,
+            #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+            cross: super::cross_adapter::home_for(&open),
+        }
+    }
+}
+
 #[cfg(feature = "scrap-capture")]
-fn build_initial_backend(open: Open) -> Result<ActiveBackend> {
+fn build_initial_backend(build: &Build) -> Result<ActiveBackend> {
     // Startup uses the retry-with-rebind builder so a transient E_ACCESSDENIED
     // (secure desktop up / session transition at the instant we build) doesn't
     // wrongly concede the fast DXGI path to GDI. The GDI re-climb path keeps
     // using the single-attempt `try_build_dxgi` (it must not block the
     // frame-serving thread).
-    if let Some(b) = build_dxgi_with_retry(open) {
+    if let Some(b) = build_dxgi_with_retry(build) {
         return Ok(ActiveBackend::Dxgi(b));
     }
     tracing::warn!(
@@ -671,7 +724,7 @@ const DXGI_SEAT_RETRY_BACKOFF: Duration = Duration::from_millis(40);
 /// scrap path is an exact-behaviour fallback if the direct backend hits an
 /// unexpected init error.
 #[cfg(feature = "scrap-capture")]
-fn attempt_build_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
+fn attempt_build_dxgi(build: &Build) -> Result<Box<dyn DxgiCapture>, BackendBail> {
     match desktop_rebind::try_change_desktop() {
         Ok(desktop_rebind::DesktopChange::Switched(name)) => {
             tracing::info!(%name, "attempt_build_dxgi: rebound input desktop before DXGI build");
@@ -683,11 +736,15 @@ fn attempt_build_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
     }
     #[cfg(feature = "mf-encoder")]
     {
-        direct_then_scrap(open.paced, || build_direct_dxgi(open), build_scrap_dxgi)
+        direct_then_scrap(
+            build.open.paced,
+            || build_direct_dxgi(build),
+            build_scrap_dxgi,
+        )
     }
     #[cfg(not(feature = "mf-encoder"))]
     {
-        let _ = open;
+        let _ = build;
         build_scrap_dxgi()
     }
 }
@@ -726,11 +783,12 @@ fn direct_then_scrap<T>(
 }
 
 /// The adapter-bound backend, the first rung. FR-135 R17 — with the session's
-/// `copy_readback` (`super::copy_readback`): nothing of it is made here, only
-/// the gate read.
+/// `copy_readback` (`super::copy_readback`) and (PR 3) its `cross_adapter`
+/// route home (`super::cross_adapter`): nothing of either is made here, only
+/// the gates read.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
-fn build_direct_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
-    let b = DxgiDirectBackend::primary_with(open)?;
+fn build_direct_dxgi(build: &Build) -> Result<Box<dyn DxgiCapture>, BackendBail> {
+    let b = DxgiDirectBackend::primary_with(build.open, build.cross.clone())?;
     tracing::info!("system-context capture: backend=DXGI (direct, adapter-bound)");
     Ok(Box::new(b))
 }
@@ -753,8 +811,8 @@ fn build_scrap_dxgi() -> Result<Box<dyn DxgiCapture>, BackendBail> {
 /// output — the 5 s re-climb cadence is itself the retry. Init failures (incl.
 /// a recoverable `DesktopMismatch`) just stay on GDI until the next tick.
 #[cfg(feature = "scrap-capture")]
-fn try_build_dxgi(open: Open) -> Option<Box<dyn DxgiCapture>> {
-    match attempt_build_dxgi(open) {
+fn try_build_dxgi(build: &Build) -> Option<Box<dyn DxgiCapture>> {
+    match attempt_build_dxgi(build) {
         Ok(b) => Some(b),
         Err(BackendBail::DesktopMismatch) => {
             // Not logged at warn — the re-climb fires every 5 s and a desktop
@@ -789,8 +847,12 @@ fn try_build_dxgi(open: Open) -> Option<Box<dyn DxgiCapture>> {
 /// Returns `None` only when DXGI is genuinely unavailable (HardError) or still
 /// denied after the full retry budget — the caller then drops to GDI.
 #[cfg(feature = "scrap-capture")]
-fn build_dxgi_with_retry(open: Open) -> Option<Box<dyn DxgiCapture>> {
-    retry_dxgi_build(|| attempt_build_dxgi(open), build_scrap_dxgi, thread::sleep)
+fn build_dxgi_with_retry(build: &Build) -> Option<Box<dyn DxgiCapture>> {
+    retry_dxgi_build(
+        || attempt_build_dxgi(build),
+        build_scrap_dxgi,
+        thread::sleep,
+    )
 }
 
 /// [`build_dxgi_with_retry`]'s decisions, with the opens and the sleep passed
@@ -861,7 +923,7 @@ fn retry_dxgi_build<T>(
 }
 
 #[cfg(not(feature = "scrap-capture"))]
-fn build_initial_backend(_open: Open) -> Result<ActiveBackend> {
+fn build_initial_backend(_build: &Build) -> Result<ActiveBackend> {
     let gdi = GdiBackend::primary()
         .map_err(|e| anyhow!("GDI fallback init failed and DXGI not compiled in: {e}"))?;
     tracing::info!("system-context capture: backend=GDI (scrap-capture feature not compiled)");
@@ -933,10 +995,11 @@ fn capture_one_blocking(
     #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] cmd: &CaptureCmd,
     // FR-118 P0 — where a DXGI frame's measured readback is counted.
     #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] readback: &ReadbackTotals,
-    // FR-135 R17 — the open a re-climbed DXGI backend is built with: its
-    // `paced` is the request's (`cmd.pace` is `Some` exactly when it is), and
-    // its `copy_readback` the session's.
-    #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] open: Open,
+    // FR-135 R17 — what a re-climbed DXGI backend is built with: the open, whose
+    // `paced` is the request's (`cmd.pace` is `Some` exactly when it is) and
+    // whose `copy_readback` is the session's, and (PR 3) the session's
+    // `cross_adapter` route home.
+    #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] build: &Build,
 ) -> CaptureReply {
     // rc.108 — NON-PERMANENT GDI fallback. The doc-comment has claimed
     // since M3 A1 that "every successful GDI frame also re-tries DXGI"
@@ -951,7 +1014,7 @@ fn capture_one_blocking(
         && last_dxgi_reclimb.elapsed() >= DXGI_RECLIMB_INTERVAL
     {
         *last_dxgi_reclimb = Instant::now();
-        if let Some(b) = try_build_dxgi(open) {
+        if let Some(b) = try_build_dxgi(build) {
             tracing::info!(
                 kind = b.kind(),
                 "system-context capture: climbed back from GDI fallback to DXGI"
@@ -1372,6 +1435,13 @@ mod tests {
     /// with nothing else to say so. Read from the source, because `frame` needs a
     /// live duplication and no CI lane has one, and because this lane does not even
     /// compile `dxgi_direct.rs`.
+    ///
+    /// FR-135 R17 PR 3 (T16, red first): `cross_adapter` rides on the rule and
+    /// re-implements none of it. `read_acquired` takes the hold rule through
+    /// `cross_adapter::panel_gpu`, which is that rule and never in a session
+    /// the route claims, so a waiting capture still hands out no GPU frame,
+    /// and a claimed one none on the panel's adapter. Red: `gpu_frames` true
+    /// while waiting, or `panel_gpu` dropping either term.
     #[test]
     fn a_wait_keeps_the_frames_off_the_gpu() {
         let source = include_str!("dxgi_direct.rs");
@@ -1379,12 +1449,20 @@ mod tests {
         for link in [
             ".AcquireNextFrame(wait_ms, &mut frame_info, &mut resource)",
             "let gpu_frames = wait_ms == 0;",
-            "self.read_acquired(resource, gpu_frames)",
+            "self.read_acquired(resource, cross_adapter::panel_gpu(gpu_frames, self.claimed))",
             "if gpu_frames && let Some(f) = self.try_gpu_frame(&src)",
             // That `if` is the only way to a GPU frame.
             ".try_gpu_frame(",
         ] {
             assert_eq!(code.matches(link).count(), 1, "in dxgi_direct.rs: {link}");
+        }
+        let source = include_str!("cross_adapter.rs");
+        let code = source.split("mod tests {").next().unwrap();
+        for link in [
+            "pub(crate) fn panel_gpu(gpu_frames: bool, claimed: bool) -> bool {",
+            "gpu_frames && !claimed",
+        ] {
+            assert_eq!(code.matches(link).count(), 1, "in cross_adapter.rs: {link}");
         }
     }
 
@@ -1637,6 +1715,74 @@ mod tests {
         drop(res);
     }
 
+    /// FR-135 R4b (§6.9) — the handle names the arm its worker answered on:
+    /// the ready ack's, then each answer's, so a fall from DXGI to GDI in place
+    /// and a climb back reach the capture stage's ladder. Its backend stays
+    /// `system-context`: the rate class, the heartbeat and the plan's encoder
+    /// line read it as before.
+    #[tokio::test]
+    async fn the_handle_names_the_arm_each_answer_came_from() {
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<CaptureCmd>();
+        let worker = thread::spawn(move || {
+            for (cmd, arm) in cmd_rx.iter().zip(["gdi", "dxgi-direct"]) {
+                let _ = cmd.reply.send((Ok(None), arm));
+            }
+        });
+        let mut capture = SystemContextCapture {
+            cmd_tx,
+            width: 1920,
+            height: 1080,
+            output_cap: None,
+            readback: Arc::default(),
+            paced: true,
+            target_fps: 30,
+            refresh_hz: Some(60),
+            rung: "dxgi-direct",
+        };
+        assert_eq!(capture.rung(), "dxgi-direct", "the ready ack's");
+        assert!(capture.next_frame().await.expect("an answer").is_none());
+        assert_eq!(capture.rung(), "gdi", "a fall in place");
+        assert_eq!(capture.backend(), "system-context", "the backend as it was");
+        assert!(capture.next_frame().await.expect("an answer").is_none());
+        assert_eq!(capture.rung(), "dxgi-direct", "a climb back");
+        drop(capture);
+        worker.join().expect("the stand-in worker");
+    }
+
+    /// FR-135 R4b — and the worker names it, in its ready ack and with every
+    /// answer: the arm as the call left it. Read from the source, as the
+    /// acquire is above: no CI lane has a live duplication.
+    #[test]
+    fn the_worker_names_its_arm_in_the_ack_and_in_every_answer() {
+        let source = include_str!("capture_pump.rs").replace("\r\n", "\n");
+        let code: String = source
+            .split("mod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for send in [
+            ".send(Ok((width, height, refresh_hz, backend_name(&backend))))",
+            "cmd.reply.send((reply, backend_name(&backend)))",
+        ] {
+            let send: String = send.split_whitespace().collect();
+            assert_eq!(code.matches(&send).count(), 1, "{send}");
+        }
+    }
+
+    /// FR-135 R4b — a real open names the arm it came up on, never the
+    /// backend. A runner with no desktop to open proves nothing here.
+    #[test]
+    fn an_open_names_the_arm_it_came_up_on() {
+        let Ok(capture) = SystemContextCapture::primary(30, DownscalePolicy::default(), false)
+        else {
+            println!("no desktop here: proves nothing");
+            return;
+        };
+        let rung = capture.rung();
+        assert!(rung.starts_with("dxgi-") || rung == "gdi", "{rung}");
+    }
+
     /// #4858 — the capture thread, one per capture open, closes its desktop
     /// handle as it ends. Each run is the real thread: the function `primary`
     /// spawns (`worker_main`), on a thread named as `primary` names it, with a
@@ -1659,7 +1805,7 @@ mod tests {
     #[ignore = "a_capture_thread_closes_its_desktop_handle_as_it_ends runs it in a process of its own"]
     fn a_capture_thread_closes_its_desktop_handle_as_it_ends_alone() {
         use super::super::desktop_rebind::handle_cell;
-        fn gdi(_: Open) -> Result<ActiveBackend> {
+        fn gdi(_: &Build) -> Result<ActiveBackend> {
             let gdi = GdiBackend::primary().map_err(|e| anyhow!("GDI: {e}"))?;
             Ok(ActiveBackend::Gdi(gdi))
         }
@@ -1678,7 +1824,7 @@ mod tests {
                 .expect("the thread")
                 .join()
                 .expect("the thread");
-            let (width, height, _) = ready_rx.recv().expect("the open's ack")?;
+            let (width, height, _, _) = ready_rx.recv().expect("the open's ack")?;
             anyhow::ensure!(width > 0 && height > 0, "a {width}x{height} capture");
             Ok(())
         });

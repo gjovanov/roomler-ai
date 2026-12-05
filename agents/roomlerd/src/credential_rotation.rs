@@ -187,14 +187,34 @@ pub trait Server: Send + Sync {
 }
 
 /// One enrollment's `credentials` as `Status` reports it: shared by its loop,
-/// which writes it, and its LocalAPI row, which reads it. `None` = not
-/// reported.
+/// which writes what each look read, and its LocalAPI row, which reads it.
+/// A handle that carries the re-key gives its cell root's record too, and
+/// `Status` takes the word from that record when it is asked
+/// ([`StatusCell::word`], #4876). `None` = not reported.
 #[derive(Debug, Clone, Default)]
-pub struct StatusCell(Arc<AtomicU8>);
+pub struct StatusCell {
+    /// What the loop's last look read.
+    last: Arc<AtomicU8>,
+    /// Root's `rekey.json` as `Status` reads it: `None` on an inert handle's
+    /// cell, whose loop carries no re-key.
+    record: Option<RecordReader>,
+}
 
 impl StatusCell {
+    /// The cell of a loop that carries the re-key on the record `record`
+    /// reads.
+    pub fn reading(record: RecordReader) -> Self {
+        Self {
+            last: Arc::default(),
+            record: Some(record),
+        }
+    }
+
+    /// What the loop's last look read: `None` before its first look, and
+    /// while the record it read did not read. Step 2's poll follows it
+    /// ([`Rekey::poll_every`]).
     pub fn get(&self) -> Option<Credentials> {
-        match self.0.load(Ordering::Relaxed) {
+        match self.last.load(Ordering::Relaxed) {
             1 => Some(Credentials::Current),
             2 => Some(Credentials::RekeyPending),
             3 => Some(Credentials::RekeyRefused),
@@ -209,7 +229,71 @@ impl StatusCell {
             Some(Credentials::RekeyRefused) => 3,
             Some(Credentials::Unknown) | None => 0,
         };
-        self.0.store(code, Ordering::Relaxed);
+        self.last.store(code, Ordering::Relaxed);
+    }
+
+    /// Root's record as `Status` reads it, where the loop carries the
+    /// re-key.
+    pub fn reader(&self) -> Option<RecordReader> {
+        self.record.clone()
+    }
+
+    /// The word `Status` reports for the enrollment of `label`, with root's
+    /// record as this call read it (`read`), whatever the loop's last look
+    /// read: the entry of the label gives its state's word, as a look would
+    /// ([`word_of`]); a record that does not read gives none, never
+    /// `current`; with nothing recorded for the label, `current` once the
+    /// loop has looked, and none before. A loop that carries no re-key, or a
+    /// call that read nothing: what the loop's last look read, as before.
+    pub fn word(&self, label: &str, read: &Snapshot) -> Option<Credentials> {
+        let last = self.get();
+        let (Some(_), Some(parsed)) = (&self.record, &read.0) else {
+            return last;
+        };
+        match parsed {
+            Parsed::Record(record) => match record.entries.iter().find(|e| e.label == label) {
+                Some(entry) => Some(word_of(entry.state)),
+                None => last.map(|_| Credentials::Current),
+            },
+            Parsed::Absent => last.map(|_| Credentials::Current),
+            Parsed::Unreadable(_) => None,
+        }
+    }
+}
+
+/// Root's `rekey.json` as `Status` reads it: its bytes, `None` when it is
+/// not there. One read of a small file through an open of its own: it takes
+/// no lock and waits for no look.
+#[derive(Clone)]
+pub struct RecordReader(Arc<dyn Fn() -> anyhow::Result<Option<Vec<u8>>> + Send + Sync>);
+
+impl RecordReader {
+    pub fn new(read: impl Fn() -> anyhow::Result<Option<Vec<u8>>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+}
+
+/// Hand-written: a reader shows nothing it reads.
+impl std::fmt::Debug for RecordReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordReader")
+    }
+}
+
+/// Root's `rekey.json` as one `Status` call read it (#4876): once, for every
+/// row whose loop carries the re-key. Every such loop of a daemon reads the
+/// same record, root's.
+pub struct Snapshot(Option<Parsed>);
+
+impl Snapshot {
+    /// One read through `reader`; nothing is read without one.
+    pub fn read(reader: Option<&RecordReader>) -> Self {
+        Self(reader.map(|reader| parse((reader.0)())))
+    }
+
+    /// The read `read` as it came back: a reader's answer.
+    pub fn of(read: anyhow::Result<Option<Vec<u8>>>) -> Self {
+        Self(Some(parse(read)))
     }
 }
 
@@ -312,25 +396,30 @@ enum Found {
     Unreadable(String),
 }
 
-fn find(records: &dyn Records, label: &str) -> Found {
-    let bytes = match records.read() {
+/// `rekey.json` as a look and `Status` read it.
+enum Parsed {
+    /// It is not there.
+    Absent,
+    /// It reads, in this release's format.
+    Record(RekeyRecord),
+    /// It could not be read, or is not this release's format.
+    Unreadable(String),
+}
+
+fn parse(read: anyhow::Result<Option<Vec<u8>>>) -> Parsed {
+    let bytes = match read {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Found::Nothing,
-        Err(e) => return Found::Unreadable(format!("reading rekey.json: {e:#}")),
+        Ok(None) => return Parsed::Absent,
+        Err(e) => return Parsed::Unreadable(format!("reading rekey.json: {e:#}")),
     };
     // serde's own message is not repeated: it can quote what the file holds.
     match serde_json::from_slice::<RekeyRecord>(&bytes) {
-        Ok(record) if record.v == RECORD_FORMAT => {
-            match record.entries.iter().position(|e| e.label == label) {
-                Some(index) => Found::Entry(record, index),
-                None => Found::Nothing,
-            }
-        }
-        Ok(record) => Found::Unreadable(format!(
+        Ok(record) if record.v == RECORD_FORMAT => Parsed::Record(record),
+        Ok(record) => Parsed::Unreadable(format!(
             "rekey.json is of format {}, and this release reads {RECORD_FORMAT}",
             record.v
         )),
-        Err(e) => Found::Unreadable(format!(
+        Err(e) => Parsed::Unreadable(format!(
             "rekey.json does not parse ({:?} at line {}, column {})",
             e.classify(),
             e.line(),
@@ -339,17 +428,33 @@ fn find(records: &dyn Records, label: &str) -> Found {
     }
 }
 
+fn find(records: &dyn Records, label: &str) -> Found {
+    match parse(records.read()) {
+        Parsed::Absent => Found::Nothing,
+        Parsed::Record(record) => match record.entries.iter().position(|e| e.label == label) {
+            Some(index) => Found::Entry(record, index),
+            None => Found::Nothing,
+        },
+        Parsed::Unreadable(why) => Found::Unreadable(why),
+    }
+}
+
 /// What `Status` reports for the entry: not reported while the record does
 /// not read.
 fn status_of(found: &Found) -> Option<Credentials> {
     match found {
         Found::Nothing => Some(Credentials::Current),
-        Found::Entry(record, index) => Some(match record.entries[*index].state {
-            RekeyState::Pending | RekeyState::Requested => Credentials::RekeyPending,
-            RekeyState::Refused => Credentials::RekeyRefused,
-            RekeyState::Done | RekeyState::Moot => Credentials::Current,
-        }),
+        Found::Entry(record, index) => Some(word_of(record.entries[*index].state)),
         Found::Unreadable(_) => None,
+    }
+}
+
+/// The word an entry of `state` reads as.
+fn word_of(state: RekeyState) -> Credentials {
+    match state {
+        RekeyState::Pending | RekeyState::Requested => Credentials::RekeyPending,
+        RekeyState::Refused => Credentials::RekeyRefused,
+        RekeyState::Done | RekeyState::Moot => Credentials::Current,
     }
 }
 
@@ -925,15 +1030,19 @@ pub struct Bound {
     pub horizon: Option<Duration>,
 }
 
-/// Root's records on a Mac: `rekey.json` and the one-row lock.
+/// Root's records on a Mac: `rekey.json` and the one-row lock, as a look
+/// works with them, and `rekey.json` as `Status` reads it (#4876).
 #[cfg(target_os = "macos")]
-fn root_records() -> Option<Box<dyn Records>> {
-    Some(Box::new(crate::one_row::DaemonRecords))
+fn root_records() -> Option<(Box<dyn Records>, RecordReader)> {
+    Some((
+        Box::new(crate::one_row::DaemonRecords),
+        RecordReader::new(|| crate::one_row::DaemonRecords.read()),
+    ))
 }
 
 /// No other system carries the re-key.
 #[cfg(not(target_os = "macos"))]
-fn root_records() -> Option<Box<dyn Records>> {
+fn root_records() -> Option<(Box<dyn Records>, RecordReader)> {
     None
 }
 
@@ -942,8 +1051,10 @@ impl Rekey {
         Self(None)
     }
 
-    pub fn new(settings: Settings, records: Box<dyn Records>) -> Self {
-        let status = StatusCell::default();
+    /// A loop's re-key on `records`, whose `rekey.json` `record` reads for
+    /// `Status`.
+    pub fn new(settings: Settings, records: Box<dyn Records>, record: RecordReader) -> Self {
+        let status = StatusCell::reading(record);
         Self(Some(Arc::new(Active {
             settings,
             status: status.clone(),
@@ -955,7 +1066,7 @@ impl Rekey {
     /// Root's daemon's re-key on a Mac; inert on every other system.
     pub fn for_root_daemon(settings: Settings) -> Self {
         match root_records() {
-            Some(records) => Self::new(settings, records),
+            Some((records, record)) => Self::new(settings, records, record),
             None => Self::inert(),
         }
     }
@@ -964,8 +1075,9 @@ impl Rekey {
         self.0.is_some()
     }
 
-    /// The loop's `credentials`, which its LocalAPI row reads. An inert
-    /// handle's reads as not reported.
+    /// The loop's `credentials`, which its LocalAPI row reads, with root's
+    /// record where the loop carries the re-key ([`StatusCell::word`]). An
+    /// inert handle's reads as not reported.
     pub fn status(&self) -> StatusCell {
         self.0
             .as_ref()
@@ -1050,7 +1162,9 @@ impl Rekey {
         reconnect_due(carry, &bound.label, &bound.slot, env).await
     }
 
-    /// How long until step 2's next poll.
+    /// How long until step 2's next poll: from what the loop's own last look
+    /// read, never from `Status`'s word, which can read an entry this loop
+    /// has not looked at yet (#4876). That entry's first look is this poll.
     pub fn poll_every(&self) -> Duration {
         match self.status().get() {
             Some(Credentials::RekeyPending) => POLL_WAITING,
@@ -1261,7 +1375,10 @@ pub(crate) mod testing {
 
     /// Root's `rekey.json` and the one-row lock.
     pub(crate) struct Records {
-        pub(crate) bytes: Option<Vec<u8>>,
+        /// `rekey.json`: what a look reads and writes, what another writer
+        /// writes ([`Records::put`]) and what `Status` reads
+        /// ([`Records::reader`]).
+        file: Arc<Mutex<Option<Vec<u8>>>>,
         /// Another process holds the one-row lock.
         pub(crate) elsewhere: bool,
         /// This look's own open of it.
@@ -1274,18 +1391,54 @@ pub(crate) mod testing {
     impl Records {
         pub(crate) fn new(bytes: Vec<u8>, log: Log) -> Self {
             Self {
-                bytes: Some(bytes),
+                file: Arc::new(Mutex::new(Some(bytes))),
                 elsewhere: false,
                 lock: LockFlag::default(),
                 log,
                 slot: None,
             }
         }
+
+        /// `rekey.json` as it is now; `None` when it is not there.
+        pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
+            self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        /// Another writer's write of `rekey.json`, or its removal (`None`).
+        pub(crate) fn put(&self, bytes: Option<Vec<u8>>) {
+            *self.file.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+        }
+
+        /// `rekey.json` as `Status` reads it: the same file.
+        pub(crate) fn reader(&self) -> super::RecordReader {
+            let file = self.file.clone();
+            super::RecordReader::new(move || {
+                Ok(file.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            })
+        }
+    }
+
+    /// The cell of a loop that carries the re-key, whose last look read
+    /// `last`. Its reader reads nothing: a test hands [`word`] the read.
+    pub(crate) fn carried(last: Option<Credentials>) -> StatusCell {
+        let cell = StatusCell::reading(super::RecordReader::new(|| Ok(None)));
+        cell.set(last);
+        cell
+    }
+
+    /// The word `Status` gives `label`'s row of `cell` with `rekey.json` as
+    /// `read` came back.
+    pub(crate) fn word(
+        cell: &StatusCell,
+        label: &str,
+        read: anyhow::Result<Option<Vec<u8>>>,
+    ) -> Option<Credentials> {
+        cell.word(label, &Snapshot::of(read))
     }
 
     impl super::Records for Records {
         fn read(&self) -> anyhow::Result<Option<Vec<u8>>> {
-            Ok(self.bytes.clone())
+            Ok(self.bytes())
         }
 
         fn try_lock(&mut self) -> anyhow::Result<Option<WritePermit>> {
@@ -1301,7 +1454,7 @@ pub(crate) mod testing {
                 "rekey.json is written only under the one-row lock"
             );
             self.log.effect("write")?;
-            self.bytes = Some(bytes.to_vec());
+            self.put(Some(bytes.to_vec()));
             self.log.push(format!(
                 "write {}{}",
                 entries_of(bytes),
@@ -1475,7 +1628,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::{
-        DAY, Fault, Log, NOW, Step, each_kind_of_live_work, fresh, name_of, token,
+        DAY, Fault, Log, NOW, Step, carried, each_kind_of_live_work, fresh, name_of, token,
     };
     use super::*;
     use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState, RotationKey};
@@ -1549,16 +1702,24 @@ mod tests {
             records.slot = Some(slot.clone());
             let mut tokens = testing::Tokens::holding(vec![(named(), held)], log.clone());
             tokens.slot = Some(slot.clone());
+            let carry = Carry::new(StatusCell::reading(records.reader()));
             Self {
                 records,
                 tokens,
                 server: testing::Server::new(fresh(Some(1), "g1"), steps, log.clone()),
                 slot,
-                carry: Carry::new(StatusCell::default()),
+                carry,
                 busy: Busy::IDLE,
                 settings: Settings::default(),
                 log,
             }
+        }
+
+        /// `contoso`'s `credentials` as `Status` reports them now: one read
+        /// of root's record through the loop's cell (#4876).
+        fn word(&self) -> Option<Credentials> {
+            let read = Snapshot::read(self.carry.status.reader().as_ref());
+            self.carry.status.word(LABEL, &read)
         }
 
         /// Step 1: the look before a connect attempt.
@@ -1591,8 +1752,8 @@ mod tests {
 
         /// The entry, as `rekey.json` holds it now; it parses.
         fn entry(&self) -> RekeyEntry {
-            let bytes = self.records.bytes.as_ref().expect("rekey.json is there");
-            let record: RekeyRecord = serde_json::from_slice(bytes).expect("rekey.json parses");
+            let bytes = self.records.bytes().expect("rekey.json is there");
+            let record: RekeyRecord = serde_json::from_slice(&bytes).expect("rekey.json parses");
             assert_eq!(record.v, RECORD_FORMAT);
             record
                 .entries
@@ -1619,7 +1780,7 @@ mod tests {
         fn restart(&mut self) {
             self.log.clear_fault();
             self.slot.set(self.file_token());
-            self.carry = Carry::new(StatusCell::default());
+            self.carry = Carry::new(StatusCell::reading(self.records.reader()));
         }
     }
 
@@ -2120,13 +2281,9 @@ mod tests {
         let log = Log::default();
         let server = testing::Server::new(fresh(Some(1), "g1"), vec![], log.clone());
         let slot = TokenSlot::new(g0);
-        let rekey = Rekey::new(
-            Settings::default(),
-            Box::new(testing::Records::new(
-                record(RekeyState::Pending, None),
-                log.clone(),
-            )),
-        );
+        let records = testing::Records::new(record(RekeyState::Pending, None), log.clone());
+        let reader = records.reader();
+        let rekey = Rekey::new(Settings::default(), Box::new(records), reader);
         rekey.bind(Bound {
             label: LABEL.into(),
             slot: slot.clone(),
@@ -2330,5 +2487,200 @@ mod tests {
         assert_eq!(asked.len(), 1, "{:?}", r.log.events());
         assert_eq!(asked[0].1, KEY);
         assert_eq!(r.entry().state, RekeyState::Done);
+    }
+
+    /// `rekey.json` with one entry for each `(label, state)`, a `requested`
+    /// one with its key.
+    fn record_of(entries: &[(&str, RekeyState)]) -> Vec<u8> {
+        serde_json::to_vec_pretty(&RekeyRecord {
+            v: RECORD_FORMAT,
+            entries: entries
+                .iter()
+                .map(|(label, state)| RekeyEntry {
+                    label: (*label).into(),
+                    server_url: SERVER.into(),
+                    tenant_id: format!("t-{label}"),
+                    agent_id: format!("a-{label}"),
+                    from_gen: 0,
+                    state: *state,
+                    rotation_key: (*state == RekeyState::Requested)
+                        .then(|| RotationKey::new(KEY.into())),
+                    release: "test".into(),
+                    at: "2026-12-05T00:00:00Z".into(),
+                })
+                .collect(),
+        })
+        .unwrap()
+    }
+
+    /// Every word a loop's last look can leave in its cell.
+    const LAST_LOOKS: [Option<Credentials>; 4] = [
+        None,
+        Some(Credentials::Current),
+        Some(Credentials::RekeyPending),
+        Some(Credentials::RekeyRefused),
+    ];
+
+    /// #4876 — an entry another writer records while the loop is connected,
+    /// between two of its polls (root's daemon's start past its gate, as F8
+    /// read it): `Status` reads `rekey_pending` for it at once, from the
+    /// record. The loop's own last look still reads `current`, so its next
+    /// poll is the idle one, and that poll is the entry's first look: the
+    /// re-key's own timing is as before. Once the look has finished it,
+    /// `current`.
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_recorded_while_the_loop_is_connected_reads_rekey_pending_at_once() {
+        let mut r = Rig::new(RekeyState::Pending, None, vec![]);
+        r.records.put(None);
+        r.look().await;
+        assert_eq!(r.carry.status.get(), Some(Credentials::Current));
+        assert_eq!(r.word(), Some(Credentials::Current), "nothing recorded");
+
+        r.records.put(Some(record(RekeyState::Pending, None)));
+        assert_eq!(
+            r.word(),
+            Some(Credentials::RekeyPending),
+            "recorded while connected: at once"
+        );
+        assert_eq!(
+            r.carry.status.get(),
+            Some(Credentials::Current),
+            "the loop's own last look, which its poll period follows, is as it was"
+        );
+        assert!(r.asked().is_empty(), "{:?}", r.log.events());
+
+        assert!(r.due().await, "the next poll is the entry's first look");
+        assert_eq!(r.word(), Some(Credentials::RekeyPending));
+        r.look().await;
+        assert_eq!(r.asked().len(), 1, "{:?}", r.log.events());
+        assert_eq!(r.entry().state, RekeyState::Done);
+        assert_eq!(r.word(), Some(Credentials::Current), "done");
+    }
+
+    /// #4876 — a record `Status` cannot read never reads `current`: it is not
+    /// reported, whatever the loop's last look read. Bytes that do not parse,
+    /// a later format and a field this release does not know, through the
+    /// loop's own reader after a look that read `current`; and a read that
+    /// fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_does_not_read_is_never_current() {
+        for (what, bytes) in [
+            ("bytes that do not parse", b"{".to_vec()),
+            ("a later format", br#"{"v":2,"entries":[]}"#.to_vec()),
+            (
+                "a field this release does not know",
+                br#"{"v":1,"entries":[],"more":1}"#.to_vec(),
+            ),
+        ] {
+            let mut r = Rig::new(RekeyState::Pending, None, vec![]);
+            r.records.put(None);
+            r.look().await;
+            assert_eq!(r.carry.status.get(), Some(Credentials::Current), "{what}");
+            r.records.put(Some(bytes));
+            assert_eq!(r.word(), None, "{what}");
+        }
+        for last in LAST_LOOKS {
+            let read = Snapshot::of(Err(anyhow::anyhow!("permission denied")));
+            assert_eq!(carried(last).word(LABEL, &read), None, "{last:?}");
+        }
+    }
+
+    /// #4876 — an entry's state gives the word, whatever the loop's last look
+    /// read: `pending` and `requested` read `rekey_pending`, `refused`
+    /// `rekey_refused`, and `done` and `moot` `current`. The first entry of
+    /// the label decides, as it does for the loop's look.
+    #[test]
+    fn an_entrys_state_gives_the_word_whatever_the_last_look_read() {
+        for (state, word) in [
+            (RekeyState::Pending, Credentials::RekeyPending),
+            (RekeyState::Requested, Credentials::RekeyPending),
+            (RekeyState::Refused, Credentials::RekeyRefused),
+            (RekeyState::Done, Credentials::Current),
+            (RekeyState::Moot, Credentials::Current),
+        ] {
+            let read = Snapshot::of(Ok(Some(record_of(&[
+                ("other", RekeyState::Refused),
+                (LABEL, state),
+                (LABEL, RekeyState::Pending),
+            ]))));
+            for last in LAST_LOOKS {
+                assert_eq!(
+                    carried(last).word(LABEL, &read),
+                    Some(word),
+                    "{state:?} after {last:?}"
+                );
+            }
+        }
+    }
+
+    /// #4876 — with nothing recorded for the enrollment, no `rekey.json` or
+    /// no entry of its label, the word is as before: not reported before the
+    /// loop's first look, `current` once it has looked. An inert handle's
+    /// cell reads no record and reports none, and a call that read nothing
+    /// reports what the loop's last look read.
+    #[tokio::test(start_paused = true)]
+    async fn with_nothing_recorded_the_word_is_as_before() {
+        let mut r = Rig::new(RekeyState::Pending, None, vec![]);
+        r.records.put(None);
+        assert_eq!(r.word(), None, "before the loop's first look");
+        r.look().await;
+        assert_eq!(r.word(), Some(Credentials::Current), "after it");
+        r.records
+            .put(Some(record_of(&[("other", RekeyState::Pending)])));
+        assert_eq!(
+            r.word(),
+            Some(Credentials::Current),
+            "another label's entry"
+        );
+        assert_eq!(carried(None).word(LABEL, &Snapshot::of(Ok(None))), None);
+
+        let inert = Rekey::inert().status();
+        assert!(inert.reader().is_none(), "an inert cell reads no record");
+        let pending = Snapshot::of(Ok(Some(record(RekeyState::Pending, None))));
+        assert_eq!(inert.word(LABEL, &pending), None);
+        for last in LAST_LOOKS {
+            assert_eq!(carried(last).word(LABEL, &Snapshot::read(None)), last);
+        }
+    }
+
+    /// #4876 — an entry that is gone from the record, as a `--revert` removes
+    /// `rekey.json` last, reads `current` at once, never the `rekey_pending`
+    /// or `rekey_refused` the loop's last look read before it went.
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_gone_from_the_record_reads_current_at_once() {
+        for state in [RekeyState::Pending, RekeyState::Refused] {
+            let mut r = Rig::new(state, None, vec![]);
+            r.settings.enabled = false;
+            r.look().await;
+            assert_eq!(r.carry.status.get(), Some(word_of(state)), "{state:?}");
+            r.records.put(None);
+            assert_eq!(r.word(), Some(Credentials::Current), "{state:?}");
+        }
+    }
+
+    /// #4876 — the re-key's own timing is as before: step 2's poll follows
+    /// what the loop's own last look read, never `Status`'s word.
+    #[test]
+    fn the_poll_follows_the_loops_own_look_not_the_record() {
+        let records = testing::Records::new(record(RekeyState::Pending, None), Log::default());
+        let reader = records.reader();
+        let rekey = Rekey::new(Settings::default(), Box::new(records), reader);
+        let cell = rekey.status();
+        // The loop's last look, before the entry was recorded.
+        cell.set(Some(Credentials::Current));
+        let read = Snapshot::read(cell.reader().as_ref());
+        assert_eq!(cell.word(LABEL, &read), Some(Credentials::RekeyPending));
+        assert_eq!(rekey.poll_every(), POLL_IDLE);
+        cell.set(Some(Credentials::RekeyPending));
+        assert_eq!(rekey.poll_every(), POLL_WAITING);
+    }
+
+    /// #4876 — root's daemon's handle reads root's record for `Status` on a
+    /// Mac, and is inert on every other system.
+    #[test]
+    fn root_daemons_handle_reads_the_record_on_a_mac_only() {
+        let rekey = Rekey::for_root_daemon(Settings::default());
+        assert_eq!(rekey.active(), cfg!(target_os = "macos"));
+        assert_eq!(rekey.status().reader().is_some(), cfg!(target_os = "macos"));
     }
 }

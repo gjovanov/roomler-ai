@@ -66,6 +66,10 @@ pub mod gate;
 /// #3272 — the pump's side of [`ScreenCapture::next_frame`]'s contract.
 pub mod pace;
 
+/// FR-135 R4b — the capture stage: a thread of its own that asks the capture
+/// at the cadence and hands the newest frame over a one-frame slot.
+pub mod stage;
+
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
 
@@ -707,6 +711,18 @@ pub trait ScreenCapture: Send {
     /// rate proven on one backend is no evidence for another.
     fn backend(&self) -> &'static str {
         "unknown"
+    }
+
+    /// FR-135 R4b (§6.9) — this capture's rung on the capture ladder: its
+    /// backend, or, for a capture that falls back inside itself, the arm it
+    /// captures on now. The SYSTEM-context capture falls from DXGI to GDI and
+    /// climbs back in its own worker while its `backend` stays
+    /// `system-context`, so it names the arm here. The capture stage reads it
+    /// after every ask and at a reopen, and a change is one ladder step.
+    /// `backend` stays what it is: the rate class, the heartbeat and the plan's
+    /// encoder line read it.
+    fn rung(&self) -> &'static str {
+        self.backend()
     }
 
     /// FR-119 P2b-3 — the captured display's refresh rate in Hz, read once at
