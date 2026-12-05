@@ -1691,7 +1691,7 @@ first detach (FR-138's M3).
 
 **The claim** (`begin_connection`, `kept.rs:239`, at the hello, `signaling.rs:2465`). The hello says
 `tunnel-resume` while the switch is on (`apply_tunnel_resume_word`, `kept.rs:88`, by equality, from
-`Announcer::caps`, `signaling.rs:8995`) and names every kept session once, oldest session id first, as
+`Announcer::caps`, `signaling.rs:9043`) and names every kept session once, oldest session id first, as
 `{session_id, role: exit}` (`kept_tunnels`, `signaling.rs:2544`). Before the hello the device ends what can no longer
 be claimed: everything when it reads its switch off, and otherwise each session past its deadline or whose QUIC
 connection ended, and each past the first 256 (`MAX_CLAIMS`, `kept.rs:56`, the server's `MAX_TUNNEL_CLAIMS`). What

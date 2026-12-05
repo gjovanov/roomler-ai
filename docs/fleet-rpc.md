@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10014`](../agents/roomlerd/src/signaling.rs#L10014)).
+(`withdraw_exec`, [`signaling.rs:10062`](../agents/roomlerd/src/signaling.rs#L10062)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,

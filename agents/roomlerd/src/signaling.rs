@@ -8771,14 +8771,62 @@ fn stub_displays() -> Vec<DisplayInfo> {
     crate::displays::enumerate()
 }
 
+/// What [`access_ends`] reads, after one of `tunnel_core::env::PREFIXES`.
+const ACCESS_ENDS_SWITCH: &str = "ACCESS_ENDS";
+
 /// FR-163 P2 — the device's switch for ending a granted session at the
 /// server's word (`ROOMLERD_ACCESS_ENDS`, default on). Read at each
 /// announcement ([`Announcer::now`]): off withdraws `ssh-revoke`
 /// ([`apply_revoke_word`]), so the server sends this device no
 /// `rc:ssh.revoke`, and a frame that still arrives ends nothing. Every build
-/// reads it; only a build with the `ssh-server` feature says the word.
+/// reads it; only a build with the `ssh-server` feature says the word. It
+/// changes only with the daemon's environment or config, so at a restart.
+///
+/// A process reads it from its own environment, and a worker the Windows
+/// service host started as the person also from the service's `Environment`
+/// value ([`service_allows_access_ends`]): off in either is off.
 pub(crate) fn access_ends() -> bool {
-    tunnel_core::env::flag("ACCESS_ENDS", true)
+    tunnel_core::env::flag(ACCESS_ENDS_SWITCH, true) && service_allows_access_ends()
+}
+
+/// FR-163 P2 — a worker the service host started as the person runs from the
+/// person's own environment block, which leaves the service's `Environment`
+/// value out (`win_service::supervisor::spawn_in_session`), so it reads the
+/// switch there as well (`service_access_ends`), as #3814 reads the
+/// companion's. The SystemContext worker runs from the host's own block, and
+/// reads its own environment alone.
+#[cfg(target_os = "windows")]
+fn service_allows_access_ends() -> bool {
+    let as_the_person = crate::supervision::current()
+        == Some(crate::supervision::Supervision::WindowsScm)
+        && crate::win_identity::own_token_is_local_system() != Some(true);
+    !as_the_person || service_access_ends()
+}
+
+/// Every other process reads its own environment alone.
+#[cfg(not(target_os = "windows"))]
+fn service_allows_access_ends() -> bool {
+    true
+}
+
+/// FR-163 P2 — [`access_ends`] in this install's service `Environment` value
+/// ([`crate::companion::switch_on_in`]), as the service host was given it.
+/// The host's environment is fixed from its start, and a stop of the service
+/// ends its worker, so the first read that succeeds stands for this process's
+/// life. A read that fails leaves the switch on, and the next announcement
+/// reads again.
+#[cfg(target_os = "windows")]
+fn service_access_ends() -> bool {
+    static READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = READ.get() {
+        return *on;
+    }
+    match crate::win_service::environment::read_service_env() {
+        Ok(env) => {
+            *READ.get_or_init(|| crate::companion::switch_on_in(Some(&env), ACCESS_ENDS_SWITCH))
+        }
+        Err(_) => crate::companion::switch_on_in(None, ACCESS_ENDS_SWITCH),
+    }
 }
 
 /// FR-163 P2 — take `ssh-revoke` out of `rpc` while [`access_ends`] is off,
@@ -15040,6 +15088,47 @@ mod announce_tests {
         let mut rpc = vec![RpcCap::Ssh.wire().to_string()];
         super::apply_revoke_word(&mut rpc, true);
         assert_eq!(rpc, vec![RpcCap::Ssh.wire().to_string()]);
+    }
+
+    /// FR-163 P2 — the switch in a service's `Environment` value, as a worker
+    /// the Windows service host started as the person reads it: off under the
+    /// first of `node_env`'s prefixes it is named with, in any case, read as
+    /// `flag` reads it. A value that names another switch, a retired
+    /// spelling, or a value that could not be read leaves it on.
+    #[test]
+    fn the_services_environment_says_whether_access_ends() {
+        let on = |entries: &[(&str, &str)]| {
+            let env: Vec<(String, String)> = entries
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            crate::companion::switch_on_in(Some(&env), super::ACCESS_ENDS_SWITCH)
+        };
+        for value in ["0", "off", "No", " false "] {
+            assert!(
+                !on(&[("Path", "x"), ("ROOMLERD_ACCESS_ENDS", value)]),
+                "{value:?}"
+            );
+        }
+        assert!(!on(&[("roomlerd_access_ends", "0")]));
+        assert!(!on(&[("ROOMLER_NODE_ACCESS_ENDS", "0")]));
+        assert!(on(&[
+            ("ROOMLERD_ACCESS_ENDS", "1"),
+            ("ROOMLER_NODE_ACCESS_ENDS", "0"),
+        ]));
+        for value in ["1", "", "garbage"] {
+            assert!(on(&[("ROOMLERD_ACCESS_ENDS", value)]), "{value:?}");
+        }
+        for retired in tunnel_core::env::RETIRED_PREFIXES {
+            let name = format!("{retired}ACCESS_ENDS");
+            assert!(on(&[(name.as_str(), "0")]), "{name}");
+        }
+        assert!(on(&[("ROOMLERD_COMPANION_SYNC", "0")]), "another switch");
+        assert!(on(&[]));
+        assert!(crate::companion::switch_on_in(
+            None,
+            super::ACCESS_ENDS_SWITCH
+        ));
     }
 }
 #[cfg(test)]

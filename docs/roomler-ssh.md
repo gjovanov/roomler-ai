@@ -868,7 +868,7 @@ flowchart TD
 
 | | Linux | macOS |
 |---|---|---|
-| Who is at the screen | the user of logind's `ActiveSession` on `seat0`, if its `Class` is `user` ([`companion.rs:5201`](../agents/roomlerd/src/companion.rs#L5201)) | the owner of `/dev/console`, which loginwindow hands to whoever logs in at the GUI, read as the pkg's postinstall reads it ([`companion.rs:2200`](../agents/roomlerd/src/companion.rs#L2200)) |
+| Who is at the screen | the user of logind's `ActiveSession` on `seat0`, if its `Class` is `user` ([`companion.rs:5211`](../agents/roomlerd/src/companion.rs#L5211)) | the owner of `/dev/console`, which loginwindow hands to whoever logs in at the GUI, read as the pkg's postinstall reads it ([`companion.rs:2210`](../agents/roomlerd/src/companion.rs#L2210)) |
 | Nobody, when | no logind, no `seat0`, an empty seat, a greeter (GDM's `gdm` at the login screen) | the login window (`root`), or a system account (`_mbsetupuser` during Setup Assistant) |
 | A text console counts | yes: a login on the machine's own VT is a person at its screen | not applicable |
 
@@ -1718,11 +1718,17 @@ sequenceDiagram
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:4999`](../agents/roomlerd/src/encode/caps.rs#L4999)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
-  [`signaling.rs:8780`](../agents/roomlerd/src/signaling.rs#L8780);
-  `apply_revoke_word`, [`:8787`](../agents/roomlerd/src/signaling.rs#L8787)).
+  [`signaling.rs:8788`](../agents/roomlerd/src/signaling.rs#L8788);
+  `apply_revoke_word`, [`:8835`](../agents/roomlerd/src/signaling.rs#L8835)).
   The device reads its switch at each announcement, and the switch changes
-  only with the daemon's environment or config, so at a restart. While the
-  switch is off, a frame that still arrives ends nothing. The server
+  only with the daemon's environment or config, so at a restart. On a Windows
+  service install it is set in the service's `Environment` value, where the
+  daemon's other settings go: a worker the service host starts as the person
+  runs from the person's own environment, so it reads that value as well, and
+  off in either is off (`service_allows_access_ends`,
+  [`signaling.rs:8799`](../agents/roomlerd/src/signaling.rs#L8799); the reader,
+  `switch_on_in`, [`companion.rs:633`](../agents/roomlerd/src/companion.rs#L633)).
+  While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
   [`:1050`](../crates/modules/fleet/src/socket.rs#L1050)), and matches it by
@@ -1777,7 +1783,9 @@ and so does a session past the registry's bound
 (`past_the_registry_bound_a_session_ends_as_it_authenticates`), and a granted
 session's deadline runs from the moment it authenticates.
 `signaling::announce_tests::the_revoke_word_follows_the_build_and_the_switch`
-locks the verb and its switch.
+locks the verb and its switch, and
+`signaling::announce_tests::the_services_environment_says_whether_access_ends`
+the switch as a service's `Environment` value names it.
 
 ### Operator consent (P5d — shipped)
 

@@ -149,7 +149,7 @@ The server logs each revive: `enroll: a removed device enrolled again and starts
 
 ### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1386`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:9938`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1873`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1386`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:9986`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1873`).
 
 Before #2267 the kick took the device out of the hub, with no goodbye.
 
