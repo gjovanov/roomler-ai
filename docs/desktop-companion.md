@@ -289,7 +289,7 @@ On Windows, when the device service is registered machine-wide (`scmService`), t
 uses the machine config only when this process judged it the machine's as found, by the rule
 `roomlerd re-enroll` and `roomlerd org` load it with (#3666,
 [`security-baseline.md`](security-baseline.md)), through the one open it reads it by
-(`config::read_machine_config`, `crates/agent-core/src/config.rs:5179`; `active_config_in`,
+(`config::read_machine_config`, `crates/agent-core/src/config.rs:5335`; `active_config_in`,
 `agents/roomler-desktop/src/commands.rs:461`), with the check always on, whatever
 `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's). Choosing and reading the
 machine config repairs nothing, reads no copy and writes nothing in the machine folder. A
@@ -4290,7 +4290,7 @@ did not. A root daemon starts it on three roads, and all three build the same un
 (`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:4974`): the tray's start for a
 prompt (`start_tray`, `companion.rs:2394`, §10.2), FR-117's restart after an update
 (`restart_replaced`, `agents/roomlerd/src/companion/package_sync.rs:417`) and the post-install
-first run (`agents/roomlerd/src/companion/launch_once.rs:585`), the last two through
+first run (`agents/roomlerd/src/companion/launch_once.rs:688`), the last two through
 `systemd_run_command` (`agents/roomlerd/src/companion.rs:4797`). For a root daemon that is a
 transient **system** unit, which inherits nothing of the desktop; its environment was logind's
 four variables (`XDG_RUNTIME_DIR`, the session bus, `DISPLAY`, `WAYLAND_DISPLAY`) and nothing

@@ -21,7 +21,9 @@
 //! | [`HeldPath::sealed_dir`], [`HeldPath::walk_sealed`] | as `walk`, and a folder that is not there is made with the seal's descriptor in its `OBJECT_ATTRIBUTES`; the last name gets the leaf policy |
 //! | [`HeldPath::open_or_make_dir`] | one name, opened as it is (a link refused) or made with the seal's descriptor when it is not there; no leaf policy, for a folder another's repair keeps (#3956: the machine config's `peer-auth`) |
 //! | [`HeldPath::machine`] | `base(machine_program_data())`, then down the names of a machine-tree folder; the machine folder and its parent are only opened (made sealed when absent) |
+//! | [`HeldPath::machine_owned`], [`HeldPath::machine_owned_if_there`] | P3a's writers of the machine folder's files and of its parent's: `machine`'s walk from a given base, and the parent and the machine folder must each be owned by an administrator of this computer, else [`Why::Foreign`] before anything is made, sealed, moved or written; `_if_there` makes nothing |
 //! | [`HeldPath::write_file`] | a fresh temp file (`FILE_CREATE`), written and flushed, renamed onto the name relative to the held folder; on failure the temp is deleted by handle |
+//! | [`HeldPath::write_temp`], [`HeldTemp::place`], [`HeldPath::write_file_through`] | `write_file`'s two halves under a temp name the caller gives (a plain file left there deleted by handle first, anything else there refused), so the caller acts between them; the rename replaces, or takes the name only where no entry has it |
 //! | [`HeldPath::append_file`] | for logs: a file there must be a plain file of one link owned by SYSTEM or Administrators, else it is deleted by handle and made again |
 //! | [`HeldPath::read_file`], [`HeldPath::entries`] | read below the held folder, never through a link |
 //! | [`HeldPath::remove_file`], [`HeldPath::remove_empty_dir`], [`HeldPath::rename_file`] | opened below the held folder and acted on through that handle |
@@ -318,6 +320,37 @@ impl std::fmt::Debug for HeldPath {
     }
 }
 
+/// FR-145 P3a — a file [`HeldPath::write_temp`] made and wrote below a held
+/// folder, not yet renamed onto its name. Deleted by its handle when dropped
+/// unplaced.
+pub struct HeldTemp<'a> {
+    folder: &'a HeldPath,
+    file: Option<File>,
+}
+
+impl HeldTemp<'_> {
+    /// Rename the file onto `name`, relative to the folder's handle
+    /// (`FileRenameInformation`). `replace`: a file or a file link at `name`
+    /// is replaced as a name, never written through. Without it, the name is
+    /// taken only where no entry has it, and one there is left as it is. A
+    /// rename that fails deletes the file by its handle.
+    pub fn place(mut self, name: &str, replace: bool) -> Result<(), Refusal> {
+        let file = self.file.take().expect("placed once");
+        rename_by_handle(&file, self.folder.handle(), name, replace).map_err(|code| {
+            let _ = dispose(&file);
+            self.folder.refuse_at(name, why_of(code, Kind::File))
+        })
+    }
+}
+
+impl Drop for HeldTemp<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = dispose(&file);
+        }
+    }
+}
+
 /// How a walk opens the next name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -468,6 +501,15 @@ impl HeldPath {
     /// a reader running as a person reaches a folder Users may read below one
     /// they may not list; the last name is always held whole.
     pub fn walk(&self, names: &[&str]) -> Result<Option<Self>, Refusal> {
+        Ok(self.walk_to(names)?.map(Self::ready))
+    }
+
+    /// FR-145 P3a — [`HeldPath::walk`] for the opens of the repair, the
+    /// adoption, the parent's seal and a save's close
+    /// (`machine_tree::open_by_walk`), which change an entry below the folder
+    /// it holds rather than write in it: a test's swap between a writer's
+    /// check and its use is not theirs to run.
+    pub(super) fn walk_to(&self, names: &[&str]) -> Result<Option<Self>, Refusal> {
         let Some((last, through)) = names.split_last() else {
             return Err(self.refuse(Why::NotFolder));
         };
@@ -480,9 +522,7 @@ impl HeldPath {
             }
         }
         let at = held.as_ref().unwrap_or(self);
-        Ok(at
-            .step(last, Step::Open { through: false })?
-            .map(Self::ready))
+        at.step(last, Step::Open { through: false })
     }
 
     /// The folder `name` below this one, made with `seal`'s descriptor in its
@@ -589,6 +629,56 @@ impl HeldPath {
             let _ = dispose(&file);
         }
         written
+    }
+
+    /// FR-145 P3a — the first half of [`HeldPath::write_file`], under a temp
+    /// name the caller gives (the machine config's own,
+    /// `config.toml.tmp.<pid>`), so the caller can act between the write and
+    /// the rename: a plain file left under `temp` is deleted by its own handle
+    /// first, and anything else there (a folder, a link) is a refusal naming
+    /// it. The file is made with `FILE_CREATE` and `seal`'s descriptor,
+    /// written and flushed. [`HeldTemp::place`] renames it; dropped unplaced,
+    /// it is deleted by its handle.
+    pub fn write_temp(
+        &self,
+        temp: &str,
+        bytes: &[u8],
+        seal: Seal,
+    ) -> Result<HeldTemp<'_>, Refusal> {
+        self.remove_file(temp)?;
+        let (file, _) = self.make(
+            temp,
+            GENERIC_WRITE | DELETE | READ_CONTROL,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            seal,
+        )?;
+        let written = (&file)
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| self.refuse_at(temp, Why::Io(e)));
+        match written {
+            Ok(()) => Ok(HeldTemp {
+                folder: self,
+                file: Some(file),
+            }),
+            Err(refusal) => {
+                let _ = dispose(&file);
+                Err(refusal)
+            }
+        }
+    }
+
+    /// FR-145 P3a — [`HeldPath::write_temp`] and [`HeldTemp::place`] in one.
+    pub fn write_file_through(
+        &self,
+        temp: &str,
+        name: &str,
+        bytes: &[u8],
+        seal: Seal,
+        replace: bool,
+    ) -> Result<(), Refusal> {
+        self.write_temp(temp, bytes, seal)?.place(name, replace)
     }
 
     /// `FILE_CREATE` straight into `name`, made with `seal`'s descriptor: the
@@ -1081,6 +1171,36 @@ impl HeldPath {
         Ok(Some(file))
     }
 
+    /// FR-145 P3a — the entry `name` below this folder, of either kind,
+    /// opened as itself (a link as the link, never what it leads to) with
+    /// `access` and its attributes, its final path checked: for the opens of
+    /// `machine_tree::open_by_walk`, which judge its kind themselves and
+    /// change its owner or DACL through the handle. `Ok(None)`: it is not
+    /// there.
+    pub(super) fn open_any_below(&self, name: &str, access: u32) -> Result<Option<File>, Below> {
+        let file = match open_below(
+            self.handle(),
+            name,
+            access | READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+        ) {
+            Ok((file, _)) => file,
+            Err(code) if is_absent(code) => return Ok(None),
+            Err(code) => {
+                // SAFETY: a pure conversion of a status code.
+                let dos = unsafe { RtlNtStatusToDosError(code) };
+                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos as i32)));
+            }
+        };
+        let final_path = final_path(&file).map_err(Below::Failed)?;
+        if !same_path(&final_path, &self.checked.join(name)) {
+            return Err(Below::Elsewhere(final_path));
+        }
+        Ok(Some(file))
+    }
+
     fn open_entry_raw(&self, name: &str, access: u32, options: u32) -> Result<File, i32> {
         open_below(
             self.handle(),
@@ -1164,6 +1284,15 @@ fn not_found() -> std::io::Error {
 enum Kind {
     Dir,
     File,
+}
+
+/// Why [`HeldPath::open_any_below`] opened nothing.
+#[derive(Debug)]
+pub(super) enum Below {
+    /// The system's answer to the open.
+    Failed(std::io::Error),
+    /// It opened, and its final path is not the name it was reached by.
+    Elsewhere(PathBuf),
 }
 
 fn is_absent(code: i32) -> bool {

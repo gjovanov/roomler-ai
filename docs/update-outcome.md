@@ -379,7 +379,7 @@ inside the window (0 once the last crash is older), `window_secs` (600),
 
 | `state` | When | The device's marker |
 |---|---|---|
-| `rollback_failed` | an attention sentinel `rollback_failed` accuses the running build, by FR-53's rule (`notify::rollback_accuses`, `crates/agent-core/src/notify.rs:222`). Windows raises it whenever the ladder trips, since its installer cannot go back; Linux and macOS when the rollback's install could not run (`docs/remote-control.md` §19.3) | `crash loop: 0.4.240`, red |
+| `rollback_failed` | an attention sentinel `rollback_failed` accuses the running build, by FR-53's rule (`notify::rollback_accuses`, `crates/agent-core/src/notify.rs:274`). Windows raises it whenever the ladder trips, since its installer cannot go back; Linux and macOS when the rollback's install could not run (`docs/remote-control.md` §19.3) | `crash loop: 0.4.240`, red |
 | `rolled_back` | the ladder's `rollback_attempted` is set **and** the running build is its `last_known_good_version` | `rolled back to 0.4.239`, amber |
 | `crashing` | crashes inside the window: the ladder's `crash_count`, while its last crash is at most `CRASH_WINDOW_SECS` (10 min) old | `2 crashes in 10 min`, amber |
 | `ok` | none of these | none |

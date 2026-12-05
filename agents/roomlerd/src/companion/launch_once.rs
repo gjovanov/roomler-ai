@@ -15,6 +15,15 @@
 //! This module holds the decision (pure, table-tested) and the marker
 //! handling; `super::launch_once_after_install` drives it with real facts.
 //!
+//! On Windows the SCM host's marker, and a SYSTEM worker's, sit in the
+//! machine folder beside the machine config. FR-145 P3a — that marker is made
+//! and released by handle, below the machine folder held at the end of a walk
+//! from `%PROGRAMDATA%` ([`record_in`]): never through a link, never in a
+//! parent or machine folder owned by an account other than an administrator,
+//! and made with SYSTEM and Administrators alone. A per-user worker's marker
+//! beside its own config is written by path. `ROOMLERD_MACHINE_TREE_HELD=0`
+//! writes the machine one by path too, with one WARN.
+//!
 //! macOS compiles the decision but never drives it — the `.pkg`'s LaunchAgent
 //! already opens the companion after install and at login — hence the
 //! dead-code allowance there and only there.
@@ -160,12 +169,37 @@ fn machine_base_of(path: &Path) -> Option<std::path::PathBuf> {
 /// [`record`] for a marker in the machine folder below `machine` (the
 /// machine's `%PROGRAMDATA%`, or a test's stand-in), or, with `None`, anywhere
 /// else.
+///
+/// FR-145 P3a — a marker in the machine folder is made below that folder,
+/// held by its own handle at the end of a walk from `machine`
+/// (`machine_tree::HeldPath::machine_owned`): never through a link, and
+/// refused, with nothing made, when the parent or the machine folder is owned
+/// by an account other than an administrator. `FILE_CREATE` is the arbiter
+/// there, as `create_new` is by path, and the marker is made with SYSTEM and
+/// Administrators alone. With `ROOMLERD_MACHINE_TREE_HELD=0`, by path, with
+/// one WARN.
 pub(crate) fn record_in(
     machine: Option<&Path>,
     path: &Path,
     outcome: &str,
 ) -> std::io::Result<bool> {
     use std::io::Write;
+    #[cfg(target_os = "windows")]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("launch marker")
+    {
+        use roomler_node_core::machine_tree::{HeldPath, Seal};
+        let folder = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other(format!("{} has no folder", path.display())))?;
+        let held = HeldPath::machine_owned(base, folder, Seal::Private)?;
+        return Ok(held.write_file_new(
+            marker_name(path)?,
+            marker_body(outcome).as_bytes(),
+            Seal::Private,
+        )?);
+    }
+    #[cfg(not(target_os = "windows"))]
     let _ = machine;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -178,22 +212,35 @@ pub(crate) fn record_in(
         .open(path)
     {
         Ok(mut f) => {
-            let at_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let body = serde_json::json!({
-                "outcome": outcome,
-                "at_unix": at_unix,
-                "version": env!("CARGO_PKG_VERSION"),
-            });
-            f.write_all(body.to_string().as_bytes())?;
+            f.write_all(marker_body(outcome).as_bytes())?;
             f.sync_all()?;
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// What a marker holds: the decision, when, and the version that made it.
+fn marker_body(outcome: &str) -> String {
+    let at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    serde_json::json!({
+        "outcome": outcome,
+        "at_unix": at_unix,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+/// The marker's own name, for a write below the folder that holds it.
+#[cfg(target_os = "windows")]
+fn marker_name(path: &Path) -> std::io::Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other(format!("{} has no file name", path.display())))
 }
 
 /// Write the marker FIRST, then `spawn` — and never `spawn` when the write
@@ -230,7 +277,23 @@ pub(crate) fn launch_behind_marker_in(
 }
 
 /// Remove the marker at `path` ([`record_in`]'s `machine`). Best-effort.
+/// FR-145 P3a — one in the machine folder is removed below that folder, held
+/// by the same walk, which makes nothing: never through a link.
 fn release(machine: Option<&Path>, path: &Path) {
+    #[cfg(target_os = "windows")]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("launch marker")
+    {
+        if let Some(folder) = path.parent()
+            && let Ok(name) = marker_name(path)
+            && let Ok(Some(held)) =
+                roomler_node_core::machine_tree::HeldPath::machine_owned_if_there(base, folder)
+        {
+            let _ = held.remove_file(name);
+        }
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
     let _ = machine;
     let _ = std::fs::remove_file(path);
 }
@@ -993,12 +1056,12 @@ mod tests {
         const CHECKED: &str = "held switch case: checked";
 
         /// With `ROOMLERD_MACHINE_TREE_HELD=0` this crate's writers in the
-        /// machine's `%PROGRAMDATA%` write by path, as before they held their
-        /// folders: the launch marker, the SystemContext attempt record and
-        /// the peer-presence lock are written, the marker and the lock with
-        /// what their folders hand down, and each site logs one WARN that
-        /// names the switch. Every worker writes the lock. The case runs in a
-        /// child process of this test binary, which the switch is set for.
+        /// machine's `%PROGRAMDATA%` write by path: the launch marker, the
+        /// SystemContext attempt record and the peer-presence lock are
+        /// written, the marker and the lock with what their folders hand
+        /// down, and each site logs one WARN that names the switch. Every
+        /// worker writes the lock. The case runs in a child process of this
+        /// test binary, which the switch is set for.
         #[test]
         fn with_the_switch_at_0_the_machine_folder_is_written_by_path() {
             const NAME: &str = "with_the_switch_at_0_the_machine_folder_is_written_by_path";

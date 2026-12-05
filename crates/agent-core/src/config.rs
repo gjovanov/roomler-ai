@@ -4238,11 +4238,22 @@ pub fn unreadable_copy_path(path: &std::path::Path) -> PathBuf {
 /// #3609 — into a new file of its own (`machine_tree::create_fresh`): a file
 /// left under that name would keep its owner and DACL through a copy into it.
 /// At the machine-global location on Windows it gets SYSTEM and Administrators
-/// alone through its handle, as the config does.
+/// alone through its handle, as the config does. FR-145 P3a — there it is
+/// written below the machine folder's handle ([`hold_for_a_save`]): made with
+/// SYSTEM and Administrators alone, flushed, and renamed onto its name
+/// relative to that handle; a refused hold writes nothing.
 pub fn keep_unreadable(path: &std::path::Path) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
     let dest = unreadable_copy_path(path);
     let bytes = std::fs::read(path)?;
+    #[cfg(windows)]
+    if let Some(held) =
+        hold_for_a_save(path).map_err(|e| std::io::Error::other(format!("{e:#}")))?
+    {
+        let name = name_of(&dest).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        held.write_file(&name, &bytes, crate::machine_tree::Seal::Private)?;
+        return Ok(dest);
+    }
     let mut copy = crate::machine_tree::create_fresh(&dest)?;
     copy.write_all(&bytes)?;
     copy.sync_all()?;
@@ -4810,6 +4821,16 @@ fn unknown_keys_said(raw: &str) -> Option<String> {
     (!keys.is_empty()).then(|| keys.join(", "))
 }
 
+/// Write `cfg` at `path` ([`save_with_base`], the file at `path` its base).
+///
+/// The machine-global config on Windows (`%ProgramData%\roomler\roomler`,
+/// [`crate::machine_tree`]) is saved by handle (FR-145 P3a): the machine
+/// folder is held first, at the end of a walk from `%ProgramData%` that
+/// refuses a link and a parent or machine folder owned by an account other
+/// than an administrator; the temp file, the `.prev` rotation, the rename
+/// onto `config.toml` and the copy of a config that does not load
+/// ([`keep_unreadable`]) all go below that handle, under the names a save by
+/// path uses. `ROOMLERD_MACHINE_TREE_HELD=0` saves by path, with one WARN.
 pub fn save(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
     save_with_base(path, Base::File(path), cfg, Kept::Keep)
 }
@@ -4942,7 +4963,19 @@ enum Base<'a> {
 /// copy it loaded over a live file that does not parse, and the keys to keep
 /// are the copy's. `kept`: [`Kept`].
 fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    // FR-145 P3a — at the machine-global location on Windows, the machine
+    // folder is held first, by its own handle at the end of a walk from
+    // `%ProgramData%` ([`hold_for_a_save`]). A link on the way, or a parent or
+    // machine folder that an account other than an administrator owns, stops
+    // the save here with nothing changed; every write below goes through that
+    // handle ([`place_held`]).
+    #[cfg(windows)]
+    let held = hold_for_a_save(path)?;
+    #[cfg(windows)]
+    let by_path = held.is_none();
+    #[cfg(not(windows))]
+    let by_path = true;
+    if by_path && let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating parent dir {}", parent.display()))?;
     }
@@ -4977,7 +5010,17 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
     };
     if fresh {
         let prev = prev_path(path);
-        match std::fs::remove_file(&prev) {
+        #[cfg(windows)]
+        let removed = match &held {
+            Some(held) => held
+                .remove_file(&name_of(&prev)?)
+                .map(drop)
+                .map_err(std::io::Error::from),
+            None => std::fs::remove_file(&prev),
+        };
+        #[cfg(not(windows))]
+        let removed = std::fs::remove_file(&prev);
+        match removed {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(
@@ -4997,6 +5040,10 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
         Base::File(base) => serialise_for(path, base, cfg, at_machine)?,
         Base::Checked(text) => serialise_over(cfg, text, &prev_path(path))?.0,
     };
+    #[cfg(windows)]
+    if let Some(held) = &held {
+        return place_held(held, path, &serialised, fresh, restore);
+    }
 
     // ATOMIC (P6 hardening): write a sibling temp file, then rename over
     // the target. The file holds `agent_token` — a torn `fs::write`
@@ -5111,6 +5158,115 @@ fn machine_tree_of(path: &std::path::Path) -> Option<crate::machine_tree::Machin
     }
     let tree = crate::machine_tree::MachineTree::here();
     path.starts_with(tree.folder()).then_some(tree)
+}
+
+/// FR-145 P3a — what a write at `path` goes through: at the machine-global
+/// location on Windows, the folder `path` is in, held by its own handle at the
+/// end of a walk from the tree's `%ProgramData%`
+/// (`machine_tree::HeldPath::machine_owned`). No link on the way; a folder
+/// that is not there is made sealed; the parent and the machine folder must
+/// each be owned by an administrator of this computer. A refusal is an `Err`
+/// that names the folder and why, with nothing changed. `None` anywhere else,
+/// and with `ROOMLERD_MACHINE_TREE_HELD=0` (one WARN), where the write goes by
+/// path.
+#[cfg(windows)]
+fn hold_for_a_save(path: &std::path::Path) -> Result<Option<crate::machine_tree::HeldPath>> {
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    if !crate::machine_tree::held_switch_on("config") {
+        return Ok(None);
+    }
+    let folder = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    crate::machine_tree::HeldPath::machine_owned(
+        tree.program_data(),
+        folder,
+        crate::machine_tree::Seal::Private,
+    )
+    .map(Some)
+    .with_context(|| {
+        format!(
+            "{} is not written, and nothing on its way is changed",
+            path.display()
+        )
+    })
+}
+
+/// `path`'s own name, for a write below the folder that holds it.
+#[cfg(windows)]
+fn name_of(path: &std::path::Path) -> Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .with_context(|| format!("{} has no file name", path.display()))
+}
+
+/// FR-145 P3a — the writes of [`save_with_base`] at the machine-global
+/// location, through `held`, the machine folder's handle, under the names a
+/// save by path uses. `serialised` goes into `config.toml.tmp.<pid>`, a new
+/// file made below that handle with SYSTEM and Administrators alone and
+/// flushed; a save that cannot write it stops here. Then the outgoing config
+/// is kept as `.prev` ([`rotate_prev_held`]), and the temp file is renamed
+/// onto the config's name relative to the handle. A restore takes the name
+/// only where no entry has it, and leaves one there as it is.
+#[cfg(windows)]
+fn place_held(
+    held: &crate::machine_tree::HeldPath,
+    path: &PathBuf,
+    serialised: &str,
+    fresh: bool,
+    restore: bool,
+) -> Result<()> {
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let name = name_of(path)?;
+    let temp = held
+        .write_temp(
+            &name_of(&tmp)?,
+            serialised.as_bytes(),
+            crate::machine_tree::Seal::Private,
+        )
+        .with_context(|| format!("writing config temp file {}", tmp.display()))?;
+    if !fresh
+        && !restore
+        && try_load(path).is_ok()
+        && let Err(e) = rotate_prev_held(held, path)
+    {
+        tracing::warn!(
+            path = %path.display(), error = %format!("{e:#}"),
+            "config: the outgoing config was not kept as .prev"
+        );
+    }
+    if restore {
+        return temp.place(&name, false).with_context(|| {
+            format!("putting the restored config in place at {}", path.display())
+        });
+    }
+    temp.place(&name, true)
+        .with_context(|| format!("renaming config into place at {}", path.display()))
+}
+
+/// FR-145 P3a — [`rotate_prev`] through `held`: the outgoing config's bytes,
+/// read only from a config that passes the machine tree's check
+/// ([`outgoing_bytes`]), written to `config.toml.prev.tmp.<pid>`, a new file
+/// made below the handle with SYSTEM and Administrators alone, and renamed
+/// onto `.prev` relative to it.
+#[cfg(windows)]
+fn rotate_prev_held(held: &crate::machine_tree::HeldPath, path: &std::path::Path) -> Result<()> {
+    let prev = prev_path(path);
+    let Some(bytes) = outgoing_bytes(path, true)? else {
+        return Ok(());
+    };
+    let tmp = prev.with_extension(format!("prev.tmp.{}", std::process::id()));
+    held.write_file_through(
+        &name_of(&tmp)?,
+        &name_of(&prev)?,
+        &bytes,
+        crate::machine_tree::Seal::Private,
+        true,
+    )
+    .with_context(|| format!("placing {}", prev.display()))
 }
 
 #[cfg(all(windows, test))]

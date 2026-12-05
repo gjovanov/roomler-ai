@@ -22,6 +22,16 @@
 //! Linux, `osascript` on macOS) is deferred — the sentinel file is
 //! always-on-disk durable, which is what unattended-deployment IT
 //! admins actually want (they grep filesystems, not desktops).
+//!
+//! A worker running as SYSTEM on Windows writes its sentinel in the machine
+//! folder instead ([`machine_attention_path`]). FR-145 P3a — that file is
+//! written and removed by handle, below the machine folder held at the end of
+//! a walk from `%ProgramData%` (`machine_tree::HeldPath::machine_owned`): never
+//! through a link, never in a parent or machine folder owned by an account
+//! other than an administrator, and made with SYSTEM and Administrators alone
+//! and read for Users. A person's own sentinel in their profile is written by
+//! path. `ROOMLERD_MACHINE_TREE_HELD=0` writes the machine one by path too,
+//! with one WARN.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -116,8 +126,16 @@ pub fn raise_attention_at_full(
     message: &str,
     failed_version: Option<&str>,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("creating attention dir {}", dir.display()))?;
+    #[cfg(windows)]
+    let held = machine_folder_for_a_write(dir)?;
+    #[cfg(windows)]
+    let by_path = held.is_none();
+    #[cfg(not(windows))]
+    let by_path = true;
+    if by_path {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating attention dir {}", dir.display()))?;
+    }
     let path = dir.join(ATTENTION_FILENAME);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -132,9 +150,43 @@ pub fn raise_attention_at_full(
     };
     let body =
         format!("{message}\n\nReason: {reason}\n{version_line}Generated at: {ts} (unix seconds)\n");
+    #[cfg(windows)]
+    if let Some(held) = held {
+        held.write_file(
+            ATTENTION_FILENAME,
+            body.as_bytes(),
+            crate::machine_tree::Seal::Readable,
+        )
+        .with_context(|| format!("writing attention sentinel {}", path.display()))?;
+        return Ok(path);
+    }
     std::fs::write(&path, body)
         .with_context(|| format!("writing attention sentinel {}", path.display()))?;
     Ok(path)
+}
+
+/// FR-145 P3a — the machine folder, held for a write of the machine attention
+/// file when `dir` is that folder (`appdirs::machine_global_dir`), at the end
+/// of a walk from `%ProgramData%` (`machine_tree::HeldPath::machine_owned`):
+/// no link on the way, a folder that is not there made sealed, and the parent
+/// and the machine folder each owned by an administrator of this computer. A
+/// refusal is an `Err` that names the file and why, with nothing written.
+/// `None` for any other folder (a person's own attention file), and with
+/// `ROOMLERD_MACHINE_TREE_HELD=0` (one WARN), where the file is written by path.
+#[cfg(windows)]
+fn machine_folder_for_a_write(dir: &Path) -> Result<Option<crate::machine_tree::HeldPath>> {
+    if dir != crate::appdirs::machine_global_dir()
+        || !crate::machine_tree::held_switch_on("attention file")
+    {
+        return Ok(None);
+    }
+    crate::machine_tree::HeldPath::machine_owned(
+        &crate::appdirs::machine_program_data(),
+        dir,
+        crate::machine_tree::Seal::Private,
+    )
+    .map(Some)
+    .with_context(|| format!("{} is not written", dir.join(ATTENTION_FILENAME).display()))
 }
 
 /// Parse a sentinel file into its message + reason. `None` when the
@@ -233,7 +285,28 @@ pub fn clear_attention() {
 
 /// Remove the sentinel at `path`, one of [`all_attention_paths`].
 /// Best-effort: a missing file or a permission glitch is silent.
+///
+/// FR-145 P3a — the machine attention file is removed below the machine
+/// folder, opened by the walk a write takes
+/// (`machine_tree::HeldPath::machine_owned_if_there`), which makes nothing:
+/// never through a link, and never in a parent or machine folder owned by an
+/// account other than an administrator. By path with
+/// `ROOMLERD_MACHINE_TREE_HELD=0`.
 fn remove_attention_file(path: &Path) {
+    #[cfg(windows)]
+    if machine_attention_path().as_deref() == Some(path)
+        && crate::machine_tree::held_switch_on("attention file")
+    {
+        if let Some(dir) = path.parent()
+            && let Ok(Some(held)) = crate::machine_tree::HeldPath::machine_owned_if_there(
+                &crate::appdirs::machine_program_data(),
+                dir,
+            )
+        {
+            let _ = held.remove_file(ATTENTION_FILENAME);
+        }
+        return;
+    }
     let _ = std::fs::remove_file(path);
 }
 
@@ -846,10 +919,10 @@ mod tests {
         }
 
         /// With `ROOMLERD_MACHINE_TREE_HELD=0` the machine attention file and
-        /// the machine config are written by path, as before they held their
-        /// folders: the attention file is made with what its folder hands
-        /// down, the fresh save leaves a tree the check judges the machine's,
-        /// and each site logs one WARN that names the switch.
+        /// the machine config are written by path: the attention file is made
+        /// with what its folder hands down, the fresh save leaves a tree the
+        /// check judges the machine's, and each site logs one WARN that names
+        /// the switch.
         #[test]
         fn with_the_switch_at_0_the_machine_folder_is_written_by_path() {
             let Some(_root) = child() else {

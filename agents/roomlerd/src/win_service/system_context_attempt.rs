@@ -19,6 +19,13 @@
 //! LocalSystem-running CA can write it AND the operator's non-
 //! elevated wizard process can read it.
 //!
+//! FR-145 P3a — written by handle: `%PROGRAMDATA%\roomler` is held at the
+//! end of a walk from `%PROGRAMDATA%` that never goes through a link and
+//! refuses a folder owned by an account other than an administrator
+//! ([`record_in`]); the record is made below that handle with SYSTEM and
+//! Administrators alone and read for Users, then renamed onto its name.
+//! `ROOMLERD_MACHINE_TREE_HELD=0` writes it by path ([`record_at`]).
+//!
 //! ## Schema
 //!
 //! Single entry, overwritten on every invocation (no ring buffer —
@@ -146,8 +153,8 @@ impl Attempt {
 
 /// Location where attempts are persisted: `C:\ProgramData\roomler\`, the
 /// machine's folder as the system names it
-/// ([`crate::appdirs::machine_program_data`]); the parent directory is created
-/// on first write.
+/// ([`crate::appdirs::machine_program_data`]); the parent directory is made
+/// on first write, sealed ([`record_in`]).
 pub fn path() -> PathBuf {
     crate::appdirs::machine_program_data()
         .join("roomler")
@@ -166,9 +173,29 @@ pub fn record(attempt: &Attempt) -> std::io::Result<()> {
 }
 
 /// FR-145 P3a — [`record`] under `program_data`, the machine's
-/// `%PROGRAMDATA%` (or a test's stand-in): the record in its `roomler` folder.
+/// `%PROGRAMDATA%` (or a test's stand-in): the record written below its
+/// `roomler` folder, held by its own handle at the end of a walk from
+/// `program_data` (`machine_tree::HeldPath::machine_owned`). Never through a
+/// link; a folder that is not there is made sealed for Users to read; one
+/// owned by an account other than an administrator is refused, with nothing
+/// written. The record is made with Administrators as its owner, SYSTEM and
+/// Administrators alone may change it and Users read it, flushed, and renamed
+/// onto its name relative to the folder's handle. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, by path ([`record_at`]), with one WARN.
 pub fn record_in(program_data: &std::path::Path, attempt: &Attempt) -> std::io::Result<()> {
-    record_at(&program_data.join("roomler").join(RECORD_FILE), attempt)
+    use roomler_node_core::machine_tree::{HeldPath, Seal, held_switch_on};
+    let folder = program_data.join("roomler");
+    if !held_switch_on("attempt record") {
+        return record_at(&folder.join(RECORD_FILE), attempt);
+    }
+    let json = serde_json::to_vec_pretty(attempt)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    HeldPath::machine_owned(program_data, &folder, Seal::Readable)?.write_file(
+        RECORD_FILE,
+        &json,
+        Seal::Readable,
+    )?;
+    Ok(())
 }
 
 /// Explicit-path variant of [`record`] used by unit tests so they
