@@ -1283,3 +1283,80 @@ async fn the_gate_and_a_pass_build_an_all_users_subject_alike() {
         vec![alike; 5]
     );
 }
+
+/// FR-163 — a read that fails is one WARN in a pass, whatever the number of
+/// flows it leaves undecided, and the WARN names the read and that number:
+/// two orgs whose policies cannot be read, one with five flows and one with
+/// three, are two lines.
+#[tokio::test]
+async fn a_failed_read_is_one_warn_a_pass_with_the_flows_it_left_undecided() {
+    let (a, b) = (Org::new(), Org::new());
+    let flows = Flows::default();
+    for (org, n) in [(a, 5u32), (b, 3)] {
+        let sid = ObjectId::new();
+        for flow_id in 1..=n {
+            flows.record(sid, org.device_session(), flow_id, false, HOST, PORT);
+        }
+    }
+    let reader = Reader {
+        devices: vec![
+            device(a.device, a.tenant, "online"),
+            device(a.exit, a.tenant, "online"),
+            device(b.device, b.tenant, "online"),
+            device(b.exit, b.tenant, "online"),
+        ],
+        ..Reader::default()
+    }
+    .failing("policies");
+    let (teller, counters) = (Teller::default(), SshAccessPasses::default());
+    let pass = pass(&teller, &flows, &counters, &reader);
+    let run = pass.run(flows.rows(Scope::Held), Cause::Recheck);
+    let (sent, text) = captured(Level::WARN, run).await;
+    assert_eq!(sent, 0);
+    assert!(teller.asked().is_empty(), "nothing is ended");
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("rc access")).collect();
+    assert_eq!(lines.len(), 2, "one line a failed read: {text}");
+    for (org, n) in [(a, 5), (b, 3)] {
+        let of = org.tenant.to_hex();
+        let flows = format!("flows={n}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("policies") && l.contains(&of) && l.contains(&flows)),
+            "the read of {of}'s policies, with its {n} flows: {text}"
+        );
+    }
+}
+
+/// FR-163 — a pass names at most its bound of failed reads, a line each, as
+/// an SSH pass bounds its lines, and past it one line counts the rest and the
+/// flows they left undecided.
+#[test]
+fn a_passs_lines_of_failed_reads_are_bounded() {
+    assert_eq!(MAX_UNREAD_LINES, crate::access::MAX_PAIRS_PER_PASS as usize);
+    let mut unreads = Unreads::default();
+    for flows in 1..=5 {
+        let of = ReadOf::Policies(ObjectId::new());
+        for _ in 0..flows {
+            unreads.count(Unread {
+                of,
+                why: "the org's policies could not be read: down".into(),
+            });
+        }
+    }
+    let ((), text) = capture(Level::WARN, || unreads.say(Cause::Recheck, 2));
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("rc access")).collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "two named and one that counts the rest: {text}"
+    );
+    assert!(
+        lines[0].contains("flows=1") && lines[1].contains("flows=2"),
+        "{text}"
+    );
+    assert!(
+        lines[2].contains("reads=3") && lines[2].contains("flows=12"),
+        "{text}"
+    );
+}

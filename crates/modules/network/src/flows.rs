@@ -23,7 +23,9 @@
 //!   of a connection, a socket's presence, a kept session's hold or resume
 //!   window, or a rate limit. Every read goes to the primary, each is made once
 //!   per pass, and a read that fails decides nothing for the flows that need
-//!   it: they go on until the next pass.
+//!   it: they go on until the next pass. A failed read is one WARN in a pass,
+//!   naming the read and the number of flows it left undecided, at most
+//!   [`MAX_UNREAD_LINES`] a pass, then one WARN that counts the rest.
 //! * **The end** ([`end_flow`]): a flow the gate refuses is named in
 //!   `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` to its exit, and to its device
 //!   origin, each connected to this pod and advertising `tunnel-flow-end`,
@@ -409,7 +411,112 @@ pub enum FlowDecision {
     End(String),
     /// A read the decision needs failed: nothing is decided, and the flow
     /// goes on until the next pass.
-    Unknown(String),
+    Unknown(Unread),
+}
+
+/// A read a pass makes, by kind and by what it reads: what a failed read's
+/// WARN names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadOf {
+    /// The devices the pass's flows name, exits and device origins, in one
+    /// read.
+    Devices,
+    /// A tunnel client's row.
+    TunnelClient(ObjectId),
+    /// An org's live policies.
+    Policies(ObjectId),
+    /// The live roles a person holds in an org: the org, then the person.
+    Roles(ObjectId, ObjectId),
+    /// Whether a person is a member of an org: the org, then the person.
+    Membership(ObjectId, ObjectId),
+}
+
+impl ReadOf {
+    /// The read's kind, as its WARN names it.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Devices => "devices",
+            Self::TunnelClient(_) => "tunnel_client",
+            Self::Policies(_) => "policies",
+            Self::Roles(..) => "roles",
+            Self::Membership(..) => "membership",
+        }
+    }
+}
+
+impl std::fmt::Display for ReadOf {
+    /// What the read is of: the tunnel client, the org, or the org and the
+    /// person.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Devices => f.write_str("the flows' devices"),
+            Self::TunnelClient(id) | Self::Policies(id) => write!(f, "{id}"),
+            Self::Roles(tenant, user) | Self::Membership(tenant, user) => {
+                write!(f, "{tenant}/{user}")
+            }
+        }
+    }
+}
+
+/// A read a pass needed that failed: what it reads, and why it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    pub of: ReadOf,
+    pub why: String,
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// The most failed reads one pass names, each in a WARN of its own, as an
+/// SSH pass decides at most [`crate::access::MAX_PAIRS_PER_PASS`] people and
+/// devices, each with one line at most. Past it, one WARN counts the rest.
+pub const MAX_UNREAD_LINES: usize = crate::access::MAX_PAIRS_PER_PASS as usize;
+
+/// The reads a pass needed that failed, each with the number of flows it
+/// left undecided, in the order the pass met them.
+#[derive(Default)]
+struct Unreads {
+    reads: Vec<(Unread, usize)>,
+    at: HashMap<ReadOf, usize>,
+}
+
+impl Unreads {
+    /// A flow `unread` left undecided.
+    fn count(&mut self, unread: Unread) {
+        match self.at.entry(unread.of) {
+            Entry::Occupied(at) => self.reads[*at.get()].1 += 1,
+            Entry::Vacant(at) => {
+                at.insert(self.reads.len());
+                self.reads.push((unread, 1));
+            }
+        }
+    }
+
+    /// One WARN for each failed read, with the number of flows it left
+    /// undecided, for the first `bound` of them; past it, one WARN that
+    /// counts the rest and their flows.
+    fn say(&self, cause: Cause, bound: usize) {
+        for (unread, flows) in self.reads.iter().take(bound) {
+            warn!(
+                read = unread.of.kind(), of = %unread.of, flows = *flows,
+                cause = cause.as_str(), why = %unread.why,
+                "rc access: a read the flows' decisions need failed; the flows it left undecided go on until the next re-check"
+            );
+        }
+        if let Some(rest) = self.reads.get(bound..).filter(|rest| !rest.is_empty()) {
+            warn!(
+                bound,
+                reads = rest.len(),
+                flows = rest.iter().map(|(_, n)| n).sum::<usize>(),
+                cause = cause.as_str(),
+                "rc access: more reads the flows' decisions need failed than a pass names; the flows they left undecided go on until the next re-check"
+            );
+        }
+    }
 }
 
 /// What a pass reads. In production every read goes to the primary
@@ -499,11 +606,19 @@ struct Reads {
     /// Each device read: `None` when the read returned no row for it.
     devices: HashMap<ObjectId, Option<Arc<Agent>>>,
     /// Why the devices' read failed.
-    devices_failed: Option<String>,
-    clients: HashMap<ObjectId, Result<Option<Arc<TunnelClient>>, String>>,
-    policies: HashMap<ObjectId, Result<Arc<Vec<TunnelPolicy>>, String>>,
-    roles: HashMap<(ObjectId, ObjectId), Result<Vec<ObjectId>, String>>,
-    members: HashMap<(ObjectId, ObjectId), Result<bool, String>>,
+    devices_failed: Option<Unread>,
+    clients: HashMap<ObjectId, Result<Option<Arc<TunnelClient>>, Unread>>,
+    policies: HashMap<ObjectId, Result<Arc<Vec<TunnelPolicy>>, Unread>>,
+    roles: HashMap<(ObjectId, ObjectId), Result<Vec<ObjectId>, Unread>>,
+    members: HashMap<(ObjectId, ObjectId), Result<bool, Unread>>,
+}
+
+/// `of` failed with `e`, in the words `what` gives it.
+fn unread(of: ReadOf, what: &str, e: impl std::fmt::Display) -> Unread {
+    Unread {
+        of,
+        why: format!("{what} could not be read: {e}"),
+    }
 }
 
 impl Reads {
@@ -535,14 +650,14 @@ impl Reads {
                     self.devices.insert(id, by_id.remove(&id));
                 }
             }
-            Err(e) => self.devices_failed = Some(format!("the devices could not be read: {e}")),
+            Err(e) => self.devices_failed = Some(unread(ReadOf::Devices, "the devices", e)),
         }
     }
 
     /// A device as the pass read it: `Ok(None)` when it is gone.
-    fn device(&self, id: ObjectId) -> Result<Option<Arc<Agent>>, String> {
-        if let Some(why) = &self.devices_failed {
-            return Err(why.clone());
+    fn device(&self, id: ObjectId) -> Result<Option<Arc<Agent>>, Unread> {
+        if let Some(failed) = &self.devices_failed {
+            return Err(failed.clone());
         }
         Ok(self.devices.get(&id).cloned().flatten())
     }
@@ -552,14 +667,14 @@ impl Reads {
         reader: &R,
         tenant: ObjectId,
         id: ObjectId,
-    ) -> Result<Option<Arc<TunnelClient>>, String> {
+    ) -> Result<Option<Arc<TunnelClient>>, Unread> {
         if let Some(read) = self.clients.get(&id) {
             return read.clone();
         }
         let read = match reader.tunnel_client(tenant, id).await {
             Ok(row) => Ok(Some(Arc::new(row))),
             Err(DaoError::NotFound) => Ok(None),
-            Err(e) => Err(format!("the tunnel client could not be read: {e}")),
+            Err(e) => Err(unread(ReadOf::TunnelClient(id), "the tunnel client", e)),
         };
         self.clients.insert(id, read.clone());
         read
@@ -569,7 +684,7 @@ impl Reads {
         &mut self,
         reader: &R,
         tenant: ObjectId,
-    ) -> Result<Arc<Vec<TunnelPolicy>>, String> {
+    ) -> Result<Arc<Vec<TunnelPolicy>>, Unread> {
         if let Some(read) = self.policies.get(&tenant) {
             return read.clone();
         }
@@ -577,7 +692,7 @@ impl Reads {
             .policies(tenant)
             .await
             .map(Arc::new)
-            .map_err(|e| format!("the org's policies could not be read: {e}"));
+            .map_err(|e| unread(ReadOf::Policies(tenant), "the org's policies", e));
         self.policies.insert(tenant, read.clone());
         read
     }
@@ -587,14 +702,14 @@ impl Reads {
         reader: &R,
         tenant: ObjectId,
         user: ObjectId,
-    ) -> Result<Vec<ObjectId>, String> {
+    ) -> Result<Vec<ObjectId>, Unread> {
         if let Some(read) = self.roles.get(&(tenant, user)) {
             return read.clone();
         }
         let read = reader
             .roles(tenant, user)
             .await
-            .map_err(|e| format!("the owner's roles could not be read: {e}"));
+            .map_err(|e| unread(ReadOf::Roles(tenant, user), "the owner's roles", e));
         self.roles.insert((tenant, user), read.clone());
         read
     }
@@ -604,14 +719,17 @@ impl Reads {
         reader: &R,
         tenant: ObjectId,
         user: ObjectId,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Unread> {
         if let Some(read) = self.members.get(&(tenant, user)) {
             return read.clone();
         }
-        let read = reader
-            .is_member(tenant, user)
-            .await
-            .map_err(|e| format!("the owner's membership could not be read: {e}"));
+        let read = reader.is_member(tenant, user).await.map_err(|e| {
+            unread(
+                ReadOf::Membership(tenant, user),
+                "the owner's membership",
+                e,
+            )
+        });
         self.members.insert((tenant, user), read.clone());
         read
     }
@@ -630,14 +748,14 @@ const EXIT_GONE: &str = "device row vanished";
 struct PassReads<'a, R> {
     reads: &'a mut Reads,
     reader: &'a R,
-    /// Why the owner's roles could not be read, when they could not.
-    roles_failed: Option<String>,
+    /// The owner's roles' read, when it failed.
+    roles_failed: Option<Unread>,
 }
 
 impl<R: FlowReader> SubjectReader for PassReads<'_, R> {
-    type Error = String;
+    type Error = Unread;
 
-    async fn roles(&mut self, tenant: ObjectId, user: ObjectId) -> Result<Vec<ObjectId>, String> {
+    async fn roles(&mut self, tenant: ObjectId, user: ObjectId) -> Result<Vec<ObjectId>, Unread> {
         match self.reads.roles(self.reader, tenant, user).await {
             Ok(roles) => Ok(roles),
             Err(why) => {
@@ -651,22 +769,22 @@ impl<R: FlowReader> SubjectReader for PassReads<'_, R> {
         &mut self,
         tenant: ObjectId,
         user: ObjectId,
-    ) -> impl Future<Output = Result<bool, String>> + Send {
+    ) -> impl Future<Output = Result<bool, Unread>> + Send {
         self.reads.member(self.reader, tenant, user)
     }
 }
 
 /// The subject `s`'s flows are matched against under `policies`: the one the
 /// gate builds ([`crate::tunnel::forward_subject`]), from the pass's reads.
-/// With it, why the owner's roles could not be read, when they could not.
-/// `Err` when the owner's membership, which a `UserId` subject naming the
-/// owner needs, could not be read.
+/// With it, the owner's roles' read when it failed. `Err` when the owner's
+/// membership, which a `UserId` subject naming the owner needs, could not be
+/// read.
 async fn subject<R: FlowReader>(
     reads: &mut Reads,
     reader: &R,
     policies: &[TunnelPolicy],
     s: &FlowSession,
-) -> Result<(ResolvedSubject, Option<String>), String> {
+) -> Result<(ResolvedSubject, Option<Unread>), Unread> {
     let mut pass_reads = PassReads {
         reads,
         reader,
@@ -803,8 +921,10 @@ pub(crate) struct Pass<'a, T, R> {
 
 impl<T: FlowTeller + Sync, R: FlowReader> Pass<'_, T, R> {
     /// One pass over `rows`: each flow decided again ([`decide`]) and each
-    /// refused one ended ([`end_flow`]). Returns how many connections were
-    /// sent a flow end.
+    /// refused one ended ([`end_flow`]). A read that failed is one WARN, with
+    /// the number of flows it left undecided ([`Unreads`], at most
+    /// [`MAX_UNREAD_LINES`] a pass). Returns how many connections were sent a
+    /// flow end.
     pub(crate) async fn run(&self, rows: Vec<FlowRow>, cause: Cause) -> usize {
         if rows.is_empty() {
             return 0;
@@ -812,22 +932,17 @@ impl<T: FlowTeller + Sync, R: FlowReader> Pass<'_, T, R> {
         let mut reads = Reads::default();
         reads.read_devices(self.reader, &rows).await;
         let mut sent = 0;
+        let mut unreads = Unreads::default();
         for row in &rows {
             match decide(row, &mut reads, self.reader, self.enforced).await {
                 FlowDecision::Keep => {}
-                FlowDecision::Unknown(why) => {
-                    warn!(
-                        user = %row.session.owner, agent = %row.session.exit,
-                        session = %row.session_id, flow = row.flow_id,
-                        cause = cause.as_str(), %why,
-                        "rc access: a flow's decision could not be read; it goes on until the next re-check"
-                    );
-                }
+                FlowDecision::Unknown(unread) => unreads.count(unread),
                 FlowDecision::End(why) => {
                     sent += end_flow(self.teller, self.flows, self.counters, row, cause, &why);
                 }
             }
         }
+        unreads.say(cause, MAX_UNREAD_LINES);
         sent
     }
 }

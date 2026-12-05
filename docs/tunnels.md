@@ -2474,10 +2474,13 @@ each once per pass (`Reads`, `flows.rs:459`):
   session's hold or resume window, the server's end of a connection and the rate
   limits are not read here.
 - ⚠️ **A read that fails decides nothing.** The flows that need it go on until the next
-  pass, and a WARN names the flow and the read (`rc access: a flow's decision could
-  not be read; it goes on until the next re-check`, `flows.rs:742`). A flow whose
-  owner's roles cannot be read is decided without them: one the gate admits goes on,
-  and one it would refuse is left as it is until the next pass, with the same WARN.
+  pass. The pass writes one WARN for each read that failed, naming the read and the
+  number of flows it left undecided (`rc access: a read the flows' decisions need
+  failed; the flows it left undecided go on until the next re-check`, `Unreads::say`,
+  `flows.rs:502`), at most `MAX_UNREAD_LINES` a pass (`flows.rs:477`: 10 000, the SSH
+  pass's bound), then one WARN that counts the rest. A flow whose owner's roles cannot
+  be read is decided without them: one the gate admits goes on, and one it would
+  refuse is left as it is until the next pass, counted in the roles read's WARN.
 
 **When.** The flows are decided in the same runs as the SSH grants, right after them
 ([roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163);
