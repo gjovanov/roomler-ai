@@ -1923,7 +1923,7 @@ const KEYS: &[KeyMeta] = &[
         // reads it.
         live: true,
         kind: "tribool",
-        description: "FR-164 - how this device's lock readings wait: each kind of reading shares one reading in flight, which every part that asks meanwhile joins and waits on for at most a few seconds (default on). Off is the kill switch: every reading is a reading of its own, on a thread of its own. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ONE_FLIGHT (wins when set).",
+        description: "FR-164 - how this device's lock readings wait: each kind of reading shares one reading in flight, which every part that asks meanwhile joins and waits on for at most a few seconds (default on). Off is the kill switch: every reading is a reading of its own, as before P2a: on its caller's thread, or on the blocking pool. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ONE_FLIGHT (wins when set).",
     },
     KeyMeta {
         key: "display_match",

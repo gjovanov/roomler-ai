@@ -1490,7 +1490,8 @@ where
         return probe(system);
     }
     let came = if (pace.sharing.on)() {
-        match slot.join_or_start(pace.sharing, Caller::Monitor, monitor_read(probe, system)) {
+        let read = monitor_read(probe, system);
+        match slot.join_or_start(pace.sharing, Caller::Monitor, pace.bound, read) {
             Some(flight) => flight.wait(tokio::time::Instant::now() + pace.bound).await,
             None => Came::Capped,
         }
@@ -1545,8 +1546,8 @@ where
         return Some(probe(system));
     }
     let came = if (pace.sharing.on)() {
-        let flight =
-            slot.join_or_start(pace.sharing, Caller::Monitor, monitor_read(probe, system))?;
+        let read = monitor_read(probe, system);
+        let flight = slot.join_or_start(pace.sharing, Caller::Monitor, pace.bound, read)?;
         match flight.wait(tokio::time::Instant::now() + pace.bound).await {
             Came::Late => {
                 said_slow(slow, pace.bound);
@@ -1815,6 +1816,14 @@ pub(crate) struct Slot<T> {
     /// Its readers started and not yet ended.
     #[cfg(test)]
     live: std::sync::atomic::AtomicUsize,
+    /// What the next of its readers to time out runs, between its timeout and
+    /// the kind's lock ([`Slot::next_read`]): there a cell hands a read over.
+    #[cfg(test)]
+    idle_exit_hook: std::sync::Mutex<Option<Run>>,
+    /// Reads its readers found handed over between their timeout and the
+    /// kind's lock.
+    #[cfg(test)]
+    found_at_exit: std::sync::atomic::AtomicUsize,
 }
 
 /// What a [`Slot`] holds.
@@ -1832,6 +1841,8 @@ struct Held<T> {
     /// A run of reads whose reader could not start has said so.
     unstarted: bool,
     /// A run of reads past a caller's bound has said so ([`Warns::Once`]).
+    /// Only a read that answers within the bound of its own start ends it
+    /// ([`Slot::returned`]).
     slow: bool,
     /// A run of reads whose probe panicked has said so ([`Warns::Once`]).
     panicking: bool,
@@ -1865,6 +1876,10 @@ impl<T> Slot<T> {
             }),
             #[cfg(test)]
             live: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            idle_exit_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            found_at_exit: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1906,8 +1921,13 @@ impl<T> Slot<T> {
             // Retired by a park, every read it was handed run.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(test)]
+                self.run_idle_exit_hook();
                 let mut held = self.held();
                 let read = reads.try_recv().ok();
+                #[cfg(test)]
+                self.found_at_exit
+                    .fetch_add(usize::from(read.is_some()), Ordering::Relaxed);
                 if read.is_none() && held.reader.as_ref().is_some_and(|r| r.id == id) {
                     held.reader = None;
                 }
@@ -1923,12 +1943,14 @@ impl<T: Clone + Send + 'static> Slot<T> {
     /// flight past `sharing.stale` takes no more joiners: it moves out, still
     /// in flight, its reader retired with it, and a new one starts, unless
     /// `sharing.cap` reads past their ceiling are in flight already; then
-    /// none starts (`None`, said once per run) until one returns. Only with
-    /// the kill switch on: with it off no read comes here.
+    /// none starts (`None`, said once per run) until one returns. A read it
+    /// starts carries `bound`, its starter's, for [`Slot::returned`]. Only
+    /// with the kill switch on: with it off no read comes here.
     fn join_or_start<F>(
         &'static self,
         sharing: Sharing,
         caller: Caller,
+        bound: Duration,
         read: F,
     ) -> Option<Arc<Flight<T>>>
     where
@@ -1972,6 +1994,7 @@ impl<T: Clone + Send + 'static> Slot<T> {
             slot: self,
             flight: Arc::clone(&flight),
             caller,
+            bound,
             read: Some(read),
         };
         let unhanded = self.hand_over(&mut held, sharing, caller, Box::new(move || job.run()));
@@ -2031,12 +2054,20 @@ impl<T: Clone + Send + 'static> Slot<T> {
 
     /// A read returned: it frees its kind's slot or, moved out past its
     /// ceiling, its place under the cap, and lands for the callers still
-    /// waiting on it.
-    fn returned(&self, flight: &Arc<Flight<T>>, caller: Caller, came: Came<T>) {
+    /// waiting on it. FR-164 P2a (R8) — its own time, from its start to its
+    /// return, read as it returns, decides whether it ends its kind's run of
+    /// slow reads: one that answered within `bound`, its starter's, ends it,
+    /// and a joiner that takes a slow read's answer within its own bound
+    /// ends none. Any read that answered ends a run of panics.
+    fn returned(&self, flight: &Arc<Flight<T>>, caller: Caller, bound: Duration, came: Came<T>) {
+        let took = flight.started.elapsed();
         {
             let mut held = self.held();
             if matches!(came, Came::Answer(_)) {
                 held.panicking = false;
+                if took <= bound {
+                    held.slow = false;
+                }
             }
             if held
                 .flight
@@ -2049,7 +2080,7 @@ impl<T: Clone + Send + 'static> Slot<T> {
                 held.capped = false;
                 tracing::info!(
                     caller = ?caller,
-                    after_ms = flight.started.elapsed().as_millis() as u64,
+                    after_ms = took.as_millis() as u64,
                     parked = held.parked,
                     "lock_state: a lock reading past its ceiling returned; its callers still \
                      waiting take its answer"
@@ -2060,25 +2091,18 @@ impl<T: Clone + Send + 'static> Slot<T> {
     }
 
     /// [`Warns::Once`]: the kind says once per run that its reads are past a
-    /// caller's bound, and once per run that their probe panicked. A read
-    /// that comes back within its caller's bound ends a run of slow reads,
-    /// as the monitor's poll does, and one that answers ends a run of panics
-    /// ([`Slot::returned`]). A read at the cap says nothing here: the cap
-    /// says so.
+    /// caller's bound, and once per run that their probe panicked. Only a
+    /// read that answered within the bound of its own start ends a run of
+    /// slow reads, and any read that answered ends a run of panics, each as
+    /// the read returns ([`Slot::returned`]): what one caller took ends no
+    /// run here. A read at the cap says nothing here: the cap says so.
     fn say(&self, came: &Came<T>, caller: Caller, bound: Duration) {
         let (slow, panicked) = {
             let mut held = self.held();
             match came {
                 Came::Late => (!std::mem::replace(&mut held.slow, true), false),
-                Came::Panicked => {
-                    held.slow = false;
-                    (false, !std::mem::replace(&mut held.panicking, true))
-                }
-                Came::Answer(_) => {
-                    held.slow = false;
-                    (false, false)
-                }
-                Came::Capped => (false, false),
+                Came::Panicked => (false, !std::mem::replace(&mut held.panicking, true)),
+                Came::Answer(_) | Came::Capped => (false, false),
             }
         };
         warn_of(slow, panicked, caller, bound);
@@ -2104,14 +2128,17 @@ fn warn_of(slow: bool, panicked: bool, caller: Caller, bound: Duration) {
     }
 }
 
-/// FR-164 P2a — a read and the flight it lands on, for its kind's reader
-/// ([`Job::run`]). Dropped before it runs (its reader gone, or a runtime
-/// shutting down under a read that runs as before P2a), it lands as a probe
-/// that did not return, so its flight never stays in flight for want of it.
+/// FR-164 P2a — a read, the flight it lands on and its starter's bound, for
+/// its kind's reader ([`Job::run`]). Dropped before it runs (its reader gone,
+/// or a runtime shutting down under a read that runs as before P2a), it lands
+/// as a probe that did not return, so its flight never stays in flight for
+/// want of it.
 struct Job<T: Clone + Send + 'static, F: FnOnce() -> T> {
     slot: &'static Slot<T>,
     flight: Arc<Flight<T>>,
     caller: Caller,
+    /// The bound of the caller that started it ([`Slot::returned`]).
+    bound: Duration,
     read: Option<F>,
 }
 
@@ -2125,7 +2152,8 @@ impl<T: Clone + Send + 'static, F: FnOnce() -> T> Job<T, F> {
             Ok(answer) => Came::Answer(answer),
             Err(_) => Came::Panicked,
         };
-        self.slot.returned(&self.flight, self.caller, came);
+        self.slot
+            .returned(&self.flight, self.caller, self.bound, came);
     }
 }
 
@@ -2133,7 +2161,7 @@ impl<T: Clone + Send + 'static, F: FnOnce() -> T> Drop for Job<T, F> {
     fn drop(&mut self) {
         if self.read.take().is_some() {
             self.slot
-                .returned(&self.flight, self.caller, Came::Panicked);
+                .returned(&self.flight, self.caller, self.bound, Came::Panicked);
         }
     }
 }
@@ -2184,6 +2212,33 @@ impl<T> Slot<T> {
     pub(crate) fn has_reader(&self) -> bool {
         self.held().reader.is_some()
     }
+
+    /// FR-164 P2a (R10) — `hook` runs on the next of its readers to time out,
+    /// between its timeout and the kind's lock, once.
+    pub(crate) fn hook_idle_exit(&self, hook: Run) {
+        *self
+            .idle_exit_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// The hook a cell set, run once ([`Slot::next_read`]).
+    fn run_idle_exit_hook(&self) {
+        let hook = self
+            .idle_exit_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Reads its readers found handed over between their timeout and the
+    /// kind's lock.
+    pub(crate) fn found_at_exit(&self) -> usize {
+        self.found_at_exit.load(Ordering::Relaxed)
+    }
 }
 
 /// FR-164 P2a — one read of `slot`'s kind, on this thread: its read in flight
@@ -2207,7 +2262,7 @@ where
     if !(sharing.on)() {
         return Came::Answer(read());
     }
-    let Some(flight) = slot.join_or_start(sharing, caller, read) else {
+    let Some(flight) = slot.join_or_start(sharing, caller, bound, read) else {
         return Came::Capped;
     };
     let came = flight.wait_here(bound);
@@ -2246,7 +2301,7 @@ where
         }
         return came;
     }
-    let Some(flight) = slot.join_or_start(sharing, caller, read) else {
+    let Some(flight) = slot.join_or_start(sharing, caller, bound, read) else {
         return Came::Capped;
     };
     let came = flight.wait(tokio::time::Instant::now() + bound).await;
@@ -4271,7 +4326,9 @@ mod tests {
     /// Reads come at pauses around a short idle while, so a reader often
     /// decides to end just as a read is handed to it, and every hundredth
     /// read a pause past it ends one for sure: every read answers, with its
-    /// own answer, well inside a bound of seconds.
+    /// own answer, well inside a bound of seconds. Then (R10) a hook hands a
+    /// read over at the race's own point, between a reader's timeout and the
+    /// kind's lock: the reader finds it there and runs it, on every OS.
     #[test]
     fn hand_overs_racing_the_idle_exit_lose_no_read() {
         const IDLE: Duration = Duration::from_millis(2);
@@ -4314,6 +4371,39 @@ mod tests {
             slot.readers()
         );
         assert!(!slot.in_flight());
+        // R10 — the hook hands a read over from the reader's own thread, once
+        // it has timed out and before it takes the kind's lock.
+        let by_chance = slot.found_at_exit();
+        let (handed, flights) = std::sync::mpsc::channel();
+        slot.hook_idle_exit(Box::new(move || {
+            let read = || READS;
+            let flight = slot.join_or_start(sharing, Caller::Presence, stand_in::WITHIN, read);
+            let _ = handed.send(flight);
+        }));
+        let came = read_here(
+            slot,
+            sharing,
+            Caller::Presence,
+            stand_in::WITHIN,
+            Warns::Once,
+            || READS + 1,
+        );
+        assert_eq!(came, Came::Answer(READS + 1));
+        if let Ok(Some(flight)) = flights.recv_timeout(stand_in::WITHIN) {
+            assert_eq!(
+                flight.wait_here(stand_in::WITHIN),
+                Came::Answer(READS),
+                "the read handed over at the idle exit"
+            );
+        }
+        let hooked = slot.found_at_exit() - by_chance;
+        println!(
+            "found at an idle exit: {by_chance} of {READS} reads by chance, {hooked} by the hook"
+        );
+        assert!(
+            hooked > 0,
+            "no reader found a read handed over between its timeout and the kind's lock"
+        );
     }
 
     /// FR-164 P2a (R1) — a park retires its read's reader: the next read
@@ -4539,8 +4629,8 @@ mod tests {
 
     /// FR-164 P2a (R6) — a kind's reads past their caller's bound say so once
     /// per run, across reads in flight: a slow read after another slow one
-    /// says nothing, and a read that answers within its bound ends the run,
-    /// so the next slow one says so again.
+    /// says nothing, and a read that answers within the bound of its own start
+    /// ends the run, so the next slow one says so again.
     #[test]
     fn slow_reads_of_a_kind_say_so_once_per_run() {
         const SAID: &str = "longer than its caller's bound";
@@ -4589,6 +4679,65 @@ mod tests {
             text.matches(SAID).count(),
             2,
             "a read within its bound ends the run: {text}"
+        );
+    }
+
+    /// FR-164 P2a (R8) — a run of slow reads ends only on a read that answered
+    /// within the bound of its own start. A joiner that joins a slow read late
+    /// takes its answer within its own bound, and that ends no run: the next
+    /// slow read of the kind says nothing. Every caller waits the same bound,
+    /// as every caller of a kind does on a device.
+    #[test]
+    fn a_joiner_s_answer_does_not_end_a_run_of_slow_reads() {
+        const SAID: &str = "longer than its caller's bound";
+        // The joiner's answer, let go once it has joined, is within it however
+        // busy the host is.
+        const BOUND: Duration = Duration::from_secs(1);
+        let (heard, _log) = hear();
+        let slot = stand_in::fresh::<ConsoleLock>();
+        let unlocked = session_says(LockState::Unlocked);
+        let slow = |stuck: stand_in::Stuck| {
+            read_here(
+                slot,
+                stand_in::SHARED,
+                Caller::Presence,
+                BOUND,
+                Warns::Once,
+                move || {
+                    stuck.wait();
+                    unlocked
+                },
+            )
+        };
+        let (stuck, let_go) = stand_in::Stuck::new();
+        assert_eq!(slow(stuck), Came::Late, "the starter goes past its bound");
+        assert_eq!(heard.saw(SAID).matches(SAID).count(), 1);
+        let joiner = std::thread::spawn(move || {
+            read_here(
+                slot,
+                stand_in::SHARED,
+                Caller::Presence,
+                BOUND,
+                Warns::Once,
+                || -> ConsoleLock { unreachable!("a joiner starts no read") },
+            )
+        });
+        until_here(|| slot.callers() == 2, "the joiner joins the slow read");
+        let_go.send(()).expect("the slow read waits");
+        assert_eq!(
+            joiner.join().unwrap(),
+            Came::Answer(unlocked),
+            "the joiner takes the slow read's answer within its own bound"
+        );
+        until_here(|| !slot.in_flight(), "the slow read lands");
+        let (stuck, let_go) = stand_in::Stuck::new();
+        assert_eq!(slow(stuck), Came::Late, "the second slow read");
+        drop(let_go);
+        let text = heard.text();
+        assert_eq!(
+            text.matches(SAID).count(),
+            1,
+            "a joiner's answer ended the run of slow reads: {text}"
         );
     }
 

@@ -1699,9 +1699,9 @@ pub struct AgentConfig {
     /// FR-164 P2a — how this device's lock readings wait. Unset or `true`
     /// (the built-in): each kind of reading shares one reading in flight,
     /// which its callers join and wait on for a bounded time. `false`, the
-    /// kill switch: every reading is one of its own, on a thread of its own.
-    /// `ROOMLERD_LOCK_ONE_FLIGHT` wins when set. Read LIVE: re-seeded after a
-    /// local `ConfigSet` of the key.
+    /// kill switch: every reading is a reading of its own, as before P2a: on
+    /// its caller's thread, or on the blocking pool. `ROOMLERD_LOCK_ONE_FLIGHT`
+    /// wins when set. Read LIVE: re-seeded after a local `ConfigSet` of the key.
     ///
     /// ⚠️ Device-owned, as `lock_from_session` is: never pushed, absent from
     /// `DesiredConfig`, and set over the LocalAPI only by the person at the
