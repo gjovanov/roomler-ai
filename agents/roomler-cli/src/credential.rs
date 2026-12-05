@@ -185,12 +185,17 @@ enum RequestError {
     Other(anyhow::Error),
 }
 
+/// #4869 — the bound of the renewal's request: 20 s for the whole, as it had,
+/// and for its connect phase, from the one builder
+/// (`roomler_node_core::http::builder`).
+const RENEW: roomler_node_core::http::Bound =
+    roomler_node_core::http::Bound::new(Duration::from_secs(20), Duration::from_secs(20));
+
 /// `POST {server}/api/tunnel-client/renew`. `Ok(None)` = 404 (no route).
 async fn request(server_url: &str, token: &str) -> Result<Option<String>, RequestError> {
     let base = server_url.trim().trim_end_matches('/');
-    let client = reqwest::Client::builder()
+    let client = roomler_node_core::http::builder(RENEW)
         .user_agent(concat!("roomler-token-renewal/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| RequestError::Other(e.into()))?;
     let resp = client

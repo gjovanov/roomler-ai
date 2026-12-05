@@ -34,7 +34,7 @@ pub const DEADLINE: Duration = Duration::from_millis(2_500);
 /// message's serialisation at the estimated rate: an acknowledgement of two
 /// packets sent together carries the first one's serialisation, which at 0.4
 /// Mbit/s is 24.6 ms with no queue at all.
-const STANDING: Duration = Duration::from_millis(10);
+pub(crate) const STANDING: Duration = Duration::from_millis(10);
 
 /// A sample this far above the least seen shows the bottleneck queued: the
 /// in-flight cap applies from then on, on trial until samples of packets sent
@@ -305,6 +305,12 @@ pub struct Reading {
     pub t3_expiries: u64,
     /// From the first step to the stop.
     pub duration: Duration,
+    /// FR-148 P3-3 (R3) — at a `loss` stop, the rate offered in the round
+    /// that lost, so far: a policer's high edge, the least that pushed back
+    /// (`encode::pipe::ProbeRow::Policer`). `None` at every other stop. It
+    /// moves no other output: the stop, the edges and the counts are as
+    /// before.
+    pub lost_at_bps: Option<u64>,
 }
 
 /// What the writer does after a step.
@@ -539,6 +545,10 @@ pub struct Train {
     flat: u32,
     /// The offered rate of the round that pushed back, bytes a second.
     high: Option<u64>,
+    /// FR-148 P3-3 (R3) — the offered rate of the round in progress at a
+    /// `loss` stop, bytes a second: set only there, and read only by the
+    /// reading's [`Reading::lost_at_bps`].
+    lost_at: Option<u64>,
     stopped: Option<Reading>,
     /// The pacer's share of the window in slow start, from the least
     /// acknowledgement delay ([`pace_share`]).
@@ -592,6 +602,7 @@ impl Train {
             last_round: 0,
             flat: 0,
             high: None,
+            lost_at: None,
             stopped: None,
             share: WHOLE,
         }
@@ -721,6 +732,9 @@ impl Train {
         if gauges.fast_retransmits > start.fast_retransmits
             || gauges.t3_expiries > start.t3_expiries
         {
+            // FR-148 P3-3 (R3): the round that lost, its offered rate so far,
+            // for the policer row's high edge. Nothing else reads it.
+            self.lost_at = Some(self.round_rates(at, acked, sent).1);
             return self.stop(Stop::Loss, at, gauges);
         }
         if step_acked > 0
@@ -1268,6 +1282,7 @@ impl Train {
                 .saturating_sub(start.fast_retransmits),
             t3_expiries: gauges.t3_expiries.saturating_sub(start.t3_expiries),
             duration: at.saturating_sub(start.at),
+            lost_at_bps: self.lost_at.filter(|_| stop == Stop::Loss).map(|r| r * 8),
         };
         self.stopped = Some(reading.clone());
         Step::Stopped(reading)
@@ -2344,6 +2359,30 @@ mod machine {
         let r = reading(t.step(ms(2), &acked(0), &lost, false));
         assert_eq!((r.stop, r.floor_only), (Stop::Loss, false));
         assert_eq!((r.fast_retransmits, r.t3_expiries), (1, 0));
+    }
+
+    /// FR-148 P3-3 (R3) — a `loss` stop carries the rate offered in the
+    /// round that lost, so far: the round began at the first write, and what
+    /// left over its 2 ms is the train's whole first write. No other stop
+    /// carries one, and every other output is the one the train gave before
+    /// the field: the stop, the edges and the counts (the cell above, and
+    /// every other cell in this module, unchanged).
+    #[test]
+    fn a_loss_carries_the_rate_offered_in_the_round_that_lost() {
+        let mut t = Train::new(1_200);
+        let before = gauges(0, 0);
+        t.step(ms(0), &acked(0), &before, false);
+        let lost = Gauges {
+            fast_retransmits: 1,
+            ..before
+        };
+        let r = reading(t.step(ms(2), &acked(0), &lost, false));
+        assert_eq!(r.stop, Stop::Loss);
+        assert_eq!(r.lost_at_bps, Some(t.written * 8 * 1_000 / 2));
+        let mut t = Train::new(1_200);
+        t.step(ms(0), &acked(0), &before, false);
+        let r = reading(t.step(ms(1), &acked(0), &before, true));
+        assert_eq!((r.stop, r.lost_at_bps), (Stop::Ready, None));
     }
 
     #[test]

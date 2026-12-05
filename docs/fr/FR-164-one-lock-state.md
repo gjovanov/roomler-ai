@@ -110,9 +110,9 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
-| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:716`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3142`, `:4925` |
-| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:10980`; its first line names `source=` (`:10993`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:748`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4921`, `:9477` (`encode/kf_policy.rs:233`) |
+| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:716`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3142`, `:4927` |
+| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:11001`; its first line names `source=` (`:11014`) |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:748`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4923`, `:9488` (`encode/kf_policy.rs:233`) |
 | 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:723`) | what holds it | the console's lock alone | `peer.rs:1484`, `:1488` |
 | 7e display match's re-decision | `presence_released_since` (`lock_state.rs:764`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1496`, `display_match.rs:1619` |
 
@@ -182,11 +182,11 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 
 ### The kill switch: `lock_from_session` (D4)
 
-- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1698`). Unset
+- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1701`). Unset
   or `true` reads the session's own state first; `false` gives each caller the reading it had before. On the config
   surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1910`).
 - **Set at the device, as `lock_on_end` is, never pushed.** It is not on the server's pushable list, and a test pins
-  that (`crates/remote_control/src/models.rs:10886`). It is not on the person socket's list. On the daemon's own
+  that (`crates/remote_control/src/models.rs:10901`). It is not on the person socket's list. On the daemon's own
   endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3748`).
 - **`ROOMLERD_LOCK_FROM_SESSION` wins when set** (`0`, `false`, `no` or `off` switch it off). One pure function resolves
   the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:419`). The variable
@@ -326,8 +326,8 @@ Known limit, for P2: nothing caps the reads that a WTS which does not answer lea
 While it does not answer, each session's start can leave up to three threads of the blocking pool parked: the
 monitor's first read past its bound, the poll's read after it, which the session's end leaves in flight, and
 `auto`'s read past its bound. Display match's presence reads (`display_match.rs:1701`) park threads the same way,
-each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11660`,
-`:11675`). The daemon keeps tokio's default blocking pool, which other blocking work shares. The planned fix is a
+each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11681`,
+`:11696`). The daemon keeps tokio's default blocking pool, which other blocking work shares. The planned fix is a
 process-wide in-flight flag per kind of read, so a read that finds one in flight answers failed at once; it covers
 display match's presence reads too. It is P2's (the phase row above), and AC8 keeps the FR open until it holds.
 

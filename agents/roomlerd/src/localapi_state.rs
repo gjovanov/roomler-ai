@@ -38,10 +38,10 @@ const RTT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// by the prober task, read by [`DaemonState::peers`].
 pub type RttCache = Arc<Mutex<HashMap<String, (u32, Instant)>>>;
 
-/// The netstack ICMP backend behind the `ping` verb, abstracted so
-/// [`DaemonState`] never names the feature-gated `NetstackHandle` type. The
-/// concrete impl lives in `crate::overlay` (feature `overlay-netstack`); `None`
-/// on any node not running the userspace stack.
+/// The ICMP backend behind the `ping` verb, abstracted so [`DaemonState`]
+/// never names the feature-gated `NetstackHandle` type: the netstack's
+/// (`crate::overlay`, feature `overlay-netstack`) where the userspace stack
+/// runs, and [`OsPinger`] on every other node.
 #[async_trait]
 pub trait NetstackPinger: Send + Sync {
     /// ICMP-ping `dst` (already resolved, either family) over the netstack;
@@ -206,8 +206,8 @@ pub struct DaemonState {
     /// as an age. The process's book ([`crate::updater::ask_book`]), which the
     /// trigger forwarder writes.
     asks: Arc<crate::updater::AskBook>,
-    /// The netstack ICMP backend for the `ping` verb. `None` on a node not
-    /// running the userspace stack (OS-TUN or non-overlay build).
+    /// The ICMP backend for the `ping` verb. The daemon always passes one: the
+    /// netstack's, else [`OsPinger`] (`app.rs:5090-5099`). `None` only in tests.
     pinger: Option<Arc<dyn NetstackPinger>>,
     /// The tunnel-client hub (P3b-2 PR-C) — the same instance the signaling loop
     /// publishes its egress into. Backs the `flows` / `create_forward` /
@@ -215,8 +215,8 @@ pub struct DaemonState {
     /// its own agent WS.
     tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
     /// Per-peer RTT cache filled by the ICMP prober task (P3b-3), read by
-    /// `peers()` to populate `rtt_ms`. Empty on a node without the netstack
-    /// pinger (no prober runs) → `rtt_ms` stays `None`.
+    /// `peers()` to populate `rtt_ms`. The daemon runs the prober on every
+    /// node, with its one pinger; until a peer answers, `rtt_ms` is `None`.
     rtt_cache: RttCache,
     /// P6: the declared-route reconciler backing the `Route*` verbs.
     /// `None` in unit tests / states built without one — the verbs then
@@ -1432,17 +1432,17 @@ impl LocalApiState for DaemonState {
 
     async fn ping(&self, target: &str, timeout_ms: u64, prefer_v6: bool) -> Response {
         let Some(pinger) = self.pinger.clone() else {
-            // rc.204 — say what to do in BOTH non-netstack shapes: an OS-TUN
-            // node pings peers with the system `ping` (the old message sent
-            // operators chasing netstack when the overlay was simply off).
+            // No daemon reaches this. The daemon builds one pinger and always
+            // passes it (`app.rs:5090-5099`): the netstack's where the
+            // userspace stack runs, and the OS's ICMP (`OsPinger`) on every
+            // other node, OS-TUN or no overlay at all, so `roomler ping` pings
+            // on every node. Before that fallback (S1b) an OS-TUN node came
+            // here, and its words sent the operator to the system `ping` and
+            // to netstack mode; they stayed after the reason went.
+            // Only a test's state, built with `None`, has no pinger; its
+            // tests read only that `ping` answers an error.
             return Response::Error {
-                message: "roomler ping uses the userspace netstack, which this node isn't \
-                          running. On an OS-TUN node, use the system `ping <overlay-ip>` \
-                          instead (check `roomler status` / `roomler peers` for the IPs). If \
-                          the overlay isn't up at all, set `overlay_enabled = true` in the \
-                          node's config.toml and restart the daemon; for netstack mode, set \
-                          ROOMLERD_OVERLAY_NETSTACK_SOCKS=<port>."
-                    .into(),
+                message: "this daemon has no pinger".into(),
             };
         };
         let Some(ip) = self.resolve_overlay(target, prefer_v6) else {
@@ -2758,10 +2758,10 @@ fn apply_tunnel_override(peers: &mut [PeerInfo], tunneled: &HashSet<String>) {
 }
 
 /// Spawn the RTT prober (P3b-3): every [`RTT_PROBE_INTERVAL`], ICMP-ping each
-/// carrier-reachable peer over the userspace netstack and cache the round-trip
-/// so `peers()` can surface `rtt_ms`. Only meaningful on a netstack node (the
-/// caller spawns it only when a `pinger` exists); the cache stays empty
-/// otherwise and every peer's `rtt_ms` is `None`.
+/// carrier-reachable peer with `pinger` and cache the round-trip so `peers()`
+/// can surface `rtt_ms`. The daemon spawns it on every node, with its one
+/// pinger (the netstack's, else [`OsPinger`], P8-cosmetics); a peer that has
+/// not answered yet has no `rtt_ms`.
 ///
 /// Probes **only** `Direct`/`Relay` peers — a `Blocked`/`Offline` peer has no
 /// working carrier, so a ping just burns the full timeout and would stretch the
@@ -3072,7 +3072,7 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(true)),
             rx,
             consent_broker("ping"),
-            None, // no netstack pinger
+            None, // no pinger: a state no daemon builds
             crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
             empty_rtt_cache(),
         );
@@ -3100,7 +3100,7 @@ pub(crate) mod tests {
             Some("fd72:6f6f:6d6c::6440:9".parse().unwrap())
         );
         assert_eq!(st.resolve_overlay("ghost", false), None);
-        // With no pinger (not a netstack node) `ping` is a clean Error, not a Pong.
+        // With no pinger (a test's state only) `ping` is a clean Error, not a Pong.
         assert!(matches!(
             st.ping("peer", 0, false).await,
             Response::Error { .. }

@@ -4105,6 +4105,8 @@ async fn media_pump_vp9_444_dc(
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
     let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
+    let _probe =
+        crate::media_probe::start_session(session_id, &pc, &control_dc, &mut delivery).await; // FR-148 P3-3
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
 
@@ -5419,6 +5421,7 @@ async fn media_pump_vp9_444_dc(
                     // force-ignored fallback and the retry stand down).
                     if p.is_keyframe {
                         kf_gate.on_key_frame_queued();
+                        delivery.note_key_frame(); // FR-148 P3-3
                         // FR-135 R0 (N12) — and the viewer's ask it answers.
                         if let Some(w) = media_window.as_mut()
                             && let Some(waited) =
@@ -5569,6 +5572,14 @@ async fn media_pump_vp9_444_dc(
                 capture_wait = pace_capture,
                 "VP9-444 DC pump heartbeat (≈1s window)"
             );
+            let pending = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed);
+            delivery.note_plan(crate::media_probe::session::Plan::of(
+                constrained_transport,
+                bitrate_cap,
+                false,
+                pending,
+                false,
+            )); // FR-148 P3-3
             delivery.heartbeat(&pc, session_id, &mut governor, None); // FR-148 P0
             qp_sum = 0;
             qp_max = 0;
@@ -10240,6 +10251,7 @@ async fn media_pump_ffmpeg_dc(
                     // force-ignored fallback and the retry stand down).
                     if pkt.is_keyframe {
                         kf_gate.on_key_frame_queued();
+                        delivery.note_key_frame(); // FR-148 P3-3
                         // FR-135 R0 (N12) — and the viewer's ask it answers.
                         if let Some(w) = media_window.as_mut()
                             && let Some(waited) =
@@ -10686,6 +10698,15 @@ async fn media_pump_ffmpeg_dc(
                 capture_stage = stage.is_some(),
                 "FFmpeg DC pump heartbeat (≈2s window)"
             );
+            let pending = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed)
+                || flip_rebuild_pending;
+            delivery.note_plan(crate::media_probe::session::Plan::of(
+                constrained,
+                last_ceiling_bps,
+                slow_link_profile.is_some(),
+                pending,
+                flip_tracker.pending(),
+            )); // FR-148 P3-3
             delivery.heartbeat(&pc, session_id, &mut governor, seed_age); // FR-148 P0
             // Stopped BEFORE the snapshot below, so the rebase carries it.
             PassWatch::stop(hb_t, &mut heartbeat_us);

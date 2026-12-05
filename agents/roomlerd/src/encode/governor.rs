@@ -311,6 +311,10 @@ pub struct RateGovernor {
     // Loop 2 — viewer-rate fps cap.
     viewer_rate: ViewerRateController,
     viewer_window_at: Instant,
+    /// FR-148 P3-3 — the viewer windows closed, and the last close at which
+    /// the viewer said it struggles ([`Self::viewer_windows`]).
+    viewer_windows: u64,
+    struggling_at: Option<Instant>,
     skip_divisor: u32,
     skip_counter: u32,
     frames_skipped_decode: u64,
@@ -615,6 +619,8 @@ impl RateGovernor {
             applied_bps: 0,
             viewer_rate: ViewerRateController::new(target_fps),
             viewer_window_at: now,
+            viewer_windows: 0,
+            struggling_at: None,
             skip_divisor: 1,
             skip_counter: 0,
             frames_skipped_decode: 0,
@@ -1483,6 +1489,7 @@ impl RateGovernor {
         // whether the open-time train's span fences it, before its readings.
         self.belief.fence_window(self.viewer_window_at, now);
         self.viewer_window_at = now;
+        self.viewer_windows = self.viewer_windows.saturating_add(1);
         // FR-79 — the PREVIOUS window's verdict, read before this one is
         // classified: it is one of the four facts the validity gate reads (see
         // `encode::evidence`).
@@ -1508,6 +1515,9 @@ impl RateGovernor {
         // existing once-a-second rendezvous.
         let raw_report = take_report();
         let (reported_fps, struggling) = viewer_rate::unpack_report(raw_report);
+        if struggling {
+            self.struggling_at = Some(now);
+        }
         // FR-15 — the viewer's paint age is the only sensor that sees the
         // whole constrained path (WG-over-DERP/TCP queues sit below every
         // agent counter). Sustained age over the learned floor drives BOTH
@@ -2413,6 +2423,18 @@ impl RateGovernor {
     /// [`Self::note_path_probe`], in plain values.
     pub fn on_path_reading(&mut self, reading: super::pipe::ProbeReading, now: Instant) {
         self.belief.observe_probe(reading, now);
+    }
+
+    /// FR-148 P3-3 — the viewer windows closed so far and the last close, and
+    /// the last close at which the viewer reported it struggles: the session
+    /// probe task's two unfenced windows between spans and its R5, as the
+    /// delivery sampler publishes them. Nothing reads them to move a rate.
+    pub fn viewer_windows(&self) -> (u64, Instant, Option<Instant>) {
+        (
+            self.viewer_windows,
+            self.viewer_window_at,
+            self.struggling_at,
+        )
     }
 
     /// FR-148 P3-1 (C11) — the delivery sampler saw a new selected candidate

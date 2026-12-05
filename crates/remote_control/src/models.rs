@@ -1289,6 +1289,16 @@ pub enum RpcCap {
     /// `update-` yet; P3's `update-notice` will, and neither is a prefix of
     /// the other.
     UpdateWait,
+    /// FR-163 P2 — this device reads `rc:ssh.revoke`: it ends every roomler
+    /// SSH session a named grant admitted, and drops a named grant no session
+    /// has redeemed yet, so a later copy of it is refused. The server sends
+    /// the frame only to a connection advertising this. Advertised by a build
+    /// with the `ssh-server` feature while the device's own switch is on
+    /// (`ROOMLERD_ACCESS_ENDS`, default on).
+    ///
+    /// ⚠️ `ssh` is its prefix and NOT the same promise: `ssh` says only that
+    /// the device runs an SSH server. Equality-matched, locked by test.
+    SshRevoke,
 }
 
 impl RpcCap {
@@ -1327,11 +1337,12 @@ impl RpcCap {
             Self::WsHandover => "ws-handover",
             Self::TunnelResume => "tunnel-resume",
             Self::UpdateWait => "update-wait",
+            Self::SshRevoke => "ssh-revoke",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 27] = [
+    pub const ALL: [RpcCap; 28] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1359,6 +1370,7 @@ impl RpcCap {
         Self::WsHandover,
         Self::TunnelResume,
         Self::UpdateWait,
+        Self::SshRevoke,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -9537,7 +9549,7 @@ mod tests {
     /// right on the devices that already exist.
     #[test]
     fn the_only_prefix_related_verbs_are_the_deliberate_ones() {
-        const KNOWN: [(RpcCap, RpcCap); 5] = [
+        const KNOWN: [(RpcCap, RpcCap); 6] = [
             (RpcCap::Ssh, RpcCap::SshConsent),
             (RpcCap::Config, RpcCap::ConfigReport),
             // FR-83 — the third, and the same idea again: "runs an SSH
@@ -9550,6 +9562,9 @@ mod tests {
             // FR-105 — "runs an SSH server" is not "serves SSH from the
             // SYSTEM service". Locked by `ssh_does_not_imply_ssh_system`.
             (RpcCap::Ssh, RpcCap::SshSystem),
+            // FR-163 P2 — "runs an SSH server" is not "ends a grant's
+            // sessions on order". Locked by `ssh_does_not_imply_ssh_revoke`.
+            (RpcCap::Ssh, RpcCap::SshRevoke),
         ];
         for a in RpcCap::ALL {
             for b in RpcCap::ALL {
@@ -12263,7 +12278,7 @@ mod fr138_resume_tests {
     fn update_wait_is_spelled_once_and_matched_by_equality() {
         assert_eq!(RpcCap::UpdateWait.wire(), "update-wait");
         assert_eq!(RpcCap::from_wire("update-wait"), Some(RpcCap::UpdateWait));
-        assert_eq!(RpcCap::ALL.len(), 27);
+        assert_eq!(RpcCap::ALL[26], RpcCap::UpdateWait);
         assert!(!RETIRED_RPC_VERBS.contains(&"update-wait"));
         for near in [
             "update",
@@ -12669,5 +12684,69 @@ mod deny_reasons_say_device_not_agent {
                 .any(|w| w.eq_ignore_ascii_case("agent") || w.eq_ignore_ascii_case("agents"));
             assert!(!says_agent, "{text:?} says agent");
         }
+    }
+}
+
+/// FR-163 P2 — the `ssh-revoke` verb. At the end of the file so no anchor
+/// above moves.
+#[cfg(test)]
+mod fr163_ssh_revoke_tests {
+    use super::*;
+
+    fn caps(rpc: &[&str]) -> AgentCaps {
+        AgentCaps {
+            rpc: rpc.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `ssh` is a prefix of `ssh-revoke`, and the two say different things:
+    /// `ssh` that the device runs an SSH server, `ssh-revoke` that it ends a
+    /// grant's sessions when the server names the grant. The server sends
+    /// `rc:ssh.revoke` only where the second holds, so neither reads as the
+    /// other, and `ssh-revoke` does not read as `ssh-consent` either.
+    #[test]
+    fn ssh_does_not_imply_ssh_revoke() {
+        assert_eq!(RpcCap::SshRevoke.wire(), "ssh-revoke");
+        assert_eq!(RpcCap::from_wire("ssh-revoke"), Some(RpcCap::SshRevoke));
+        assert!(!RETIRED_RPC_VERBS.contains(&"ssh-revoke"));
+
+        let ssh = caps(&["ssh"]);
+        assert!(ssh.has_rpc(RpcCap::Ssh));
+        assert!(
+            !ssh.has_rpc(RpcCap::SshRevoke),
+            "`ssh` must not read as ssh-revoke"
+        );
+        let other_ssh_verbs = caps(&["ssh", "ssh-consent", "ssh-grant-ack", "ssh-system"]);
+        assert!(
+            !other_ssh_verbs.has_rpc(RpcCap::SshRevoke),
+            "no other ssh verb reads as ssh-revoke"
+        );
+
+        let revoke = caps(&["ssh-revoke"]);
+        assert!(revoke.has_rpc(RpcCap::SshRevoke));
+        assert!(
+            !revoke.has_rpc(RpcCap::Ssh),
+            "`ssh-revoke` must not read as ssh"
+        );
+        assert!(
+            !revoke.has_rpc(RpcCap::SshConsent),
+            "`ssh-revoke` must not read as ssh-consent"
+        );
+
+        for near in [
+            "ssh-revok",
+            "ssh-revoke ",
+            "ssh-revokes",
+            "SSH-REVOKE",
+            "revoke",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::SshRevoke),
+                "{near:?} must not read as ssh-revoke"
+            );
+        }
+        let both = caps(&["ssh", "ssh-revoke"]);
+        assert!(both.has_rpc(RpcCap::Ssh) && both.has_rpc(RpcCap::SshRevoke));
     }
 }
