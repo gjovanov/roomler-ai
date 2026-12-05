@@ -2867,7 +2867,7 @@ pub fn peer_may_decide_for_the_screen(
 
 /// The session this process runs in (Windows), `None` when it cannot be read
 /// or on other platforms.
-fn own_session_id() -> Option<u32> {
+pub fn own_session_id() -> Option<u32> {
     #[cfg(test)]
     {
         if let Some((own, _)) = PINNED_SESSIONS.get() {
@@ -2896,7 +2896,7 @@ thread_local! {
 
 /// The active console session (Windows), `None` when there is none or on
 /// other platforms.
-fn console_session_id() -> Option<u32> {
+pub fn console_session_id() -> Option<u32> {
     #[cfg(test)]
     {
         if let Some((_, console)) = PINNED_SESSIONS.get() {

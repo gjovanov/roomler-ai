@@ -46,13 +46,15 @@ impl WinHost {
 
 /// FR-164 — what the engine sees of one lock reading: locked, or input on a
 /// secure desktop, waits; neither is a session to keep busy. When nothing can
-/// answer (D3) it waits too: as `Absent` ("nobody is signed in") only when WTS
-/// says no session is on the console, the one case that sentence is true for,
-/// and as `Locked` otherwise.
+/// answer (D3) it waits too, as `Locked`.
 fn session_of(read: LockedOrSecure) -> SessionState {
     match read.held() {
         Some(true) => SessionState::Locked,
         Some(false) => SessionState::Present,
+        // Unreachable from the session this device shows: keep busy runs in
+        // a worker, in a session that is not 0, so WTS is asked about that
+        // session and no reading says no session is on the console. The arm
+        // stays for the type, which can say so.
         None if read.lock.no_console_session() => SessionState::Absent,
         None => SessionState::Locked,
     }
@@ -200,11 +202,12 @@ mod tests {
         );
     }
 
-    /// FR-164 D3 — when nothing answers keep busy waits: as nobody signed in
-    /// only when WTS says no session is on the console, else as locked.
+    /// FR-164 D3 — when nothing answers keep busy waits, as locked: WTS could
+    /// not read the session it shows, its own, and the input desktop's name
+    /// could not answer. (No reading here says no session is on the console:
+    /// see `session_of`.)
     #[test]
     fn keep_busy_waits_when_nothing_answers() {
-        assert_eq!(session_of(stand_in::nothing(true)), SessionState::Absent);
         assert_eq!(session_of(stand_in::nothing(false)), SessionState::Locked);
     }
 }

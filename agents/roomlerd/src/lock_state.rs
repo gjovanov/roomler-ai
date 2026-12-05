@@ -88,6 +88,36 @@ pub enum LockState {
 /// pump and tests use the same value.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// FR-164 — how long a lock reading may take where something waits on it: the
+/// monitor's first read and `lock_on_end`'s `auto` reading, which a session's
+/// start awaits inside the signalling loop, and each of the monitor's polls. A
+/// start past it goes on as if the probe had failed, and a poll past it WARNs
+/// once and waits on. A read past it is left to finish on its own.
+pub(crate) const READ_BOUND: Duration = Duration::from_secs(5);
+
+/// FR-164 — after a read whose probe panicked, the monitor's next read waits
+/// this long, so a probe that keeps panicking does not panic at every poll.
+/// The row stays a failed probe's meanwhile.
+const AFTER_A_PANIC: Duration = Duration::from_secs(30);
+
+/// FR-164 — how the monitor paces its reads.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// From one read to the next.
+    every: Duration,
+    /// How long a read may take ([`READ_BOUND`]).
+    bound: Duration,
+    /// From a read whose probe panicked to the next ([`AFTER_A_PANIC`]).
+    after_a_panic: Duration,
+}
+
+/// The monitor's pace on a device.
+const PACE: Pace = Pace {
+    every: POLL_INTERVAL,
+    bound: READ_BOUND,
+    after_a_panic: AFTER_A_PANIC,
+};
+
 /// Pure: classify the result of an `OpenInputDesktop`-equivalent
 /// probe into a `LockState`. Splitting this out from the polling
 /// loop keeps the FFI surface a thin wrapper and the decision logic
@@ -952,7 +982,11 @@ mod win {
             WTSSessionInfoEx,
         };
 
-        let session_id = match session_to_ask(asked, own_session(), console_session()) {
+        let session_id = match session_to_ask(
+            asked,
+            tunnel_core::localapi::own_session_id(),
+            tunnel_core::localapi::console_session_id(),
+        ) {
             ToAsk::Session(session) => session,
             ToAsk::Unread => return Session::Unread,
             ToAsk::NoConsole => return Session::NoConsole,
@@ -998,26 +1032,6 @@ mod win {
         // SAFETY: pair Free with the successful Query above.
         unsafe { WTSFreeMemory(buffer as *mut core::ffi::c_void) };
         result.map_or(Session::Unread, Session::Is)
-    }
-
-    /// The session this process runs in, `None` when it cannot be read.
-    fn own_session() -> Option<u32> {
-        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-        let mut session = 0u32;
-        // SAFETY: `session` is a valid out-pointer for the call, and the id
-        // is this process's own.
-        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
-        (ok != 0).then_some(session)
-    }
-
-    /// The session attached to the console, `None` when there is none
-    /// (`0xFFFFFFFF`: headless, or between sessions).
-    fn console_session() -> Option<u32> {
-        use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
-        // SAFETY: no arguments, no preconditions.
-        let session = unsafe { WTSGetActiveConsoleSessionId() };
-        (session != u32::MAX).then_some(session)
     }
 }
 
@@ -1145,7 +1159,10 @@ pub const LOCK_SCREEN_INPUT: &str = if cfg!(target_os = "linux") {
 /// sign-in, a lock or an unlock, a user switch, a Remote Desktop connect),
 /// and a runtime worker thread must not wait on it. A read that does not
 /// return (its probe panicked) reads as a failed probe ([`failed_read`]),
-/// and the monitor goes on.
+/// and the monitor goes on, its next read [`AFTER_A_PANIC`] later. The
+/// session's start awaits the first read inside the signalling loop, so that
+/// wait is [`READ_BOUND`] at most: past it the monitor starts on a failed
+/// probe's row, and the next poll reads again.
 ///
 /// ⚠️ The task ends when `until` is cancelled — the SESSION's end
 /// (#1738). Dropping the returned `JoinHandle` does NOT stop it: tokio
@@ -1163,13 +1180,13 @@ pub async fn spawn_monitor(
     tokio::sync::watch::Receiver<Observed>,
     tokio::task::JoinHandle<()>,
 ) {
-    spawn_monitor_with(POLL_INTERVAL, until.clone(), system_arm(), observe).await
+    spawn_monitor_with(PACE, until.clone(), system_arm(), observe).await
 }
 
-/// [`spawn_monitor`] at `interval`, each read through `probe` (the tests poll
-/// fast, and stand a probe in).
+/// [`spawn_monitor`] at `pace`, each read through `probe` (the tests poll
+/// fast, bound a read short, and stand a probe in).
 async fn spawn_monitor_with<P>(
-    interval: Duration,
+    pace: Pace,
     until: tokio_util::sync::CancellationToken,
     system: bool,
     probe: P,
@@ -1182,7 +1199,22 @@ where
 {
     let probe = std::sync::Arc::new(probe);
     let mut failing = false;
-    let (initial, initial_name) = read_off_runtime(&probe, system, &mut failing).await;
+    // The session's start waits here: a first read past the bound is left to
+    // finish on its own (its handle drops with the timeout), and the monitor
+    // starts on a failed probe's row.
+    let first = tokio::time::timeout(pace.bound, spawn_read(&probe, system)).await;
+    let (initial, initial_name) = match first {
+        Ok(joined) => came_to(joined, system, &mut failing),
+        Err(_) => {
+            tracing::warn!(
+                bound_ms = pace.bound.as_millis() as u64,
+                caller = ?Caller::Monitor,
+                "lock_state: the monitor's first lock reading did not return within its bound; \
+                 it starts on a failed probe, and the next poll reads again"
+            );
+            failed_read(system)
+        }
+    };
     tracing::info!(
         state = ?initial.desktop,
         desktop = %initial_name,
@@ -1194,10 +1226,18 @@ where
     let handle = tokio::spawn(async move {
         let mut last = initial;
         loop {
+            // After a read whose probe panicked the next waits longer, so a
+            // probe that keeps panicking does not panic at every poll; the
+            // row stays a failed probe's meanwhile.
+            let wait = if failing {
+                pace.after_a_panic
+            } else {
+                pace.every
+            };
             tokio::select! {
                 biased;
                 _ = until.cancelled() => return,
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
             // Receiver-gone-shutdown, the BACKSTOP (the session's
             // `until` is the real end, #1738): when every receiver has
@@ -1221,7 +1261,7 @@ where
             let (current, observed_name) = tokio::select! {
                 biased;
                 _ = until.cancelled() => return,
-                read = read_off_runtime(&probe, system, &mut failing) => read,
+                read = read_off_runtime(&probe, system, &mut failing, pace.bound) => read,
             };
             if current.desktop != last.desktop || current.console.state() != last.console.state() {
                 tracing::info!(
@@ -1243,21 +1283,59 @@ where
     (rx, handle)
 }
 
-/// FR-164 — one of the monitor's reads, through `spawn_blocking`, so a slow
+/// FR-164 — one of the monitor's polls, through `spawn_blocking`, so a slow
 /// answer from WTS parks a thread of the blocking pool, never a runtime
-/// worker thread. A read whose probe panicked reads as [`failed_read`];
-/// `failing` keeps that to one WARN for a run of such reads, and the next
-/// read that returns ends the run.
+/// worker thread. A read in flight longer than `bound` WARNs once, and the
+/// poll waits on for it: it starts no second read. What it comes to is
+/// [`came_to`]'s.
 async fn read_off_runtime<P>(
     probe: &std::sync::Arc<P>,
     system: bool,
     failing: &mut bool,
+    bound: Duration,
 ) -> (Observed, String)
 where
     P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
 {
+    let mut read = spawn_read(probe, system);
+    let in_time = tokio::time::timeout(bound, &mut read).await;
+    let joined = match in_time {
+        Ok(joined) => joined,
+        Err(_) => {
+            tracing::warn!(
+                bound_ms = bound.as_millis() as u64,
+                caller = ?Caller::Monitor,
+                "lock_state: a poll's lock reading has been in flight longer than its bound; \
+                 the poll waits for it"
+            );
+            read.await
+        }
+    };
+    came_to(joined, system, failing)
+}
+
+/// One lock reading through `spawn_blocking`. Dropping its handle leaves the
+/// read to finish on its own: nothing waits on it then.
+fn spawn_read<P>(
+    probe: &std::sync::Arc<P>,
+    system: bool,
+) -> tokio::task::JoinHandle<(Observed, String)>
+where
+    P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
+{
     let probe = std::sync::Arc::clone(probe);
-    match tokio::task::spawn_blocking(move || probe(system)).await {
+    tokio::task::spawn_blocking(move || probe(system))
+}
+
+/// What a read came to: its answer, or [`failed_read`] when it did not return
+/// (its probe panicked). `failing` keeps that to one WARN for a run of such
+/// reads, and the next read that returns ends the run.
+fn came_to(
+    joined: Result<(Observed, String), tokio::task::JoinError>,
+    system: bool,
+    failing: &mut bool,
+) -> (Observed, String) {
+    match joined {
         Ok(read) => {
             *failing = false;
             read
@@ -1364,6 +1442,29 @@ pub(crate) mod stand_in {
                 .is_ok()
         }
     }
+
+    /// FR-164 — a reading that does not return until its cell lets it go: WTS
+    /// when it does not answer. It returns at the latest twice [`WITHIN`] on,
+    /// so a cell that fails still ends.
+    pub(crate) struct Stuck(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl Stuck {
+        /// A stuck reading, and what lets it go (dropping that lets it go
+        /// too).
+        pub(crate) fn new() -> (Stuck, std::sync::mpsc::Sender<()>) {
+            let (let_go, held) = std::sync::mpsc::channel();
+            (Stuck(std::sync::Mutex::new(held)), let_go)
+        }
+
+        /// The probe's side: wait until the cell lets it go.
+        pub(crate) fn wait(&self) {
+            let _ = self
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(WITHIN * 2);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1423,7 +1524,8 @@ mod tests {
     async fn the_monitor_ends_with_its_session_even_while_a_consumer_waits() {
         const TICK: Duration = Duration::from_millis(10);
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) = spawn_monitor_with(TICK, until.clone(), system_arm(), observe).await;
+        let (rx, monitor) =
+            spawn_monitor_with(at(TICK), until.clone(), system_arm(), observe).await;
         // The host-locked emitter's shape: parked on `changed()`, which
         // only ends when the sender (the monitor's) drops.
         let mut waiting = rx.clone();
@@ -1457,7 +1559,7 @@ mod tests {
     async fn the_monitor_also_ends_when_every_receiver_is_gone() {
         const TICK: Duration = Duration::from_millis(10);
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) = spawn_monitor_with(TICK, until, system_arm(), observe).await;
+        let (rx, monitor) = spawn_monitor_with(at(TICK), until, system_arm(), observe).await;
         drop(rx);
         tokio::time::timeout(TICK * 50, monitor)
             .await
@@ -2058,6 +2160,29 @@ mod tests {
         (row, "Default".to_string())
     }
 
+    /// The cells' pace: a read `every` so often, bounded far past any
+    /// stand-in's wait, and no longer wait after a read that panicked.
+    fn at(every: Duration) -> Pace {
+        Pace {
+            every,
+            bound: stand_in::WITHIN * 2,
+            after_a_panic: every,
+        }
+    }
+
+    /// A capture of this cell's log lines, kept while the cell reads. On a
+    /// current-thread runtime the monitor's task logs on the cell's thread.
+    fn hear() -> (roomler_log_capture::Captured, roomler_log_capture::Scope) {
+        let heard = roomler_log_capture::Captured::default();
+        let scope = roomler_log_capture::set_default(
+            roomler_log_capture::fmt(heard.clone())
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        (heard, scope)
+    }
+
     /// The monitor on a stand-in probe whose read `n` (0: the first read, 1:
     /// the first poll) waits at a gate that only a task on this runtime
     /// opens: whether that read was let through.
@@ -2073,7 +2198,7 @@ mod tests {
             calm(system)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (_rx, monitor) = spawn_monitor_with(TICK, until.clone(), false, probe).await;
+        let (_rx, monitor) = spawn_monitor_with(at(TICK), until.clone(), false, probe).await;
         let through = tokio::time::timeout(stand_in::WITHIN * 2, heard.recv())
             .await
             .expect("the gated read ran")
@@ -2120,7 +2245,7 @@ mod tests {
             calm(system)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (mut rx, monitor) = spawn_monitor_with(TICK, until.clone(), false, probe).await;
+        let (mut rx, monitor) = spawn_monitor_with(at(TICK), until.clone(), false, probe).await;
         assert_eq!(*rx.borrow(), calm(false).0);
         tokio::time::timeout(stand_in::WITHIN, rx.changed())
             .await
@@ -2161,6 +2286,170 @@ mod tests {
             assert!(!user.holds() && !user.chip(), "{user:?}");
             assert_eq!(name, "Default");
         }
+    }
+
+    /// FR-164 — the session's start awaits the monitor's first read inside
+    /// the signalling loop, so that wait is bounded: a first read that does
+    /// not return within its bound starts the monitor on a failed probe's row,
+    /// with one WARN that names the bound and the caller, and is left to
+    /// finish on its own. The next poll reads again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe() {
+        const TICK: Duration = Duration::from_millis(20);
+        let (heard, _log) = hear();
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let probe = move |system: bool| {
+            if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                stuck.wait();
+            }
+            calm(system)
+        };
+        let pace = Pace {
+            bound: Duration::from_millis(100),
+            ..at(TICK)
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (mut rx, monitor) = tokio::time::timeout(
+            stand_in::WITHIN,
+            spawn_monitor_with(pace, until.clone(), false, probe),
+        )
+        .await
+        .expect("the monitor started within its bound, though its first read did not return");
+        assert_eq!(*rx.borrow(), failed_read(false).0);
+        let text = heard.text();
+        assert_eq!(
+            text.matches("first lock reading did not return within its bound")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("bound_ms=100") && text.contains("caller=Monitor"),
+            "{text}"
+        );
+        tokio::time::timeout(stand_in::WITHIN, rx.changed())
+            .await
+            .expect("the next poll reads again")
+            .unwrap();
+        assert_eq!(*rx.borrow(), calm(false).0);
+        until.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
+        drop(let_go);
+    }
+
+    /// FR-164 — a poll's read in flight longer than its bound WARNs once, and
+    /// the poll waits on for it: it starts no second read, and goes on when
+    /// the read returns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it() {
+        const TICK: Duration = Duration::from_millis(10);
+        const BOUND: Duration = Duration::from_millis(50);
+        const SAID: &str = "has been in flight longer than its bound";
+        let (heard, _log) = hear();
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&reads);
+        let probe = move |system: bool| {
+            if counted.fetch_add(1, Ordering::Relaxed) == 1 {
+                stuck.wait();
+            }
+            calm(system)
+        };
+        let pace = Pace {
+            bound: BOUND,
+            ..at(TICK)
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (_rx, monitor) = spawn_monitor_with(pace, until.clone(), false, probe).await;
+        tokio::time::timeout(stand_in::WITHIN, async {
+            while !heard.text().contains(SAID) {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await
+        .expect("a poll's read past its bound WARNs");
+        // Several bounds on, the read is still in flight.
+        tokio::time::sleep(BOUND * 4).await;
+        let text = heard.text();
+        assert_eq!(text.matches(SAID).count(), 1, "{text}");
+        assert!(
+            text.contains("bound_ms=50") && text.contains("caller=Monitor"),
+            "{text}"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            2,
+            "the poll started a second read while one was in flight"
+        );
+        let_go.send(()).expect("the stuck read waits");
+        tokio::time::timeout(stand_in::WITHIN, async {
+            while reads.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await
+        .expect("the poll goes on once the read returns");
+        until.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
+    }
+
+    /// FR-164 — a probe that keeps panicking does not panic at every poll:
+    /// after a read whose probe panicked the next waits its own while, the
+    /// row stays a failed probe's, and the run of them WARNs once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_probe_that_keeps_panicking_is_read_again_only_after_a_wait() {
+        const TICK: Duration = Duration::from_millis(5);
+        const AFTER: Duration = Duration::from_millis(150);
+        let (heard, _log) = hear();
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+        let stamped = std::sync::Arc::clone(&reads);
+        let probe = move |_system: bool| -> (Observed, String) {
+            stamped
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(std::time::Instant::now());
+            panic!("a stand-in probe that keeps panicking")
+        };
+        let pace = Pace {
+            after_a_panic: AFTER,
+            ..at(TICK)
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (rx, monitor) = spawn_monitor_with(pace, until.clone(), false, probe).await;
+        tokio::time::timeout(stand_in::WITHIN, async {
+            while reads.lock().unwrap_or_else(|p| p.into_inner()).len() < 3 {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await
+        .expect("the monitor reads again after its wait");
+        let times = reads.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for pair in times.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= AFTER,
+                "a probe that panicked was read again {:?} after",
+                pair[1] - pair[0]
+            );
+        }
+        assert_eq!(*rx.borrow(), failed_read(false).0);
+        let text = heard.text();
+        assert_eq!(
+            text.matches("a lock reading did not return").count(),
+            1,
+            "{text}"
+        );
+        until.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
     }
 
     /// Each line of a Rust source with its comments left out: `//` to the end
@@ -2296,6 +2585,76 @@ mod tests {
         rest.split_once('"').map(|(path, _)| path)
     }
 
+    /// What a line of code pulls into the crate, for the guard to read too.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Pulls<'a> {
+        /// Nothing.
+        Nothing,
+        /// The file at this path, from the line's own folder: a
+        /// `#[path = "…"]`'s, or a literal `include!("…")`'s.
+        File(&'a str),
+        /// A generated file, `include!(concat!(env!("OUT_DIR"), …))`: none in
+        /// the tree to read.
+        Generated,
+    }
+
+    /// What `code` pulls in. A line the guard cannot read that way is an
+    /// error, so no file escapes it unread: an attribute that names a
+    /// `path =` other than the one-line `#[path = "…"]`, or an `include!` of
+    /// anything but a literal path or a generated one.
+    fn pulls(code: &str) -> Result<Pulls<'_>, &'static str> {
+        if let Some((_, rest)) = code.split_once("include!(") {
+            let rest = rest.trim_start();
+            if let Some(literal) = rest.strip_prefix('"') {
+                return literal
+                    .split_once('"')
+                    .map(|(path, _)| Pulls::File(path))
+                    .ok_or("an include! whose path the guard cannot read");
+            }
+            if rest.starts_with(r#"concat!(env!("OUT_DIR")"#) {
+                return Ok(Pulls::Generated);
+            }
+            return Err("an include! whose path the guard cannot read");
+        }
+        let attribute = code.contains("#[") || code.contains("#![");
+        if attribute && (code.contains("path =") || code.contains("path=")) {
+            return path_attribute(code)
+                .map(Pulls::File)
+                .ok_or("a path attribute the guard cannot read");
+        }
+        Ok(Pulls::Nothing)
+    }
+
+    /// FR-164 — the guard reads each file a line pulls into the crate, and
+    /// stops at a line it cannot read that way: an attribute that names a
+    /// `path =` other than the one-line `#[path = "…"]`, or an `include!` of
+    /// anything but a literal path or a generated one.
+    #[test]
+    fn the_guard_reads_each_file_a_line_pulls_in_or_stops() {
+        for (code, read) in [
+            (
+                r#"#[path = "../../x/src/y.rs"]"#,
+                Some(Pulls::File("../../x/src/y.rs")),
+            ),
+            (r#"#[path="y.rs"] mod y;"#, Some(Pulls::File("y.rs"))),
+            (r#"include!("y.rs");"#, Some(Pulls::File("y.rs"))),
+            (
+                r#"include!(concat!(env!("OUT_DIR"), "/y.rs"));"#,
+                Some(Pulls::Generated),
+            ),
+            ("mod y;", Some(Pulls::Nothing)),
+            ("let path = dir.join(name);", Some(Pulls::Nothing)),
+            ("path = %path.display(),", Some(Pulls::Nothing)),
+            (r#"#[cfg_attr(test, path = "y.rs")]"#, None),
+            ("#[path =", None),
+            (r#"#[ path = "y.rs"]"#, None),
+            ("include!(y!());", None),
+            ("include!(", None),
+        ] {
+            assert_eq!(pulls(code).ok(), read, "{code}");
+        }
+    }
+
     /// The guard's reader: a `//` or a `/*` starts a comment only outside a
     /// string, a raw string or a character literal; block comments nest and
     /// span lines, and so does a string; a `#[path]` names its file.
@@ -2333,8 +2692,9 @@ still */ g();"##;
     /// or reads the monitor, so they all get one answer. The probes and the
     /// pure classifiers are private, so the compiler holds every path to them,
     /// a brace or a glob import included; this holds the names. It reads every
-    /// source of the crate but this file, and each file a `#[path]` pulls in
-    /// from outside `src`, with comments left out: a `//` or a `/*` inside a
+    /// source of the crate but this file, and each file a `#[path]` or an
+    /// `include!` pulls in from outside `src` (it stops at a line it cannot
+    /// read that way, [`pulls`]), with comments left out: a `//` or a `/*` inside a
     /// string or a character literal starts no comment ([`code_lines`]). A
     /// name planted anywhere else turns this red with its file and line. The
     /// names are assembled at run time, so this file's own text cannot match.
@@ -2384,17 +2744,22 @@ still */ g();"##;
                         found.push(format!("{}:{}: {b}", rel.display(), n + 1));
                     }
                 }
-                // A file a `#[path]` pulls in from outside `src` is compiled
-                // into this crate too (FR-150's launcher ends, in the tests),
-                // so it is read as one of its own.
-                if let Some(to) = path_attribute(code) {
-                    let target = path.parent().expect("a source's folder").join(to);
-                    let target = target
-                        .canonicalize()
-                        .unwrap_or_else(|e| panic!("{}: #[path = {to:?}]: {e}", path.display()));
-                    if !target.starts_with(&inside) && !files.contains(&target) {
-                        files.push(target);
+                // A file a `#[path]` or an `include!` pulls in from outside
+                // `src` is compiled into this crate too (FR-150's launcher
+                // ends, in the tests), so it is read as one of its own. A
+                // line the guard cannot read that way stops it ([`pulls`]).
+                match pulls(code) {
+                    Ok(Pulls::File(to)) => {
+                        let target = path.parent().expect("a source's folder").join(to);
+                        let target = target.canonicalize().unwrap_or_else(|e| {
+                            panic!("{}:{}: {to:?}: {e}", path.display(), n + 1)
+                        });
+                        if !target.starts_with(&inside) && !files.contains(&target) {
+                            files.push(target);
+                        }
                     }
+                    Ok(Pulls::Nothing | Pulls::Generated) => {}
+                    Err(why) => panic!("{}:{}: {why}: {code}", path.display(), n + 1),
                 }
             }
         }
