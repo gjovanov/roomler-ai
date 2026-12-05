@@ -4994,7 +4994,7 @@ a full judgement, if its packet left within the pipe (`Beside::judge`,
 was one message at the most of the probe's start rate and its estimate: 1.2 ms at 8 Mbit/s. A
 sample whose packet never waited at the bottleneck still stands over the least by the path's own
 noise, and on the harness that noise is its timers' grain: at rest the least sample of a span
-stood, at the median, 1.5 to 2.4 ms over the session's least on a plain link and 2.6 to 3.6 ms
+stood, at the median, 1.4 to 2.4 ms over the session's least on a plain link and 2.6 to 3.6 ms
 with 2 ms of spread each way. Such samples read over a message's slack. They bridged the frames'
 own short queues into two full judgements, so a probe with room ended on a plateau at about half
 the link: on master the harness's 8 Mbit/s cells (above) did so in 4 runs of 4 with spread and in
@@ -5097,9 +5097,10 @@ padding budget, and every take of the gauges' least.
 **What runs by default.** D96 has no switch of its own: it lives in P3-3's probes, whose kill is
 `path_probe=open`. Under `path_probe=off`, the default, and under `open`, the one part of D96 that
 runs is the vendored `fetch_min` into the span word, on each SACK's sample on every association,
-and nothing takes the word. No probe task starts (`start`, `agents/roomlerd/src/media_probe.rs:2572`,
-`:2584`; `train_then_line`, `:2683`; `start_session`, `:2702`), so nothing wakes at rest for it,
-and no probe runs with the new slack.
+and nothing takes the word. No probe session starts. Under `off`, `start` returns at once
+(`agents/roomlerd/src/media_probe.rs:2572`, `:2584`). Under `open` the leader's train runs as
+before, and the session runs only under `session` (`train_then_line`, `:2683`; `start_session`,
+`:2702`). So nothing wakes at rest for D96, and no probe runs with the new slack.
 
 | Test | Shows |
 |---|---|
