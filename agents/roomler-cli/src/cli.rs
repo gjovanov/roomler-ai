@@ -1417,6 +1417,18 @@ async fn enroll_cmd(
     enrollment_token: String,
     machine_name: String,
 ) -> Result<()> {
+    enroll_cmd_within(cfg_path, server_url, enrollment_token, machine_name, ENROLL).await
+}
+
+/// #4869 — [`enroll_cmd`] with `bound` for its request: [`ENROLL`], or a
+/// test's.
+async fn enroll_cmd_within(
+    cfg_path: Option<PathBuf>,
+    server_url: String,
+    enrollment_token: String,
+    machine_name: String,
+    bound: roomler_node_core::http::Bound,
+) -> Result<()> {
     // FR-101 P1b — the enrollment token travels over TLS, as the agent's does:
     // a remote `http://` URL is posted to, and saved, as `https://`.
     let server_url = config::enrollment_server_url(&server_url);
@@ -1441,28 +1453,9 @@ async fn enroll_cmd(
         say!("{note}")?;
     }
     let body = enroll_body(&enrollment_token, &machine_name, &ids);
-    let resp = reqwest::Client::new()
-        .post(&enroll_url)
-        .json(&body)
-        .send()
+    let parsed = enroll_request(&enroll_url, &body, bound)
         .await
-        .with_context(|| format!("POST {enroll_url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("enrollment failed (HTTP {status}): {body}");
-    }
-    #[derive(serde::Deserialize)]
-    struct EnrollResponse {
-        tunnel_client_token: String,
-        #[serde(default)]
-        tunnel_client_id: Option<String>,
-        /// FR-159 — `instance_id` or `machine_id`; absent from an older
-        /// server, and from the answer to a request without an `instance_id`.
-        #[serde(default)]
-        keyed_by: Option<String>,
-    }
-    let parsed: EnrollResponse = resp.json().await.context("parsing enrollment response")?;
+        .map_err(late_enrollment)?;
     let sent_id = ids.instance_id.is_some();
     if let Some(line) = crate::identity::keyed_note(sent_id, parsed.keyed_by.as_deref()) {
         say!("{line}")?;
@@ -1487,6 +1480,78 @@ async fn enroll_cmd(
     let path = config::save(&cfg, Some(&cfg_path)).context("saving tunnel config")?;
     say!("Enrolled. Config written to {}", path.display())?;
     Ok(())
+}
+
+/// The server's answer to `POST /api/tunnel-client/enroll`.
+#[derive(serde::Deserialize)]
+struct EnrollResponse {
+    tunnel_client_token: String,
+    #[serde(default)]
+    tunnel_client_id: Option<String>,
+    /// FR-159 — `instance_id` or `machine_id`; absent from an older
+    /// server, and from the answer to a request without an `instance_id`.
+    #[serde(default)]
+    keyed_by: Option<String>,
+}
+
+/// #4869 — the bound of `roomler enroll`'s request: 60 s for the whole and 30
+/// s to connect, the bound of every other enrollment (#4815, #4865). The
+/// tunnel client's is the same exchange on its own route, so it is the same
+/// `const`. Before it the request had no bound at all, and a network that
+/// accepted the connection and never answered left `roomler enroll` waiting
+/// with no message.
+const ENROLL: roomler_node_core::http::Bound = roomler_node_core::enrollment::ENROLL;
+
+/// #4869 — `POST {enroll_url}` with `body`, on a client from the one builder
+/// (`roomler_node_core::http::builder`) with `bound`: the server's answer, its
+/// refusal, or why there is none.
+async fn enroll_request(
+    enroll_url: &str,
+    body: &serde_json::Value,
+    bound: roomler_node_core::http::Bound,
+) -> Result<EnrollResponse> {
+    let client = roomler_node_core::http::builder(bound)
+        .build()
+        .context("build http client")?;
+    let resp = client
+        .post(enroll_url)
+        .json(body)
+        .send()
+        .await
+        .with_context(|| format!("POST {enroll_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("enrollment failed (HTTP {status}): {body}");
+    }
+    resp.json().await.context("parsing enrollment response")
+}
+
+/// #4869 — what `roomler enroll` says when its request ran out of its bound:
+/// the server did not answer in time, and what to do next.
+const LATE: &str = "the server did not answer in time. Check this computer's network or proxy, \
+                    then run `roomler enroll` again.";
+
+/// #4815's sentence, in `roomler enroll`'s terms: what a request that was
+/// sent before the time ran out adds. The token is single-use, and the server
+/// may have spent it and lost its answer; nothing here can tell.
+const SPENT: &str = "The server may have used the enrollment token before its answer was lost: \
+                     if `roomler enroll` then says the token was already used, get a new one \
+                     and run it again.";
+
+/// #4869 — `err`, a failed enrollment, with words on top when it ran out of
+/// its bound (`roomler_node_core::http::RanOut::of`): [`LATE`], and [`SPENT`]
+/// when the request was sent before the time ran out. A request that ran out
+/// in its connect phase sent nothing, and says nothing of the token. Any
+/// other failure (a refusal, a refused connection, a name that does not
+/// resolve) comes back as it was.
+fn late_enrollment(err: anyhow::Error) -> anyhow::Error {
+    use roomler_node_core::http::RanOut;
+    match RanOut::of(&err) {
+        Some(RanOut::Connecting) => err.context(LATE),
+        Some(RanOut::Sent) => err.context(format!("{LATE} {SPENT}")),
+        None => err,
+    }
 }
 
 /// The body of `POST /api/tunnel-client/enroll`: today's fields, and FR-159's
@@ -2290,6 +2355,100 @@ mod tests {
                 }),
                 "`{}` has no row",
                 path.join(" ")
+            );
+        }
+    }
+
+    /// #4869 — `roomler enroll`'s request has a bound, and a timed-out
+    /// enrollment reads as one. Each runs the whole command, with a short
+    /// bound, against a server that takes the connection and never answers.
+    mod enroll_bound {
+        use super::super::*;
+        use crate::silent::{SHORT, SLACK};
+        use roomler_node_core::http::RanOut;
+
+        /// The command against `server`, with [`SHORT`]: its error, how long
+        /// it took, and whether it wrote a config. The test fails when the
+        /// command is still waiting at a time no bound of the test reaches.
+        async fn enrolled_at(server: String) -> (anyhow::Error, std::time::Duration, bool) {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let config = dir.path().join("config.toml");
+            let started = std::time::Instant::now();
+            let run = enroll_cmd_within(
+                Some(config.clone()),
+                server,
+                "an-enrollment-token".to_string(),
+                "a-laptop".to_string(),
+                SHORT,
+            );
+            let err = match tokio::time::timeout(SHORT.total() + SLACK * 2, run).await {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => panic!("a server that never answers enrolled this client"),
+                Err(_) => panic!("`roomler enroll` still waiting past every bound"),
+            };
+            (err, started.elapsed(), config.exists())
+        }
+
+        /// #4869 — a request that was sent and gets no answer ends at its
+        /// bound, as a timeout after its connect phase: the server may have
+        /// used the token, and the words say so and what to do next. The
+        /// cause is kept under them, and no config is written.
+        #[tokio::test]
+        async fn an_enrollment_that_gets_no_answer_ends_at_its_bound() {
+            let silent = crate::silent::server().await;
+            let (err, took, wrote) = enrolled_at(silent.base("http")).await;
+            println!("after {took:?}: {err:#}");
+            assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
+            assert!(
+                took >= SHORT.total() && took < SHORT.total() + SLACK,
+                "ended after {took:?}, its bound is {:?}",
+                SHORT.total()
+            );
+            let said = format!("{err:#}");
+            assert!(said.starts_with(LATE), "{said}");
+            assert!(said.contains(SPENT), "{said}");
+            assert!(
+                said.contains("POST http://127.0.0.1:"),
+                "the cause stays: {said}"
+            );
+            assert!(!wrote, "an enrollment with no answer writes no config");
+        }
+
+        /// #4869 — a TLS handshake that never finishes (the server, or a
+        /// middlebox, never answers its hello) ends at the connect phase's
+        /// bound: nothing was sent, so the words say nothing of the token.
+        #[tokio::test]
+        async fn an_enrollment_whose_handshake_never_finishes_ends_at_the_connect_bound() {
+            let silent = crate::silent::server().await;
+            let (err, took, wrote) = enrolled_at(silent.base("https")).await;
+            println!("after {took:?}: {err:#}");
+            assert_eq!(RanOut::of(&err), Some(RanOut::Connecting), "{err:#}");
+            assert!(
+                took >= SHORT.connect() && took < SHORT.total(),
+                "ended after {took:?}, its connect phase's bound is {:?}",
+                SHORT.connect()
+            );
+            let said = format!("{err:#}");
+            assert!(said.starts_with(LATE), "{said}");
+            assert!(!said.contains("may have used"), "nothing was sent: {said}");
+            assert!(!wrote, "an enrollment with no answer writes no config");
+        }
+
+        /// #4869 — the words, in `roomler enroll`'s terms: a late request
+        /// says it was late and names its retry, and adds the token sentence
+        /// only when it was sent. Any other failure comes back as it was.
+        #[test]
+        fn a_late_enrollment_says_so_in_the_clis_terms() {
+            for words in [LATE, SPENT] {
+                assert!(words.contains("`roomler enroll`"), "{words}");
+            }
+            assert!(LATE.starts_with("the server did not answer in time."));
+            assert!(SPENT.contains("may have used the enrollment token"));
+            let refused = anyhow::anyhow!("enrollment failed (HTTP 401 Unauthorized): used");
+            let same = late_enrollment(refused);
+            assert_eq!(
+                format!("{same:#}"),
+                "enrollment failed (HTTP 401 Unauthorized): used"
             );
         }
     }

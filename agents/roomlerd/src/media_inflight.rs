@@ -578,6 +578,13 @@ pub struct Budget {
     /// out.
     train: Option<bool>,
     train_holds: u64,
+    /// FR-148 P3-3 (D94, the lending rule) — the target a session probe's
+    /// open span lends the budget, bit/s, as the caller last said
+    /// ([`Self::lend`]): while it lends, the budget is sized at the most of
+    /// its own rate and this, and a hold is never heard ([`Pass`]). `None`
+    /// outside such a span, and always for the open-time train, whose span
+    /// lends nothing: master's sizing.
+    lent: Option<u64>,
     last_acked: Option<u64>,
     still: Option<Still>,
     /// FR-148 D46 — the stall classifier: its thresholds, the release being
@@ -604,6 +611,14 @@ pub struct Budget {
     /// FR-148 D46 B3 — the last step found a still span standing for the
     /// least and S ([`Self::stalled`]).
     still_now: bool,
+    /// FR-148 P3-3 (R6) — a step since the last take found a still span
+    /// standing for the least and S; taken by [`Self::take_stalled`].
+    stalled_since: bool,
+    /// FR-148 D95 (R1″) — the acknowledgement clock's newest figure: the
+    /// bytes acknowledged over the last window and the window, µs; `None`
+    /// before the first full window on this association
+    /// ([`Self::newest`]).
+    newest: Option<(u64, u64)>,
     /// FR-148 D46 B2 — the opening: whether this association's figures gave
     /// the last step's rate, or the opening rate stood in (before the first
     /// full second, and after it while the application-limited rule keeps
@@ -708,6 +723,7 @@ impl Budget {
             ramp_holds: 0,
             train: None,
             train_holds: 0,
+            lent: None,
             last_acked: None,
             still: None,
             classifier,
@@ -718,6 +734,8 @@ impl Budget {
             stood: None,
             mark: false,
             still_now: false,
+            stalled_since: false,
+            newest: None,
             measured: false,
             first_measured: None,
             stepped: 0,
@@ -750,10 +768,11 @@ impl Budget {
         if self.measured {
             self.first_measured.get_or_insert(t);
         }
-        let budget = self.size(rate, &r.gauges);
+        let budget = self.size(self.lent_to(rate), &r.gauges);
         let still = self.still_age(t);
         self.mark = read || still.is_some();
         self.still_now = still.is_some();
+        self.stalled_since |= self.still_now;
         let through = still.and_then(|age| self.through(rate, age));
         let out = r.out();
         let verdict = if out == 0 {
@@ -871,6 +890,29 @@ impl Budget {
         self.still_now
     }
 
+    /// FR-148 P3-3 (R6) — whether a step since the last take found a still
+    /// span standing for the least and S; the take clears it. The probe
+    /// task's terms take it at each heartbeat, so a stall that began and
+    /// ended between two heartbeats is read: [`Self::stalled`] is the last
+    /// step's alone, and a heartbeat a second apart missed a third of a
+    /// 0.9 s outage's still spans at 80 ms.
+    pub fn take_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.stalled_since)
+    }
+
+    /// FR-148 D95 (R1″) — the acknowledgement clock's newest figure: the
+    /// bytes its acknowledgements delivered over the budget's last window,
+    /// and that window, [`RATE_WINDOW`] or longer where it starts inside a
+    /// released still span (`Self::rate_at`). It is what the link carried
+    /// in that window, where the rate ([`Self::rate_bps`]) holds the most of
+    /// the figures over application-limited seconds: a probe's pipe starts
+    /// from this, never from that. `None` before the first full window on
+    /// this association, where only the opening rate stands in.
+    pub fn newest(&self) -> Option<(u64, Duration)> {
+        self.newest
+            .map(|(bytes, window)| (bytes, Duration::from_micros(window)))
+    }
+
     /// FR-148 P0 (4b-6, C6) — the caller's word before a step: the budget
     /// runs beside the open-time train, whose span is open or not. This
     /// module reads no train: the caller holds its state. From the first
@@ -883,6 +925,32 @@ impl Budget {
     /// open, and a verdict now is the train's.
     pub fn in_train(&self) -> bool {
         self.train == Some(true)
+    }
+
+    /// FR-148 P3-3 (D94, the lending rule) — the caller's word before a step,
+    /// with [`Self::note_train`]'s: the target, bit/s, that a session probe's
+    /// open span lends the budget, or `None`. Only a step inside the span
+    /// reads it ([`Self::lends`]).
+    pub fn lend(&mut self, target_bps: Option<u64>) {
+        self.lent = target_bps;
+    }
+
+    /// FR-148 P3-3 — a session probe's span is open and lends its target:
+    /// the budget is sized at the most of its rate and that target, and a
+    /// hold now is the span's, counted apart (C6) and never heard.
+    pub fn lends(&self) -> bool {
+        self.in_train() && self.lent.is_some()
+    }
+
+    /// FR-148 P3-3 — the rate the budget is sized at: its own, or while a
+    /// span lends, the most of its own and the span's target. The rate law
+    /// and every reader of [`Self::rate_bps`] keep the budget's own: the
+    /// lending moves the size alone.
+    fn lent_to(&self, rate: Option<u64>) -> Option<u64> {
+        match self.lent.filter(|_| self.in_train()) {
+            Some(lent) => Some(rate.map_or(lent, |r| r.max(lent))),
+            None => rate,
+        }
     }
 
     /// FR-148 D46 B3 — the budget was asked about a pass it acts on.
@@ -1030,6 +1098,7 @@ impl Budget {
         self.stood = None;
         self.mark = false;
         self.still_now = false;
+        self.newest = None;
         self.measured = false;
         self.first_measured = None;
         self.forget_reading();
@@ -1192,6 +1261,7 @@ impl Budget {
             .filter(|from| t.saturating_sub(from.at) >= us(RATE_WINDOW));
         let Some(from) = from else {
             self.measured = false;
+            self.newest = None;
             return opening;
         };
         // FR-148 D46 — a window that starts inside a released still span, or
@@ -1203,6 +1273,8 @@ impl Budget {
             .filter(|&(first, end, _)| first < from.at && from.at <= end)
             .map_or((from.at, from.acked), |(first, _, count)| (first, count));
         let bps = acked.saturating_sub(base).saturating_mul(8_000_000) / t.saturating_sub(start);
+        // FR-148 D95 (R1″) — the figure as it is, before any hold keeps it.
+        self.newest = Some((acked.saturating_sub(base), t.saturating_sub(start)));
         self.add_figure(t, start, bps);
         while self
             .figures
@@ -1561,6 +1633,10 @@ pub struct Pass {
     /// The hold shut the pass by itself: the send channel and the followers
     /// let it through ([`Self::shuts`]).
     alone: bool,
+    /// FR-148 P3-3 (D94, the lending rule) — the step ran inside a session
+    /// probe's span that lent the budget its target ([`Budget::lends`]): a
+    /// hold then is the span's, counted apart (C6), and no capacity fact.
+    lent: bool,
 }
 
 impl Pass {
@@ -1612,9 +1688,18 @@ impl Pass {
     /// which the governor hears as a capacity fact and not as a decrease:
     /// outside FR-35's opener grace, a hold that shut the pass by itself
     /// outside a still span. One in a still span, a stall of the carrier, is
-    /// neither (D46).
+    /// neither (D46). FR-148 P3-3 (D94, the lending rule): nor is one inside
+    /// a session probe's span, whose padding is in what the budget counts
+    /// out: heard, it would end the opener's ramp and feed FR-63's shadow a
+    /// skip the probe made.
     pub fn hears_hold(&self, grace: bool) -> bool {
-        !grace && self.held() && !self.stalled()
+        !grace && self.held() && !self.stalled() && !self.lent
+    }
+
+    /// FR-148 P3-3 — the step ran inside a session probe's span that lent
+    /// the budget its target.
+    pub fn lent(&self) -> bool {
+        self.lent
     }
 
     /// Whether the VP9-444 watermark arm sheds a frame `over` its mark: as
@@ -1866,6 +1951,7 @@ impl Shadow {
             stalled: holds && self.budget.stalled(),
             byte_gate,
             alone: false,
+            lent: self.budget.lends(),
         }
     }
 
@@ -1884,6 +1970,13 @@ impl Shadow {
     /// open-time train, whose span is open or not ([`Budget::note_train`]).
     pub fn note_train(&mut self, open: bool) {
         self.budget.note_train(open);
+    }
+
+    /// FR-148 P3-3 (D94, the lending rule) — before a step, with
+    /// [`Self::note_train`]: the target a session probe's open span lends
+    /// ([`Budget::lend`]).
+    pub fn lend(&mut self, target_bps: Option<u64>) {
+        self.budget.lend(target_bps);
     }
 
     /// FR-148 D46 B3 — the VP9-444 watermark arm for `pass`
@@ -1923,6 +2016,11 @@ impl Shadow {
     /// FR-148 D46 B2 — [`Budget::take_mark`].
     pub fn take_mark(&mut self) -> bool {
         self.budget.take_mark()
+    }
+
+    /// FR-148 P3-3 (R6) — [`Budget::take_stalled`].
+    pub fn take_stalled(&mut self) -> bool {
+        self.budget.take_stalled()
     }
 
     /// A test's least, as `media_delivery`'s tests set the sampler's.
@@ -2941,6 +3039,43 @@ mod tests {
             let want: Vec<u64> = (2_300..=2_850).step_by(50).collect();
             assert_eq!(marked, want, "burst {burst}");
         }
+    }
+
+    /// FR-148 P3-3 (R6) — the still span is latched until a take: a take
+    /// after the stall ended reads it once, where the last step's
+    /// `stalled` already reads nothing; a take with no still span since the
+    /// last reads nothing.
+    #[test]
+    fn a_still_span_is_latched_until_a_take() {
+        let mut b = Budget::new();
+        let t0 = Instant::now();
+        let (before, after): (Vec<_>, Vec<_>) = stall_then_release(true)
+            .into_iter()
+            .partition(|s| s.0 < 2_000);
+        feed(&mut b, t0, &before);
+        assert!(!b.take_stalled(), "no still span yet");
+        feed(&mut b, t0, &after);
+        assert!(!b.stalled(), "the last step is past the stall");
+        assert!(b.take_stalled(), "a stall between two takes");
+        assert!(!b.take_stalled(), "a take clears it");
+    }
+
+    /// FR-148 D95 (R1″) — the newest figure is what the clock counted over
+    /// the last window, where the rate holds its most: none before the first
+    /// full second; 4 Mbit/s while busy; then an application-limited
+    /// 1 Mbit/s that leaves the rate at 4 Mbit/s and reads 125,000 bytes over
+    /// the window.
+    #[test]
+    fn the_newest_figure_is_what_the_window_delivered_whatever_the_rate_holds() {
+        let mut b = Budget::new();
+        let t0 = Instant::now();
+        let acked = run(&mut b, t0, 0, 950, 0, 4_000_000, 10 << 20);
+        assert_eq!(b.newest(), None, "no full window before 1 s");
+        let acked = run(&mut b, t0, 1_000, 2_950, acked, 4_000_000, 10 << 20);
+        assert_eq!(b.newest(), Some((500_000, Duration::from_secs(1))));
+        run(&mut b, t0, 3_000, 5_000, acked, 1_000_000, 1);
+        assert!(near(b.rate_bps(), 4_000_000), "{:?}", b.rate_bps());
+        assert_eq!(b.newest(), Some((125_000, Duration::from_secs(1))));
     }
 
     /// FR-148 D46 B2 — what the budget saw over a delivery sample's span,

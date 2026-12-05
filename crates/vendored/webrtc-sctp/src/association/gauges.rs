@@ -16,6 +16,13 @@
 //!
 //! roomler (FR-148 P4b-1, D55): one more counts the FORWARD TSN packets sent,
 //! for O-k's measure of the deadline-limited channel.
+//!
+//! roomler (FR-148 P3-3, D95): one more keeps the acknowledgement delay's
+//! sample whole, [`AckSample`]: the delay of the newest chunk a SACK newly
+//! acknowledged, of those sent once, and the bytes in flight once that chunk
+//! had left, both of one chunk and both from its first transmission. The
+//! least of them since a reader's last take is one word, so a delay is never
+//! paired with another chunk's in flight.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -43,6 +50,10 @@ pub(crate) struct GaugeCounters {
     ack_delay_us: AtomicU64,
     /// Microseconds; [`NONE`] when none came since the reader's last take.
     ack_delay_min_us: AtomicU64,
+    /// roomler (FR-148 P3-3, D95): the [`AckSample`] with the least delay
+    /// since the reader's last take, packed ([`pack`]); [`NONE`] when none
+    /// came since.
+    ack_sample_min: AtomicU64,
     /// Bytes of user data one DATA chunk carries; stored once.
     max_payload: AtomicU32,
 }
@@ -61,6 +72,7 @@ impl Default for GaugeCounters {
             forward_tsns: AtomicU64::new(0),
             ack_delay_us: AtomicU64::new(NONE),
             ack_delay_min_us: AtomicU64::new(NONE),
+            ack_sample_min: AtomicU64::new(NONE), // roomler (FR-148 P3-3)
         }
     }
 }
@@ -116,12 +128,28 @@ impl GaugeCounters {
         self.ack_delay_min_us.fetch_min(us, Ordering::Relaxed);
     }
 
-    /// The gauges now; `take` resets the least acknowledgement delay.
+    /// roomler (FR-148 P3-3, D95): the same SACK's sample whole: that
+    /// chunk's `delay`, and the bytes in flight once it had left, its own
+    /// among them, `inflight`. One `fetch_min` of one word keeps the least
+    /// delay's pair.
+    pub(crate) fn on_ack_sample(&self, delay: Duration, inflight: u64) {
+        self.ack_sample_min
+            .fetch_min(pack(delay, inflight), Ordering::Relaxed);
+    }
+
+    /// The gauges now; `take` resets the least acknowledgement delay, and
+    /// its sample (roomler, FR-148 P3-3).
     pub(crate) fn read(&self, take: bool) -> Gauges {
         let min = if take {
             self.ack_delay_min_us.swap(NONE, Ordering::Relaxed)
         } else {
             self.ack_delay_min_us.load(Ordering::Relaxed)
+        };
+        // roomler (FR-148 P3-3, D95): one word, so one chunk's pair.
+        let sample = if take {
+            self.ack_sample_min.swap(NONE, Ordering::Relaxed)
+        } else {
+            self.ack_sample_min.load(Ordering::Relaxed)
         };
         let us = |v: u64| (v != NONE).then_some(Duration::from_micros(v));
         Gauges {
@@ -136,8 +164,45 @@ impl GaugeCounters {
             forward_tsns: self.forward_tsns.load(Ordering::Relaxed),
             ack_delay: us(self.ack_delay_us.load(Ordering::Relaxed)),
             ack_delay_min: us(min),
+            ack_sample_min: unpack(sample), // roomler (FR-148 P3-3)
         }
     }
+}
+
+/// roomler (FR-148 P3-3, D95): an [`AckSample`] as one word, its delay's
+/// microseconds in the high 32 bits and its bytes in flight in the low 32,
+/// each saturated, the delay under `u32::MAX` (71 minutes) so that no sample
+/// is [`NONE`]. The least word is the least delay's, and of two equal delays
+/// the one with less in flight.
+fn pack(delay: Duration, inflight: u64) -> u64 {
+    const MOST_US: u64 = u32::MAX as u64 - 1;
+    let us = u64::try_from(delay.as_micros()).map_or(MOST_US, |us| us.min(MOST_US));
+    (us << 32) | inflight.min(u64::from(u32::MAX))
+}
+
+/// roomler (FR-148 P3-3, D95): the [`AckSample`] a word holds; `None` for
+/// [`NONE`].
+fn unpack(word: u64) -> Option<AckSample> {
+    (word != NONE).then(|| AckSample {
+        delay: Duration::from_micros(word >> 32),
+        inflight: word & u64::from(u32::MAX),
+    })
+}
+
+/// roomler (FR-148 P3-3, D95): one acknowledgement sample, both halves of
+/// one chunk at one instant: the newest chunk one SACK newly acknowledged, of
+/// those sent once (Karn), as the gauges' `ack_delay` reads it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AckSample {
+    /// From the chunk's first transmission to that SACK.
+    pub delay: Duration,
+    /// The bytes of user data in flight once the chunk had left: those sent
+    /// and not yet acknowledged (cumulatively or in a gap block) ahead of it
+    /// at its first transmission, the instant `delay` runs from, and its own.
+    /// Chunks marked for retransmission and abandoned ones not yet passed by
+    /// the cumulative point are among them, as the inflight queue counts
+    /// them. Saturates at `u32::MAX`.
+    pub inflight: u64,
 }
 
 /// One reading of an association's gauges. Each field is what the association
@@ -175,6 +240,14 @@ pub struct Gauges {
     /// The least of those delays since this reader last took the gauges;
     /// `None` when no SACK gave one since.
     pub ack_delay_min: Option<Duration>,
+    /// roomler (FR-148 P3-3, D95): of those SACKs' samples, the one with the
+    /// least delay, whole: its delay, and the bytes in flight once its chunk
+    /// had left ([`AckSample`]); never one chunk's delay with another's in
+    /// flight. `None` when no SACK gave one since. Its delay is
+    /// `ack_delay_min` over the same SACKs; the two are taken one after the
+    /// other, so a SACK between the two can fall in one take's least delay
+    /// and the next take's sample.
+    pub ack_sample_min: Option<AckSample>,
 }
 
 /// A handle onto one association's [`Gauges`]. It keeps the gauges alive, and
@@ -190,7 +263,9 @@ impl GaugeReader {
     /// The gauges now, lock-free. The least acknowledgement delay is the
     /// reader's to take: this take resets it, so it covers the SACKs since the
     /// previous take, and a second reader of the same association would take
-    /// from the first. A reader that only looks uses [`GaugeReader::peek`].
+    /// from the first. Its sample, `ack_sample_min`, is taken with it
+    /// (roomler, FR-148 P3-3). A reader that only looks uses
+    /// [`GaugeReader::peek`].
     pub fn take(&self) -> Gauges {
         self.0.read(true)
     }

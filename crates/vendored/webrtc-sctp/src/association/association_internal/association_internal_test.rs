@@ -1237,6 +1237,127 @@ async fn test_gauges_a_clock_gone_backwards_stores_nothing() -> Result<()> {
     Ok(())
 }
 
+// roomler (FR-148 P3-3, D95): the acknowledgement sample is one chunk's, its
+// delay and what it left with in flight, both from its first transmission.
+
+/// An association with chunks of 100 bytes in flight, the newest last, each
+/// `(tsn, sent how many times, how long ago, in flight ahead of it when it
+/// first left)`.
+fn ack_sample_association(chunks: &[(u32, u32, Duration, u64)]) -> AssociationInternal {
+    let mut a = delivery_association(chunks.last().map_or(10, |c| c.0 + 1));
+    a.use_forward_tsn = false;
+    for &(tsn, nsent, ago, ahead) in chunks {
+        let mut c = sent(tsn, 100, false);
+        c.nsent = nsent;
+        c.since = SystemTime::now() - ago;
+        c.inflight_ahead = ahead;
+        a.inflight_queue.push_no_check(c);
+    }
+    a
+}
+
+#[tokio::test]
+async fn test_gauges_the_sample_is_one_chunk_s_delay_and_in_flight() -> Result<()> {
+    let ms = Duration::from_millis;
+    // 12, the newest, was sent twice (Karn): the sample is 11's, its delay
+    // and the 300 bytes ahead of it with its own 100, never 12's 500.
+    let mut a = ack_sample_association(&[
+        (10, 1, ms(900), 0),
+        (11, 1, ms(500), 300),
+        (12, 2, ms(100), 400),
+    ]);
+    let gauges = a.gauge_reader();
+    assert_eq!(gauges.take().ack_sample_min, None);
+    a.handle_sack(&sack(12, &[])).await?;
+    let g = gauges.take();
+    let s = g.ack_sample_min.expect("a sample");
+    assert_eq!(Some(s.delay), g.ack_delay_min, "the least delay's own");
+    assert!(s.delay >= ms(500) && s.delay < ms(900), "{s:?}");
+    assert_eq!(s.inflight, 400, "{s:?}");
+    assert_eq!(gauges.take().ack_sample_min, None, "the take reset it");
+
+    // Two SACKs, the least delay first: 10's came 300 ms after its send,
+    // with 2,000 bytes ahead of it; 11's 900 ms after (a delayed
+    // acknowledgement), with 100. The least is 10's pair whole: neither 10's
+    // delay with 11's in flight, nor the least of each.
+    let chunks = [(10, 1, ms(300), 2_000), (11, 1, ms(900), 100)];
+    let mut a = ack_sample_association(&chunks);
+    let gauges = a.gauge_reader();
+    a.handle_sack(&sack(10, &[])).await?;
+    let peeked = gauges.peek().ack_sample_min.expect("10's sample");
+    a.handle_sack(&sack(11, &[])).await?;
+    let s = gauges.take().ack_sample_min.expect("a sample");
+    assert_eq!(s, peeked, "the later, slower SACK leaves the least whole");
+    assert!(s.delay >= ms(300) && s.delay < ms(900), "{s:?}");
+    assert_eq!(s.inflight, 2_100, "{s:?}");
+
+    // The newest in a gap block: its user data is gone once marked, and its
+    // sample still counts its own bytes.
+    let mut a = ack_sample_association(&[
+        (10, 1, ms(900), 0),
+        (11, 1, ms(700), 100),
+        (12, 1, ms(300), 200),
+    ]);
+    let gauges = a.gauge_reader();
+    a.handle_sack(&sack(10, &[(2, 2)])).await?;
+    let s = gauges.take().ack_sample_min.expect("12's sample");
+    assert!(s.delay >= ms(300) && s.delay < ms(700), "{s:?}");
+    assert_eq!(s.inflight, 300, "{s:?}");
+
+    Ok(())
+}
+
+/// A message of 1,200 bytes for the pending queue.
+fn message() -> ChunkPayloadData {
+    ChunkPayloadData {
+        beginning_fragment: true,
+        ending_fragment: true,
+        stream_identifier: 1,
+        user_data: Bytes::from(vec![0u8; 1200]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn test_gauges_a_chunk_the_pacer_held_is_sampled_at_its_departure() -> Result<()> {
+    tokio::time::pause();
+    // 10 (100 bytes) in flight, sent 1,000 s ago; the pacer on, before its
+    // first round trip: two messages leave as they would, unpaced.
+    let mut a = ack_delay_association(&[(10, 1, Duration::from_secs(1_000))]);
+    let switch = a.pace_switch();
+    switch.set(true);
+    (a.cwnd, a.ssthresh, a.rwnd) = (12_000, u32::MAX, 1 << 20);
+    for _ in 0..2 {
+        assert!(a.pending_queue.push(message()).await);
+    }
+    assert_eq!(new_chunks_sent(&mut a).await, 2);
+    let gauges = a.gauge_reader();
+
+    // 10's SACK gives the pacer its round trip, 1,000 s: about 12 bytes a
+    // second. A message written now, with 11 and 12's 2,400 bytes in flight,
+    // waits for its tokens.
+    a.handle_sack(&sack(10, &[])).await?;
+    gauges.take();
+    assert!(a.pending_queue.push(message()).await);
+    assert_eq!(new_chunks_sent(&mut a).await, 0, "the tokens hold it");
+
+    // 11 and 12 are acknowledged while it waits, and its tokens come: it
+    // leaves with nothing ahead of it.
+    a.handle_sack(&sack(12, &[])).await?;
+    assert_eq!(a.inflight_queue.get_num_bytes(), 0);
+    gauges.take();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(new_chunks_sent(&mut a).await, 1, "its tokens came");
+
+    // Its sample is what it left with: its own 1,200 bytes. A reading at its
+    // write would say 3,600, the 2,400 the SACK took out still counted.
+    a.handle_sack(&sack(13, &[])).await?;
+    let s = gauges.take().ack_sample_min.expect("13's sample");
+    assert_eq!(s.inflight, 1_200, "{s:?}");
+
+    Ok(())
+}
+
 /// roomler (#4033): one DATA chunk, `tsn`, in a packet of its own, taken as
 /// `handle_inbound` takes a packet.
 async fn receive_lone_data(a: &mut AssociationInternal, tsn: u32) -> Result<()> {

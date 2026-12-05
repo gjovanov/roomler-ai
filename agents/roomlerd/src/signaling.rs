@@ -7520,6 +7520,72 @@ async fn handle_server_msg(
             }
         }
 
+        // FR-163 P2 — the server ended these grants' access to this device:
+        // the sessions they admitted end, and a grant no session redeemed yet
+        // is dropped, its copies refused (`ssh::revoke_grants`). What this
+        // process holds nothing of is handed to the device's SYSTEM service,
+        // which may hold it (FR-105). While the device's switch is off
+        // (`ROOMLERD_ACCESS_ENDS=0`) this build does not say `ssh-revoke`, and
+        // a frame that still arrives ends nothing.
+        ServerMsg::SshRevoke { grant_ids } => {
+            #[cfg(feature = "ssh-server")]
+            if !access_ends() {
+                warn!(
+                    grants = grant_ids.len(),
+                    "rc:ssh.revoke ignored — ROOMLERD_ACCESS_ENDS is off on this device"
+                );
+            } else {
+                let revoked = crate::ssh::revoke_grants(&grant_ids);
+                // A grant the SYSTEM service holds is named again at every
+                // pass that refuses it, so a frame that ends nothing here, and
+                // a ring that ends nothing there, log at debug.
+                if revoked.dropped + revoked.ended > 0 {
+                    info!(
+                        grants = grant_ids.len(),
+                        dropped = revoked.dropped,
+                        ended = revoked.ended,
+                        "rc:ssh.revoke"
+                    );
+                } else {
+                    debug!(
+                        grants = grant_ids.len(),
+                        "rc:ssh.revoke: nothing this process holds ended"
+                    );
+                }
+                // Only Windows runs a SYSTEM service; one that serves SSH for
+                // this device is told at warn level when it cannot be.
+                if cfg!(windows) && !revoked.unknown.is_empty() {
+                    let served = crate::exec_service::ssh_served_for(&agent_cfg.agent_id);
+                    let ids = revoked.unknown;
+                    tokio::spawn(async move {
+                        match crate::exec_service::ring_ssh_revoke(&ids).await {
+                            Ok(true) => info!(
+                                grants = ids.len(),
+                                "rc:ssh.revoke handed to the SYSTEM service, which ended access"
+                            ),
+                            Ok(false) => debug!(
+                                grants = ids.len(),
+                                "rc:ssh.revoke handed to the SYSTEM service, which ended nothing"
+                            ),
+                            Err(e) if served => warn!(
+                                grants = ids.len(), %e,
+                                "rc:ssh.revoke: the SYSTEM service did not take it"
+                            ),
+                            Err(e) => debug!(
+                                grants = ids.len(), %e,
+                                "rc:ssh.revoke: no SYSTEM service took it"
+                            ),
+                        }
+                    });
+                }
+            }
+            #[cfg(not(feature = "ssh-server"))]
+            warn!(
+                grants = grant_ids.len(),
+                "rc:ssh.revoke ignored — this build lacks the `ssh-server` feature"
+            );
+        }
+
         // Roomler SSH — the answer to a session THIS device asked for
         // (`roomler ssh`). Handed to whichever LocalAPI call is parked on it;
         // an unknown id means that caller already gave up.
@@ -8700,6 +8766,74 @@ fn stub_displays() -> Vec<DisplayInfo> {
     crate::displays::enumerate()
 }
 
+/// What [`access_ends`] reads, after one of `tunnel_core::env::PREFIXES`.
+const ACCESS_ENDS_SWITCH: &str = "ACCESS_ENDS";
+
+/// FR-163 P2 — the device's switch for ending a granted session at the
+/// server's word (`ROOMLERD_ACCESS_ENDS`, default on). Read at each
+/// announcement ([`Announcer::now`]): off withdraws `ssh-revoke`
+/// ([`apply_revoke_word`]), so the server sends this device no
+/// `rc:ssh.revoke`, and a frame that still arrives ends nothing. Every build
+/// reads it; only a build with the `ssh-server` feature says the word. It
+/// changes only with the daemon's environment or config, so at a restart.
+///
+/// A process reads it from its own environment, and a worker the Windows
+/// service host started as the person also from the service's `Environment`
+/// value ([`service_allows_access_ends`]): off in either is off.
+pub(crate) fn access_ends() -> bool {
+    tunnel_core::env::flag(ACCESS_ENDS_SWITCH, true) && service_allows_access_ends()
+}
+
+/// FR-163 P2 — a worker the service host started as the person runs from the
+/// person's own environment block, which leaves the service's `Environment`
+/// value out (`win_service::supervisor::spawn_in_session`), so it reads the
+/// switch there as well (`service_access_ends`), as #3814 reads the
+/// companion's. The SystemContext worker runs from the host's own block, and
+/// reads its own environment alone.
+#[cfg(target_os = "windows")]
+fn service_allows_access_ends() -> bool {
+    let as_the_person = crate::supervision::current()
+        == Some(crate::supervision::Supervision::WindowsScm)
+        && crate::win_identity::own_token_is_local_system() != Some(true);
+    !as_the_person || service_access_ends()
+}
+
+/// Every other process reads its own environment alone.
+#[cfg(not(target_os = "windows"))]
+fn service_allows_access_ends() -> bool {
+    true
+}
+
+/// FR-163 P2 — [`access_ends`] in this install's service `Environment` value
+/// ([`crate::companion::switch_on_in`]), as the service host was given it.
+/// The host's environment is fixed from its start, and a stop of the service
+/// ends its worker, so the first read that succeeds stands for this process's
+/// life. A read that fails leaves the switch on, and the next announcement
+/// reads again.
+#[cfg(target_os = "windows")]
+fn service_access_ends() -> bool {
+    static READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = READ.get() {
+        return *on;
+    }
+    match crate::win_service::environment::read_service_env() {
+        Ok(env) => {
+            *READ.get_or_init(|| crate::companion::switch_on_in(Some(&env), ACCESS_ENDS_SWITCH))
+        }
+        Err(_) => crate::companion::switch_on_in(None, ACCESS_ENDS_SWITCH),
+    }
+}
+
+/// FR-163 P2 — take `ssh-revoke` out of `rpc` while [`access_ends`] is off,
+/// by equality: `ssh` is its prefix and stays. Never adds it: a build says it
+/// only with the `ssh-server` feature (`encode::caps`).
+pub(crate) fn apply_revoke_word(rpc: &mut Vec<String>, on: bool) {
+    if !on {
+        let word = roomler_ai_remote_control::models::RpcCap::SshRevoke.wire();
+        rpc.retain(|w| w != word);
+    }
+}
+
 /// #3992 — every word a connection announces that can change while it is up,
 /// read in one place ([`Announcer::now`]). The hello carries the first read,
 /// and that is what the connection has announced until a beat reads one that
@@ -8756,6 +8890,10 @@ struct Announced {
     /// this device, and the person's `ssh_enabled` has this worker carry its
     /// port.
     ssh_system: bool,
+    /// FR-163 P2 — the device's switch for `ssh-revoke`
+    /// (`ROOMLERD_ACCESS_ENDS`, [`access_ends`]): off withdraws the word at
+    /// the next announcement.
+    access_ends: bool,
     /// FR-99 P1b — the `privacy-*` words, in order: an OFF of the owner's
     /// switch stops the hub granting PRIVACY within a beat.
     privacy: Vec<String>,
@@ -8856,6 +8994,7 @@ impl Announcer<'_> {
             desktop: crate::desktop_brief::current(),
             exec_system: crate::exec_service::advertised_for(self.agent_id),
             ssh_system: crate::ssh_service::advertised_for(self.agent_id, self.ssh_enabled),
+            access_ends: access_ends(),
             privacy: crate::privacy::current_words()
                 .into_iter()
                 .map(|w| w.wire().to_string())
@@ -8900,6 +9039,7 @@ impl Announcer<'_> {
         crate::handover::apply_word(&mut caps.rpc, words.handover);
         crate::exec_service::apply_word(&mut caps.rpc, words.exec_system);
         crate::ssh_service::apply_word(&mut caps.rpc, words.ssh_system);
+        apply_revoke_word(&mut caps.rpc, words.access_ends);
         if let Some(apps) = &words.apps {
             caps.apps = apps.clone();
         }
@@ -15014,6 +15154,91 @@ mod announce_tests {
         };
         assert_eq!(said(&rc_only, "tunnel-resume"), 0);
         assert_eq!(said(&rc_only, "rc-resume"), 1);
+    }
+
+    /// FR-163 P2 — a build with the SSH server says `ssh-revoke` while the
+    /// device's switch is on, and the announcement after it goes off
+    /// withdraws it; `ssh`, its prefix, stays either way. A flipped switch is
+    /// news to the next beat. Off is `ROOMLERD_ACCESS_ENDS=0`; unset is on.
+    #[test]
+    fn the_revoke_word_follows_the_build_and_the_switch() {
+        use roomler_ai_remote_control::models::RpcCap;
+
+        let _probe = crate::encode::caps::loop_fixture();
+        let announcer = primary();
+        let now = announcer.now(None);
+        let on = super::Announced {
+            access_ends: true,
+            ..now.clone()
+        };
+        let off = super::Announced {
+            access_ends: false,
+            ..now
+        };
+        let says = |words: &super::Announced, cap: RpcCap| {
+            announcer
+                .caps(words)
+                .rpc
+                .iter()
+                .filter(|w| *w == cap.wire())
+                .count()
+        };
+        let built = usize::from(cfg!(feature = "ssh-server"));
+        assert_eq!(says(&on, RpcCap::SshRevoke), built, "on: said by the build");
+        assert_eq!(says(&off, RpcCap::SshRevoke), 0, "off: withdrawn");
+        for kept in [RpcCap::Ssh, RpcCap::SshConsent, RpcCap::SshGrantAck] {
+            assert_eq!(says(&off, kept), built, "off keeps {}", kept.wire());
+        }
+        assert_ne!(on, off, "a flipped switch is news to the next beat");
+
+        // The switch's reading: on unless an off spelling is set.
+        assert!(tunnel_core::env::flag_value(None, true));
+        assert!(!tunnel_core::env::flag_value(Some("0"), true));
+        // And the switch never adds the word to a build without it.
+        let mut rpc = vec![RpcCap::Ssh.wire().to_string()];
+        super::apply_revoke_word(&mut rpc, true);
+        assert_eq!(rpc, vec![RpcCap::Ssh.wire().to_string()]);
+    }
+
+    /// FR-163 P2 — the switch in a service's `Environment` value, as a worker
+    /// the Windows service host started as the person reads it: off under the
+    /// first of `node_env`'s prefixes it is named with, in any case, read as
+    /// `flag` reads it. A value that names another switch, a retired
+    /// spelling, or a value that could not be read leaves it on.
+    #[test]
+    fn the_services_environment_says_whether_access_ends() {
+        let on = |entries: &[(&str, &str)]| {
+            let env: Vec<(String, String)> = entries
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            crate::companion::switch_on_in(Some(&env), super::ACCESS_ENDS_SWITCH)
+        };
+        for value in ["0", "off", "No", " false "] {
+            assert!(
+                !on(&[("Path", "x"), ("ROOMLERD_ACCESS_ENDS", value)]),
+                "{value:?}"
+            );
+        }
+        assert!(!on(&[("roomlerd_access_ends", "0")]));
+        assert!(!on(&[("ROOMLER_NODE_ACCESS_ENDS", "0")]));
+        assert!(on(&[
+            ("ROOMLERD_ACCESS_ENDS", "1"),
+            ("ROOMLER_NODE_ACCESS_ENDS", "0"),
+        ]));
+        for value in ["1", "", "garbage"] {
+            assert!(on(&[("ROOMLERD_ACCESS_ENDS", value)]), "{value:?}");
+        }
+        for retired in tunnel_core::env::RETIRED_PREFIXES {
+            let name = format!("{retired}ACCESS_ENDS");
+            assert!(on(&[(name.as_str(), "0")]), "{name}");
+        }
+        assert!(on(&[("ROOMLERD_COMPANION_SYNC", "0")]), "another switch");
+        assert!(on(&[]));
+        assert!(crate::companion::switch_on_in(
+            None,
+            super::ACCESS_ENDS_SWITCH
+        ));
     }
 }
 #[cfg(test)]

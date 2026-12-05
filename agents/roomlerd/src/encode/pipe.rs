@@ -1008,7 +1008,7 @@ impl std::fmt::Display for PathNumber {
 /// | a push-back, application-limited | raised to it, as a delivery | as a delivery |
 /// | a probe that pushed back ([`ProbeRow::PushedBack`]) | the reading's low edge, raised or lowered to it | a high edge under that low edge cleared; the reading's own, unless a fresh lower one stands |
 /// | a floor-only probe ([`ProbeRow::FloorOnly`]) | raised to the reading's low edge | cleared when under the low edge (D70) |
-/// | a policer's signature ([`ProbeRow::Policer`]) | never moved | never moved (R3's gap) |
+/// | a policer's signature ([`ProbeRow::Policer`]) | never moved | the rate offered in the round that lost, unless a fresh lower one stands; cleared when under the low edge (R3, D70) |
 /// | the pair memory's seed, anything assumed | never moved | never moved |
 /// | a new pair or association (C11, [`Self::moved`]) | reset | reset |
 ///
@@ -1087,6 +1087,10 @@ pub struct ProbeReading {
     /// one did with a standing queue.
     pub high_bps: Option<u32>,
     pub row: ProbeRow,
+    /// FR-148 P3-3 (R3) — the rate offered in the round that lost, at a
+    /// `loss` stop: the policer row's high edge, the least that pushed back.
+    /// `None` at every other stop.
+    pub lost_at_bps: Option<u32>,
 }
 
 /// FR-148 D50 — a fall as the model keeps it: when, and the floor before and
@@ -1483,34 +1487,49 @@ impl PathModel {
     ///   one past [`CAPACITY_TTL`] is replaced.
     /// - **Floor-only.** Its low edge as a delivery: the low edge rises to
     ///   it, and a high edge under it is refuted (D70).
-    /// - **A policer's signature.** Nothing moves (R3). ⚠️ A known gap: the
-    ///   row's high edge is the rate offered in the round that lost, and the
-    ///   reading does not carry it yet. The next step that changes the train
-    ///   (`media_train`) gives it, and completes the row.
+    /// - **A policer's signature** (R3, completed by FR-148 P3-3). Its low
+    ///   edge is no rate the path carries, since a policer passes a burst
+    ///   above its rate, so the bracket's low edge stays where it was. The
+    ///   rate offered in the round that lost is the least that pushed back:
+    ///   it competes for the high edge as a pushed-back reading's high edge
+    ///   does, and one under the low edge is refuted at once (D70), so the
+    ///   bracket never inverts (R2).
     pub fn probed(&mut self, reading: ProbeReading, now: Instant) {
         let low = reading.low_bps;
         if low == 0 {
             return;
         }
         match reading.row {
-            ProbeRow::Policer => {}
+            ProbeRow::Policer => {
+                if let Some(bps) = reading.lost_at_bps.filter(|&lost| lost > 0) {
+                    self.probe_high(bps, now);
+                    self.refute();
+                }
+            }
             ProbeRow::FloorOnly => self.delivered(low, Basis::Probe, now),
             ProbeRow::PushedBack => {
                 self.delivered(low, Basis::Probe, now);
                 self.lowered(low, Basis::Probe, now);
                 if let Some(bps) = reading.high_bps.filter(|&high| high >= low) {
-                    let stands = self
-                        .high
-                        .is_some_and(|high| high.bps < bps && high.fresh(now));
-                    if !stands {
-                        self.high = Some(Edge {
-                            bps,
-                            basis: Basis::Probe,
-                            at: now,
-                        });
-                    }
+                    self.probe_high(bps, now);
                 }
             }
+        }
+    }
+
+    /// FR-148 P3-1 — a probe's high edge competes with the one that stands:
+    /// a fresh lower one stands, and a higher, equal or stale one is
+    /// replaced.
+    fn probe_high(&mut self, bps: u32, now: Instant) {
+        let stands = self
+            .high
+            .is_some_and(|high| high.bps < bps && high.fresh(now));
+        if !stands {
+            self.high = Some(Edge {
+                bps,
+                basis: Basis::Probe,
+                at: now,
+            });
         }
     }
 
@@ -3052,6 +3071,16 @@ mod tests {
             low_bps,
             high_bps,
             row,
+            lost_at_bps: None,
+        }
+    }
+
+    /// FR-148 P3-3 (R3) — a policer's reading: its low edge, and the rate
+    /// offered in the round that lost.
+    fn policer(low_bps: u32, lost_at_bps: Option<u32>) -> ProbeReading {
+        ProbeReading {
+            lost_at_bps,
+            ..probe(low_bps, None, ProbeRow::Policer)
         }
     }
 
@@ -3213,33 +3242,47 @@ mod tests {
         assert_eq!((m.floor(late), m.capacity(late)), (None, None), "D39");
     }
 
-    /// FR-148 P3-1 (R3) — a probe that stopped on `loss` with no confirmed
-    /// delay rise before it is a policer's signature: its burst may pass the
-    /// policer's rate, so its low edge is no rate the path carries. Nothing
-    /// moves: the low edge keeps its value, and the high edge, the floor and
-    /// the capacity theirs. ⚠️ A known gap, not a silent one: the row's high
-    /// edge is the rate offered in the round that lost, which the reading does
-    /// not carry yet; the next step that changes the train (`media_train`)
-    /// gives it, and completes the row.
+    /// FR-148 P3-1 (R3), completed by P3-3 — a probe that stopped on `loss`
+    /// with no confirmed delay rise before it is a policer's signature: its
+    /// burst may pass the policer's rate, so its low edge is no rate the path
+    /// carries, and the bracket's low edge, the floor and the capacity keep
+    /// their values. The rate offered in the round that lost sets the high
+    /// edge, the least that pushed back: a fresh lower one stands, a stale
+    /// one is replaced, and one under the low edge is refuted at once, so
+    /// the bracket never inverts. A reading with no losing round's rate (an
+    /// agent's train before P3-3 carried none) moves nothing.
     #[test]
-    fn a_policer_moves_no_edge() {
+    fn a_policer_sets_the_high_edge_to_the_rate_that_lost() {
         let t = t0();
         let mut m = PathModel::default();
-        m.probed(probe(5_000_000, Some(6_000_000), ProbeRow::Policer), t);
-        assert_eq!(bracket(&m, t), (None, None), "on nothing");
+        m.probed(policer(5_000_000, None), t);
+        assert_eq!(bracket(&m, t), (None, None), "no losing rate: nothing");
+        m.probed(policer(5_000_000, Some(4_000_000)), t);
+        assert_eq!(bracket(&m, t), (None, Some(4_000_000)), "on nothing");
+        let high = m.high(t).expect("the high edge");
+        assert_eq!(high.word(), "probe");
+        let mut m = PathModel::default();
         m.delivered(1_000_000, Basis::Backlogged, t);
         m.pushed_back(3_000_000, Basis::Backlogged, t);
-        let read = |m: &PathModel| (m.low(t), m.high(t), m.floor(t), m.capacity(t));
-        let before = read(&m);
+        let rest = |m: &PathModel| (m.low(t), m.floor(t), m.capacity(t));
+        let before = rest(&m);
         assert_eq!(bracket(&m, t), (Some(1_000_000), Some(3_000_000)));
-        for (low, high) in [
-            (5_000_000, Some(6_000_000)),
-            (500_000, None),
-            (2_000_000, Some(2_500_000)),
-        ] {
-            m.probed(probe(low, high, ProbeRow::Policer), t);
-            assert_eq!(read(&m), before, "{low}");
-        }
+        // A higher rate that lost: the fresh lower edge stands.
+        m.probed(policer(9_000_000, Some(3_500_000)), t);
+        assert_eq!(bracket(&m, t), (Some(1_000_000), Some(3_000_000)));
+        // A lower one is the least that pushed back.
+        m.probed(policer(9_000_000, Some(2_500_000)), t);
+        assert_eq!(bracket(&m, t), (Some(1_000_000), Some(2_500_000)));
+        assert_eq!(rest(&m), before, "the low edge, the floor, the capacity");
+        // Under the low edge: refuted, never inverted, the low edge unmoved.
+        m.probed(policer(9_000_000, Some(800_000)), t);
+        assert_eq!(bracket(&m, t), (Some(1_000_000), None));
+        assert_eq!(rest(&m), before);
+        // A stale high edge is replaced by a higher losing rate.
+        let later = t + CAPACITY_TTL + Duration::from_millis(1);
+        m.pushed_back(2_000_000, Basis::Backlogged, t);
+        m.probed(policer(9_000_000, Some(6_000_000)), later);
+        assert_eq!(bracket(&m, later), (Some(1_000_000), Some(6_000_000)));
     }
 
     /// FR-148 P3-1 (C11) — a reading belongs to the association and the pair
@@ -3352,7 +3395,19 @@ mod tests {
                 2 => m.sample_pushed_back_clocked(bps, PushedBy::P3, clock, t),
                 3 if next().is_multiple_of(64) => m.remembered(bps, t),
                 3 => m.sample_pushed_back(bps, PushedBy::P1, t),
-                _ => m.probed(probe(bps, clock, ROWS[(next() % 3) as usize]), t),
+                _ => {
+                    // FR-148 P3-3 (R3): a policer's reading carries the rate
+                    // that lost, which sets the high edge.
+                    let row = ROWS[(next() % 3) as usize];
+                    let lost_at = (row == ProbeRow::Policer).then_some(clock).flatten();
+                    m.probed(
+                        ProbeReading {
+                            lost_at_bps: lost_at,
+                            ..probe(bps, clock, row)
+                        },
+                        t,
+                    );
+                }
             }
             if let (Some(low), Some(high)) = (m.low, m.high) {
                 assert!(low.bps <= high.bps, "step {step}: {low:?} over {high:?}");
