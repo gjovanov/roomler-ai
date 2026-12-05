@@ -81,9 +81,9 @@ ahead) used to refuse tokens the server would still accept. The server verifies 
 token at enrollment either way.
 
 - **The reading** is the `Date` header of the server's answer to the setup-features
-  request the page sends when it opens (`agents/roomler-setup/src/features.rs:284`). It
+  request the page sends when it loads (`agents/roomler-setup/src/features.rs:285`). It
   counts only when the answer is the server's own: a 2xx JSON object from the origin that
-  was asked (`agents/roomler-setup/src/features.rs:239`, `tells_the_servers_clock`). The
+  was asked (`agents/roomler-setup/src/features.rs:241`, `tells_the_servers_clock`). The
   target of a redirect to another origin, a proxy's or a captive portal's page, and an
   older server's 404 leave the clock unknown. A reading is kept with the monotonic time it
   arrived (`agents/roomler-setup/src/server_clock.rs:50`) and carried forward on that
@@ -162,8 +162,8 @@ step's words (`steps.rs:305`); the download's ticks and a script's lines have
 panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
-in a person's words (`label_existing`, `orchestrator_agent.rs:1799`,
-`orchestrator_unix.rs:1577`; `orchestrator_tunnel.rs:451`), for example
+in a person's words (`label_existing`, `orchestrator_agent.rs:1805`,
+`orchestrator_unix.rs:1592`; `orchestrator_tunnel.rs:452`), for example
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
 Done lists every warning the run raised, each once (`Steps::warnings`,
@@ -187,14 +187,14 @@ the whole chain under Details.
 
 The kind (`Kind`, `failure.rs:46`) is decided by walking the error's causes and
 downcasting each, never by reading its text, and the words follow from it
-(`failure.rs:280`):
+(`failure.rs:300`):
 
 | Kind | Decided on |
 |---|---|
-| `name_not_resolved` | `NameNotResolved`, from the wizard's own resolver (`crates/roomler-setup-core/src/http.rs:33`) |
-| `secure_connection_failed` | `native_tls::Error`, raised in the handshake: an untrusted certificate, or a handshake a middlebox cut, so the words name the usual cause rather than claim one (`failure.rs:293`) |
-| `connection_refused`, `timed_out` | the `io::Error` kind under a request, `reqwest::Error::is_timeout()` |
-| `status` | `HttpStatus` (`http.rs:83`), the enroll's `EnrollRejected`, `reqwest::Error::status()` |
+| `name_not_resolved` | `NameNotResolved`, from the wizard's own resolver (`crates/roomler-setup-core/src/http.rs:105`) |
+| `secure_connection_failed` | `native_tls::Error`, raised in the handshake: an untrusted certificate, or a handshake a middlebox cut, so the words name the usual cause rather than claim one (`failure.rs:313`) |
+| `connection_refused`, `timed_out` | the `io::Error` kind under a request, `reqwest::Error::is_timeout()`; an enroll that ran out after it was sent says that its token may have been used (#4815, below) |
+| `status` | `HttpStatus` (`http.rs:155`), the enroll's `EnrollRejected`, `reqwest::Error::status()` |
 | `bad_answer`, `unreachable` | an answer that does not decode, any other request error |
 | `local_file` | an `io::Error` no request raised |
 | `refused` | a `package_step::Refusal`, or words with no cause under them (`Said`) |
@@ -208,6 +208,87 @@ certificate this computer does not trust"; for a server that never answers,
 "it did not answer in time"; and for a 503, "answered 503 Service Unavailable,
 so it could not serve this right now". Each with the whole chain under it, from
 `GET <url>` to the operating system's own error.
+
+### Every request the wizard sends has a bound (#4815)
+
+Up to #4815 the enroll's request had no timeout at all: its client was the
+shared builder with nothing added. A network that accepts the connection and
+never answers (a TLS-inspecting middlebox, a proxy that keeps the connection, a
+path whose far end is gone) left the Enroll row on its hourglass, with no words and
+no Retry, for as long as the person waited. Two other requests, the Welcome
+page's features fetch and the opt-in diagnostics' send, built their clients
+beside the shared builder.
+
+Now the one builder takes the bound: `wizard_shared::http::builder(bound)`
+(`crates/roomler-setup-core/src/http.rs:96`) sets reqwest's `timeout` (the whole
+request, from the connect to the end of the answer's body) and its
+`connect_timeout` (the name, the TCP connect, a proxy's tunnel and the TLS
+handshake). A `Bound` is made only by `Bound::new(total, connect)`
+(`http.rs:66`), which refuses a connect phase with no time, one longer than the
+whole, and a whole longer than an hour (`Bound::LONGEST`). Each bound is a
+`const` beside its request, so a refused one fails the build. There is no
+unbounded `Bound`: a request that truly must not time out would have to add one,
+by name and with its reason, and none does. The test `request_gate`
+(`agents/roomler-setup/src/request_gate.rs`) parses both wizard crates' source,
+on every platform, and fails on a reqwest client built anywhere but the builder
+and on a `timeout`, `connect_timeout` or `read_timeout` set anywhere but there.
+
+| Request | Its bound | Whole | Connect phase |
+|---|---|---|---|
+| Every enroll: the Windows daemon roles (`enroll_issued`), the Linux and macOS person's and system scope's (`enroll_folded`), a Mac's root half and a one-row Mac (`enroll_fresh_as`), the tunnel client (`tunnel_enroll::enroll`) | `ENROLL`, `agents/roomler-setup/src/enroll_step.rs:77` | 60 s | 30 s |
+| The features fetch, the Welcome page's and the install's, and the one-row form's release | `FETCH_BOUND`, `agents/roomler-setup/src/features.rs:48` | 5 s | 5 s |
+| The opt-in diagnostics' send | `SEND_BOUND`, `agents/roomler-setup/src/diagnostics.rs:53` | 3 s | 3 s |
+| The installer's metadata, the companion's release list | `METADATA`, `crates/roomler-setup-core/src/asset_resolver.rs:34` | 30 s | 30 s |
+| The installer's download | `DOWNLOAD`, `asset_resolver.rs:39` | 15 min | 30 s |
+
+Two requests the wizard makes through the daemon's crate build their clients
+there, each with a bound of its own: the pairing's start and poll (20 s,
+`crates/agent-core/src/pairing.rs:48`) and the removal of a refused ephemeral
+row (3 s, `crates/agent-core/src/enrollment.rs:661`).
+
+**The enroll's 60 s comes from a measurement.** When it was chosen, the slowest
+successful enroll step the wizard's opt-in diagnostics had recorded over 90 days
+took 5.7 s (on Windows, where the step also holds the wait for a reinstalled
+daemon), a refused one was answered in about 1 to 1.5 s, none had ended without
+an answer, and the server's own log, over the hours it held, had no enroll
+answer that took a second or more. The sample is small and Windows only, so the
+bound is ten times its slowest, with room for a slow corporate proxy, and the
+connect phase has half of it.
+
+```mermaid
+flowchart LR
+  R["an enroll request"] --> C{"connected within 30 s?<br/>name, TCP, proxy tunnel, TLS"}
+  C -->|"no"| N["timed_out: nothing was sent,<br/>so the words say nothing of the token"]
+  C -->|"yes: the request is sent"| A{"answered within 60 s<br/>of its start?"}
+  A -->|"yes"| E["enrolled, or the server's refusal"]
+  A -->|"no"| S["timed_out, and the words add<br/>that the token may have been used"]
+```
+
+**What a timed-out enroll says.** It ends as `timed_out` with a Retry, as any
+request that ran out does, and reaches the opt-in diagnostics as a failed
+`enroll` step with `enroll_network`, where before it wrote nothing. The
+enrollment token is single-use, and a request that was sent may have been
+answered by a server that spent the token while its answer was lost; the wizard
+cannot tell. So on the two steps that spend a token, the enroll and a Mac's root
+half (`spends_a_token`, `agents/roomler-setup/src/failure.rs:218`), a request
+that ran out after its connect phase (`!reqwest::Error::is_connect()`,
+`failure.rs:282`) adds to its words "The server may have used the enrollment
+token before its answer was lost: if Retry then says the token was already used,
+get a new one (or pair again) and Retry." (`MAY_HAVE_SPENT_THE_TOKEN`,
+`failure.rs:199`). A request that ran out in its connect phase sent nothing,
+says nothing of the token, and its Retry can use it.
+
+**The token on that Retry.** No enroll path in the wizard can mint a fresh token
+by itself: Setup has no sign-in, and a pairing delivers its token once
+(`crates/agent-core/src/pairing.rs:21`). So every path's Retry sends the same
+token. A Retry that the server refuses as the token's second use, after a
+timeout that came once the request was sent, is fixed with a new token, or with
+a new pairing, as the words above say. A lost answer leaves nothing to clean up:
+an enroll with a new token for the same machine refreshes the row the lost one
+made (`crates/modules/fleet/src/agent.rs:404-410`). The server does not answer a
+repeat of a spent token as it answered the first: without a binding to the
+client that sent the first request, a spent token would work again for anyone
+who holds it and knows the machine id, which is no secret.
 
 ## Enrollment — what every path does
 
@@ -286,13 +367,13 @@ new name. Two changes close it:
 | Where | What it does |
 |---|---|
 | the daemon's start (`agents/roomlerd/src/app.rs:4289`, `crates/agent-core/src/config.rs:4848`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
-| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1010`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
+| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1016`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
 administrator.** Once that config is there, the daemon keeps its folder to
 SYSTEM and Administrators (#3073, #3609), and a wizard that is not elevated
 cannot open it. The wizard says so on its first page, before a token is pasted
-or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1311`), and the
+or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1317`), and the
 install refuses it before anything is downloaded (`:299`). Before the enroll it
 also stops on a config it may not read (`agents/roomler-setup/src/machine_write.rs:186`,
 never reported as a damaged config) or a folder it may not write (`:192`). The
@@ -2534,7 +2615,7 @@ sequenceDiagram
   off; the legacy `ROOMLER__SETUP__WIZARD_UNIX_DAEMON` turns Linux and macOS
   on together). One helper decides it for the Welcome cards, the Server page
   and the pipeline (`SetupFeatures::daemon_offered`,
-  `agents/roomler-setup/src/features.rs:93-99`). The server is picked after the role, so the
+  `agents/roomler-setup/src/features.rs:95-101`). The server is picked after the role, so the
   Server page asks again when the URL changes and the pipeline once more before
   it installs.
 - **On production, both OSes since 2026-10-30 (22:33Z).** The deploy repo's
