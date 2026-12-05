@@ -2338,7 +2338,8 @@ jobs:
       # made and sealed by handle (`recording::folder::tests::in_the_machine_folder`):
       # an owner set to another account, a junction. The `recording` module is
       # compiled in this lane alone on Windows; the same test binary as the
-      # steps above.
+      # steps above. (The restart record's cases run in the daemon's whole
+      # --lib step, which requires elevation too.)
       - name: The unattended recording folder by handle (FR-145)
         if: ${{ !cancelled() }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::folder::tests::in_the_machine_folder --nocapture

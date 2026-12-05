@@ -86,8 +86,15 @@
 //!   administrator. R, the adoption, Setup's seal of the parent and a save's
 //!   close open each entry they change below a walk from `%ProgramData%`
 //!   (`open_by_walk`): a link on the way is refused, and what they change
-//!   through the handle is as before. The segment move and the gate follow in
-//!   P3b.
+//!   through the handle is as before. P3b-1: a save's close moves what it
+//!   keeps aside below the machine folder it holds, and leaves a machine
+//!   folder or parent another account owns as found, keeping nothing aside
+//!   (`close_and_keep_aside`); Setup's probe, take and seal make the
+//!   folders they need through a walk; the service's restart record and its
+//!   unattended `recordings` folder are written and made below the held
+//!   machine folder. The machine folder's one-time rename onto the `roomler`
+//!   segment is gone: `appdirs::machine_global_dir` names the older segment
+//!   for as long as it is the only one there. The gate follows in P3b-2.
 //!
 //! Kill switches, read from the process environment only (the service's
 //! `Environment` block), never from the config: `ROOMLERD_MACHINE_TREE_REPAIR=0`
@@ -4260,6 +4267,12 @@ impl Drop for Closed {
 /// where the write that closes any of the three fails. Where this process may
 /// not change the machine folder's owner and DACL, nothing is closed and
 /// nothing is kept aside.
+///
+/// FR-145 P3b — what is kept aside is moved below the machine folder held by
+/// a walk from the base ([`kept_by`]). Where the machine folder or its parent
+/// is owned by an account that is not an administrator, nothing is kept aside
+/// and nothing else changes: every close is written back as found when the
+/// answer is dropped, and the check refuses such a tree.
 #[cfg(windows)]
 pub(crate) fn close_and_keep_aside(
     tree: &MachineTree,
@@ -4350,9 +4363,24 @@ pub(crate) fn close_and_keep_aside(
         switches.check,
     );
     let check = switches.check;
+    let moves = found.copy.is_some()
+        || (check
+            && (found.config.is_some() || found.keys.is_some() || !found.key_files.is_empty()));
+    // FR-145 P3b — moved below the machine folder held by a walk; a machine
+    // folder or a parent another account owns is left as found.
+    let by = if moves {
+        match kept_by(tree) {
+            Some(by) => by,
+            None => return Ok(closed),
+        }
+    } else {
+        // Nothing below is moved.
+        KeptBy::Path
+    };
     if let Some((path, why)) = &found.config {
         if check {
-            keep_aside(path, &aside_name(tree, path, ""), why, Aside::Config, false)?;
+            let aside = aside_name(tree, path, "");
+            keep_aside(tree, &by, path, &aside, why, Aside::Config, false)?;
         } else {
             tracing::warn!(
                 path = %path.display(), reason = %why,
@@ -4363,13 +4391,14 @@ pub(crate) fn close_and_keep_aside(
     }
     if let Some((why, own)) = &found.copy {
         let copy = tree.prev();
-        keep_aside(&copy, &aside_name(tree, &copy, ""), why, Aside::Copy, *own)?;
+        let aside = aside_name(tree, &copy, "");
+        keep_aside(tree, &by, &copy, &aside, why, Aside::Copy, *own)?;
     }
     if let Some(why) = &found.keys {
         let keys = tree.keys();
         if check {
             let aside = tree.folder().join("peer-auth.set-aside");
-            keep_aside(&keys, &aside, why, Aside::Keys, false)?;
+            keep_aside(tree, &by, &keys, &aside, why, Aside::Keys, false)?;
         } else {
             tracing::warn!(
                 path = %keys.display(), reason = %why,
@@ -4381,7 +4410,7 @@ pub(crate) fn close_and_keep_aside(
     for (key, why) in &found.key_files {
         if check {
             let aside = aside_name(tree, key, "peer-auth.");
-            keep_aside(key, &aside, why, Aside::KeyFile, false)?;
+            keep_aside(tree, &by, key, &aside, why, Aside::KeyFile, false)?;
         } else {
             tracing::warn!(
                 path = %key.display(), reason = %why,
@@ -4542,13 +4571,22 @@ enum Aside {
 }
 
 /// `path`, which was not the machine's as found (`why`), moved to the first
-/// free name of `first` and `first-1` to `first-9` ([`rename_where_none_is`]),
-/// and one line saying so. Nothing at `path` is nothing to keep aside. A copy
-/// whose own owner or entries were open (`own`), and which is not moved, is
-/// kept as found ([`keep_as_found`]). `Err` names anything else that is not
-/// moved, and what to do.
+/// free name of `first` and `first-1` to `first-9`, as `by` moves it
+/// ([`rename_below`], or [`rename_where_none_is`] by path), and one line
+/// saying so. Nothing at `path` is nothing to keep aside. A copy whose own
+/// owner or entries were open (`own`), and which is not moved, is kept as
+/// found ([`keep_as_found`]). `Err` names anything else that is not moved, and
+/// what to do.
 #[cfg(windows)]
-fn keep_aside(path: &Path, first: &Path, why: &str, what: Aside, own: bool) -> Result<(), String> {
+fn keep_aside(
+    tree: &MachineTree,
+    by: &KeptBy,
+    path: &Path,
+    first: &Path,
+    why: &str,
+    what: Aside,
+    own: bool,
+) -> Result<(), String> {
     let mut not_moved = "every name it is set aside under is taken".to_string();
     for n in 0..10 {
         let aside = match n {
@@ -4559,7 +4597,12 @@ fn keep_aside(path: &Path, first: &Path, why: &str, what: Aside, own: bool) -> R
                 PathBuf::from(name)
             }
         };
-        match rename_where_none_is(path, &aside) {
+        let moved = match by {
+            KeptBy::Path => rename_where_none_is(path, &aside),
+            KeptBy::Handle(folder) => rename_below(folder, path, &aside),
+            KeptBy::Refused(refusal) => Err(std::io::Error::other(refusal.clone())),
+        };
+        match moved {
             Ok(()) => {
                 said_kept_aside(&aside, why, what);
                 return Ok(());
@@ -4573,7 +4616,7 @@ fn keep_aside(path: &Path, first: &Path, why: &str, what: Aside, own: bool) -> R
         }
     }
     if what == Aside::Copy && own {
-        return keep_the_copy_as_found(path, why, &not_moved);
+        return keep_the_copy_as_found(tree, path, why, &not_moved);
     }
     tracing::warn!(
         path = %path.display(), reason = %why, %not_moved,
@@ -4615,8 +4658,13 @@ fn said_kept_aside(aside: &Path, why: &str, what: Aside) {
 /// as its own ([`keep_as_found`]). `Err` when it is neither moved nor kept: it
 /// names the file and what to do, and the save stops there.
 #[cfg(windows)]
-fn keep_the_copy_as_found(copy: &Path, why: &str, not_moved: &str) -> Result<(), String> {
-    match keep_as_found(copy) {
+fn keep_the_copy_as_found(
+    tree: &MachineTree,
+    copy: &Path,
+    why: &str,
+    not_moved: &str,
+) -> Result<(), String> {
+    match keep_as_found(tree, copy) {
         Ok(()) => {
             tracing::warn!(
                 path = %copy.display(), reason = %why, %not_moved,
@@ -4643,12 +4691,13 @@ fn keep_the_copy_as_found(copy: &Path, why: &str, not_moved: &str) -> Result<(),
 }
 
 /// #4453 — the entries `path` was found with, kept as its own: the same
-/// entries, as they were listed, none inherited, written through its handle.
-/// A link, a folder, a file this process may not change, one with no DACL, or
-/// one with an entry that is neither an allow nor a deny is an `Err`.
+/// entries, as they were listed, none inherited, written through its handle
+/// (FR-145 P3b: opened by a walk from the base, [`open_by_walk`]). A link, a
+/// folder, a file this process may not change, one with no DACL, or one with
+/// an entry that is neither an allow nor a deny is an `Err`.
 #[cfg(windows)]
-fn keep_as_found(path: &Path) -> Result<(), String> {
-    let Some(entry) = win::open(path, win::Kind::File, false, true)? else {
+fn keep_as_found(tree: &MachineTree, path: &Path) -> Result<(), String> {
+    let Some(entry) = open_by_walk(tree.program_data(), path, win::Kind::File, true)? else {
         return Err(format!("{} is not there", path.display()));
     };
     if !entry.writable {
@@ -4666,9 +4715,103 @@ fn keep_as_found(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: keeping its entries: {e}", path.display()))
 }
 
+/// How [`keep_aside`] moves an entry ([`kept_by`]).
+#[cfg(windows)]
+enum KeptBy {
+    /// `ROOMLERD_MACHINE_TREE_HELD=0`: by path ([`rename_where_none_is`]).
+    Path,
+    /// FR-145 P3b — below this machine folder, held by a walk from the base
+    /// ([`rename_below`]).
+    Handle(HeldPath),
+    /// The machine folder could not be held, for this reason: nothing is
+    /// moved, and the save stops as for a move that failed.
+    Refused(String),
+}
+
+/// FR-145 P3b — how [`close_and_keep_aside`] moves what it keeps aside: below
+/// the machine folder held by a walk from the tree's base
+/// ([`HeldPath::machine_owned_if_there`]: never through a link, nothing made,
+/// the parent and the machine folder each an administrator's). `None` when
+/// nothing is moved and nothing else changes: the machine folder is not
+/// there, or it or its parent is owned by another account (one WARN), which is
+/// left as found. With `ROOMLERD_MACHINE_TREE_HELD=0`, by path.
+#[cfg(windows)]
+fn kept_by(tree: &MachineTree) -> Option<KeptBy> {
+    if !held_switch_on("machine tree") {
+        return Some(KeptBy::Path);
+    }
+    match HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()) {
+        Ok(Some(folder)) => Some(KeptBy::Handle(folder)),
+        Ok(None) => None,
+        Err(held::Refusal {
+            at,
+            why: Why::Foreign { owner },
+        }) => {
+            tracing::warn!(
+                path = %at.display(), %owner,
+                "machine tree: owned by an account that is not an administrator, so nothing in \
+                 the machine folder is kept aside and it is left as found; the check refuses it"
+            );
+            None
+        }
+        Err(refusal) => Some(KeptBy::Refused(refusal.to_string())),
+    }
+}
+
+/// FR-145 P3b — [`rename_where_none_is`] below the machine folder `folder`
+/// holds: `from`, an entry below it, opened as itself below its own folder
+/// (reached by a walk from `folder`, never through a link), and renamed to
+/// `to`, an entry of the machine folder, through its handle, never over an
+/// entry already there (`AlreadyExists`). `NotFound` when nothing is at `from`.
+#[cfg(windows)]
+fn rename_below(folder: &HeldPath, from: &Path, to: &Path) -> std::io::Result<()> {
+    let not_below = |path: &Path| {
+        std::io::Error::other(format!(
+            "{} is not below {}",
+            path.display(),
+            folder.path().display()
+        ))
+    };
+    let to_name = match utf8_names_below(to, folder.path()).as_deref() {
+        Some([name]) => *name,
+        _ => return Err(not_below(to)),
+    };
+    let names = utf8_names_below(from, folder.path());
+    let Some((last, way)) = names.as_deref().and_then(<[&str]>::split_last) else {
+        return Err(not_below(from));
+    };
+    let below;
+    let holder = if way.is_empty() {
+        folder
+    } else {
+        below = folder
+            .walk_to(way)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        &below
+    };
+    if holder.rename_entry_where_none_is(last, folder, to_name)? {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+/// The names from `folder` down to `path` ([`crate::appdirs::names_below`]),
+/// each valid Unicode. `None` when `path` is not below `folder`, or when a
+/// name is not.
+#[cfg(windows)]
+fn utf8_names_below<'a>(path: &'a Path, folder: &Path) -> Option<Vec<&'a str>> {
+    crate::appdirs::names_below(path, folder)?
+        .into_iter()
+        .map(std::ffi::OsStr::to_str)
+        .collect()
+}
+
 /// `from` renamed to `to` only while no entry has that name (`MoveFileExW`
 /// without `MOVEFILE_REPLACE_EXISTING`): `AlreadyExists` when one has. A link
-/// at `from` is renamed itself.
+/// at `from` is renamed itself. FR-145 P3b: by path only with
+/// `ROOMLERD_MACHINE_TREE_HELD=0` ([`KeptBy::Path`]); [`rename_below`]
+/// otherwise.
 #[cfg(windows)]
 fn rename_where_none_is(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;

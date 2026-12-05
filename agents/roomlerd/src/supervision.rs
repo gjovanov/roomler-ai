@@ -591,21 +591,39 @@ pub fn read_last_request(path: &Path) -> Result<Option<u64>, String> {
 /// Persist `rec` durably BEFORE the restart is answered: temp file, fsync,
 /// rename — the same discipline as `config::save`, so a crash mid-write
 /// leaves the old record or the new one, never half of either.
+///
+/// FR-145 P3b — in the machine folder (the service's record, beside the
+/// machine config), by handle ([`write_record_in`]).
 pub fn write_record(path: &Path, rec: &RestartRecord) -> Result<(), String> {
-    write_record_in(None, path, rec)
+    write_record_in(machine_base_of(path).as_deref(), path, rec)
 }
 
 /// [`write_record`] for a record in the machine folder below `machine` (the
 /// machine's `%PROGRAMDATA%`, or a test's stand-in), or, with `None`,
 /// anywhere else.
+///
+/// FR-145 P3b — with `machine` on Windows, the record is written below the
+/// machine folder held by a walk from `machine`
+/// (`machine_tree::HeldPath::machine_owned`): never through a link, a folder
+/// that is not there made sealed, and nothing written when the parent or the
+/// machine folder is owned by an account that is not an administrator. The
+/// record is a new file, sealed to SYSTEM and Administrators, that takes the
+/// name. With `ROOMLERD_MACHINE_TREE_HELD=0`, by path, as before.
 pub fn write_record_in(
     machine: Option<&Path>,
     path: &Path,
     rec: &RestartRecord,
 ) -> Result<(), String> {
     use std::io::Write as _;
-    let _ = machine;
     let body = serde_json::to_vec(rec).map_err(|e| format!("encoding the record: {e}"))?;
+    #[cfg(windows)]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("restart record")
+    {
+        return write_held(base, path, &body);
+    }
+    #[cfg(not(windows))]
+    let _ = machine;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
@@ -617,6 +635,43 @@ pub fn write_record_in(
         let _ = std::fs::remove_file(&tmp);
         format!("writing {}: {e}", path.display())
     })
+}
+
+/// [`write_record_in`]'s write below the machine folder held from `base`.
+#[cfg(windows)]
+fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+    use roomler_node_core::machine_tree::{HeldPath, Seal};
+    let not_written = |e: &dyn std::fmt::Display| format!("writing {}: {e}", path.display());
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(not_written(&"it has no folder or no name"));
+    };
+    HeldPath::machine_owned(base, folder, Seal::Private)
+        .and_then(|held| held.write_file(name, body, Seal::Private))
+        .map_err(|r| not_written(&r))
+}
+
+/// The machine's `%PROGRAMDATA%` when `path` is directly in the machine folder
+/// (`appdirs::machine_global_dir`) on Windows: the service's record; `None`
+/// anywhere else.
+fn machine_base_of(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};
+        let base = machine_program_data();
+        if !in_folder(path, &base) {
+            return None;
+        }
+        let folder = machine_global_dir();
+        path.parent()
+            .is_some_and(|parent| in_folder(parent, &folder) && in_folder(&folder, parent))
+            .then_some(base)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// A caller-supplied reason made safe for a log line and the record: control

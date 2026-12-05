@@ -26,7 +26,7 @@
 //! | [`HeldPath::write_temp`], [`HeldTemp::place`], [`HeldPath::write_file_through`] | `write_file`'s two halves under a temp name the caller gives (a plain file left there deleted by handle first, anything else there refused), so the caller acts between them; the rename replaces, or takes the name only where no entry has it |
 //! | [`HeldPath::append_file`] | for logs: a file there must be a plain file of one link owned by SYSTEM or Administrators, else it is deleted by handle and made again |
 //! | [`HeldPath::read_file`], [`HeldPath::entries`] | read below the held folder, never through a link |
-//! | [`HeldPath::remove_file`], [`HeldPath::remove_empty_dir`], [`HeldPath::rename_file`] | opened below the held folder and acted on through that handle |
+//! | [`HeldPath::remove_file`], [`HeldPath::remove_empty_dir`], [`HeldPath::rename_file`], [`HeldPath::rename_entry_where_none_is`] | opened below the held folder and acted on through that handle; the last renames a file or a folder, a link as itself, and never over an entry already there |
 //! | [`HeldPath::remove_tree`] | bottom-up by handle; a link is never followed and never deleted, and [`TreeRemoval::left`] names it |
 //!
 //! The leaf policy, for what [`HeldPath::sealed_dir`] finds at its name:
@@ -821,6 +821,28 @@ impl HeldPath {
             .open_entry(from, MOVE, Kind::File)?
             .ok_or_else(|| self.refuse_at(from, Why::Io(not_found())))?;
         rename_by_handle(&file, into.handle(), to, replace)
+            .map_err(|code| into.refuse_at(to, why_of(code, Kind::File)))
+    }
+
+    /// FR-145 P3b — rename the entry `from` of this folder, a file or a folder,
+    /// to `to` in `into`, through the entry's own handle: opened below this
+    /// folder as itself with `DELETE` (a link is renamed as the link, never
+    /// followed), and renamed with `FileRenameInformation` relative to
+    /// `into`'s handle, never over an entry already at `to` (a refusal whose
+    /// error kind is `AlreadyExists`). `Ok(false)`: nothing is at `from`.
+    pub fn rename_entry_where_none_is(
+        &self,
+        from: &str,
+        into: &HeldPath,
+        to: &str,
+    ) -> Result<bool, Refusal> {
+        let file = match self.open_entry_raw(from, MOVE, 0) {
+            Ok(file) => file,
+            Err(code) if is_absent(code) => return Ok(false),
+            Err(code) => return Err(self.refuse_at(from, why_of(code, Kind::File))),
+        };
+        rename_by_handle(&file, into.handle(), to, false)
+            .map(|()| true)
             .map_err(|code| into.refuse_at(to, why_of(code, Kind::File)))
     }
 

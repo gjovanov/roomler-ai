@@ -78,14 +78,38 @@ pub fn unattended_default() -> Option<PathBuf> {
 /// tightened again before a recording goes in. A link anywhere on the path
 /// is refused, never followed: a service writing through a link someone
 /// planted is the primitive the identity rule exists to prevent.
+///
+/// FR-145 P3b — the default folder in the machine folder on Windows is made
+/// and sealed by handle ([`prepare_unattended_in`]).
 pub fn prepare_unattended(dir: &Path) -> Result<()> {
-    prepare_unattended_in(None, dir)
+    prepare_unattended_in(machine_base_of(dir).as_deref(), dir)
 }
 
 /// [`prepare_unattended`] for `dir` in the machine folder below `machine`
 /// (the machine's `%PROGRAMDATA%`, or a test's stand-in), or, with `None`,
 /// anywhere else.
+///
+/// FR-145 P3b — with `machine` on Windows, `dir` is held at the end of a walk
+/// from `machine` (`machine_tree::HeldPath::machine_owned`): never through a
+/// link; made sealed to SYSTEM and Administrators when it is not there;
+/// sealed again in place, on the folder alone, when SYSTEM or Administrators
+/// own it; moved aside whole as `recordings.moved-<unix>`, and made again,
+/// when it is a link, not a folder, or owned by another account. Nothing is
+/// made, sealed or moved when the parent or the machine folder is owned by an
+/// account that is not an administrator: an unattended recording is not
+/// written there. What the folder holds is the recorder's. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, by path, as before.
 pub fn prepare_unattended_in(machine: Option<&Path>, dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("unattended recordings")
+    {
+        use roomler_node_core::machine_tree::{HeldPath, Seal};
+        return HeldPath::machine_owned(base, dir, Seal::Private)
+            .map(drop)
+            .map_err(|r| anyhow::anyhow!("{r}: an unattended recording is not written there"));
+    }
+    #[cfg(not(windows))]
     let _ = machine;
     if let Some(link) = link_component(dir) {
         anyhow::bail!(
@@ -107,6 +131,29 @@ pub fn prepare_unattended_in(machine: Option<&Path>, dir: &Path) -> Result<()> {
             .with_context(|| format!("locking {}", dir.display()))?;
     }
     Ok(())
+}
+
+/// The machine's `%PROGRAMDATA%` when `dir` is directly in the machine folder
+/// (`appdirs::machine_global_dir`) on Windows: [`unattended_default`]; `None`
+/// anywhere else.
+fn machine_base_of(dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};
+        let base = machine_program_data();
+        if !in_folder(dir, &base) {
+            return None;
+        }
+        let folder = machine_global_dir();
+        dir.parent()
+            .is_some_and(|parent| in_folder(parent, &folder) && in_folder(&folder, parent))
+            .then_some(base)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 /// Resolve the folder for the next recording: `configured` when set and
