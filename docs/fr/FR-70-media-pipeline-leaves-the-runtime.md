@@ -1750,7 +1750,13 @@ M3b does not start before the week holds.
       at the last heartbeat read. Both events were the shadow judging a build
       on a later pass against a plan that was not its own, and the plan was
       right in both. Fixed in §"M3a.5"; the week restarts on the release that
-      carries it.)*
+      carries it. 2026-12-05: the third week, 0.4.240 to 0.4.244, read 0 of
+      129 FFmpeg DC sessions with a divergence, on every field and at every
+      heartbeat, so the week holds. The read covered 161.5 of its 168 hours:
+      `agent_logs` keeps seven days, and the read ran after the week's end.
+      Still owed: S1 and S2 of §"M3a.5", each driven green on 0.4.240 or
+      later after it fails on the release before, and B3's driven green and
+      the two driven moves of §"The restarted week".)*
 
 ## P1 — as built (2026-09-04, PR #1333)
 
