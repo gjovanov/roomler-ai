@@ -1024,4 +1024,212 @@ mod tests {
         drain.abort();
         offerer.close().await;
     }
+
+    /// A DC pair whose pools are open on both ends: the client (offerer), the
+    /// exit, the session and the ICE drain.
+    async fn open_pools() -> (
+        CoreTunnelPeer,
+        Arc<AgentTunnelPeer>,
+        ObjectId,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let Pair {
+            session_id,
+            offerer,
+            answerer,
+            reap_rx: _reap_rx,
+            drain,
+        } = open_pair().await;
+        assert!(answerer.wait_pool_ready(POOL_READY).await, "pool ready");
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        (offerer, Arc::new(answerer), session_id, drain)
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 TCP handler: a flow whose end came
+    /// before its request is refused at once and never dialed, while a flow of
+    /// the same session that is not ended is dialed once and carries bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed() {
+        use crate::tunnel::acceptor::handle_forward_request;
+        use crate::tunnel::acceptor::tests::{counting_target, is_ended_reject, open_acl};
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let (offerer, exit, session_id, drain) = open_pools().await;
+        let (port, mut connects) = counting_target().await;
+        let register = |flow_id| {
+            live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Tcp,
+                "127.0.0.1",
+                port,
+            )
+        };
+
+        let live = register(1);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+        let answered = handle_forward_request(
+            session_id,
+            1,
+            "127.0.0.1",
+            port,
+            &acl,
+            timeout,
+            &exit,
+            tx,
+            live,
+        );
+        tokio::time::timeout(wait, answered)
+            .await
+            .expect("the handler answers at once");
+        let answer = rx.recv().await;
+        assert!(is_ended_reject(&answer, 1), "{answer:?}");
+        assert!(rx.recv().await.is_none(), "and nothing else: no accept");
+
+        // The control: flow 2 is dialed and carries a byte to the target.
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let live = register(2);
+        let handler = tokio::spawn({
+            let exit = Arc::clone(&exit);
+            async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_forward_request(
+                    session_id,
+                    2,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let Some(ClientMsg::TcpForwardAccept { dc_index, .. }) =
+            tokio::time::timeout(wait, rx.recv()).await.unwrap()
+        else {
+            panic!("the exit accepts the control");
+        };
+        offerer
+            .dc(dc_index)
+            .unwrap()
+            .send(&bytes::Bytes::from(tunnel_core::mux::encode(2, b"c")))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(wait, connects.recv())
+            .await
+            .expect("the control's byte reaches the target");
+        assert_eq!(
+            first,
+            Some((1, b'c')),
+            "the control is the target's first connect: the ended flow was never dialed"
+        );
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, handler).await;
+        drain.abort();
+        offerer.close().await;
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 UDP handler: a flow whose end came
+    /// before its request is refused at once and never accepted, while a flow
+    /// of the same session that is not ended is accepted and carries a
+    /// datagram. A UDP dial sends nothing a target can count, so the refusal
+    /// and the control's datagram are what the cell reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted() {
+        use crate::tunnel::acceptor::handle_udp_forward_request;
+        use crate::tunnel::acceptor::tests::{is_ended_reject, open_acl};
+        use tunnel_core::forward::send_udp_datagram_dc;
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let (offerer, exit, session_id, drain) = open_pools().await;
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let register = |flow_id| {
+            live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Udp,
+                "127.0.0.1",
+                port,
+            )
+        };
+
+        let live = register(1);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Udp), 1);
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+        let answered = handle_udp_forward_request(
+            session_id,
+            1,
+            "127.0.0.1",
+            port,
+            &acl,
+            timeout,
+            &exit,
+            tx,
+            live,
+        );
+        tokio::time::timeout(wait, answered)
+            .await
+            .expect("the handler answers at once");
+        let answer = rx.recv().await;
+        assert!(is_ended_reject(&answer, 1), "{answer:?}");
+        assert!(rx.recv().await.is_none(), "and nothing else: no accept");
+
+        // The control: flow 2 is accepted and its datagram reaches the target.
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let live = register(2);
+        let handler = tokio::spawn({
+            let exit = Arc::clone(&exit);
+            async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_udp_forward_request(
+                    session_id,
+                    2,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let Some(ClientMsg::UdpForwardAccept { dc_index, .. }) =
+            tokio::time::timeout(wait, rx.recv()).await.unwrap()
+        else {
+            panic!("the exit accepts the control");
+        };
+        send_udp_datagram_dc(&offerer.dc(dc_index).unwrap(), 2, b"q")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(wait, target.recv_from(&mut buf))
+            .await
+            .expect("the control's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, handler).await;
+        drain.abort();
+        offerer.close().await;
+    }
 }

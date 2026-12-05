@@ -19,7 +19,9 @@
 //! (`tunnel_core::live_flows`), registered by the `signaling.rs` arm that read
 //! the request before it spawned the handler, so an end the server sends after
 //! the request finds the flow. The flow ends at its own end as it ends at its
-//! session's, with `server_terminated`.
+//! session's, with `server_terminated`. A flow whose end comes before its
+//! exit accepts it is not dialed, or its dial is dropped, and is refused
+//! ([`ENDED_BEFORE_ACCEPT`]), so its origin's pending flow ends at once.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +53,49 @@ const POOL_READY_WAIT: Duration = Duration::from_secs(10);
 /// or the QUIC connection stalled — bounded so a dialed dst socket
 /// can't leak waiting for a stream that never comes.
 pub(super) const FLOW_RENDEZVOUS_WAIT: Duration = Duration::from_secs(10);
+
+/// FR-163 P2 — the reason a forward whose flow the server ended before its
+/// exit accepted it is refused with, under [`RejectKind::AclDenied`]: an
+/// existing kind, which fails that one flow at its origin and keeps the
+/// session.
+pub(super) const ENDED_BEFORE_ACCEPT: &str = "roomlerd: the server ended this flow";
+
+/// FR-163 P2 — `dial`, a forward's decision and dial, unless the flow's own
+/// end comes first: an end that has latched means `dial` never starts, and
+/// one that latches while it runs drops it. `None` when the end came first.
+pub(super) async fn unless_ended<T>(
+    live: &LiveFlow,
+    dial: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if live.end().is_ended() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = live.end().ended() => None,
+        out = dial => Some(out),
+    }
+}
+
+/// FR-163 P2 — the refusal of a forward whose flow ended before its exit
+/// accepted it ([`ENDED_BEFORE_ACCEPT`]).
+fn ended_reject(proto: ProtocolKind, session_id: ObjectId, flow_id: u32) -> ClientMsg {
+    let (kind, reason) = (RejectKind::AclDenied, ENDED_BEFORE_ACCEPT.to_string());
+    match proto {
+        ProtocolKind::Udp => ClientMsg::UdpForwardReject {
+            session_id,
+            flow_id,
+            kind,
+            reason,
+        },
+        _ => ClientMsg::TcpForwardReject {
+            session_id,
+            flow_id,
+            kind,
+            reason,
+        },
+    }
+}
 
 /// Policy + dial layer. Pure decision logic, no peer interaction —
 /// keeps the unit tests self-contained.
@@ -127,14 +172,20 @@ pub async fn handle_forward_request(
     outbound: mpsc::Sender<ClientMsg>,
     live: LiveFlow,
 ) {
-    let stream =
-        match decide_forward(session_id, flow_id, dst_host, dst_port, acl, dial_timeout).await {
-            Ok(s) => s,
-            Err(reject) => {
-                let _ = outbound.send(reject).await;
-                return;
-            }
-        };
+    let dial = decide_forward(session_id, flow_id, dst_host, dst_port, acl, dial_timeout);
+    let stream = match unless_ended(&live, dial).await {
+        Some(Ok(s)) => s,
+        Some(Err(reject)) => {
+            let _ = outbound.send(reject).await;
+            return;
+        }
+        None => {
+            let _ = outbound
+                .send(ended_reject(ProtocolKind::Tcp, session_id, flow_id))
+                .await;
+            return;
+        }
+    };
 
     // Make sure the DC pool is fully open before assigning a channel.
     // Under normal operation the SDP/ICE handshake finishes long
@@ -176,6 +227,13 @@ pub async fn handle_forward_request(
             .await;
         return;
     };
+    // An end that latched since the dial: no accept.
+    if live.end().is_ended() {
+        let _ = outbound
+            .send(ended_reject(ProtocolKind::Tcp, session_id, flow_id))
+            .await;
+        return;
+    }
 
     let (from_dc, stats) = demux.register(flow_id).await;
     let dc = demux.dc();
@@ -253,14 +311,21 @@ pub async fn handle_forward_request_quic(
     outbound: mpsc::Sender<ClientMsg>,
     live: LiveFlow,
 ) {
-    let stream =
-        match decide_forward(session_id, flow_id, dst_host, dst_port, acl, dial_timeout).await {
-            Ok(s) => s,
-            Err(reject) => {
-                let _ = outbound.send(reject).await;
-                return;
-            }
-        };
+    let dial = decide_forward(session_id, flow_id, dst_host, dst_port, acl, dial_timeout);
+    let stream = match unless_ended(&live, dial).await {
+        Some(Ok(s)) if !live.end().is_ended() => s,
+        Some(Err(reject)) => {
+            let _ = outbound.send(reject).await;
+            return;
+        }
+        // The end came first, or latched as the dial finished: no accept.
+        Some(Ok(_)) | None => {
+            let _ = outbound
+                .send(ended_reject(ProtocolKind::Tcp, session_id, flow_id))
+                .await;
+            return;
+        }
+    };
 
     // Accept first — the client opens its QUIC flow stream in
     // response. `dc_index` is meaningless for QUIC (no pool); send 0
@@ -397,12 +462,17 @@ pub async fn handle_udp_forward_request(
     outbound: mpsc::Sender<ClientMsg>,
     live: LiveFlow,
 ) {
-    let udp = match decide_forward_udp(session_id, flow_id, dst_host, dst_port, acl, dial_timeout)
-        .await
-    {
-        Ok(s) => s,
-        Err(reject) => {
+    let dial = decide_forward_udp(session_id, flow_id, dst_host, dst_port, acl, dial_timeout);
+    let udp = match unless_ended(&live, dial).await {
+        Some(Ok(s)) => s,
+        Some(Err(reject)) => {
             let _ = outbound.send(reject).await;
+            return;
+        }
+        None => {
+            let _ = outbound
+                .send(ended_reject(ProtocolKind::Udp, session_id, flow_id))
+                .await;
             return;
         }
     };
@@ -443,6 +513,13 @@ pub async fn handle_udp_forward_request(
             .await;
         return;
     };
+    // An end that latched since the dial: no accept.
+    if live.end().is_ended() {
+        let _ = outbound
+            .send(ended_reject(ProtocolKind::Udp, session_id, flow_id))
+            .await;
+        return;
+    }
 
     let (from_dc, stats) = demux.register(flow_id).await;
     let dc = demux.dc();
@@ -507,12 +584,18 @@ pub async fn handle_udp_forward_request_quic(
     outbound: mpsc::Sender<ClientMsg>,
     live: LiveFlow,
 ) {
-    let udp = match decide_forward_udp(session_id, flow_id, dst_host, dst_port, acl, dial_timeout)
-        .await
-    {
-        Ok(s) => s,
-        Err(reject) => {
+    let dial = decide_forward_udp(session_id, flow_id, dst_host, dst_port, acl, dial_timeout);
+    let udp = match unless_ended(&live, dial).await {
+        Some(Ok(s)) if !live.end().is_ended() => s,
+        Some(Err(reject)) => {
             let _ = outbound.send(reject).await;
+            return;
+        }
+        // The end came first, or latched as the dial finished: no accept.
+        Some(Ok(_)) | None => {
+            let _ = outbound
+                .send(ended_reject(ProtocolKind::Udp, session_id, flow_id))
+                .await;
             return;
         }
     };
@@ -571,7 +654,7 @@ pub async fn handle_udp_forward_request_quic(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::tunnel) mod tests {
     use super::*;
     use tunnel_core::policy::{DestinationRule, HostPattern, PortRange};
 
@@ -1024,5 +1107,314 @@ mod tests {
 
         agent.close();
         let _ = tokio::time::timeout(wait, other).await;
+    }
+
+    /// Counts what drops it.
+    struct OnDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// FR-163 P2 — [`unless_ended`]: a flow whose end has latched never starts
+    /// its dial, and an end that comes during the dial drops it; a flow that is
+    /// not ended is dialed once and gets what its dial returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tunnel_core::live_flows::live_flows;
+
+        let wait = Duration::from_secs(5);
+        let (starts, drops) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let started = Arc::new(tokio::sync::Notify::new());
+        // A dial that counts its starts and its drops, and never finishes.
+        let dial = || {
+            let (starts, drops, started) = (
+                Arc::clone(&starts),
+                Arc::clone(&drops),
+                Arc::clone(&started),
+            );
+            async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                let _dropped = OnDrop(drops);
+                started.notify_one();
+                std::future::pending::<u8>().await
+            }
+        };
+        let session_id = ObjectId::new();
+
+        let before = exit_flow(session_id, 1, ProtocolKind::Tcp, 1);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        let out = tokio::time::timeout(wait, unless_ended(&before, dial()))
+            .await
+            .expect("an ended flow does not wait on its dial");
+        assert_eq!(out, None);
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "its dial never started");
+
+        let during = exit_flow(session_id, 2, ProtocolKind::Tcp, 1);
+        let racing = tokio::spawn({
+            let dial = dial();
+            async move { unless_ended(&during, dial).await }
+        });
+        tokio::time::timeout(wait, started.notified())
+            .await
+            .expect("the dial starts");
+        assert_eq!(live_flows().end(session_id, 2, ProtocolKind::Tcp), 1);
+        let out = tokio::time::timeout(wait, racing)
+            .await
+            .expect("an end during the dial ends the wait")
+            .unwrap();
+        assert_eq!(out, None);
+        assert_eq!(
+            (starts.load(Ordering::SeqCst), drops.load(Ordering::SeqCst)),
+            (1, 1),
+            "the dial started once and was dropped"
+        );
+
+        let not_ended = exit_flow(session_id, 3, ProtocolKind::Tcp, 1);
+        assert_eq!(
+            unless_ended(&not_ended, async { 7u8 }).await,
+            Some(7),
+            "the control: a flow not ended gets its dial"
+        );
+    }
+
+    /// A TCP target that numbers its connects from 1 and reports each byte a
+    /// connection reads with the connection's number.
+    pub(in crate::tunnel) async fn counting_target() -> (u16, mpsc::Receiver<(usize, u8)>) {
+        use tokio::io::AsyncReadExt;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            for n in 1usize.. {
+                let Ok((mut conn, _)) = target.accept().await else {
+                    return;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut byte = [0u8; 1];
+                    if conn.read_exact(&mut byte).await.is_ok() {
+                        let _ = tx.send((n, byte[0])).await;
+                    }
+                    // Held open until the flow ends.
+                    let _ = conn.read(&mut byte).await;
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    /// Whether `msg` is the refusal of a flow ended before its exit accepted
+    /// it.
+    pub(in crate::tunnel) fn is_ended_reject(msg: &Option<ClientMsg>, want: u32) -> bool {
+        matches!(
+            msg,
+            Some(ClientMsg::TcpForwardReject { flow_id, kind: RejectKind::AclDenied, reason, .. }
+                | ClientMsg::UdpForwardReject { flow_id, kind: RejectKind::AclDenied, reason, .. })
+                if *flow_id == want && reason == ENDED_BEFORE_ACCEPT
+        )
+    }
+
+    /// An exit's QUIC peer of a new session, and a client's authenticated
+    /// connection to it (with its endpoint, which must outlive it).
+    async fn quic_exit(
+        token: &str,
+    ) -> (
+        Arc<AgentQuicPeer>,
+        tunnel_core::transport::quic::QuicPeer,
+        tunnel_core::transport::quic::QuicConnection,
+        ObjectId,
+    ) {
+        use tunnel_core::transport::quic::{self, QuicPeer, QuicSocket};
+        let session_id = ObjectId::new();
+        let (reap_tx, _reap_rx) = mpsc::channel(8);
+        let agent = Arc::new(
+            AgentQuicPeer::setup_with(
+                session_id,
+                token.to_string(),
+                "127.0.0.1:0".parse().unwrap(),
+                reap_tx,
+                QuicSocket::Loopback,
+            )
+            .unwrap(),
+        );
+        let addr: std::net::SocketAddr = agent.addrs()[0].parse().unwrap();
+        let client = QuicPeer::client_with(
+            "127.0.0.1:0".parse().unwrap(),
+            agent.cert_fingerprint(),
+            QuicSocket::Loopback,
+        )
+        .unwrap();
+        let conn = client.connect(addr).await.unwrap();
+        quic::client_authenticate(&conn, token).await.unwrap();
+        (agent, client, conn, session_id)
+    }
+
+    pub(in crate::tunnel) fn open_acl() -> AgentForwardAcl {
+        AgentForwardAcl {
+            enabled: true,
+            allowlist: vec![],
+        }
+    }
+
+    /// FR-163 P2 — the exit's quic-v1 TCP handler: a flow whose end came
+    /// before its request is refused at once and never dialed, while a flow of
+    /// the same session that is not ended is dialed once and carries bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed() {
+        use tunnel_core::live_flows::live_flows;
+        use tunnel_core::transport::quic;
+
+        let wait = Duration::from_secs(5);
+        let (agent, _client, conn, session_id) = quic_exit("tok-quic-ended-tcp").await;
+        let (port, mut connects) = counting_target().await;
+
+        let live = exit_flow(session_id, 1, ProtocolKind::Tcp, port);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+        let answered = handle_forward_request_quic(
+            session_id,
+            1,
+            "127.0.0.1",
+            port,
+            &acl,
+            timeout,
+            &agent,
+            tx,
+            live,
+        );
+        tokio::time::timeout(wait, answered)
+            .await
+            .expect("the handler answers at once");
+        let answer = rx.recv().await;
+        assert!(is_ended_reject(&answer, 1), "{answer:?}");
+        assert!(rx.recv().await.is_none(), "and nothing else: no accept");
+
+        // The control: flow 2 is dialed and carries a byte to the target.
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let live = exit_flow(session_id, 2, ProtocolKind::Tcp, port);
+        let handler = tokio::spawn({
+            let agent = Arc::clone(&agent);
+            async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_forward_request_quic(
+                    session_id,
+                    2,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &agent,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let accepted = tokio::time::timeout(wait, rx.recv()).await.unwrap();
+        assert!(
+            matches!(
+                accepted,
+                Some(ClientMsg::TcpForwardAccept { flow_id: 2, .. })
+            ),
+            "{accepted:?}"
+        );
+        let (mut send, _recv) = quic::open_flow(&conn, 2).await.unwrap();
+        send.write_all(b"c").await.unwrap();
+        let first = tokio::time::timeout(wait, connects.recv())
+            .await
+            .expect("the control's byte reaches the target");
+        assert_eq!(
+            first,
+            Some((1, b'c')),
+            "the control is the target's first connect: the ended flow was never dialed"
+        );
+
+        agent.close();
+        let _ = tokio::time::timeout(wait, handler).await;
+    }
+
+    /// FR-163 P2 — the exit's quic-v1 UDP handler: a flow whose end came
+    /// before its request is refused at once and never accepted, while a flow
+    /// of the same session that is not ended is accepted and carries a
+    /// datagram. A UDP dial sends nothing a target can count, so the refusal
+    /// and the control's datagram are what the cell reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted() {
+        use tunnel_core::forward::quic_write_datagram;
+        use tunnel_core::live_flows::live_flows;
+        use tunnel_core::transport::quic;
+
+        let wait = Duration::from_secs(5);
+        let (agent, _client, conn, session_id) = quic_exit("tok-quic-ended-udp").await;
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+
+        let live = exit_flow(session_id, 1, ProtocolKind::Udp, port);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Udp), 1);
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+        let answered = handle_udp_forward_request_quic(
+            session_id,
+            1,
+            "127.0.0.1",
+            port,
+            &acl,
+            timeout,
+            &agent,
+            tx,
+            live,
+        );
+        tokio::time::timeout(wait, answered)
+            .await
+            .expect("the handler answers at once");
+        let answer = rx.recv().await;
+        assert!(is_ended_reject(&answer, 1), "{answer:?}");
+        assert!(rx.recv().await.is_none(), "and nothing else: no accept");
+
+        // The control: flow 2 is accepted and its datagram reaches the target.
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let live = exit_flow(session_id, 2, ProtocolKind::Udp, port);
+        let handler = tokio::spawn({
+            let agent = Arc::clone(&agent);
+            async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_udp_forward_request_quic(
+                    session_id,
+                    2,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &agent,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let accepted = tokio::time::timeout(wait, rx.recv()).await.unwrap();
+        assert!(
+            matches!(
+                accepted,
+                Some(ClientMsg::UdpForwardAccept { flow_id: 2, .. })
+            ),
+            "{accepted:?}"
+        );
+        let (mut send, _recv) = quic::open_flow(&conn, 2).await.unwrap();
+        quic_write_datagram(&mut send, b"q").await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(wait, target.recv_from(&mut buf))
+            .await
+            .expect("the control's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+
+        agent.close();
+        let _ = tokio::time::timeout(wait, handler).await;
     }
 }
