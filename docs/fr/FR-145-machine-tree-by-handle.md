@@ -246,7 +246,7 @@ meets a link or is refused, naming the path. `remove_tree` takes `dry_run`: its 
 ### P1: #3743's readers (D6)
 
 `PrivateFolder::open` (`machine_tree.rs:1993-2007`) becomes `HeldPath::base(&machine_program_data())` and `walk`,
-plus its verdict, and the earlier anchor files' deletes (`exec_service.rs:1501-1514`) the same, so their way down
+plus its verdict, and the earlier anchor files' deletes (`exec_service.rs:1594-1607`) the same, so their way down
 is by handle too. #3743's elevated tests already cover both.
 
 ### P2: service logs
@@ -405,7 +405,7 @@ The docs:
   with a report line; the per-user arm reads the profile the system records for the session's account, and removes
   nothing when none is recorded.
 - `docs/security-baseline.md`: a rule beside "A Windows machine config is the machine's only as found"
-  (`docs/security-baseline.md:733`): a privileged process acts on the machine folder only through
+  (`docs/security-baseline.md:744`): a privileged process acts on the machine folder only through
   `machine_tree::HeldPath`, with the walk as a mermaid flow, the two seals and the leaf policy.
 - `.claude/rules/security.md`: the one-line rule for new code.
 - `docs/operator-systemcontext-smoke.md` (`:373-376`, `:483-484`): the folders are sealed (SYSTEM and
@@ -464,7 +464,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   its own. **Default: a design pass of its own**, outside this FR: staging has a pipeline of its own, and its
   layout is that pass's to decide.
 - **D6. #3743's readers onto `HeldPath`** (`PrivateFolder::open`, `machine_tree.rs:1993-2007`; the earlier anchor
-  files' deletes, `exec_service.rs:1501-1514`). Options: the helper's PR; the next one. **Default: the helper's
+  files' deletes, `exec_service.rs:1594-1607`). Options: the helper's PR; the next one. **Default: the helper's
   PR.** A few lines, and #3743's elevated tests already cover both.
 - **D7. The one-time segment move** (`appdirs.rs:873`, `:1133`, `:1156`, `:1261`, `:1379`). Options: onto a rename by
   handle in P3; retire it. **Default: read first** how many Windows devices still keep only the older segment;

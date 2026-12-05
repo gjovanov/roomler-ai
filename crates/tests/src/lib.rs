@@ -7,6 +7,12 @@ pub mod fixtures;
 /// the device's exec allow-list, and the command ends on the device.
 #[cfg(test)]
 mod access_ends_on_devices_tests;
+/// FR-163 P2 — a person's roomler SSH grants end with their membership of the
+/// device's org, their right to SSH there, or their place on the device's SSH
+/// allow-list: the device is sent `rc:ssh.revoke` naming them, and a device
+/// that does not say `ssh-revoke` is sent nothing.
+#[cfg(test)]
+mod access_ends_ssh_tests;
 /// FR-163 — a person's access ends with their membership of the org, or with
 /// their right: live remote sessions on every pod, ownership, consent, tunnel
 /// grants that name a person, overlay rules that name one, and tunnel clients.

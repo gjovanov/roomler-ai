@@ -3166,8 +3166,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:8835`](../agents/roomlerd/src/signaling.rs#L8835)), built
-into the caps by one function ([`:8901`](../agents/roomlerd/src/signaling.rs#L8901)).
+`rc_*` floor ([`signaling.rs:8973`](../agents/roomlerd/src/signaling.rs#L8973)), built
+into the caps by one function ([`:9040`](../agents/roomlerd/src/signaling.rs#L9040)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -3248,6 +3248,31 @@ row is on, the screen worker ignores the enrollments in it; `--revert` writes th
 it, and converting again clears it. One line per person goes to `/var/log/roomler/one-row.log`; a child that fails is
 its line, and the daemon's next start asks again. A Mac with no records looks for those three and starts nothing.
 
+**What a conversion does to credentials (FR-155).** Each enrollment the conversion moves gets new credentials from its
+own server, once the conversion has committed: an agent token of the row's next generation and a new WireGuard key, for
+the same row, which keeps its overlay node and its address. The token the person's file held stops working
+([device-credentials.md §5](device-credentials.md#5-a-one-row-conversion-gives-each-moved-enrollment-new-credentials-fr-155)).
+A retired enrollment gets nothing, and root's own enrollments keep theirs. Before it writes root's file, the conversion
+records one `pending` entry for each moved enrollment in `/etc/roomler/one-row/rekey.json`
+(`agents/roomlerd/src/one_row.rs:2732`). Root's daemon asks the server for them once the conversion has let go of the
+one-row lock after its report, and once no live work holds the Mac: a remote-control session, an SSH connection, a
+tunnel flow, an exec run or a transfer. The conversion waits for that 90 s at most (`REKEY_WITHIN`,
+`agents/roomlerd/src/one_row.rs:171`), reading each moved label's `credentials` in `roomler status` (`settle`,
+`agents/roomlerd/src/one_row.rs:3462`), then ends with one line per label (`standing`,
+`agents/roomlerd/src/one_row.rs:3524-3549`):
+
+| The label's last line, after `` `<label>`: `` | What is true |
+|---|---|
+| `new credentials, in place` | root's file holds the token of the next generation; `rekey.json` reads `done` |
+| ``new credentials pending: root's daemon finishes them once the server gives them, and where live work on this Mac holds them, once that work ends; the row keeps working meanwhile`` | **pending**: the server did not answer within the wait (unreachable, or answering 404, 429 or 400), or live work holds the re-key. The row keeps working with the credentials it has, root's daemon looks again after its retry period (1 h; 12 h after a 404) and asks a request that got no answer again before each connection, and `roomler status` reads `rekey_pending` for the label until the new ones are in place, then `current` |
+| ``new credentials pending: root's daemon has not reported on them, so `roomler status` shows where they stand; the row keeps working meanwhile`` | pending, and root's daemon gave no word for the label within the wait |
+| ``the server refused new credentials (`roomler status` reads `rekey_refused`); the remedy is an administrator's: remove the row and enroll root's half again`` | the server answered 401; the enrollment goes on with its current token |
+| ``/etc/roomler/one-row/rekey.json does not show new credentials for it; `roomler status` shows where they stand`` | no entry for the label, or the record is gone |
+
+Whatever the lines say, the conversion stands and exits with success: a pending re-key never undoes it. With
+`ROOMLERD_CREDENTIAL_ROTATION=0` in its environment the conversion writes no `rekey.json` and converts as before
+FR-155, and root's daemon records the moved enrollments itself at a later start with its own switch on, as below.
+
 **New credentials for what an earlier release moved (FR-155 P4).** At the same start, once it has run five minutes
 and before that sweep, root's daemon records new credentials for each enrollment an earlier release's conversion
 moved: where root's tree holds a conversion's records and no `/etc/roomler/one-row/rekey.json`, it writes one, once
@@ -3258,7 +3283,8 @@ server for them as it does after a conversion, once no live work holds them. A `
 state, is left as it is. With neither kept file, a `--revert` begun, a file it cannot read, a lock file it cannot use
 or `ROOMLERD_CREDENTIAL_ROTATION=0`, nothing is recorded and the next start looks again;
 `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` turns it off. One line per entry, or one that says why nothing was recorded,
-goes to `/var/log/roomler/one-row.log`.
+goes to `/var/log/roomler/one-row.log`. `roomler status` shows an entry at its label's next look, up to a minute after
+the record: until then the label still reads `current` (#4876).
 
 ```mermaid
 sequenceDiagram
@@ -3306,6 +3332,22 @@ the person's folder. A person who fails is named and keeps their record, the oth
 on, and the command exits 1; the next `--revert` finishes them. When nobody's `read`
 answers and nothing else is left, it exits 1 before it asks and restarts nothing. The
 one-token install is P3d.
+
+**What `--revert` gives back (FR-155 P2, P2b, P3).** Each person's half comes back with root's current credentials, not
+the ones kept at the conversion: before root's file goes back, each kept config takes the token, the WireGuard key and
+its epoch that root's file holds for the same enrollment, the same server, tenant and agent id (`splice_current`,
+`agents/roomlerd/src/one_row.rs:851`). A half whose enrollment was re-keyed so comes back on the same row at its new
+generation, and the revert changes no generation; the undo gives the same. Before its first effect, under the one-row
+lock, the revert turns every `pending` entry of `rekey.json` `moot`, so root's daemon asks for nothing once a revert
+has begun, and it removes `rekey.json` last, after root's other records. A revert stopped in its step 2 leaves each
+person's spliced config whole in `/etc/roomler/one-row/<uid>/next.json`, which a run again puts in place first. It is
+refused before anything changes:
+
+| When | The line says |
+|---|---|
+| a `rekey.json` entry is `requested` and root's file still holds its enrollment: the re-key is in flight (`rekey_in_flight`, `agents/roomlerd/src/one_row.rs:4839`) | run it again once `roomler status` reads `current` for the label, or update roomlerd to its latest release, which finishes the re-key |
+| `rekey.json` is a file this release cannot read: it does not parse, or is of another format (`rekey_of`, `agents/roomlerd/src/one_row.rs:3730`) | a later release wrote it? It stays with root's other records |
+| `ROOMLERD_ONE_ROW_SPLICE=0` is in its environment and a half would take other credentials than the ones kept (`splice_off_refusal`, `agents/roomlerd/src/one_row.rs:4870`) | run it again without the switch: it gives each half root's current credentials |
 
 Root's daemon and root's own verbs take the same lock (FR-155 P3b). Every write root's
 daemon makes to its config takes it first, so a change that arrives while a run applies
@@ -4423,7 +4465,7 @@ the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 | `true` | `true` | set | waits up to 15 min for its live work to end, then installs |
 
 The device's word for the push (`UpdateWaitWord`,
-`crates/remote_control/src/models.rs:2326`, on `AgentCaps::update_wait`,
+`crates/remote_control/src/models.rs:2338`, on `AgentCaps::update_wait`,
 `:508`), and the row's chip for it (`pushChip`,
 `ui/src/utils/updateWait.ts:182`):
 
@@ -4441,7 +4483,7 @@ The device's word for the push (`UpdateWaitWord`,
 | the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2491`; `trigger_agents_update`, `:2585` |
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2435` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2836` |
-| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1474`) |
+| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1486`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
 | the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1344` |
@@ -4543,9 +4585,9 @@ what `Busy` reads at that look:
 | one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9038` |
+| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9178` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9024` |
+| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9164` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:333` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
@@ -4785,21 +4827,21 @@ sequenceDiagram
 
 | The service's health answer | What the gate counts for the service | Where |
 |---|---|---|
-| a count, `exec_runs` (a service with #4244) | that count: each run from its claim until its result is posted, and never past 8 min after its claim | `HeldRuns`, `agents/roomlerd/src/exec_service.rs:637`; `HELD_AT_MOST`, `agents/roomlerd/src/exec_service.rs:626` |
-| no count: a service older than #4244 (`older`) | the runs this worker handed the service in the last 8 min, each a ring the service answered `claimed: true` | `ServiceRuns::of`, `agents/roomlerd/src/exec_service.rs:751` |
-| no answer within 5 s: no service on the machine, a busy or refused doorbell, a lost pipe (`no_answer`) | the same | `service_runs`, `agents/roomlerd/src/exec_service.rs:798` |
+| a count, `exec_runs` (a service with #4244) | that count: each run from its claim until its result is posted, and never past 8 min after its claim | `HeldRuns`, `agents/roomlerd/src/exec_service.rs:730`; `HELD_AT_MOST`, `agents/roomlerd/src/exec_service.rs:719` |
+| no count: a service older than #4244 (`older`) | the runs this worker handed the service in the last 8 min, each a ring the service answered `claimed: true` | `ServiceRuns::of`, `agents/roomlerd/src/exec_service.rs:844` |
+| no answer within 5 s: no service on the machine, a busy or refused doorbell, a lost pipe (`no_answer`) | the same | `service_runs`, `agents/roomlerd/src/exec_service.rs:891` |
 
 - **Read at the decision.** The gate reads it once a cycle, with the rest of
   `Busy` (`busy::gate_now`, `agents/roomlerd/src/busy.rs:170`, read at
   `agents/roomlerd/src/updater.rs:3700`): one health exchange, bounded at 5 s
-  (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:793`). The
+  (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:886`). The
   service's answer stands over the worker's record: a service started again
   since a run was handed to it holds nothing and says 0, and nothing is
   counted twice.
 - **Held from the claim until the result is posted.** The service takes the
-  hold before it claims (`agents/roomlerd/src/exec_service.rs:1963`) and lets
+  hold before it claims (`agents/roomlerd/src/exec_service.rs:2058`) and lets
   it go once the result is posted, or given up on
-  (`agents/roomlerd/src/exec_service.rs:2089`): an update between the
+  (`agents/roomlerd/src/exec_service.rs:2184`): an update between the
   command's end and the post would leave the caller without its answer too. A
   ring for a command the server never queued is counted only while its claim
   is in flight, and the server refuses it there.
@@ -5123,7 +5165,7 @@ follows the same rule: its note is in
 | `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1331`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1310`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
-| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1579`) |
+| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1644`) |
 | the DERP relay | stdout | `crates/derp-relay/src/main.rs:925` | a copy (`crates/derp-relay/src/main.rs:1650`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
@@ -5192,6 +5234,6 @@ start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with c
 and the codes with colour on: the daemon's compact layer on stdout and through the
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2706`,
 `:2711`, `:2717`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
-CLI (`agents/roomler-cli/src/cli.rs:2340`) and the relay
+CLI (`agents/roomler-cli/src/cli.rs:2499`) and the relay
 (`crates/derp-relay/src/main.rs:2732`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

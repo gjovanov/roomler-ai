@@ -129,11 +129,20 @@ fn manifest_asset<'a>(
 
 /// Entry point for the `self-update` subcommand.
 pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
+    self_update_within(cfg, check_only, LOOKUP, DOWNLOAD).await
+}
+
+/// #4869 — [`self_update`] with `lookup` for its release lookup and its
+/// signature's fetch ([`LOOKUP`]), and `download` for the artifact's download
+/// ([`DOWNLOAD`]), or a test's.
+async fn self_update_within(
+    cfg: &TunnelConfig,
+    check_only: bool,
+    lookup: roomler_node_core::http::Bound,
+    download: roomler_node_core::http::Bound,
+) -> Result<()> {
     let base = cfg.server_url.trim_end_matches('/');
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("roomler-cli/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("build http client")?;
+    let http = client(lookup)?;
 
     // 1) Latest release (public endpoint — no auth).
     let releases: Vec<Release> = http
@@ -186,7 +195,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
     //    version the manifest offered, so a release published in between
     //    cannot swap the bytes under the check.
     say!("Downloading {} ...", asset.name)?;
-    let bytes = http
+    let bytes = client(download)?
         .get(format!(
             "{base}/api/tunnel/installer/{token}?version={latest_ver}"
         ))
@@ -248,6 +257,39 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
     }
     say!("Updated to {latest_ver}. Restart roomler to run the new version.")?;
     Ok(())
+}
+
+/// #4869 — the bound of a release lookup: the latest-release list, and the
+/// artifact's detached signature. Small answers: 30 s, the daemon's update
+/// check's (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:950`), for
+/// the whole and its connect phase, as the setup wizard's release list has
+/// (#4815). Before it neither had a bound.
+const LOOKUP: roomler_node_core::http::Bound = roomler_node_core::http::Bound::new(
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(30),
+);
+
+/// #4869 — the bound of the artifact's download: 600 s for the whole, the
+/// daemon's update download's (`download_asset`, `updater.rs:1445`), and 30 s
+/// to connect, as the setup wizard's download and every enrollment have, so a
+/// handshake that never finishes ends in half a minute, not ten. The largest
+/// artifact, the macOS tarball (13.0 MiB at 0.4.215), arrives within the whole
+/// at an average of 23 KB/s.
+const DOWNLOAD: roomler_node_core::http::Bound = roomler_node_core::http::Bound::new(
+    std::time::Duration::from_secs(600),
+    std::time::Duration::from_secs(30),
+);
+
+/// The User-Agent of every request the self-update sends.
+const USER_AGENT: &str = concat!("roomler-cli/", env!("CARGO_PKG_VERSION"));
+
+/// #4869 — a client for the self-update's requests with `bound`, from the one
+/// builder (`roomler_node_core::http::builder`), with [`USER_AGENT`].
+fn client(bound: roomler_node_core::http::Bound) -> Result<reqwest::Client> {
+    roomler_node_core::http::builder(bound)
+        .user_agent(USER_AGENT)
+        .build()
+        .context("build http client")
 }
 
 /// The running binary. On Linux and macOS, symlinks resolved: a swap replaces
@@ -814,6 +856,43 @@ fn home_of(user: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4869 — `roomler self-update --check` against a server that takes the
+    /// connection and never answers: its release lookup ends at its bound, as
+    /// a timeout, and says which request it was. Before it the lookup, and the
+    /// download after it, had no bound.
+    #[tokio::test]
+    async fn a_release_lookup_that_gets_no_answer_ends_at_its_bound() {
+        use crate::silent::{SHORT, SLACK};
+        use roomler_node_core::http::RanOut;
+        let silent = crate::silent::server().await;
+        let cfg = TunnelConfig {
+            server_url: silent.base("http"),
+            tunnel_client_token: "a-clients-token".to_string(),
+            machine_name: "a-laptop".to_string(),
+            allow_plaintext_server: false,
+        };
+        let started = std::time::Instant::now();
+        let checked = tokio::time::timeout(
+            SHORT.total() + SLACK * 2,
+            self_update_within(&cfg, true, SHORT, SHORT),
+        )
+        .await
+        .expect("the release lookup is still waiting past every bound");
+        let took = started.elapsed();
+        let err = checked.expect_err("a server that never answers offered a release");
+        println!("after {took:?}: {err:#}");
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
+        assert!(
+            took >= SHORT.total() && took < SHORT.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            SHORT.total()
+        );
+        assert!(
+            format!("{err:#}").starts_with("GET /api/tunnel/latest-release"),
+            "{err:#}"
+        );
+    }
 
     // FR-97 P6b — `sudo roomler self-update` reads the invoking user's config.
     #[test]
