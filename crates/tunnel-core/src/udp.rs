@@ -16,8 +16,10 @@
 //! CONNECT forward, then pumped over the negotiated transport: the
 //! WebRTC DataChannel pool (one `mux`-framed message per datagram) or a
 //! per-flow QUIC bidi stream (`[u16 len | datagram]`). No half-close —
-//! UDP flows idle-close ([`tunnel_core::forward::UDP_FLOW_IDLE_TIMEOUT`])
-//! or die with the association.
+//! UDP flows idle-close ([`tunnel_core::forward::UDP_FLOW_IDLE_TIMEOUT`]),
+//! die with the association, or end alone at the server's word (FR-163 P2,
+//! [`crate::live_flows`]), which a DC flow passes on to the exit with the
+//! flow's in-band end marker and a QUIC flow with its stream's finish.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,8 +36,11 @@ use tracing::{debug, info, warn};
 
 use crate::forward::{
     FlowDemux, FlowGauge, MAX_UDP_DATAGRAM, SessionThroughput, UDP_FLOW_IDLE_TIMEOUT,
-    deframe_udp_datagram, quic_read_datagram, quic_write_datagram, send_udp_datagram_dc,
+    deframe_udp_datagram, quic_read_datagram, quic_write_datagram, send_half_close,
+    send_udp_datagram_dc,
 };
+use crate::live_flows::{FlowSide, LiveFlow, live_flows};
+use crate::policy::ProtocolKind;
 use crate::signaling_link::TunnelSignalingSink;
 use crate::transport::quic::{self, QuicConnection};
 
@@ -240,6 +245,19 @@ async fn open_udp_flow(
     }
 }
 
+/// FR-163 P2 — hold one UDP flow this client originates in the process's
+/// live flows ([`crate::live_flows`]), so the server's end for it finds it.
+fn origin_flow(session_id: ObjectId, flow_id: u32, host: &str, port: u16) -> LiveFlow {
+    live_flows().register(
+        session_id,
+        flow_id,
+        FlowSide::Origin,
+        ProtocolKind::Udp,
+        host,
+        port,
+    )
+}
+
 /// One UDP flow over the WebRTC-DC pool. Datagrams from the app
 /// (`outbound_rx`) are framed + sent on the DC; datagrams off the DC are
 /// re-framed with the target as source and delivered to the app.
@@ -257,6 +275,9 @@ async fn run_flow_dc(
     sink: Arc<dyn TunnelSignalingSink>,
     session: Arc<SessionThroughput>,
 ) {
+    // FR-163 P2 — the flow's own end, held before the request leaves so an end
+    // that follows the server's answer finds it.
+    let live = origin_flow(session_id, flow_id, &host, port);
     let dc_index =
         match open_udp_flow(session_id, flow_id, &host, port, &reply_registry, &sink).await {
             Ok(i) => i,
@@ -301,10 +322,16 @@ async fn run_flow_dc(
                 }
                 None => break CloseReason::Eof,
             },
+            () = live.end().ended() => break CloseReason::ServerTerminated,
             _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
         }
     };
 
+    if live.end().is_ended() {
+        // The flow ended alone: the exit hears it on the data path.
+        send_half_close(&dc, flow_id).await;
+    }
+    drop(live);
     demux.unregister(flow_id).await;
     debug!(%session_id, flow_id, ?reason, "udp flow ended (dc)");
     let _ = sink
@@ -331,6 +358,8 @@ async fn run_flow_quic(
     sink: Arc<dyn TunnelSignalingSink>,
     session: Arc<SessionThroughput>,
 ) {
+    // FR-163 P2 — as in `run_flow_dc`.
+    let live = origin_flow(session_id, flow_id, &host, port);
     if let Err(e) = open_udp_flow(session_id, flow_id, &host, port, &reply_registry, &sink).await {
         warn!(%session_id, flow_id, %host, port, %e, "udp flow open failed");
         return;
@@ -372,9 +401,13 @@ async fn run_flow_quic(
                     break CloseReason::IoError;
                 }
             },
+            // The stream's halves drop with this function: the exit reads the
+            // end as the stream's finish.
+            () = live.end().ended() => break CloseReason::ServerTerminated,
             _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
         }
     };
+    drop(live);
 
     debug!(%session_id, flow_id, ?reason, "udp flow ended (quic)");
     let _ = sink
