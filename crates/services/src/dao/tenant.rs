@@ -988,9 +988,10 @@ mod tests {
 
     /// FR-163 P2 — an access pass reads a person's permissions on the
     /// primary, whatever the connection string prefers, while every other
-    /// reader of them keeps its preference. With no server, the member row is
-    /// the read that runs; the role rows they fold go where it goes
-    /// (`an_access_pass_reads_the_orgs_role_rows_on_the_primary`).
+    /// reader of them keeps its preference. With no server, the member row's
+    /// read runs and fails first, so no role row is read here. That read is
+    /// proven by `an_access_pass_reads_the_orgs_role_rows_on_the_primary`; the
+    /// code shows that `member_permissions` hands its `reads` on to it.
     #[tokio::test]
     async fn an_access_pass_reads_a_members_permissions_on_the_primary() {
         let (db, count) = read_probe::database("tenant_reads");
@@ -1017,9 +1018,11 @@ mod tests {
 
     /// FR-163 P2 — an access pass reads a person's roles on the primary,
     /// whatever the connection string prefers, while every other reader of
-    /// them keeps its preference. With no server, the member row is the read
-    /// that runs; the role rows it keeps go where it goes
-    /// (`an_access_pass_reads_the_orgs_role_rows_on_the_primary`).
+    /// them keeps its preference. With no server, the member row's read runs
+    /// and fails first, so no role row is read here. That read is proven by
+    /// `an_access_pass_reads_the_orgs_role_rows_on_the_primary`; the code
+    /// shows that `live_role_ids` hands its `reads` on to it, through
+    /// `role_ids_among`.
     #[tokio::test]
     async fn an_access_pass_reads_a_members_roles_on_the_primary() {
         let (db, count) = read_probe::database("tenant_reads");
