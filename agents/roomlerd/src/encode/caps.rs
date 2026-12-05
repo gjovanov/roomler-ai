@@ -5013,6 +5013,13 @@ fn rpc_caps() -> Vec<String> {
     // an enrollment that could not keep a key says so with an empty
     // `peer_auth_key` on its hello, and signs nothing.
     caps.push(RpcCap::PeerAuth);
+    // FR-163 P2 — this build ends one flow of a tunnel session, as its exit
+    // and as an agent origin, on `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`,
+    // and names the flows it carries after `rc:tunnel.resumed`; the server
+    // sends the ends only to a device that says this. Every build has the
+    // tunnel acceptor. The device's switch (`ROOMLERD_ACCESS_ENDS=0`)
+    // withdraws it at each announcement (`signaling::apply_flow_end_word`).
+    caps.push(RpcCap::TunnelFlowEnd);
     // FR-19 — advertise the org-relay SERVER only when this device has opted
     // in (`relay_server_enabled`, gate 4). The server never installs a session
     // on a device that does not advertise this, so a device that has not opted

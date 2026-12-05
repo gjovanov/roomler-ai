@@ -3084,6 +3084,41 @@ mod tests {
         assert!(hub.intercept(target).is_some());
     }
 
+    /// FR-163 P2 — `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` pass by the hub
+    /// even for a session it originates: the signaling arm ends the flow at
+    /// every end this device is of it, the driver's flow that this hub runs
+    /// included (`tunnel_core::live_flows`), so the hub's source never takes
+    /// them. A frame it routes by session (the control) is consumed.
+    #[tokio::test]
+    async fn the_flow_end_frames_pass_by_for_a_session_the_hub_originates() {
+        let hub = TunnelClientHub::new("test".into());
+        let sid = oid(5);
+        let (tx, mut rx) = mpsc::channel::<ServerMsg>(16);
+        hub.inner.client_sessions.lock().unwrap().insert(sid, tx);
+
+        let control = ServerMsg::TcpClosed {
+            session_id: sid,
+            flow_id: 1,
+            reason: CloseReason::Eof,
+        };
+        assert!(hub.intercept(control).is_none(), "routed by session");
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::TcpClosed { .. })));
+
+        for end in [
+            ServerMsg::TcpFlowEnd {
+                session_id: sid,
+                flow_id: 1,
+            },
+            ServerMsg::UdpFlowEnd {
+                session_id: sid,
+                flow_id: 2,
+            },
+        ] {
+            assert!(hub.intercept(end).is_some(), "passes by to the arm");
+        }
+        assert!(rx.try_recv().is_err(), "the hub's source took none");
+    }
+
     #[test]
     fn flows_snapshot_reflects_registered_flows() {
         let hub = TunnelClientHub::new("test".into());

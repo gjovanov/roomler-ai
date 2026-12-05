@@ -794,4 +794,234 @@ mod tests {
         p.drain.abort();
         p.offerer.close().await;
     }
+
+    /// FR-163 P2 — the exit's two webrtc-dc-v1 handlers end a flow at its own
+    /// end (what `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` fire through
+    /// `tunnel_core::live_flows`): the TCP flow's target socket closes, each
+    /// flow's in-band end marker closes its mailbox at the client's end, each
+    /// close reads `server_terminated` and each flow leaves the registry, while
+    /// a TCP flow of the same session goes on carrying bytes both ways.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on() {
+        use crate::tunnel::acceptor::{handle_forward_request, handle_udp_forward_request};
+        use crate::tunnel::acl::AgentForwardAcl;
+        use tokio::io::AsyncWriteExt;
+        use tunnel_core::forward::{FlowDemux, deframe_udp_datagram, send_udp_datagram_dc};
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let Pair {
+            session_id,
+            offerer,
+            answerer,
+            reap_rx: _reap_rx,
+            drain,
+        } = open_pair().await;
+        assert!(answerer.wait_pool_ready(POOL_READY).await, "pool ready");
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        let exit = Arc::new(answerer);
+        let mut client_demuxes = Vec::new();
+        for idx in 0..offerer.pool_size() {
+            client_demuxes.push(FlowDemux::install(offerer.dc(idx).unwrap(), None).await);
+        }
+        let wait = Duration::from_secs(5);
+        let tcp_dst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_dst.local_addr().unwrap().port();
+        let udp_dst = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_dst.local_addr().unwrap().port();
+
+        // TCP flows 1 (to be ended) and 2 (the session's other flow), as the
+        // arm registers and spawns them.
+        let mut tcp = Vec::new();
+        for flow_id in [1u32, 2] {
+            let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+            let live = live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Tcp,
+                "127.0.0.1",
+                tcp_port,
+            );
+            let handler = tokio::spawn({
+                let exit = Arc::clone(&exit);
+                async move {
+                    let acl = AgentForwardAcl {
+                        enabled: true,
+                        allowlist: vec![],
+                    };
+                    let timeout = Duration::from_secs(2);
+                    handle_forward_request(
+                        session_id,
+                        flow_id,
+                        "127.0.0.1",
+                        tcp_port,
+                        &acl,
+                        timeout,
+                        &exit,
+                        tx,
+                        live,
+                    )
+                    .await;
+                }
+            });
+            let (mut target, _) = tcp_dst.accept().await.unwrap();
+            let Some(ClientMsg::TcpForwardAccept { dc_index, .. }) = rx.recv().await else {
+                panic!("the exit accepts flow {flow_id}");
+            };
+            let (mut at_client, _) = client_demuxes[usize::from(dc_index)]
+                .register(flow_id)
+                .await;
+            // The control: the flow carries the target's bytes to the client.
+            target.write_all(b"x").await.unwrap();
+            let got = tokio::time::timeout(wait, at_client.recv())
+                .await
+                .expect("the target's byte reaches the client")
+                .expect("the client's mailbox is open");
+            assert_eq!(&got[..], b"x");
+            tcp.push((handler, rx, target, at_client, dc_index));
+        }
+
+        // UDP flow 3: a datagram each way.
+        let (tx, mut udp_rx) = mpsc::channel::<ClientMsg>(16);
+        let live = live_flows().register(
+            session_id,
+            3,
+            FlowSide::Exit,
+            ProtocolKind::Udp,
+            "127.0.0.1",
+            udp_port,
+        );
+        let udp_handler = tokio::spawn({
+            let exit = Arc::clone(&exit);
+            async move {
+                let acl = AgentForwardAcl {
+                    enabled: true,
+                    allowlist: vec![],
+                };
+                let timeout = Duration::from_secs(2);
+                handle_udp_forward_request(
+                    session_id,
+                    3,
+                    "127.0.0.1",
+                    udp_port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let Some(ClientMsg::UdpForwardAccept {
+            dc_index: udp_channel,
+            ..
+        }) = udp_rx.recv().await
+        else {
+            panic!("the exit accepts the UDP flow");
+        };
+        let (mut udp_at_client, _) = client_demuxes[usize::from(udp_channel)].register(3).await;
+        send_udp_datagram_dc(&offerer.dc(udp_channel).unwrap(), 3, b"q")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, from) = tokio::time::timeout(wait, udp_dst.recv_from(&mut buf))
+            .await
+            .expect("the client's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+        udp_dst.send_to(b"r", from).await.unwrap();
+        let framed = tokio::time::timeout(wait, udp_at_client.recv())
+            .await
+            .expect("the target's datagram reaches the client")
+            .expect("the client's mailbox is open");
+        assert_eq!(deframe_udp_datagram(&framed), Some(&b"r"[..]));
+
+        // The ends: TCP flow 1's and UDP flow 3's.
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        assert_eq!(live_flows().end(session_id, 3, ProtocolKind::Udp), 1);
+
+        let (ended, mut ended_rx, mut ended_target, mut ended_at_client, _) = tcp.remove(0);
+        let closed = tokio::time::timeout(wait, ended_rx.recv()).await.unwrap();
+        assert!(
+            matches!(
+                closed,
+                Some(ClientMsg::TcpClosed {
+                    flow_id: 1,
+                    reason: CloseReason::ServerTerminated,
+                    ..
+                })
+            ),
+            "{closed:?}"
+        );
+        let mut b = [0u8; 1];
+        let at_target = tokio::time::timeout(wait, ended_target.read(&mut b))
+            .await
+            .expect("the target hears the end");
+        assert!(matches!(at_target, Ok(0) | Err(_)), "{at_target:?}");
+        let at_client = tokio::time::timeout(wait, ended_at_client.recv())
+            .await
+            .expect("the end marker reaches the client");
+        assert!(
+            at_client.is_none(),
+            "the client's mailbox closes: {at_client:?}"
+        );
+        tokio::time::timeout(wait, ended).await.unwrap().unwrap();
+
+        let closed = tokio::time::timeout(wait, udp_rx.recv()).await.unwrap();
+        assert!(
+            matches!(
+                closed,
+                Some(ClientMsg::UdpClosed {
+                    flow_id: 3,
+                    reason: CloseReason::ServerTerminated,
+                    ..
+                })
+            ),
+            "{closed:?}"
+        );
+        let at_client = tokio::time::timeout(wait, udp_at_client.recv())
+            .await
+            .expect("the UDP flow's end marker reaches the client");
+        assert!(at_client.is_none(), "{at_client:?}");
+        tokio::time::timeout(wait, udp_handler)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(!live_flows().holds(session_id, 1), "flow 1 left");
+        assert!(!live_flows().holds(session_id, 3), "flow 3 left");
+        assert!(live_flows().holds(session_id, 2), "flow 2 is held");
+
+        // The session's other flow goes on, both ways.
+        let (other, _other_rx, mut target, mut at_client, channel) = tcp.remove(0);
+        assert!(!other.is_finished());
+        target.write_all(b"y").await.unwrap();
+        let got = tokio::time::timeout(wait, at_client.recv())
+            .await
+            .expect("the other flow carries the target's bytes")
+            .expect("its mailbox is open");
+        assert_eq!(&got[..], b"y");
+        offerer
+            .dc(channel)
+            .unwrap()
+            .send(&bytes::Bytes::from(tunnel_core::mux::encode(2, b"w")))
+            .await
+            .unwrap();
+        let mut got = [0u8; 1];
+        tokio::time::timeout(wait, target.read_exact(&mut got))
+            .await
+            .expect("the other flow carries the client's bytes")
+            .unwrap();
+        assert_eq!(&got, b"w");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, other).await;
+        drain.abort();
+        offerer.close().await;
+    }
 }
