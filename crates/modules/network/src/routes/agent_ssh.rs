@@ -1030,7 +1030,7 @@ pub async fn set_policy(
     if policy.allowed_user_ids != was.allowed_user_ids
         || policy.allowed_role_ids != was.allowed_role_ids
     {
-        crate::access::roles_changed(&state, tid);
+        crate::access::ssh_roles_changed(&state, tid);
     }
     written?;
     warn!(

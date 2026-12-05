@@ -11,7 +11,7 @@
 //!   `GRANT_TTL_SECS` after its grant arrived, and the device ends it the
 //!   row's `session_secs` after it authenticated. [`SLACK_SECS`] more covers
 //!   the time between the row and the grant's arrival, and the pods' clocks.
-//! * **The decision** ([`the_right`], [`the_allow_list`]): the person alone,
+//! * **The decision** ([`ssh_right`], [`ssh_allow_list`]): the person alone,
 //!   as a new request's gates 2 and 3 read them: a member of the device's org
 //!   holding `SSH_DEVICE` (`ADMINISTRATOR` holds every bit), and on the
 //!   device's SSH allow-list as its row holds it now. A read that fails
@@ -116,7 +116,7 @@ pub enum SshDecision {
 /// (`TenantDao::get_member_permissions`): `SSH_DEVICE` in the device's org,
 /// which `ADMINISTRATOR` holds too. Not a member is a refusal; a read that
 /// fails is no answer. Pure: the unit cells hand it any answer.
-pub fn the_right(member: &Result<u64, DaoError>) -> SshDecision {
+pub fn ssh_right(member: &Result<u64, DaoError>) -> SshDecision {
     match member {
         Ok(perms) if permissions::has(*perms, permissions::SSH_DEVICE) => SshDecision::Keep,
         Ok(_) => SshDecision::End("does not hold SSH_DEVICE in the device's organization"),
@@ -127,7 +127,7 @@ pub fn the_right(member: &Result<u64, DaoError>) -> SshDecision {
 
 /// Whether gate 3's allow-list needs the person's roles: it names roles, and
 /// the users it names, if any, include the person.
-pub fn wants_roles(gates: &SshGates, user: ObjectId) -> bool {
+pub fn ssh_wants_roles(gates: &SshGates, user: ObjectId) -> bool {
     !gates.allowed_role_ids.is_empty()
         && (gates.allowed_user_ids.is_empty() || gates.allowed_user_ids.contains(&user))
 }
@@ -136,9 +136,9 @@ pub fn wants_roles(gates: &SshGates, user: ObjectId) -> bool {
 /// applies ([`SshGates::allows_caller`]): when it names users, the person is
 /// one of them, and when it names roles, the person holds one of them in the
 /// device's org now. `roles` is the read of the person's live roles there
-/// (`TenantDao::member_live_role_ids`), made when [`wants_roles`] says so. A
+/// (`TenantDao::member_live_role_ids`), made when [`ssh_wants_roles`] says so. A
 /// read that fails is no answer. Pure: the unit cells hand it any answer.
-pub fn the_allow_list(
+pub fn ssh_allow_list(
     gates: &SshGates,
     user: ObjectId,
     roles: Option<Result<&[ObjectId], &str>>,
@@ -169,14 +169,18 @@ struct Reads {
 /// The person's decision on one device, read from the database: their right
 /// in the device's org, then the device's SSH allow-list as its row holds it
 /// now.
-async fn decision_for(state: &NetworkState, pair: &GrantedPair, reads: &mut Reads) -> SshDecision {
+async fn ssh_decision_for(
+    state: &NetworkState,
+    pair: &GrantedPair,
+    reads: &mut Reads,
+) -> SshDecision {
     let person = (pair.tenant_id, pair.user_id);
     if let Entry::Vacant(read) = reads.rights.entry(person) {
         let member = state
             .tenants
             .get_member_permissions(pair.tenant_id, pair.user_id)
             .await;
-        read.insert(the_right(&member));
+        read.insert(ssh_right(&member));
     }
     let right = &reads.rights[&person];
     if *right != SshDecision::Keep {
@@ -196,8 +200,8 @@ async fn decision_for(state: &NetworkState, pair: &GrantedPair, reads: &mut Read
         Ok(gates) => gates,
         Err(why) => return SshDecision::Unknown(why.clone()),
     };
-    if !wants_roles(gates, pair.user_id) {
-        return the_allow_list(gates, pair.user_id, None);
+    if !ssh_wants_roles(gates, pair.user_id) {
+        return ssh_allow_list(gates, pair.user_id, None);
     }
     if let Entry::Vacant(read) = reads.roles.entry(person) {
         let roles = state
@@ -211,7 +215,7 @@ async fn decision_for(state: &NetworkState, pair: &GrantedPair, reads: &mut Read
         .as_ref()
         .map(Vec::as_slice)
         .map_err(String::as_str);
-    the_allow_list(gates, pair.user_id, Some(roles))
+    ssh_allow_list(gates, pair.user_id, Some(roles))
 }
 
 /// What a pass decides: a person's grants on an org's devices, every grant on
@@ -274,7 +278,7 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
         if orgs.get(&pair.agent_id) != Some(&pair.tenant_id) {
             continue;
         }
-        let why = match decision_for(state, &pair, &mut reads).await {
+        let why = match ssh_decision_for(state, &pair, &mut reads).await {
             SshDecision::Keep => continue,
             SshDecision::End(why) => why,
             SshDecision::Unknown(why) => {
@@ -363,7 +367,7 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
 /// this pod at a pass queued for them ([`PassQueue`]), then on every other
 /// pod that holds one of the org's devices. Never fails: what a pod could
 /// not end is its re-check's.
-pub(crate) fn member_removed(state: &NetworkState, tenant: ObjectId, user: ObjectId) {
+pub(crate) fn ssh_member_removed(state: &NetworkState, tenant: ObjectId, user: ObjectId) {
     if !state.settings.rc.device_access_ends {
         return;
     }
@@ -395,7 +399,7 @@ pub(crate) fn member_removed(state: &NetworkState, tenant: ObjectId, user: Objec
 /// on this pod, then on every other pod that holds one of its devices.
 /// Scheduled, never inline, one pass per org at a time on this pod
 /// ([`PassQueue`]): every change is followed by a pass that started after it.
-pub(crate) fn roles_changed(state: &NetworkState, tenant: ObjectId) {
+pub(crate) fn ssh_roles_changed(state: &NetworkState, tenant: ObjectId) {
     if !state.settings.rc.device_access_ends {
         return;
     }
@@ -486,10 +490,10 @@ pub(crate) fn spawn_recheck(state: &NetworkState) {
 /// counting seam.
 pub struct SshAccess {
     /// The passes a change of roles or rights, or an SSH allow-list edit,
-    /// asks for: one per org at a time on this pod ([`roles_changed`]).
+    /// asks for: one per org at a time on this pod ([`ssh_roles_changed`]).
     org_passes: PassQueue<ObjectId>,
     /// The passes a removal asks for: one per org and person at a time
-    /// ([`member_removed`]).
+    /// ([`ssh_member_removed`]).
     member_passes: PassQueue<(ObjectId, ObjectId)>,
     /// The grants this pod wrote `rc access ended` for, oldest first, at most
     /// [`MAX_LOGGED`].
@@ -536,10 +540,10 @@ impl SshAccess {
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct SshAccessPasses {
-    /// A removal's passes ([`member_removed`]).
+    /// A removal's passes ([`ssh_member_removed`]).
     pub member: AtomicU64,
     /// The passes of a change of roles or rights, or of an SSH allow-list
-    /// edit ([`roles_changed`]).
+    /// edit ([`ssh_roles_changed`]).
     pub org: AtomicU64,
     /// The passes another pod's message asked for ([`wire_recheck`]).
     pub asked: AtomicU64,
@@ -560,25 +564,25 @@ mod tests {
     /// The person's right decides three ways: kept, ended, or nothing decided
     /// when the membership could not be read.
     #[test]
-    fn the_right_keeps_ends_or_decides_nothing() {
+    fn ssh_right_keeps_ends_or_decides_nothing() {
         for perms in [
             permissions::SSH_DEVICE,
             permissions::SSH_DEVICE | permissions::REMOTE_CONTROL,
             permissions::ADMINISTRATOR,
         ] {
-            assert_eq!(the_right(&Ok(perms)), SshDecision::Keep, "{perms:#x}");
+            assert_eq!(ssh_right(&Ok(perms)), SshDecision::Keep, "{perms:#x}");
         }
         for perms in [0, permissions::EXEC_DEVICE | permissions::REMOTE_CONTROL] {
             assert!(
-                matches!(the_right(&Ok(perms)), SshDecision::End(_)),
+                matches!(ssh_right(&Ok(perms)), SshDecision::End(_)),
                 "{perms:#x}"
             );
         }
         assert!(matches!(
-            the_right(&Err(DaoError::NotAMember)),
+            ssh_right(&Err(DaoError::NotAMember)),
             SshDecision::End(_)
         ));
-        assert!(matches!(the_right(&failed()), SshDecision::Unknown(_)));
+        assert!(matches!(ssh_right(&failed()), SshDecision::Unknown(_)));
     }
 
     fn gates(users: &[ObjectId], roles: &[ObjectId]) -> SshGates {
@@ -593,49 +597,49 @@ mod tests {
     /// The device's SSH allow-list decides three ways, as a new request's
     /// gate 3 does: both lists must admit the person when both name someone.
     #[test]
-    fn the_allow_list_keeps_ends_or_decides_nothing() {
+    fn ssh_allow_list_keeps_ends_or_decides_nothing() {
         let (me, other) = (ObjectId::new(), ObjectId::new());
         let (role, other_role) = (ObjectId::new(), ObjectId::new());
         let ended = |d: SshDecision| matches!(d, SshDecision::End(_));
 
         let open = gates(&[], &[]);
-        assert!(!wants_roles(&open, me));
-        assert_eq!(the_allow_list(&open, me, None), SshDecision::Keep);
+        assert!(!ssh_wants_roles(&open, me));
+        assert_eq!(ssh_allow_list(&open, me, None), SshDecision::Keep);
 
         let users = gates(&[me], &[]);
-        assert!(!wants_roles(&users, me));
-        assert_eq!(the_allow_list(&users, me, None), SshDecision::Keep);
-        assert!(ended(the_allow_list(&users, other, None)));
+        assert!(!ssh_wants_roles(&users, me));
+        assert_eq!(ssh_allow_list(&users, me, None), SshDecision::Keep);
+        assert!(ended(ssh_allow_list(&users, other, None)));
 
         let roles = gates(&[], &[role]);
-        assert!(wants_roles(&roles, me));
+        assert!(ssh_wants_roles(&roles, me));
         assert_eq!(
-            the_allow_list(&roles, me, Some(Ok(&[other_role, role]))),
+            ssh_allow_list(&roles, me, Some(Ok(&[other_role, role]))),
             SshDecision::Keep
         );
-        assert!(ended(the_allow_list(&roles, me, Some(Ok(&[other_role])))));
-        assert!(ended(the_allow_list(&roles, me, Some(Ok(&[])))));
+        assert!(ended(ssh_allow_list(&roles, me, Some(Ok(&[other_role])))));
+        assert!(ended(ssh_allow_list(&roles, me, Some(Ok(&[])))));
         assert!(matches!(
-            the_allow_list(&roles, me, Some(Err("read failed"))),
+            ssh_allow_list(&roles, me, Some(Err("read failed"))),
             SshDecision::Unknown(_)
         ));
         assert!(matches!(
-            the_allow_list(&roles, me, None),
+            ssh_allow_list(&roles, me, None),
             SshDecision::Unknown(_)
         ));
 
         let both = gates(&[me], &[role]);
-        assert!(wants_roles(&both, me));
+        assert!(ssh_wants_roles(&both, me));
         assert!(
-            !wants_roles(&both, other),
+            !ssh_wants_roles(&both, other),
             "no roles read for an unlisted person"
         );
         assert_eq!(
-            the_allow_list(&both, me, Some(Ok(&[role]))),
+            ssh_allow_list(&both, me, Some(Ok(&[role]))),
             SshDecision::Keep
         );
-        assert!(ended(the_allow_list(&both, me, Some(Ok(&[])))));
-        assert!(ended(the_allow_list(&both, other, None)));
+        assert!(ended(ssh_allow_list(&both, me, Some(Ok(&[])))));
+        assert!(ended(ssh_allow_list(&both, other, None)));
     }
 
     fn row(at: DateTime, session_secs: Option<u64>) -> GrantedRow {

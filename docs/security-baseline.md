@@ -385,11 +385,11 @@ admitted ends with it, on every pod.** The spec is
   device's SSH allow-list in its users or roles, have the grants on the org's devices
   decided again for the person each was granted to, on the pod that holds each
   device, and so does each pod's re-check: a member of the device's org, holding
-  `SSH_DEVICE` there, and on the device's SSH allow-list (`the_right`,
-  `the_allow_list`, `crates/modules/network/src/access.rs:119`, `:141`). A device
+  `SSH_DEVICE` there, and on the device's SSH allow-list (`ssh_right`,
+  `ssh_allow_list`, `crates/modules/network/src/access.rs:119`, `:141`). A device
   that advertises `ssh-revoke` is told once per connection, `rc:ssh.revoke`, of
   each grant the decision does not admit, and ends the sessions that grant admitted
-  (`pass_here`, `crates/modules/network/src/access.rs:239`;
+  (`pass_here`, `crates/modules/network/src/access.rs:243`;
   [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC

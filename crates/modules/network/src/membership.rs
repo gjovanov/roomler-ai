@@ -82,10 +82,10 @@ impl MembershipLifecycle for MembershipHooks {
     /// nodes stop (or start) matching role-scoped rules now, not at their next
     /// reconnect. Scheduled, never inline, and never two at once for one org
     /// ([`RefanQueue`]). FR-163 P2 — and every SSH grant on the org's devices
-    /// is decided again ([`crate::access::roles_changed`]).
+    /// is decided again ([`crate::access::ssh_roles_changed`]).
     async fn org_roles_changed(&self, tenant_id: ObjectId) {
         self.refan(tenant_id);
-        crate::access::roles_changed(&self.state, tenant_id);
+        crate::access::ssh_roles_changed(&self.state, tenant_id);
     }
 
     async fn org_member_removed(
@@ -105,8 +105,8 @@ impl MembershipLifecycle for MembershipHooks {
         // the org's overlay rules are compiled again, as at a role change.
         self.refan(tenant_id);
         // FR-163 P2 — and the person's SSH grants on the org's devices end
-        // ([`crate::access::member_removed`]).
-        crate::access::member_removed(&self.state, tenant_id, user_id);
+        // ([`crate::access::ssh_member_removed`]).
+        crate::access::ssh_member_removed(&self.state, tenant_id, user_id);
         // Never `Err`: see the module doc.
         Ok(())
     }

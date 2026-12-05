@@ -1599,9 +1599,9 @@ A grant is decided again while a session it admitted lives, for the person it
 was granted to, by gate 2 and gate 3's allow-lists, as a new request is: the
 session ends when that person is not a member of the device's org, does not
 hold `SSH_DEVICE` there, or is not on the device's SSH allow-list, by its users
-or by its roles, as the device's row holds it now (`the_right`,
+or by its roles, as the device's row holds it now (`ssh_right`,
 [`access.rs:119`](../crates/modules/network/src/access.rs#L119);
-`the_allow_list`, [`access.rs:141`](../crates/modules/network/src/access.rs#L141)).
+`ssh_allow_list`, [`access.rs:141`](../crates/modules/network/src/access.rs#L141)).
 Gate 1 (`remote_ssh_enabled`), the device's mode and account, the device a
 request came from (`can_originate`) and the rate limit are not decided again.
 A session that a key in `ssh_authorized_keys` admitted holds no grant, so
@@ -1609,9 +1609,9 @@ nothing here ends it.
 
 | What changes | Where and when the grants are decided | Which grants |
 |---|---|---|
-| a removal from the org | on the pod that took the removal, 750 ms after it, one pass per person and org at a time (`member_removed`, [`access.rs:366`](../crates/modules/network/src/access.rs#L366)); then every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`net.access_recheck`), answers at once and runs its pass 750 ms later (`wire_recheck`, [`access.rs:426`](../crates/modules/network/src/access.rs#L426)) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's SSH allow-list edited in its users or roles ([`agent_ssh.rs:1033`](../crates/modules/network/src/routes/agent_ssh.rs#L1033), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`roles_changed`, [`access.rs:398`](../crates/modules/network/src/access.rs#L398)) | every grant on the org's devices |
-| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_recheck`, [`access.rs:465`](../crates/modules/network/src/access.rs#L465)) | every grant on the devices whose sockets it holds |
+| a removal from the org | on the pod that took the removal, 750 ms after it, one pass per person and org at a time (`ssh_member_removed`, [`access.rs:370`](../crates/modules/network/src/access.rs#L370)); then every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`net.access_recheck`), answers at once and runs its pass 750 ms later (`wire_recheck`, [`access.rs:430`](../crates/modules/network/src/access.rs#L430)) | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's SSH allow-list edited in its users or roles ([`agent_ssh.rs:1033`](../crates/modules/network/src/routes/agent_ssh.rs#L1033), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`ssh_roles_changed`, [`access.rs:402`](../crates/modules/network/src/access.rs#L402)) | every grant on the org's devices |
+| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_recheck`, [`access.rs:469`](../crates/modules/network/src/access.rs#L469)) | every grant on the devices whose sockets it holds |
 
 **Which grants a pass reads.** The granted `ssh_audit` rows of the devices
 connected to this pod that advertise `ssh-revoke`
@@ -1624,7 +1624,7 @@ row's own `session_secs`, 60 s and 300 s not yet past (`in_window`,
 written once the device holds its grant, a session authenticates at most 60 s
 after its grant arrived, and the device ends it `session_secs` after it
 authenticated. A pass decides each person once on each device and reads each
-membership, roles and device row once (`decision_for`,
+membership, roles and device row once (`ssh_decision_for`,
 [`access.rs:172`](../crates/modules/network/src/access.rs#L172)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,
 [`access.rs:71`](../crates/modules/network/src/access.rs#L71); reaching it is a
@@ -1635,7 +1635,7 @@ of one person on one device (`MAX_GRANTS_PER_PAIR`,
 read that fails decides nothing: the grants stand until the next pass, and a
 WARN names it.
 
-**The end** (`pass_here`, [`access.rs:239`](../crates/modules/network/src/access.rs#L239)):
+**The end** (`pass_here`, [`access.rs:243`](../crates/modules/network/src/access.rs#L243)):
 
 1. Every refused grant of a device goes into one `rc:ssh.revoke {grant_ids}`,
    sent to the device's connection on this pod (`tell_ssh_revoke`,
@@ -1651,7 +1651,7 @@ WARN names it.
 2. A refused grant of the device's SYSTEM service (FR-105, `ran_as` `system` or
    `console_user`) also has its `ssh_pending` row withdrawn while the service
    has not claimed it (`ssh_pending.cancel`,
-   [`access.rs:340`](../crates/modules/network/src/access.rs#L340)), so no claim
+   [`access.rs:344`](../crates/modules/network/src/access.rs#L344)), so no claim
    takes it after the end. A grant the service claimed is ended on the device,
    through its worker (below).
 
