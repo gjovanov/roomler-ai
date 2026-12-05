@@ -3284,7 +3284,7 @@ state, is left as it is. With neither kept file, a `--revert` begun, a file it c
 or `ROOMLERD_CREDENTIAL_ROTATION=0`, nothing is recorded and the next start looks again;
 `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` turns it off. One line per entry, or one that says why nothing was recorded,
 goes to `/var/log/roomler/one-row.log`. `roomler status` shows an entry at its label's next look, up to a minute after
-the record: until then the label still reads `current`.
+the record: until then the label still reads `current` (#4876).
 
 ```mermaid
 sequenceDiagram

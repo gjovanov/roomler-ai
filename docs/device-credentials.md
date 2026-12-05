@@ -362,7 +362,7 @@ A module that fails is logged, counted (`credential_rotation_hook_failed_total` 
 | 404, 429 or 400 to a request asked again | `requested`, with its key | after the retry period |
 | no answer, a 5xx, a 403, a 2xx that carries no later generation | `requested`, with its key: the server may have committed | after the retry period; the next connect attempt sends the same key |
 
-**What `Status` says.** `credentials` (`OrgStatus.credentials`, `crates/localapi/src/lib.rs:803-809`) is the cell each loop writes at each look (`StatusCell`, `agents/roomlerd/src/credential_rotation.rs:189-214`), and `roomler status` prints it ([§7](#7-seeing-it)). It is what the loop's last look read: an entry written while the loop is connected, as root's daemon's start writes one past its five-minute gate, shows at the loop's next poll, up to 60 s later. Only `[[orgs]]` loops carry the re-key; the primary's `credentials` is not reported.
+**What `Status` says.** `credentials` (`OrgStatus.credentials`, `crates/localapi/src/lib.rs:803-809`) is the cell each loop writes at each look (`StatusCell`, `agents/roomlerd/src/credential_rotation.rs:189-214`), and `roomler status` prints it ([§7](#7-seeing-it)). It is what the loop's last look read: an entry written while the loop is connected, as root's daemon's start writes one past its five-minute gate, shows at the loop's next poll, up to 60 s later (#4876). Only `[[orgs]]` loops carry the re-key; the primary's `credentials` is not reported.
 
 **The switches.** `rc.agent_token_rotation` on the server, and `ROOMLERD_CREDENTIAL_ROTATION` and `ROOMLERD_ONE_ROW_REKEY_EXISTING` on the device ([§6](#6-kill-switches-and-knobs)).
 
