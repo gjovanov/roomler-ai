@@ -124,7 +124,7 @@ the roomler SSH grants on the org's devices decided again, on the pod that holds
 device, for the person each was granted to: the sessions a grant admitted end when
 that person is not a member of the device's org, does not hold `SSH_DEVICE` there, or
 is not on the device's SSH allow-list, as the device's row holds it now (`ssh_right`,
-`crates/modules/network/src/access.rs:125`; `ssh_allow_list`, `:147`;
+`crates/modules/network/src/access.rs:126`; `ssh_allow_list`, `:148`;
 [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 
 ### Who may write a role id

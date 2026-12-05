@@ -28,11 +28,12 @@
 //!   device's worker holds once per connection, and a new connection is told
 //!   again; a grant its SYSTEM service holds at every pass that refuses it,
 //!   so the service ends it within one re-check period of that pass while the
-//!   device stays connected. A grant the service has not claimed has no
-//!   granted row and no pass names it; the first pass after its claim tells
-//!   it, and every pass after that while it is refused. A device without the
-//!   verb is sent nothing. The first time this pod tells a grant it writes one
-//!   INFO line, `rc access ended`, with the grant (`ssh_grant`).
+//!   device stays connected and its SYSTEM service answers it. A grant the
+//!   service has not claimed has no granted row and no pass names it; the first
+//!   pass after its claim tells it, and every pass after that while it is
+//!   refused. A device without the verb is sent nothing. The first time this
+//!   pod tells a grant it writes one INFO line, `rc access ended`, with the
+//!   grant (`ssh_grant`).
 //! * **When**: a removal from the org queues a pass over the person's grants
 //!   on this pod; a change of roles or rights in the org, and an edit of a
 //!   device's SSH allow-list in its users or roles, queue one over the org's

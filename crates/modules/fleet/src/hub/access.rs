@@ -203,9 +203,9 @@ impl Hub {
     /// the entry's lock, so two passes at once tell such a grant once, and
     /// one whose send failed is not remembered and is told at the next pass.
     /// A grant the device's SYSTEM service holds goes in `every_call`: it is
-    /// named at every pass that refuses it and never remembered, so the
-    /// service ends it within one re-check period of the pass that refuses
-    /// it, while the device stays connected.
+    /// named at every pass that refuses it and never remembered, so the service
+    /// ends it within one re-check period of the pass that refuses it, while
+    /// the device stays connected and its SYSTEM service answers it.
     ///
     /// A device of another org, or one without the word, is sent nothing.
     /// Returns the grants this call told, `once_per_connection`'s first, each
