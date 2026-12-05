@@ -9585,6 +9585,16 @@ mod tests {
                 within(WITHIN, || live_grants().contains(&a)).await,
                 "a granted session takes its place"
             );
+            // The fill counts every place taken, so it begins when the first
+            // session holds the only one.
+            assert!(
+                within(WITHIN, || live_grants() == [a.as_str()]).await,
+                "before the fill, the registry holds the first session alone; it also holds {:?}",
+                live_grants()
+                    .into_iter()
+                    .filter(|g| *g != a)
+                    .collect::<Vec<_>>()
+            );
 
             // The rest of the registry, each place holding the first
             // session's handle.
