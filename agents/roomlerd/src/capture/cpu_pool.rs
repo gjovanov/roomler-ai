@@ -9,8 +9,9 @@
 //! A frame of 3840×2160 is 33 MB. A new one each frame costs the allocation and
 //! the first touch of every page (S2b part 4 measured 1.16 to 1.7 ms of the
 //! readback's CPU time). A pool holds about as many buffers as frames are in
-//! flight (one being encoded, the pump's keepalive copy, one being captured),
-//! keeps at most [`POOL_KEEP`] free, and empties when the frame's size changes.
+//! flight (one being encoded, the pump's keepalive copy, one being captured,
+//! and on a staged session one waiting in the stage's slot), keeps at most
+//! [`POOL_KEEP`] free, and empties when the frame's size changes.
 //!
 //! `Map`'s frames keep their own buffer, `FrameData::Cpu`: only the COPY
 //! queue's frames come from here, as `FrameData::Pooled`.
