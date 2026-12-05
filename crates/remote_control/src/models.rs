@@ -10896,6 +10896,9 @@ mod tests {
             // session ends. A server may ask for stricter on a session (P3b),
             // never set the floor.
             "lock_on_end",
+            // FR-164 — how the device reads its console's lock: set at the
+            // device, as `lock_on_end` is, never pushed.
+            "lock_from_session",
             // FR-108 — whether a controller may switch this device's display.
             // A server that could set it could take every screen it reaches.
             "display_match",

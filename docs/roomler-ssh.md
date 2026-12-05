@@ -1552,7 +1552,7 @@ as `grant_refused`. The wire gets no new value, so every server release reads
 it. It is not `other`, a reason this build would not know, and not `expired`,
 which #3511 retired. The worker logs it as it logs any refusal of
 `record_grant`, `rc:ssh.grant rejected` with the grant id
-([`signaling.rs:7494`](../agents/roomlerd/src/signaling.rs#L7494)), and the
+([`signaling.rs:7495`](../agents/roomlerd/src/signaling.rs#L7495)), and the
 error names the case: "a grant id is honoured at most once, and its first copy
 was redeemed" (or is still pending, expired unredeemed, or was dropped from a
 full table).
@@ -1563,7 +1563,7 @@ differently so that it does:
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
 | the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4167`](../agents/roomlerd/src/signaling.rs#L4167)), and its answers leave on one queue ([`signaling.rs:3593`](../agents/roomlerd/src/signaling.rs#L3593)). The server reads one socket's frames in order ([`socket.rs:745-768`](../crates/modules/fleet/src/socket.rs#L745)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:211-225`](../crates/modules/network/src/agent_socket.rs#L211)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7394-7403`](../agents/roomlerd/src/signaling.rs#L7394)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3971`](../agents/roomlerd/src/ssh.rs#L3971)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7395-7404`](../agents/roomlerd/src/signaling.rs#L7395)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3971`](../agents/roomlerd/src/ssh.rs#L3971)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1669,7 +1669,7 @@ sequenceDiagram
     S->>S: the same, over the service's own tables
 ```
 
-**On the device** (the arm, [`signaling.rs:7534`](../agents/roomlerd/src/signaling.rs#L7534);
+**On the device** (the arm, [`signaling.rs:7535`](../agents/roomlerd/src/signaling.rs#L7535);
 `revoke_grants`, [`ssh.rs:4123`](../agents/roomlerd/src/ssh.rs#L4123)):
 
 | A named grant | What the device does |
@@ -1695,8 +1695,8 @@ sequenceDiagram
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:4999`](../agents/roomlerd/src/encode/caps.rs#L4999)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it at the next announcement (`access_ends`,
-  [`signaling.rs:8765`](../agents/roomlerd/src/signaling.rs#L8765);
-  `apply_revoke_word`, [`:8772`](../agents/roomlerd/src/signaling.rs#L8772)).
+  [`signaling.rs:8766`](../agents/roomlerd/src/signaling.rs#L8766);
+  `apply_revoke_word`, [`:8773`](../agents/roomlerd/src/signaling.rs#L8773)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
@@ -1794,7 +1794,7 @@ so an answer given while the surfaces went up was refused ("no active prompt"),
 and the native panel went down with it, leaving the question asking with
 nothing on the screen. The window still runs from the show: the prompt starts
 its clock at its first look. A screen-control request and `rc:rpc.exec` arm
-first the same way ([`signaling.rs:5584`](../agents/roomlerd/src/signaling.rs#L5584), [`:7168`](../agents/roomlerd/src/signaling.rs#L7168)), as the recording question does
+first the same way ([`signaling.rs:5584`](../agents/roomlerd/src/signaling.rs#L5584), [`:7169`](../agents/roomlerd/src/signaling.rs#L7169)), as the recording question does
 (`docs/recording.md` §10).
 
 **One question per grant and activity, each under an id of its own (#3442,
