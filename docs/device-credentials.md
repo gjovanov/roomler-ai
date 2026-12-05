@@ -92,7 +92,7 @@ Either earns one prompt retry. A refusal straight after a recovery waits out the
 
 Enrollment **revives** a removed row in place for the same `(tenant_id, machine_id)`, so a revived row used to accept every token it had ever issued (#2133's shape). A removed tunnel client is revived only by an enrollment token minted for a holder of `MANAGE_AGENTS` (#3328), and comes back as that holder's: its new token acts for them.
 
-- **`token_gen`** is the fix. Each token carries the row's generation (`gen`), and removing a device increments it in the same atomic update that tombstones the row (`soft_delete`, `crates/services/src/dao/agent.rs:1422`; tunnel clients `crates/services/src/dao/tunnel_client.rs:497`). From then on only tokens minted after the removal are accepted.
+- **`token_gen`** is the fix. Each token carries the row's generation (`gen`), and removing a device increments it in the same atomic update that tombstones the row (`soft_delete`, `crates/services/src/dao/agent.rs:1436`; tunnel clients `crates/services/src/dao/tunnel_client.rs:497`). From then on only tokens minted after the removal are accepted.
 - **Where it is checked**, at all five sites, each of which already loads the row, and at two more while the token rotation is on (the agent socket's registration, FR-155 P1c, and DERP's, P1d):
 
 | Site | Where |
@@ -120,7 +120,7 @@ The row comes back, but not what the removed device was allowed. Before #3627 a 
 |---|---|
 | none | a new device (`AgentDao::create`), after the plan cap |
 | live: a device nobody removed (a lost token, a reinstall, `roomlerd re-enroll`) | refreshes it (`AgentDao::rehydrate`): os, version, the name unless an admin renamed it, the install method if the request says. **Everything it was allowed stays** |
-| removed | the holders drop what names the removed device, then the row comes back as a **new device** (`AgentDao::revive`, `crates/services/src/dao/agent.rs:345`) |
+| removed | the holders drop what names the removed device, then the row comes back as a **new device** (`AgentDao::revive`, `crates/services/src/dao/agent.rs:346`) |
 
 What a revive keeps, and nothing else:
 
@@ -234,7 +234,7 @@ So a registration is in the hub when its pod's kick runs, and the kick takes it 
 
 **What the read decides.** It judges the row as the upgrade does (`refusal_reason`, `crates/modules/fleet/src/auth_agent.rs:60`): a removed row refuses whatever its status, a quarantined row refuses, and so does a row that is gone. A row the upgrade admits is admitted here too, and its connection goes on to the announcement. A read that fails admits, as the rotation's read does, so a database error never reads as a removed row.
 
-**What the hello writes.** The hello's write of the row comes before the admit (`crates/modules/fleet/src/socket.rs:189-206`), and it matches only a row that is live and not quarantined (`AgentDao::update_hello`, `crates/services/src/dao/agent.rs:649`, with its filter, `AgentDao::admitted`, at `:1715`). On a removed or quarantined row it writes nothing, its `Online` and its connection's id included, so the read finds such a row as it was.
+**What the hello writes.** The hello's write of the row comes before the admit (`crates/modules/fleet/src/socket.rs:189-206`), and it matches only a row that is live and not quarantined (`AgentDao::update_hello`, `crates/services/src/dao/agent.rs:663`, with its filter, `AgentDao::admitted`, at `:1729`). On a removed or quarantined row it writes nothing, its `Online` and its connection's id included, so the read finds such a row as it was.
 
 **A refused connection** ends as a kicked one does, through the socket's one teardown:
 
@@ -248,7 +248,7 @@ The cells. Unit: `the_registrations_read_admits_only_a_row_the_upgrade_admits` (
 
 ### Each pod's round ends the socket of a removed or quarantined row (#4704)
 
-Once a period of `rc.presence_sweep_secs` (30 s by default, never under 5 s), each pod reads the rows of the device control sockets it holds, on the primary, in one query with a projection (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1667`), and acts on what it read (`after_read`, `crates/modules/fleet/src/generation_check.rs:277`). This part of the round runs whatever the token rotation says; the part that compares generations (FR-155 P1c) runs only while the rotation is on. The pod starts the round while either part runs (`spawn`, `:70`).
+Once a period of `rc.presence_sweep_secs` (30 s by default, never under 5 s), each pod reads the rows of the device control sockets it holds, on the primary, in one query with a projection (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1681`), and acts on what it read (`after_read`, `crates/modules/fleet/src/generation_check.rs:277`). This part of the round runs whatever the token rotation says; the part that compares generations (FR-155 P1c) runs only while the rotation is on. The pod starts the round while either part runs (`spawn`, `:70`).
 
 | The row the round reads | The connection |
 |---|---|
@@ -261,7 +261,7 @@ Once a period of `rc.presence_sweep_secs` (30 s by default, never under 5 s), ea
 
 So a quarantine reaches a connected device within one period and 5 s, as a removal does: the daemon stops on the goodbye as it does at a refused connection, and its next connection is refused at the upgrade. Removed comes before quarantined, and both before the generation, as in `refusal_reason` (`verdict`, `crates/modules/fleet/src/generation_check.rs:232`), and `the_round_ends_exactly_the_rows_a_registration_refuses` holds the round to the registration's rule. Only a read that answered ends anything: a failed read ends nothing and logs once, and the next round reads again. Each end takes the entry out of the hub only while it holds the connection the round read, checked under the entry's lock by its channel, so a connection registered after the read is left alone.
 
-**The presence writes leave the `status` of a refused row.** Every write that sets a device's `status` takes the hello's filter, a row that is live and not quarantined (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1715`): the hello's (`update_hello`), the teardown's `Offline` (`mark_offline_if_conn`, `:742`), one device's (`mark_status`, `:756`) and a pod's shutdown (`mark_status_many`, `:904`). The heartbeat sets `online` only on such a row, in its one `find_one_and_update`; on a removed or a quarantined row a second one writes the beat's other fields, and either hands back the row as it was (`touch_heartbeat`, `:791`). So a quarantined row reads quarantined, and a removed row reads the status its removal left, whatever the device's socket does.
+**The presence writes leave the `status` of a refused row.** Every write that sets a device's `status` takes the hello's filter, a row that is live and not quarantined (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1729`): the hello's (`update_hello`), the teardown's `Offline` (`mark_offline_if_conn`, `:756`), one device's (`mark_status`, `:770`) and a pod's shutdown (`mark_status_many`, `:918`). The heartbeat sets `online` only on such a row, in its one `find_one_and_update`; on a removed or a quarantined row a second one writes the beat's other fields, and either hands back the row as it was (`touch_heartbeat`, `:805`). So a quarantined row reads quarantined, and a removed row reads the status its removal left, whatever the device's socket does.
 
 The cells. Unit (`crates/modules/fleet/src/generation_check.rs`, on paused time where a bound passes): `a_live_rows_connection_is_never_ended_by_a_round`, `a_removed_rows_connection_ends_with_the_removals_goodbye_once_the_bound_passes`, `a_quarantined_rows_connection_ends_with_the_upgrades_goodbye_as_quarantined`, `with_the_removal_goodbye_off_a_removed_rows_connection_ends_untold`, `a_row_not_returned_ends_its_connection_at_the_second_read_not_the_first`, `a_failed_read_ends_nothing`, `an_entry_replaced_after_the_read_is_left_alone`, `with_the_rotation_on_an_entry_below_its_rows_generation_ends_as_rotated`, `a_row_of_another_tenant_keeps_its_connection` and `the_round_is_spawned_while_either_of_its_parts_runs`, beside the verdict's own cells. On real servers (`crates/tests/src/agent_row_round_tests.rs`), with a round of 5 s: `a_removed_rows_socket_ends_within_one_round_and_the_removals_bound` and `a_quarantined_rows_socket_ends_with_the_upgrades_goodbye_and_close`, each with the token rotation off and on; `a_row_not_returned_ends_its_socket_at_the_second_round_not_the_first`; `a_live_rows_socket_stays_served_through_the_rounds`; `an_entry_below_its_rows_generation_ends_as_the_rotations_with_the_row_check_off_or_on`; and at the DAO, `a_heartbeat_sets_a_live_offline_row_online_and_hands_back_the_row_as_it_was` and `a_quarantined_or_removed_row_keeps_its_status_through_the_four_presence_writes`.
 

@@ -2330,7 +2330,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
 The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`),
-through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:769`),
+through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:846`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
 
@@ -2850,7 +2850,7 @@ which reads the deletion before the status.
   401 before the upgrade (`:2044-2052`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
-  (`crates/services/src/dao/agent.rs:376-377`). A temporary device's removal deletes its
+  (`crates/services/src/dao/agent.rs:377-378`). A temporary device's removal deletes its
   row outright, so its open in that window is answered `origin_lookup_failed`.
 - **A server that predates this** answers a refused row and an unreadable one alike,
   `origin_unavailable`, which every client retries.

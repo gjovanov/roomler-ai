@@ -25,12 +25,16 @@ use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
 
 pub struct SshAuditDao {
     pub base: BaseDao<SshAuditEvent>,
+    /// The same rows, read on the primary: an access pass's reads of the
+    /// grants it decides ([`Self::granted_pairs`], [`Self::granted_rows`]).
+    on_the_primary: BaseDao<SshAuditEvent>,
 }
 
 impl SshAuditDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, SshAuditEvent::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, SshAuditEvent::COLLECTION),
         }
     }
 
@@ -91,7 +95,8 @@ impl SshAuditDao {
     /// rows, at most `limit`. What an access pass decides, once per person and
     /// device, however many grants they hold. Grouped in the database, so a
     /// pass reads one document a person and device; served by the
-    /// `{agent_id, at}` index.
+    /// `{agent_id, at}` index. Read on the primary, whatever the connection
+    /// string prefers.
     pub async fn granted_pairs(
         &self,
         tenant_id: Option<ObjectId>,
@@ -119,7 +124,7 @@ impl SshAuditDao {
             } } },
             doc! { "$limit": limit },
         ];
-        let mut cursor = self.base.collection().aggregate(pipeline).await?;
+        let mut cursor = self.on_the_primary.collection().aggregate(pipeline).await?;
         let mut out = Vec::new();
         while let Some(d) = cursor.try_next().await? {
             let Ok(id) = d.get_document("_id") else {
@@ -144,6 +149,7 @@ impl SshAuditDao {
     /// before `until`, newest first, at most `limit`: the grants an access pass
     /// ends when it refuses the person on the device. Read with a projection of
     /// the four fields it uses; served by the `{tenant_id, user_id, at}` index.
+    /// Read on the primary, whatever the connection string prefers.
     pub async fn granted_rows(
         &self,
         pair: GrantedPair,
@@ -156,7 +162,7 @@ impl SshAuditDao {
         filter.insert("tenant_id", pair.tenant_id);
         filter.insert("user_id", pair.user_id);
         let mut cursor = self
-            .base
+            .on_the_primary
             .collection()
             .clone_with_type::<Document>()
             .find(filter)
@@ -222,6 +228,64 @@ pub struct GrantedRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dao::base::read_probe;
+
+    /// FR-163 P2 — an access pass reads the people and devices it decides on
+    /// the primary, whatever the connection string prefers, while a reader of
+    /// the log keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_its_people_and_devices_on_the_primary() {
+        let (db, count) = read_probe::database("ssh_audit_reads");
+        let audit = SshAuditDao::new(&db);
+        let now = DateTime::now();
+
+        let read = audit
+            .granted_pairs(None, None, &[ObjectId::new()], now, now, 1)
+            .await;
+        assert!(
+            read.is_err(),
+            "no server answers, so the read ran: {read:?}"
+        );
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a read of the log goes by it.
+        assert!(audit.base.find_one(doc! {}).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — an access pass reads the grants of a person it refuses on
+    /// the primary, whatever the connection string prefers, while a reader of
+    /// the log keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_persons_grants_on_the_primary() {
+        let (db, count) = read_probe::database("ssh_audit_reads");
+        let audit = SshAuditDao::new(&db);
+        let now = DateTime::now();
+        let pair = GrantedPair {
+            tenant_id: ObjectId::new(),
+            user_id: ObjectId::new(),
+            agent_id: ObjectId::new(),
+        };
+
+        let read = audit.granted_rows(pair, now, now, 1).await;
+        assert!(
+            read.is_err(),
+            "no server answers, so the read ran: {read:?}"
+        );
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a read of the log goes by it.
+        assert!(audit.base.find_one(doc! {}).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
 
     /// FR-163 P2 — both reads of a pass take the granted rows written from the
     /// window's floor and strictly before the pass began, and no others.

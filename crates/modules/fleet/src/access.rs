@@ -288,12 +288,13 @@ pub fn the_allow_list(
 
 /// The person's decision for one call, read from the database: their right
 /// in the device's org, then the device's exec allow-list as its row holds it
-/// now. The org's switch, the device's mode, its shells and the origin
+/// now. Every read goes to the primary, whatever the connection string
+/// prefers. The org's switch, the device's mode, its shells and the origin
 /// device are not decided again.
 async fn decision_for(state: &FleetState, h: &ExecHolder) -> ExecDecision {
     let member = state
         .tenants
-        .get_member_permissions(h.tenant_id, h.user_id)
+        .get_member_permissions_on_the_primary(h.tenant_id, h.user_id)
         .await;
     let right = the_right(&member);
     if right != ExecDecision::Keep {
@@ -301,7 +302,7 @@ async fn decision_for(state: &FleetState, h: &ExecHolder) -> ExecDecision {
     }
     let policy = match state
         .agents
-        .find_live_in_tenant(h.tenant_id, h.agent_id)
+        .find_live_in_tenant_on_the_primary(h.tenant_id, h.agent_id)
         .await
     {
         Ok(agent) => agent.exec_policy,
@@ -316,7 +317,7 @@ async fn decision_for(state: &FleetState, h: &ExecHolder) -> ExecDecision {
         Some(
             state
                 .tenants
-                .member_live_role_ids(h.tenant_id, h.user_id)
+                .member_live_role_ids_on_the_primary(h.tenant_id, h.user_id)
                 .await,
         )
     } else {

@@ -18,7 +18,9 @@
 //!   device's SSH allow-list as its row holds it now. A read that fails
 //!   decides nothing, and the grant stands until the next pass. The org's
 //!   switch, the device's mode, the origin device and the rate limit are not
-//!   decided again.
+//!   decided again. Every read of a pass, the grants, the membership, the
+//!   roles and the device's row, goes to the primary, whatever the
+//!   connection string prefers.
 //! * **The end** ([`pass_here`]): every refused grant of a device goes into
 //!   one `rc:ssh.revoke`, sent only to a device connected to this pod that
 //!   advertises `ssh-revoke`
@@ -172,7 +174,8 @@ struct Reads {
 
 /// The person's decision on one device, read from the database: their right
 /// in the device's org, then the device's SSH allow-list as its row holds it
-/// now.
+/// now. Every read goes to the primary, whatever the connection string
+/// prefers.
 async fn ssh_decision_for(
     state: &NetworkState,
     pair: &GrantedPair,
@@ -182,7 +185,7 @@ async fn ssh_decision_for(
     if let Entry::Vacant(read) = reads.rights.entry(person) {
         let member = state
             .tenants
-            .get_member_permissions(pair.tenant_id, pair.user_id)
+            .get_member_permissions_on_the_primary(pair.tenant_id, pair.user_id)
             .await;
         read.insert(ssh_right(&member));
     }
@@ -194,7 +197,7 @@ async fn ssh_decision_for(
         let gates = state
             .fleet
             .agents
-            .find_live_in_tenant(pair.tenant_id, pair.agent_id)
+            .find_live_in_tenant_on_the_primary(pair.tenant_id, pair.agent_id)
             .await
             .map(|agent| agent.ssh_policy.split().0)
             .map_err(|e| format!("the device could not be read: {e}"));
@@ -210,7 +213,7 @@ async fn ssh_decision_for(
     if let Entry::Vacant(read) = reads.roles.entry(person) {
         let roles = state
             .tenants
-            .member_live_role_ids(pair.tenant_id, pair.user_id)
+            .member_live_role_ids_on_the_primary(pair.tenant_id, pair.user_id)
             .await
             .map_err(|e| e.to_string());
         read.insert(roles);

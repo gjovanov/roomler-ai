@@ -430,12 +430,12 @@ sequenceDiagram
 
   A value is the id itself or an array's elements, and a field that holds no id could name
   any. ⚠️ A membership row that does not decode is never "absent": `TenantDao::is_member`
-  counts rows without decoding them (`crates/services/src/dao/tenant.rs:605`), so the guard
+  counts rows without decoding them (`crates/services/src/dao/tenant.rs:639`), so the guard
   admits a person through an org row whose `tenant_id` is an array holding the org, and
   skipping such a row would end a seat the guard admits. A `room_members` row of no org or
   of another org is no doubt: the filter never matches it, as the guard's own filter never
   does. Each document that does not decode warns (`ODD_DOCUMENT`, in the log below); while it
-  stays so, a pod warns about it at most once an hour (`ODD_DOCUMENT_WARN_EVERY`, `:140`),
+  stays so, a pod warns about it at most once an hour (`ODD_DOCUMENT_WARN_EVERY`, `:174`),
   and again at its first pass after a start.
 - **The room guard decides each end** (`ask_the_room_guard`, `:535`). For each verdict the
   end half asks `roomler_ai_mod_chat::guards::require_room_in_tenant_with`
@@ -1146,7 +1146,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1667`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1681`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1159,7 +1159,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1715`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1729`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -1707,7 +1707,7 @@ so in any order of a removal and a registration the device's connection ends the
 
 The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
-`crates/services/src/dao/agent.rs:649`), so on a removed or quarantined row it writes nothing,
+`crates/services/src/dao/agent.rs:663`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries

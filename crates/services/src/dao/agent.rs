@@ -15,7 +15,8 @@ use super::base::{BaseDao, DaoError, DaoResult, PaginatedResult, PaginationParam
 pub struct AgentDao {
     pub base: BaseDao<Agent>,
     /// The same rows, read on the primary: the token rotation's reads
-    /// ([`Self::find_any_in_tenant_on_the_primary`]).
+    /// ([`Self::find_any_in_tenant_on_the_primary`]), and an access pass's
+    /// ([`Self::find_live_in_tenant_on_the_primary`]).
     on_the_primary: BaseDao<Agent>,
 }
 
@@ -541,6 +542,19 @@ impl AgentDao {
         agent_id: ObjectId,
     ) -> DaoResult<Agent> {
         self.base.find_by_id_in_tenant(tenant_id, agent_id).await
+    }
+
+    /// [`Self::find_live_in_tenant`], read on the primary whatever the
+    /// connection string prefers. FR-163: an access pass decides on the
+    /// device's allow-lists as it reads them.
+    pub async fn find_live_in_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<Agent> {
+        self.on_the_primary
+            .find_by_id_in_tenant(tenant_id, agent_id)
+            .await
     }
 
     /// The per-device lookup that also returns a TOMBSTONE — for the readers
@@ -1772,6 +1786,31 @@ mod tests {
     };
 
     use super::*;
+    use crate::dao::base::read_probe;
+
+    /// FR-163 P2 — an access pass reads the device's row, and so its
+    /// allow-lists, on the primary, whatever the connection string prefers,
+    /// while a lookup of the device keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_the_devices_row_on_the_primary() {
+        let (db, count) = read_probe::database("agent_reads");
+        let agents = AgentDao::new(&db);
+        let (tenant, agent) = (ObjectId::new(), ObjectId::new());
+
+        let read = agents
+            .find_live_in_tenant_on_the_primary(tenant, agent)
+            .await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a lookup of the device goes by it.
+        assert!(agents.find_live_in_tenant(tenant, agent).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
 
     /// The token rotation decides on the row it reads and writes on a compare
     /// with it, so its reads go to the primary whatever the connection string

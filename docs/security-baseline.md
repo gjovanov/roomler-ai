@@ -308,7 +308,7 @@ of the org it decides for, read at that decision**, and nothing else. The
 permission mask (`TenantDao::get_member_permissions`) and every rule that names a
 role (the tunnel forward, the overlay ACL, a device's remote-control, SSH and exec
 allow-lists) read through one filter, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:672`). Each reader, each writer and the delete
+(`crates/services/src/dao/tenant.rs:707`). Each reader, each writer and the delete
 are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used).
 
 - **Scoped to the org like any id.** A role of another org never satisfies a rule
@@ -379,18 +379,18 @@ admitted ends with it, on every pod.** The spec is
   allow-list, by the rules a new call's gates 2 and 3 run (`the_right`, `the_allow_list`,
   `crates/modules/fleet/src/access.rs:226`, `:256`). A call the decision does not admit
   is answered at once, refused `no_permission` or `caller_not_allowed`, and its device
-  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:336`;
+  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:337`;
   [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
 - **A roomler SSH session ends at a change.** The same changes, and an edit of a
   device's SSH allow-list in its users or roles, have the grants on the org's devices
   decided again for the person each was granted to, on the pod that holds each
   device, and so does each pod's re-check: a member of the device's org, holding
   `SSH_DEVICE` there, and on the device's SSH allow-list (`ssh_right`,
-  `ssh_allow_list`, `crates/modules/network/src/access.rs:123`, `:145`). A device
+  `ssh_allow_list`, `crates/modules/network/src/access.rs:125`, `:147`). A device
   that advertises `ssh-revoke` is told `rc:ssh.revoke` of each grant the decision
   does not admit, once per connection for a grant its worker holds and at every
   pass for one its SYSTEM service claimed, and ends the sessions that grant admitted
-  (`pass_here`, `crates/modules/network/src/access.rs:247`;
+  (`pass_here`, `crates/modules/network/src/access.rs:250`;
   [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC

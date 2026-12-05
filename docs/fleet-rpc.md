@@ -211,16 +211,28 @@ holds it lists its calls without a read (`exec_holders`,
 
 | What changes | Where and when the calls are decided | Which calls |
 |---|---|---|
-| a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:399`](../crates/modules/fleet/src/access.rs#L399)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:449`](../crates/modules/fleet/src/access.rs#L449)) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1054`](../crates/modules/fleet/src/agent_exec.rs#L1054), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`roles_changed`, [`access.rs:422`](../crates/modules/fleet/src/access.rs#L422)) | every call on the org's devices |
-| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:486`](../crates/modules/fleet/src/access.rs#L486)) | every call its hub holds |
+| a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:400`](../crates/modules/fleet/src/access.rs#L400)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:450`](../crates/modules/fleet/src/access.rs#L450)) | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1054`](../crates/modules/fleet/src/agent_exec.rs#L1054), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`roles_changed`, [`access.rs:423`](../crates/modules/fleet/src/access.rs#L423)) | every call on the org's devices |
+| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:487`](../crates/modules/fleet/src/access.rs#L487)) | every call its hub holds |
 
 A pass reads the person's membership and roles and the device's row from the
-database (`decision_for`, [`access.rs:293`](../crates/modules/fleet/src/access.rs#L293)).
+database (`decision_for`, [`access.rs:294`](../crates/modules/fleet/src/access.rs#L294)),
+each on the primary, whatever the connection string prefers
+(`get_member_permissions_on_the_primary`,
+[`tenant.rs:786`](../crates/services/src/dao/tenant.rs#L786);
+`member_live_role_ids_on_the_primary`,
+[`:857`](../crates/services/src/dao/tenant.rs#L857);
+`find_live_in_tenant_on_the_primary`,
+[`agent.rs:550`](../crates/services/src/dao/agent.rs#L550)). A unit cell for
+each read shows it does not go by a preference the connection string names
+(`dao::tenant::tests::an_access_pass_reads_a_members_permissions_on_the_primary`,
+`an_access_pass_reads_a_members_roles_on_the_primary`,
+`an_access_pass_reads_the_orgs_role_rows_on_the_primary`,
+`dao::agent::tests::an_access_pass_reads_the_devices_row_on_the_primary`).
 A read that fails decides nothing: the call stands until the next pass, and a
 WARN names it.
 
-An end (`end_call`, [`access.rs:336`](../crates/modules/fleet/src/access.rs#L336)):
+An end (`end_call`, [`access.rs:337`](../crates/modules/fleet/src/access.rs#L337)):
 
 1. answers the caller at once with "access to this device ended", refused with
    the reason a new call would get: `no_permission` (not a member, or no

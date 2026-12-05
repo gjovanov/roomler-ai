@@ -275,7 +275,7 @@ the plan that still gets the 409 says the same and reads the summary again
 
 ## 6. Plans bind only where they are sold
 
-Every org is created on `free`, on every server (`crates/services/src/dao/tenant.rs:328`).
+Every org is created on `free`, on every server (`crates/services/src/dao/tenant.rs:362`).
 On the hosted service that is a plan; on a self-hosted server it only means nobody sold the
 org anything. `Core::plans_sold` (`crates/core/src/state.rs:141`) is true only where the
 hosted `saas` module is compiled in and switched on (`crates/api/src/state.rs:341`); the
