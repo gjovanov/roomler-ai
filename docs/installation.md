@@ -3178,8 +3178,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:8973`](../agents/roomlerd/src/signaling.rs#L8973)), built
-into the caps by one function ([`:9040`](../agents/roomlerd/src/signaling.rs#L9040)).
+`rc_*` floor ([`signaling.rs:9089`](../agents/roomlerd/src/signaling.rs#L9089)), built
+into the caps by one function ([`:9156`](../agents/roomlerd/src/signaling.rs#L9156)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -4480,7 +4480,7 @@ the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 | `true` | `true` | set | waits up to 15 min for its live work to end, then installs |
 
 The device's word for the push (`UpdateWaitWord`,
-`crates/remote_control/src/models.rs:2338`, on `AgentCaps::update_wait`,
+`crates/remote_control/src/models.rs:2348`, on `AgentCaps::update_wait`,
 `:508`), and the row's chip for it (`pushChip`,
 `ui/src/utils/updateWait.ts:182`):
 
@@ -4497,8 +4497,8 @@ The device's word for the push (`UpdateWaitWord`,
 |---|---|
 | the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2491`; `trigger_agents_update`, `:2585` |
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2435` |
-| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2836` |
-| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1486`) |
+| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2870` |
+| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1496`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
 | the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1344` |
@@ -4595,14 +4595,14 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:6907`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:6921`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
 | the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4344` |
 | one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9178` |
+| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9295` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9164` |
+| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9281` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:333` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:

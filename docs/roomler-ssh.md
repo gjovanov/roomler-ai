@@ -1440,7 +1440,7 @@ Now the window is the TTL from **arrival**, on the device's monotonic clock:
 | side | where | what it does |
 |---|---|---|
 | the device | `record_grant` ([`ssh.rs:3682`](../agents/roomlerd/src/ssh.rs#L3682)) | holds the grant `GRANT_TTL_SECS` (60 s) from the moment it arrives, whatever the timestamp says. It logs the timestamp's reading by its own clock as `server_expiry_in_ms` on `ssh: grant recorded`, and warns when that is already past (`:3714-3723`), so a skewed clock stays visible |
-| the server | `decide` ([`agent_ssh.rs:445`](../crates/modules/network/src/routes/agent_ssh.rs#L445)) | tells the TARGET `expires_at_ms` = mint + 60 s + `DEVICE_EXPIRY_SLACK_SECS` (10 min, [`models.rs:3063`](../crates/remote_control/src/models.rs#L3063)), on `rc:ssh.grant` (`agent_ssh.rs:465`) and in the FR-105 `ssh_pending` row the service claims (`:491`). The caller's copy stays mint + 60 s |
+| the server | `decide` ([`agent_ssh.rs:445`](../crates/modules/network/src/routes/agent_ssh.rs#L445)) | tells the TARGET `expires_at_ms` = mint + 60 s + `DEVICE_EXPIRY_SLACK_SECS` (10 min, [`models.rs:3073`](../crates/remote_control/src/models.rs#L3073)), on `rc:ssh.grant` (`agent_ssh.rs:465`) and in the FR-105 `ssh_pending` row the service claims (`:491`). The caller's copy stays mint + 60 s |
 
 The slack is for agents released before #3511, which still take
 `min(expires_at_ms − now, 60 s)`. From the server release that carries it they
@@ -1458,7 +1458,7 @@ server's. These bounds hold whatever the device's clock says:
 
 1. **FR-83.** The caller is told where to dial only once the target's
    `rc:ssh.grant_ack` is back, within `GRANT_ACK_TIMEOUT_SECS` (10 s,
-   `models.rs:3075`). Later than that the answer is `grant_unconfirmed`
+   `models.rs:3085`). Later than that the answer is `grant_unconfirmed`
    (`agent_ssh.rs:599`), never an address.
 2. **FR-105.** The SYSTEM service can claim a via-service grant only before
    `claim_by`, mint + 10 s on the server's clock (`agent_ssh.rs:496`; the claim
@@ -1467,7 +1467,7 @@ server's. These bounds hold whatever the device's clock says:
    session (`agents/roomler-cli/src/sshcmd.rs:46`) and drops it on any refusal
    (`:59-61`), so a grant that lands late admits a key nobody holds.
 4. **A queued grant dies with its connection.** It waits on the connection's
-   own queue (`crates/modules/fleet/src/hub.rs:3520`), so a reconnect drops it,
+   own queue (`crates/modules/fleet/src/hub.rs:3528`), so a reconnect drops it,
    and a connection that hears nothing for 80 s (`WS_RX_DEADLINE`,
    `agents/roomlerd/src/signaling.rs:70`, checked at `:2977`) reconnects. On a
    live connection a grant cannot be recorded much later than that.
@@ -1554,7 +1554,7 @@ as `grant_refused`. The wire gets no new value, so every server release reads
 it. It is not `other`, a reason this build would not know, and not `expired`,
 which #3511 retired. The worker logs it as it logs any refusal of
 `record_grant`, `rc:ssh.grant rejected` with the grant id
-([`signaling.rs:7495`](../agents/roomlerd/src/signaling.rs#L7495)), and the
+([`signaling.rs:7509`](../agents/roomlerd/src/signaling.rs#L7509)), and the
 error names the case: "a grant id is honoured at most once, and its first copy
 was redeemed" (or is still pending, expired unredeemed, or was dropped from a
 full table).
@@ -1564,8 +1564,8 @@ differently so that it does:
 
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
-| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4167`](../agents/roomlerd/src/signaling.rs#L4167)), and its answers leave on one queue ([`signaling.rs:3593`](../agents/roomlerd/src/signaling.rs#L3593)). The server reads one socket's frames in order ([`socket.rs:745-768`](../crates/modules/fleet/src/socket.rs#L745)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:211-225`](../crates/modules/network/src/agent_socket.rs#L211)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7395-7404`](../agents/roomlerd/src/signaling.rs#L7395)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3972`](../agents/roomlerd/src/ssh.rs#L3972)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4167`](../agents/roomlerd/src/signaling.rs#L4167)), and its answers leave on one queue ([`signaling.rs:3593`](../agents/roomlerd/src/signaling.rs#L3593)). The server reads one socket's frames in order ([`socket.rs:751-774`](../crates/modules/fleet/src/socket.rs#L751)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7409-7418`](../agents/roomlerd/src/signaling.rs#L7409)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3972`](../agents/roomlerd/src/ssh.rs#L3972)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1602,8 +1602,8 @@ was granted to, by gate 2 and gate 3's allow-lists, as a new request is: the
 session ends when that person is not a member of the device's org, does not
 hold `SSH_DEVICE` there, or is not on the device's SSH allow-list, by its users
 or by its roles, as the device's row holds it now (`ssh_right`,
-[`access.rs:126`](../crates/modules/network/src/access.rs#L126);
-`ssh_allow_list`, [`access.rs:148`](../crates/modules/network/src/access.rs#L148)).
+[`access.rs:130`](../crates/modules/network/src/access.rs#L130);
+`ssh_allow_list`, [`access.rs:152`](../crates/modules/network/src/access.rs#L152)).
 Gate 1 (`remote_ssh_enabled`), the device's mode and account, the device a
 request came from (`can_originate`) and the rate limit are not decided again.
 A session that a key in `ssh_authorized_keys` admitted holds no grant, so
@@ -1611,22 +1611,22 @@ nothing here ends it.
 
 | What changes | Where and when the grants are decided | Which grants |
 |---|---|---|
-| a removal from the org | on the pod that took the removal, 750 ms after it, one pass per person and org at a time (`ssh_member_removed`, [`access.rs:384`](../crates/modules/network/src/access.rs#L384)); then every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`net.access_recheck`), answers at once and runs its pass 750 ms later (`wire_recheck`, [`access.rs:444`](../crates/modules/network/src/access.rs#L444)) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's SSH allow-list edited in its users or roles ([`agent_ssh.rs:1033`](../crates/modules/network/src/routes/agent_ssh.rs#L1033), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`ssh_roles_changed`, [`access.rs:416`](../crates/modules/network/src/access.rs#L416)) | every grant on the org's devices |
-| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_recheck`, [`access.rs:483`](../crates/modules/network/src/access.rs#L483)) | every grant on the devices whose sockets it holds |
+| a removal from the org | on the pod that took the removal, 750 ms after it, one pass per person and org at a time (`ssh_member_removed`, [`access.rs:388`](../crates/modules/network/src/access.rs#L388)); then every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`net.access_recheck`), answers at once and runs its pass 750 ms later (`wire_recheck`, [`access.rs:451`](../crates/modules/network/src/access.rs#L451)) | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's SSH allow-list edited in its users or roles ([`agent_ssh.rs:1033`](../crates/modules/network/src/routes/agent_ssh.rs#L1033), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`ssh_roles_changed`, [`access.rs:422`](../crates/modules/network/src/access.rs#L422)) | every grant on the org's devices |
+| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_recheck`, [`access.rs:491`](../crates/modules/network/src/access.rs#L491)) | every grant on the devices whose sockets it holds |
 
 **Which grants a pass reads.** The granted `ssh_audit` rows of the devices
 connected to this pod that advertise `ssh-revoke`
-([`hub/access.rs:183`](../crates/modules/fleet/src/hub/access.rs#L183)), as
+([`hub/access.rs:190`](../crates/modules/fleet/src/hub/access.rs#L190)), as
 long as a session they admitted can still be live: written in the last 12 h
 6 min (`MAX_SESSION_SECS`, `GRANT_TTL_SECS` and 300 s of slack, `window_floor`,
-[`access.rs:95`](../crates/modules/network/src/access.rs#L95)), and with the
+[`access.rs:99`](../crates/modules/network/src/access.rs#L99)), and with the
 row's own `session_secs`, 60 s and 300 s not yet past (`in_window`,
-[`access.rs:104`](../crates/modules/network/src/access.rs#L104)). A row is
+[`access.rs:108`](../crates/modules/network/src/access.rs#L108)). A row is
 written once the device holds its grant, a session authenticates at most 60 s
 after its grant arrived, and the device ends it `session_secs` after it
 authenticated. A pass takes its time once, before it reads a grant or a
-decision ([`access.rs:268`](../crates/modules/network/src/access.rs#L268)),
+decision ([`access.rs:272`](../crates/modules/network/src/access.rs#L272)),
 and reads only the rows written before it: from the window's floor up to, and
 not including, that time (`granted_on`,
 [`ssh_audit.rs:199`](../crates/services/src/dao/ssh_audit.rs#L199)). A grant
@@ -1634,36 +1634,36 @@ written at or after it is the next pass's. The bound compares the clock of the
 pod that wrote the row with the clock of the pod that runs the pass. A pass
 decides each person once on each device and reads each membership, roles and
 device row once (`ssh_decision_for`,
-[`access.rs:180`](../crates/modules/network/src/access.rs#L180)). Every read of
+[`access.rs:184`](../crates/modules/network/src/access.rs#L184)). Every read of
 a pass goes to the primary, whatever the connection string prefers: the grants
 (`granted_pairs`, [`ssh_audit.rs:100`](../crates/services/src/dao/ssh_audit.rs#L100);
 `granted_rows`, [`:153`](../crates/services/src/dao/ssh_audit.rs#L153)), the
 person's permissions and roles (`get_member_permissions_on_the_primary`,
-[`tenant.rs:786`](../crates/services/src/dao/tenant.rs#L786);
+[`tenant.rs:808`](../crates/services/src/dao/tenant.rs#L808);
 `member_live_role_ids_on_the_primary`,
-[`:857`](../crates/services/src/dao/tenant.rs#L857)) and the device's row
+[`:879`](../crates/services/src/dao/tenant.rs#L879)) and the device's row
 (`find_live_in_tenant_on_the_primary`,
 [`agent.rs:550`](../crates/services/src/dao/agent.rs#L550)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,
-[`access.rs:78`](../crates/modules/network/src/access.rs#L78); reaching it is a
+[`access.rs:82`](../crates/modules/network/src/access.rs#L82); reaching it is a
 WARN, and the rest are decided at a later pass) and reads at most 20 000 grants
 of one person on one device (`MAX_GRANTS_PER_PAIR`,
-[`access.rs:84`](../crates/modules/network/src/access.rs#L84)), above the
+[`access.rs:88`](../crates/modules/network/src/access.rs#L88)), above the
 14 520 the rate limit lets one caller ask for on one device in that window. A
 read that fails decides nothing: the grants stand until the next pass, and a
 WARN names it.
 
-**The end** (`pass_here`, [`access.rs:251`](../crates/modules/network/src/access.rs#L251)):
+**The end** (`pass_here`, [`access.rs:255`](../crates/modules/network/src/access.rs#L255)):
 
 1. Every refused grant of a device goes into one `rc:ssh.revoke {grant_ids}`,
    sent to the device's connection on this pod (`tell_ssh_revoke`,
-   [`hub/access.rs:213`](../crates/modules/fleet/src/hub/access.rs#L213)). A
+   [`hub/access.rs:220`](../crates/modules/fleet/src/hub/access.rs#L220)). A
    grant the device's worker holds is sent once per connection: the send and
    the connection's memory of it are one step under the hub entry's lock, a
    grant whose send failed is sent at the next pass, and the device's next
    connection is told again. The memory holds 4096 grants a connection, the
    oldest forgotten first (`TOLD_PER_CONNECTION`,
-   [`hub/access.rs:267`](../crates/modules/fleet/src/hub/access.rs#L267)); a
+   [`hub/access.rs:331`](../crates/modules/fleet/src/hub/access.rs#L331)); a
    grant sent again is taken as the first was. A grant the device's SYSTEM
    service claimed (FR-105, `ran_as` `system` or `console_user`) is sent at
    every pass that refuses it and never remembered, so it is ended within one
@@ -1691,7 +1691,7 @@ sequenceDiagram
     S->>S: the same, over the service's own tables
 ```
 
-**On the device** (the arm, [`signaling.rs:7535`](../agents/roomlerd/src/signaling.rs#L7535);
+**On the device** (the arm, [`signaling.rs:7549`](../agents/roomlerd/src/signaling.rs#L7549);
 `revoke_grants`, [`ssh.rs:4141`](../agents/roomlerd/src/ssh.rs#L4141)):
 
 | A named grant | What the device does |
@@ -1715,11 +1715,11 @@ sequenceDiagram
 - **A grant named again.** The server names a grant the SYSTEM service holds
   at every pass that refuses it. The worker writes its `rc:ssh.revoke` line at
   INFO when it dropped a grant or ended a session, and at debug otherwise
-  ([`signaling.rs:7543`](../agents/roomlerd/src/signaling.rs#L7543)). It
+  ([`signaling.rs:7557`](../agents/roomlerd/src/signaling.rs#L7557)). It
   writes the doorbell's answer at INFO when the service ended something, at
   debug when it ended nothing, and at WARN when a service that serves SSH for
   the device did not take the request
-  ([`:7566`](../agents/roomlerd/src/signaling.rs#L7566)). The service writes
+  ([`:7580`](../agents/roomlerd/src/signaling.rs#L7580)). The service writes
   its own line as the worker does, and answers whether it ended something
   (`answer_ssh_revoke`,
   [`exec_service.rs:653`](../agents/roomlerd/src/exec_service.rs#L653)).
@@ -1728,20 +1728,20 @@ sequenceDiagram
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:4999`](../agents/roomlerd/src/encode/caps.rs#L4999)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
-  [`signaling.rs:8788`](../agents/roomlerd/src/signaling.rs#L8788);
-  `apply_revoke_word`, [`:8835`](../agents/roomlerd/src/signaling.rs#L8835)).
+  [`signaling.rs:8893`](../agents/roomlerd/src/signaling.rs#L8893);
+  `apply_revoke_word`, [`:8940`](../agents/roomlerd/src/signaling.rs#L8940)).
   The device reads its switch at each announcement, and the switch changes
   only with the daemon's environment or config, so at a restart. On a Windows
   service install it is set in the service's `Environment` value, where the
   daemon's other settings go: a worker the service host starts as the person
   runs from the person's own environment, so it reads that value as well, and
   off in either is off (`service_allows_access_ends`,
-  [`signaling.rs:8799`](../agents/roomlerd/src/signaling.rs#L8799); the reader,
+  [`signaling.rs:8904`](../agents/roomlerd/src/signaling.rs#L8904); the reader,
   `switch_on_in`, [`companion.rs:633`](../agents/roomlerd/src/companion.rs#L633)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
-  [`:1050`](../crates/modules/fleet/src/socket.rs#L1050)), and matches it by
+  [`:1056`](../crates/modules/fleet/src/socket.rs#L1056)), and matches it by
   equality: `ssh` is its prefix, as it is of `ssh-consent` and `ssh-grant-ack`.
 
 **Within what time.** The pod that took a change runs its pass 750 ms after it
@@ -1756,9 +1756,9 @@ while the device stays connected and its SYSTEM service answers it.
 
 Each pod writes one INFO line per grant, the first time it sends it, `rc access
 ended`, with `user`, `agent`, `ssh_grant`, `cause` and `why` (`ended`,
-[`access.rs:106`](../crates/modules/fleet/src/access.rs#L106)); it remembers
+[`access.rs:116`](../crates/modules/fleet/src/access.rs#L116)); it remembers
 16 384 grants, the oldest forgotten first (`MAX_LOGGED`,
-[`access.rs:88`](../crates/modules/network/src/access.rs#L88)). The grant's
+[`access.rs:92`](../crates/modules/network/src/access.rs#L92)). The grant's
 `ssh_audit` row stays as it was written. `rc.device_access_ends` (default
 `true`) is the kill switch: off, nothing in this section ends a session, an SSH
 allow-list edit queues no pass, and no pod re-checks the grants. Who a new
@@ -1863,7 +1863,7 @@ so an answer given while the surfaces went up was refused ("no active prompt"),
 and the native panel went down with it, leaving the question asking with
 nothing on the screen. The window still runs from the show: the prompt starts
 its clock at its first look. A screen-control request and `rc:rpc.exec` arm
-first the same way ([`signaling.rs:5584`](../agents/roomlerd/src/signaling.rs#L5584), [`:7169`](../agents/roomlerd/src/signaling.rs#L7169)), as the recording question does
+first the same way ([`signaling.rs:5584`](../agents/roomlerd/src/signaling.rs#L5584), [`:7183`](../agents/roomlerd/src/signaling.rs#L7183)), as the recording question does
 (`docs/recording.md` §10).
 
 **One question per grant and activity, each under an id of its own (#3442,
@@ -2497,7 +2497,7 @@ stay, each for a reason that outlives it:
 |---|---|---|---|
 | `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:899` | no agent at 0.4.199 or older is left (FR-137 D8) |
 | a request that carries one is refused `TicketRefused` and audited, never served as the owner's | the same | bound to a refused caller at `crates/modules/network/src/agent_arms.rs:193`, refused at `crates/modules/network/src/routes/agent_ssh.rs:348`, and recorded by `dispatch` like any refusal | with the field |
-| `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5794-5804` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
+| `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5804-5814` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
 
 A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `claim_service_grant` reads no query, so the word is ignored
@@ -2507,7 +2507,7 @@ A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `a_ticketed_ssh_request_is_refused_and_audited`
 (`crates/tests/src/parked_wire_tests.rs:43`), `ssh_audit_rows_written_before_p2_list`
 (`:118`) and `ssh_audit_rows_written_before_p2_still_load`
-(`crates/remote_control/src/models.rs:9974`) lock it. The other surfaces FR-90
+(`crates/remote_control/src/models.rs:9984`) lock it. The other surfaces FR-90
 left reserved are listed in
 [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137).
 

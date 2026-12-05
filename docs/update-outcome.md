@@ -360,7 +360,7 @@ sequenceDiagram
     Note over UI: a marker beside presence, never instead of it
 ```
 
-**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2209`;
+**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2219`;
 the field, `:483`):
 
 | Field | What it says | From |
@@ -371,7 +371,7 @@ the field, `:483`):
 | `new_binary_version` | what the new binary answered, its last word (`0.4.240`) | the record's version probe |
 | `started_unix`, `finished_unix` | unix seconds | the record |
 
-**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2279`; the field, `:493`): `crashes`
+**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2289`; the field, `:493`): `crashes`
 inside the window (0 once the last crash is older), `window_secs` (600),
 `last_crash_unix` while there are crashes in the window, `accused_version` with
 `rollback_failed`, `last_known_good`. Its `state`, the first that holds
@@ -402,17 +402,17 @@ can name a person.
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
   `agents/roomlerd/src/app.rs:5510`), and the hello and the heartbeat read only
-  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:8990`).
+  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9106`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
   landed carries neither word, and the first beat after it re-announces.
 - ⚠️ **Stamped in `stub_caps`, as P7's `update_mode` is**
-  (`signaling.rs:9173`, `:9174`). A heartbeat that re-announces replaces the
+  (`signaling.rs:9290`, `:9291`). A heartbeat that re-announces replaces the
   stored caps whole (`AgentDao::update_capabilities`,
-  `crates/services/src/dao/agent.rs:642`), so a word stamped in the hello alone
+  `crates/services/src/dao/agent.rs:650`), so a word stamped in the hello alone
   would be erased at the first re-announce. The same beat gives §3's Windows
   case its re-announce: it compares what it read with what it last announced,
-  `Announced` whole (`if now == last.0`, `signaling.rs:9132`), so the
+  `Announced` whole (`if now == last.0`, `signaling.rs:9249`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
   settle asks for a read (`refresh_soon`, `app.rs:6045`).
@@ -437,7 +437,7 @@ can name a person.
   version's title and in a card's Details.
 - The server has no code of its own for either word: the hello and the
   heartbeat store the parsed caps (`update_hello`,
-  `crates/services/src/dao/agent.rs:663`), and the
+  `crates/services/src/dao/agent.rs:671`), and the
   device list serves them as stored (`caps_as_served`,
   `crates/modules/fleet/src/agent.rs:3080`, which takes out `gui_worker`
   alone). A word only reaches a row because `AgentCaps` declares it: the parse
