@@ -1,7 +1,8 @@
 # FR-163: A person's access ends with their membership or their right, on every pod
 
-**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status:** claimed 2026-12-03. P1 (server
-only, with its docs) is being built on `fix/fr163-access-ends-with-membership`.
+**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status:** claimed 2026-12-03. P1 is merged
+(#4839). P2 is three PRs in order (D9): PR-1, exec, is merged (#4855); PR-2, SSH, is being built on
+`fix/fr163-p2-ssh-access-ends` (#4868); PR-3, forwards, follows it.
 
 ## Goal
 
