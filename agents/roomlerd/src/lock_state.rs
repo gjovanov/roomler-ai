@@ -2545,7 +2545,8 @@ mod tests {
     /// FR-164 P2a — and its own switch, `lock_one_flight`, the same way.
     #[test]
     fn the_switch_reads_the_environment_then_the_device_then_on() {
-        let settings: [(&str, fn(Option<&str>, Option<bool>) -> bool); 2] = [
+        type Setting = fn(Option<&str>, Option<bool>) -> bool;
+        let settings: [(&str, Setting); 2] = [
             ("lock_from_session", from_session_setting),
             ("lock_one_flight", one_flight_setting),
         ];
