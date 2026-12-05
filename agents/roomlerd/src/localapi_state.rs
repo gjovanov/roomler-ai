@@ -1684,6 +1684,9 @@ impl LocalApiState for DaemonState {
         // rule below (#2886): a hand edit of the file is picked up at the next
         // start, as every other key's.
         let reseed_lock = key == "lock_from_session";
+        // FR-164 P2a — and only a set OF `lock_one_flight` re-seeds how the
+        // lock readings wait, by the same rule.
+        let reseed_one_flight = key == "lock_one_flight";
         let key = key.to_string();
         let value = value.map(str::to_string);
         let reseed_files = files.is_some();
@@ -1750,6 +1753,11 @@ impl LocalApiState for DaemonState {
                 // on. The console gate on the key has already run.
                 if reseed_lock {
                     crate::lock_state::adopt_from_session(cfg.lock_from_session);
+                }
+                // FR-164 P2a — and how the lock readings wait, at a set of
+                // that key only (`reseed_one_flight`).
+                if reseed_one_flight {
+                    crate::lock_state::adopt_one_flight(cfg.lock_one_flight);
                 }
                 // FR-108 — and display match's: the next request reads it.
                 // The console gate on the key has already run.
@@ -4818,6 +4826,84 @@ pub(crate) mod tests {
         }
         assert_eq!(crate::config::load(&path).unwrap().lock_from_session, None);
         assert_eq!(crate::lock_state::from_session(), reads(None));
+    }
+
+    /// FR-164 P2a — `lock_one_flight` is live as `lock_from_session` is, and
+    /// only a set OF it moves its switch. With `ROOMLERD_LOCK_ONE_FLIGHT`
+    /// unset (CI) each set of the key moves it; a process that carries the
+    /// variable reads the variable's value through every set.
+    #[tokio::test]
+    async fn config_set_lock_one_flight_is_live_and_no_other_set_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = |path: std::path::PathBuf, rx, tag: &str| {
+            crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+            DaemonState::new(
+                "aid".into(),
+                "host".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                rx,
+                consent_broker(tag),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_config_persist(path, Arc::new(tokio::sync::Mutex::new(())))
+        };
+        let path = dir.path().join("config.toml");
+        let (_tx, rx) = watch::channel(view());
+        let st = daemon(path.clone(), rx, "lock-one-flight");
+        let (_other_tx, other_rx) = watch::channel(view());
+        let other = daemon(
+            dir.path().join("other.toml"),
+            other_rx,
+            "lock-one-flight-other",
+        );
+        let env = tunnel_core::env::node_env("LOCK_ONE_FLIGHT");
+        let reads = |device: Option<bool>| match env.as_deref() {
+            None => device.unwrap_or(true),
+            Some(v) => tunnel_core::env::flag_value(Some(v), true),
+        };
+        for (value, device) in [
+            (Some("false"), Some(false)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+        ] {
+            match st.config_set("lock_one_flight", value).await {
+                Response::ConfigUpdated { entry } => {
+                    assert!(!entry.restart_required, "lock_one_flight is live");
+                }
+                other => panic!("expected ConfigUpdated, got {other:?}"),
+            }
+            assert_eq!(crate::config::load(&path).unwrap().lock_one_flight, device);
+            assert_eq!(
+                crate::lock_state::one_flight(),
+                reads(device),
+                "set {value:?}"
+            );
+        }
+        // A set of another key, on a daemon whose file leaves the key unset,
+        // does not move the switch.
+        match other
+            .config_set("local_restart_enabled", Some("true"))
+            .await
+        {
+            Response::ConfigUpdated { .. } => {}
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(
+            crate::lock_state::one_flight(),
+            reads(Some(false)),
+            "a set of another key moved the switch"
+        );
+        // Cleared: each kind shares one reading in flight again.
+        match st.config_set("lock_one_flight", None).await {
+            Response::ConfigUpdated { entry } => assert_eq!(entry.value, None),
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(crate::config::load(&path).unwrap().lock_one_flight, None);
+        assert_eq!(crate::lock_state::one_flight(), reads(None));
     }
 
     #[test]

@@ -65,8 +65,20 @@
 //! (`no_code_outside_lock_state_reads_a_raw_probe`) fails when code anywhere
 //! else in the crate names one. The kill switch `lock_from_session`
 //! ([`adopt_from_session`]) gives each caller back the reading it had before.
+//!
+//! **FR-164 P2a — one read in flight per kind.** Each kind of lock read (one
+//! per [`Caller`]) has one read in flight in the process at most, across
+//! sessions ([`Slot`]): a read that finds one joins it and takes its answer
+//! within its own bound, and the read finishes on a thread of its own. A read
+//! in flight past [`STALE`] takes no more joiners, and at most [`STALE_CAP`]
+//! such reads stay in flight per kind. The kill switch `lock_one_flight`
+//! ([`adopt_one_flight`]) gives back the reads as they were before P2a: a read
+//! asked on a thread runs on that thread, as long as it takes, and the
+//! monitor's, `auto`'s and consent's each run on a thread of their own, never
+//! joined, and are waited for their bound.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 /// Observable state of the user's interactive desktop.
@@ -88,11 +100,13 @@ pub enum LockState {
 /// pump and tests use the same value.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// FR-164 — how long a lock reading may take where something waits on it: the
-/// monitor's first read and `lock_on_end`'s `auto` reading, which a session's
-/// start awaits in the signalling loop, and each poll. A start past it goes on
-/// as if the probe had failed; a poll past it WARNs, once per run of slow
-/// reads, and waits on; a start's read past it is left to finish on its own.
+/// FR-164 — how long a caller waits for a lock reading: every caller (P2a),
+/// the monitor's first read and `lock_on_end`'s `auto` reading among them,
+/// which a session's start awaits in the signalling loop. A caller past it
+/// reads what it reads when nothing answered, and the read finishes on its own
+/// thread; a poll past it WARNs, once per run of slow reads, and waits on, to
+/// the read's ceiling ([`STALE`]). Under P2a's kill switch ([`one_flight`])
+/// a read asked on a thread is waited for as long as it takes, as before P2a.
 pub(crate) const READ_BOUND: Duration = Duration::from_secs(5);
 
 /// FR-164 — after a read whose probe panicked, the monitor's next read waits
@@ -109,6 +123,8 @@ struct Pace {
     bound: Duration,
     /// From a read whose probe panicked to the next ([`AFTER_A_PANIC`]).
     after_a_panic: Duration,
+    /// How its reads share one read in flight (FR-164 P2a).
+    sharing: Sharing,
 }
 
 /// The monitor's pace on a device.
@@ -116,6 +132,7 @@ const PACE: Pace = Pace {
     every: POLL_INTERVAL,
     bound: READ_BOUND,
     after_a_panic: AFTER_A_PANIC,
+    sharing: SHARING,
 };
 
 /// Pure: classify the result of an `OpenInputDesktop`-equivalent
@@ -244,6 +261,15 @@ impl ConsoleLock {
         fell_back: false,
     };
 
+    /// FR-164 P2a — no read answered within the caller's bound, or its probe
+    /// did not return: nothing could answer (D3, `source=none`), so
+    /// [`Self::neither`] holds.
+    pub(crate) const NOTHING: ConsoleLock = ConsoleLock {
+        answer: None,
+        session: Some(Session::Unread),
+        fell_back: true,
+    };
+
     /// The console's state, or `None` when nothing could answer.
     pub fn state(self) -> Option<LockState> {
         self.answer.map(|(s, _)| s)
@@ -339,7 +365,24 @@ impl Caller {
     fn reading(self) -> Reading {
         reading_for(self, from_session())
     }
+
+    /// FR-164 P2a — this caller's kind of read: a joiner takes the answer of
+    /// the read in flight, so a kind holds the callers that read the same
+    /// thing, and the kill switch gives each caller its own reading.
+    fn kind(self) -> usize {
+        match self {
+            Self::LockOnEnd => 0,
+            Self::KeepBusy => 1,
+            Self::Presence => 2,
+            Self::Monitor => 3,
+            Self::Consent => 4,
+            Self::GpuCross => 5,
+        }
+    }
 }
+
+/// FR-164 P2a — the kinds of lock read: one per [`Caller`].
+const KINDS: usize = 6;
 
 /// Pure: FR-164's reading while the switch is on, else the caller's own.
 fn reading_for(caller: Caller, from_session: bool) -> Reading {
@@ -445,6 +488,52 @@ pub fn adopt_from_session(device: Option<bool>) {
     }
 }
 
+/// FR-164 P2a's kill switch (`lock_one_flight`): on, the default, each kind of
+/// lock read shares one read in flight ([`Slot`]); off, every read is a read
+/// of its own, never joined, as before P2a. A read asked on a thread then runs
+/// on that thread, as long as it takes, and makes none ([`read_here`]); the
+/// monitor's, `auto`'s and consent's each run on a thread of their own, and
+/// their callers wait their bound (the monitor's poll waits on for it). Set
+/// only by [`adopt_one_flight`].
+static ONE_FLIGHT: AtomicBool = AtomicBool::new(true);
+
+/// P2a's kill switch: `true` while each kind shares one read in flight.
+pub fn one_flight() -> bool {
+    ONE_FLIGHT.load(Ordering::Relaxed)
+}
+
+/// Pure: P2a's kill switch as this process resolves it, in one place:
+/// `ROOMLERD_LOCK_ONE_FLIGHT` when set (`0`, `false`, `no` or `off` switch it
+/// off), else the device's `lock_one_flight`, else on.
+pub fn one_flight_setting(env: Option<&str>, device: Option<bool>) -> bool {
+    match env {
+        Some(v) => tunnel_core::env::flag_value(Some(v), true),
+        None => device.unwrap_or(true),
+    }
+}
+
+/// Seed P2a's kill switch at start, and re-seed it after a local `ConfigSet`
+/// of the key, from this process's environment and the device's
+/// `lock_one_flight` ([`one_flight_setting`]), read as [`adopt_from_session`]
+/// reads its own. A change is logged, so a daemon that starts with the switch
+/// off says so once.
+pub fn adopt_one_flight(device: Option<bool>) {
+    let env = tunnel_core::env::node_env("LOCK_ONE_FLIGHT");
+    let on = one_flight_setting(env.as_deref(), device);
+    if ONE_FLIGHT.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(
+            lock_one_flight = on,
+            from_env = env.is_some(),
+            "lock_state: {}",
+            if on {
+                "each kind of lock reading shares one reading in flight"
+            } else {
+                "every lock reading is a reading of its own, as before P2a (the kill switch)"
+            }
+        );
+    }
+}
+
 /// Where the session's own state comes from on this OS: WTS on Windows, the
 /// lock hint on a Mac.
 const SESSION_SOURCE: LockSource = if cfg!(target_os = "windows") {
@@ -512,7 +601,44 @@ fn answer(
 /// Windows the input desktop's name never answers (there is no secure
 /// desktop to name), and on Linux nothing here does: its callers read
 /// logind's hint themselves.
+///
+/// FR-164 P2a — on this thread, waiting [`READ_BOUND`] at most for its kind's
+/// one read in flight ([`read_here`]); past it, or when that read's probe
+/// panicked, nothing answered ([`ConsoleLock::NOTHING`]). Under P2a's kill
+/// switch the read runs on this thread, as before P2a.
 pub fn console_lock(caller: Caller) -> ConsoleLock {
+    let read = move || read_console(caller);
+    match read_here(
+        &CONSOLE[caller.kind()],
+        SHARING,
+        caller,
+        READ_BOUND,
+        Warns::Once,
+        read,
+    ) {
+        Came::Answer(lock) => lock,
+        Came::Panicked | Came::Late => ConsoleLock::NOTHING,
+    }
+}
+
+/// FR-164 P2a — [`console_lock`] for an async caller (consent's notice): it
+/// holds no thread while it waits, [`READ_BOUND`] at most.
+pub(crate) async fn console_lock_soon(caller: Caller) -> Came<ConsoleLock> {
+    let read = move || read_console(caller);
+    read_soon(
+        &CONSOLE[caller.kind()],
+        SHARING,
+        caller,
+        READ_BOUND,
+        Warns::Once,
+        read,
+    )
+    .await
+}
+
+/// One read of the lock question, on its read's own thread (on its caller's,
+/// for a caller on a thread under P2a's kill switch).
+fn read_console(caller: Caller) -> ConsoleLock {
     answer(
         caller.reading(),
         SESSION_SOURCE,
@@ -606,6 +732,13 @@ impl LockedOrSecure {
         secure_desktop: false,
     };
 
+    /// FR-164 P2a — nothing answered within the caller's bound
+    /// ([`ConsoleLock::NOTHING`]).
+    pub(crate) const NOTHING: LockedOrSecure = LockedOrSecure {
+        lock: ConsoleLock::NOTHING,
+        secure_desktop: false,
+    };
+
     /// Off Windows: the session's lock hint (logind's on Linux, a Mac's
     /// session dictionary), as presence and `lock_on_end` read it there.
     pub fn hint(locked: bool) -> LockedOrSecure {
@@ -675,7 +808,46 @@ fn locked_or_secure(lock: ConsoleLock, input_on_default: impl FnOnce() -> bool) 
 /// which cannot switch one; and `lock_on_end`'s `auto`, which counts a
 /// session that began on one. The lock is [`console_lock`]'s; the input
 /// desktop is read at most once, for both questions.
+///
+/// FR-164 P2a — waited for as [`console_lock`] is; past [`READ_BOUND`], or
+/// when the read's probe panicked, nothing answered
+/// ([`LockedOrSecure::NOTHING`]).
 pub fn console_lock_or_secure_desktop(caller: Caller) -> LockedOrSecure {
+    let read = move || read_locked_or_secure(caller);
+    match read_here(
+        &LOCKED_OR_SECURE[caller.kind()],
+        SHARING,
+        caller,
+        READ_BOUND,
+        Warns::Once,
+        read,
+    ) {
+        Came::Answer(read) => read,
+        Came::Panicked | Came::Late => LockedOrSecure::NOTHING,
+    }
+}
+
+/// FR-164 P2a — [`console_lock_or_secure_desktop`] for `lock_on_end`'s `auto`
+/// at a session's start, which the signalling loop awaits: it holds no thread
+/// while it waits, [`READ_BOUND`] at most, and says in its own words when
+/// nothing answered.
+#[cfg(target_os = "windows")]
+pub(crate) async fn locked_or_secure_soon(caller: Caller) -> Came<LockedOrSecure> {
+    let read = move || read_locked_or_secure(caller);
+    read_soon(
+        &LOCKED_OR_SECURE[caller.kind()],
+        SHARING,
+        caller,
+        READ_BOUND,
+        Warns::Caller,
+        read,
+    )
+    .await
+}
+
+/// One read of both questions, on its read's own thread (on its caller's, for
+/// a caller on a thread under P2a's kill switch).
+fn read_locked_or_secure(caller: Caller) -> LockedOrSecure {
     #[cfg(target_os = "windows")]
     {
         let read = std::cell::OnceCell::new();
@@ -690,7 +862,7 @@ pub fn console_lock_or_secure_desktop(caller: Caller) -> LockedOrSecure {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        locked_or_secure(console_lock(caller), || true)
+        locked_or_secure(read_console(caller), || true)
     }
 }
 
@@ -1153,16 +1325,18 @@ pub const LOCK_SCREEN_INPUT: &str = if cfg!(target_os = "linux") {
 /// keyframe edges each read the row they need. A transition is either reading
 /// moving.
 ///
-/// FR-164 — every read, the first one included, runs through
-/// `spawn_blocking` ([`read_off_runtime`]): it asks WTS, a call into the
+/// FR-164 — every read, the first one included, asks WTS, a call into the
 /// session manager, which can answer slowly while sessions change (a
 /// sign-in, a lock or an unlock, a user switch, a Remote Desktop connect),
-/// and a runtime worker thread must not wait on it. A read that does not
-/// return (its probe panicked) reads as a failed probe ([`failed_read`]),
-/// and the monitor goes on, its next read [`AFTER_A_PANIC`] later. The
-/// session's start awaits the first read inside the signalling loop, so that
-/// wait is [`READ_BOUND`] at most: past it the monitor starts on a failed
-/// probe's row, and the next poll reads again.
+/// so it runs on a thread of its own and no runtime worker thread waits on
+/// it. FR-164 P2a — it is the monitor kind's one read in flight ([`Slot`]):
+/// every session's monitor that reads meanwhile joins it, and keeps its own
+/// arm ([`as_arm`]). A read that does not return (its probe panicked) reads
+/// as a failed probe ([`failed_read`]), and the monitor goes on, its next
+/// read [`AFTER_A_PANIC`] later. The session's start awaits the first read
+/// inside the signalling loop, so that wait is [`READ_BOUND`] at most: past
+/// it the monitor starts on a failed probe's row, and its polls wait on that
+/// read, to its ceiling ([`read_off_runtime`]).
 ///
 /// ⚠️ The task ends when `until` is cancelled — the SESSION's end
 /// (#1738). Dropping the returned `JoinHandle` does NOT stop it: tokio
@@ -1173,20 +1347,22 @@ pub const LOCK_SCREEN_INPUT: &str = if cfg!(target_os = "linux") {
 /// host-locked emitter was exactly such a consumer, so every session
 /// left its monitor and its emitter polling for the life of the daemon.
 /// A read in flight does not hold the end up: the task ends at once, and
-/// the read's answer is dropped when it comes.
+/// the read's answer goes to whoever else waits on it.
 pub async fn spawn_monitor(
     until: &tokio_util::sync::CancellationToken,
 ) -> (
     tokio::sync::watch::Receiver<Observed>,
     tokio::task::JoinHandle<()>,
 ) {
-    spawn_monitor_with(PACE, until.clone(), system_arm(), observe).await
+    spawn_monitor_with(PACE, &MONITOR, until.clone(), system_arm(), observe).await
 }
 
-/// [`spawn_monitor`] at `pace`, each read through `probe` (the tests poll
-/// fast, bound a read short, and stand a probe in).
+/// [`spawn_monitor`] at `pace`, its reads in `slot`, each through `probe`
+/// (the tests poll fast, bound a read short, keep a kind of their own and
+/// stand a probe in).
 async fn spawn_monitor_with<P>(
     pace: Pace,
+    slot: &'static Slot<(Observed, String)>,
     until: tokio_util::sync::CancellationToken,
     system: bool,
     probe: P,
@@ -1197,22 +1373,30 @@ async fn spawn_monitor_with<P>(
 where
     P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
 {
-    let probe = std::sync::Arc::new(probe);
+    let probe = Arc::new(probe);
     // A run of reads whose probe panicked, and a run of polls whose read was
     // in flight past its bound: each WARNs once.
     let (mut failing, mut slow) = (false, false);
-    // The session's start waits here: a first read past the bound is left to
-    // finish on its own (its handle drops with the timeout), and the monitor
-    // starts on a failed probe's row.
-    let first = tokio::time::timeout(pace.bound, spawn_read(&probe, system)).await;
+    // The session's start waits here: a first read past the bound finishes on
+    // its own thread, and the monitor starts on a failed probe's row.
+    let first =
+        match slot.join_or_start(pace.sharing, Caller::Monitor, monitor_read(&probe, system)) {
+            Some(flight) => {
+                flight
+                    .wait(Some(tokio::time::Instant::now() + pace.bound))
+                    .await
+            }
+            None => Came::Late,
+        };
     let (initial, initial_name) = match first {
-        Ok(joined) => came_to(joined, system, &mut failing),
-        Err(_) => {
+        Came::Answer(read) => as_arm(read, system),
+        Came::Panicked => panicked(system, &mut failing),
+        Came::Late => {
             tracing::warn!(
                 bound_ms = pace.bound.as_millis() as u64,
                 caller = ?Caller::Monitor,
                 "lock_state: the monitor's first lock reading did not return within its bound; \
-                 it starts on a failed probe, and the next poll reads again"
+                 it starts on a failed probe, and its polls wait on that reading"
             );
             failed_read(system)
         }
@@ -1260,10 +1444,15 @@ where
             // probe IS the bug). FR-164 — and the console's lock, with
             // the reading that gave it, read off the runtime's threads; the
             // session's end does not wait for a read in flight.
-            let (current, observed_name) = tokio::select! {
+            let read = tokio::select! {
                 biased;
                 _ = until.cancelled() => return,
-                read = read_off_runtime(&probe, system, &mut failing, &mut slow, pace.bound) => read,
+                read = read_off_runtime(slot, &probe, system, &mut failing, &mut slow, pace) => read,
+            };
+            // FR-164 P2a — a reading past its ceiling: the row keeps its last
+            // value, and the next poll starts or joins another.
+            let Some((current, observed_name)) = read else {
+                continue;
             };
             if current.desktop != last.desktop || current.console.state() != last.console.state() {
                 tracing::info!(
@@ -1285,80 +1474,504 @@ where
     (rx, handle)
 }
 
-/// FR-164 — one of the monitor's polls, through `spawn_blocking`, so a slow
-/// answer from WTS parks a thread of the blocking pool, never a runtime
-/// worker thread. A read in flight longer than `bound` WARNs, once per run
-/// of slow reads (`slow`; a read that ends within its bound ends the run, a
-/// panicked one too), and the poll waits on for it: it starts no second read.
-/// What it comes to is [`came_to`]'s.
+/// FR-164 — one of the monitor's polls, on its kind's one read in flight,
+/// joined or started ([`Slot::join_or_start`]), so a slow answer from WTS
+/// holds no runtime worker thread. A read in flight longer than `pace.bound`
+/// WARNs, once per run of slow reads (`slow`; a read that ends within its
+/// bound ends the run, a panicked one too), and the poll waits on for it: it
+/// starts no second read. FR-164 P2a (D-a) — it waits to the read's ceiling
+/// ([`Sharing::stale`]): past it the poll is `None`, the row keeps its last
+/// value, and the next poll starts or joins another read; so is a poll whose
+/// kind is at its cap of reads past their ceiling. Under the kill switch the
+/// read is the poll's own, and the poll waits for it as long as it takes.
+/// What a read comes to: its answer, as this worker's arm ([`as_arm`]), or a
+/// failed probe's row when its probe panicked ([`panicked`]).
 async fn read_off_runtime<P>(
-    probe: &std::sync::Arc<P>,
+    slot: &'static Slot<(Observed, String)>,
+    probe: &Arc<P>,
     system: bool,
     failing: &mut bool,
     slow: &mut bool,
-    bound: Duration,
-) -> (Observed, String)
+    pace: Pace,
+) -> Option<(Observed, String)>
 where
     P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
 {
-    let mut read = spawn_read(probe, system);
-    let in_time = tokio::time::timeout(bound, &mut read).await;
-    let joined = match in_time {
-        Ok(joined) => {
-            *slow = false;
-            joined
-        }
-        Err(_) => {
+    let flight = slot.join_or_start(pace.sharing, Caller::Monitor, monitor_read(probe, system))?;
+    let came = match flight
+        .wait(Some(tokio::time::Instant::now() + pace.bound))
+        .await
+    {
+        Came::Late => {
             if !std::mem::replace(slow, true) {
                 tracing::warn!(
-                    bound_ms = bound.as_millis() as u64,
+                    bound_ms = pace.bound.as_millis() as u64,
                     caller = ?Caller::Monitor,
                     "lock_state: a poll's lock reading has been in flight longer than its bound; \
                      the poll waits for it, and says so once per run of slow reads"
                 );
             }
-            read.await
+            flight.wait(flight.ceiling(pace.sharing.stale)).await
+        }
+        came => {
+            *slow = false;
+            came
         }
     };
-    came_to(joined, system, failing)
+    match came {
+        Came::Answer(read) => {
+            *failing = false;
+            Some(as_arm(read, system))
+        }
+        Came::Panicked => Some(panicked(system, failing)),
+        Came::Late => None,
+    }
 }
 
-/// One lock reading through `spawn_blocking`. Dropping its handle leaves the
-/// read to finish on its own: nothing waits on it then.
-fn spawn_read<P>(
-    probe: &std::sync::Arc<P>,
+/// One of the monitor's reads, through `probe`, for the reader's thread.
+fn monitor_read<P>(
+    probe: &Arc<P>,
     system: bool,
-) -> tokio::task::JoinHandle<(Observed, String)>
+) -> impl FnOnce() -> (Observed, String) + Send + 'static
 where
     P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
 {
-    let probe = std::sync::Arc::clone(probe);
-    tokio::task::spawn_blocking(move || probe(system))
+    let probe = Arc::clone(probe);
+    move || probe(system)
 }
 
-/// What a read came to: its answer, or [`failed_read`] when its probe panicked.
-/// `failing` keeps that to one WARN for a run of panics, and a read whose probe
-/// answers ends it; a panicked read within its bound still ends a slow run.
-fn came_to(
-    joined: Result<(Observed, String), tokio::task::JoinError>,
-    system: bool,
-    failing: &mut bool,
-) -> (Observed, String) {
-    match joined {
-        Ok(read) => {
-            *failing = false;
-            read
-        }
-        Err(e) => {
-            if !std::mem::replace(failing, true) {
-                tracing::warn!(
-                    error = %e,
-                    "lock_state: a lock reading did not return; read as a failed probe until one does"
-                );
+/// FR-164 P2a — a read another session's monitor started, as this worker's
+/// own: a poll reads WTS and the input desktop's name the same way for either
+/// arm ([`observed_from`]), and only [`Observed`]'s `system` differs, so a
+/// joiner keeps its own.
+fn as_arm((seen, name): (Observed, String), system: bool) -> (Observed, String) {
+    (Observed { system, ..seen }, name)
+}
+
+/// A read whose probe panicked: [`failed_read`]. `failing` keeps that to one
+/// WARN for a run of panics, and a read whose probe answers ends it.
+fn panicked(system: bool, failing: &mut bool) -> (Observed, String) {
+    if !std::mem::replace(failing, true) {
+        tracing::warn!(
+            "lock_state: a lock reading did not return; read as a failed probe until one does"
+        );
+    }
+    failed_read(system)
+}
+
+// ── FR-164 P2a — one read in flight per kind ────────────────────────────────
+
+/// FR-164 P2a — a read in flight this long takes no more joiners: the next
+/// read of its kind starts another, so a call into the session manager that
+/// never returns holds its kind up no longer than this.
+pub(crate) const STALE: Duration = Duration::from_secs(30);
+
+/// FR-164 P2a — reads past [`STALE`] that a kind leaves in flight, at most:
+/// with that many, and its own read past its ceiling too, a read starts
+/// nothing and answers at once as past its bound, until one of them returns.
+/// A WTS that never answers parks `1 + STALE_CAP` threads per kind at most.
+pub(crate) const STALE_CAP: usize = 2;
+
+/// FR-164 P2a — how a kind's reads share one read in flight.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sharing {
+    /// The kill switch, read at each read ([`one_flight`]).
+    on: fn() -> bool,
+    /// A read in flight this long takes no more joiners ([`STALE`]).
+    stale: Duration,
+    /// Reads past `stale` a kind leaves in flight, at most ([`STALE_CAP`]).
+    cap: usize,
+}
+
+/// How the reads of every kind share on a device.
+const SHARING: Sharing = Sharing {
+    on: one_flight,
+    stale: STALE,
+    cap: STALE_CAP,
+};
+
+/// FR-164 P2a — what a lock read came to, for one caller that waited on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Came<T> {
+    /// It answered within the caller's bound.
+    Answer(T),
+    /// Its probe panicked, or its thread could not start.
+    Panicked,
+    /// It did not answer within the caller's bound, or none was started: its
+    /// kind was at its cap of reads past their ceiling.
+    Late,
+}
+
+/// FR-164 P2a — who WARNs when a read is past a caller's bound, or its probe
+/// panicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Warns {
+    /// The read: once per read in flight past a bound, and once per run of
+    /// reads whose probe panicked.
+    Once,
+    /// The caller, in its own words (`auto`'s, which names a session's start).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Caller,
+}
+
+/// FR-164 P2a — one read in flight: what it came to once it lands, and its
+/// callers waiting on it, on a thread ([`Flight::wait_here`]) or on the
+/// runtime ([`Flight::wait`]).
+struct Flight<T> {
+    came: std::sync::Mutex<Option<Came<T>>>,
+    landed: std::sync::Condvar,
+    notify: tokio::sync::Notify,
+    /// When it started: its ceiling is [`Sharing::stale`] on.
+    started: std::time::Instant,
+    /// It is its kind's one read in flight: the kill switch was on when it
+    /// started.
+    shared: bool,
+    /// A caller past its bound said so ([`Warns::Once`]).
+    said_late: AtomicBool,
+}
+
+impl<T: Clone> Flight<T> {
+    fn new(shared: bool) -> Arc<Flight<T>> {
+        Arc::new(Flight {
+            came: std::sync::Mutex::new(None),
+            landed: std::sync::Condvar::new(),
+            notify: tokio::sync::Notify::new(),
+            started: std::time::Instant::now(),
+            shared,
+            said_late: AtomicBool::new(false),
+        })
+    }
+
+    /// What it came to, once it has landed.
+    fn came(&self) -> Option<Came<T>> {
+        self.came
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// It came to `came`: every caller waiting on it hears so.
+    fn land(&self, came: Came<T>) {
+        *self.came.lock().unwrap_or_else(PoisonError::into_inner) = Some(came);
+        self.landed.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    /// On this thread: what it came to, waiting `bound` at most.
+    fn wait_here(&self, bound: Duration) -> Came<T> {
+        let until = std::time::Instant::now() + bound;
+        let mut came = self.came.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(landed) = came.as_ref() {
+                return landed.clone();
             }
-            failed_read(system)
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Came::Late;
+            }
+            came = self
+                .landed
+                .wait_timeout(came, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
+
+    /// On the runtime: what it came to, waiting until `until` at most (`None`:
+    /// until it lands). No thread is held while it waits.
+    async fn wait(&self, until: Option<tokio::time::Instant>) -> Came<T> {
+        loop {
+            let notified = self.notify.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Enabled before the read is looked at, so a landing between the
+            // two still wakes this wait.
+            notified.as_mut().enable();
+            if let Some(came) = self.came() {
+                return came;
+            }
+            match until {
+                Some(until) => {
+                    if tokio::time::timeout_at(until, notified).await.is_err() {
+                        return self.came().unwrap_or(Came::Late);
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// FR-164 P2a (D-a) — how long the monitor's poll waits on this read: to
+    /// `stale` after it started, or, a read of its own (the kill switch), as
+    /// long as it takes.
+    fn ceiling(&self, stale: Duration) -> Option<tokio::time::Instant> {
+        self.shared
+            .then(|| tokio::time::Instant::from_std(self.started + stale))
+    }
+}
+
+/// FR-164 P2a — one kind's reads: the read in flight its callers join, and
+/// its reads past their ceiling still in flight. A cell keeps its own, so no
+/// two cells meet in one.
+pub(crate) struct Slot<T> {
+    held: std::sync::Mutex<Held<T>>,
+}
+
+/// What a [`Slot`] holds.
+struct Held<T> {
+    /// The kind's read in flight, which a read joins while it is fresh.
+    flight: Option<Arc<Flight<T>>>,
+    /// Reads moved out past their ceiling, still in flight.
+    parked: usize,
+    /// A run of reads that found the cap reached has said so.
+    capped: bool,
+    /// A run of reads whose probe panicked has said so ([`Warns::Once`]).
+    panicking: bool,
+}
+
+/// FR-164 P2a — each kind's reads on a device: the monitor's, and each
+/// caller's of [`console_lock`] and of [`console_lock_or_secure_desktop`].
+static MONITOR: Slot<(Observed, String)> = Slot::new();
+static CONSOLE: [Slot<ConsoleLock>; KINDS] = [const { Slot::new() }; KINDS];
+static LOCKED_OR_SECURE: [Slot<LockedOrSecure>; KINDS] = [const { Slot::new() }; KINDS];
+
+impl<T> Slot<T> {
+    pub(crate) const fn new() -> Slot<T> {
+        Slot {
+            held: std::sync::Mutex::new(Held {
+                flight: None,
+                parked: 0,
+                capped: false,
+                panicking: false,
+            }),
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held<T>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<T: Clone + Send + 'static> Slot<T> {
+    /// Join this kind's read in flight while it is fresh, else start one
+    /// through `read`. A read in flight past `sharing.stale` takes no more
+    /// joiners: it moves out, still in flight, and a new one starts, unless
+    /// `sharing.cap` reads past their ceiling are in flight already; then
+    /// nothing starts (`None`, said once per run) until one returns. Under
+    /// the kill switch every read starts one of its own, never joined: the
+    /// monitor's, `auto`'s and consent's ([`read_here`] runs a read on its
+    /// caller's thread instead).
+    fn join_or_start<F>(
+        &'static self,
+        sharing: Sharing,
+        caller: Caller,
+        read: F,
+    ) -> Option<Arc<Flight<T>>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if !(sharing.on)() {
+            let flight = Flight::new(false);
+            self.fly(Arc::clone(&flight), caller, read);
+            return Some(flight);
+        }
+        let mut held = self.held();
+        if let Some(current) = &held.flight {
+            let age = current.started.elapsed();
+            if age < sharing.stale {
+                return Some(Arc::clone(current));
+            }
+            if held.parked >= sharing.cap {
+                if !std::mem::replace(&mut held.capped, true) {
+                    tracing::warn!(
+                        caller = ?caller,
+                        parked = held.parked,
+                        stale_ms = sharing.stale.as_millis() as u64,
+                        "lock_state: this kind's lock readings past their ceiling are at their cap; \
+                         a reading starts none and answers at once as past its bound, until one returns"
+                    );
+                }
+                return None;
+            }
+            held.parked += 1;
+            tracing::warn!(
+                caller = ?caller,
+                after_ms = age.as_millis() as u64,
+                parked = held.parked,
+                "lock_state: a lock reading has been in flight past its ceiling; it takes no more \
+                 joiners, and this reading starts another"
+            );
+        }
+        held.capped = false;
+        let flight = Flight::new(true);
+        held.flight = Some(Arc::clone(&flight));
+        drop(held);
+        self.fly(Arc::clone(&flight), caller, read);
+        Some(flight)
+    }
+
+    /// The read, on a thread of its own: a probe that panics lands as
+    /// [`Came::Panicked`], and so does a thread that cannot start.
+    fn fly<F>(&'static self, flight: Arc<Flight<T>>, caller: Caller, read: F)
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let landing = Arc::clone(&flight);
+        let spawned = std::thread::Builder::new()
+            .name("lock-read".into())
+            .spawn(move || {
+                let came = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+                    Ok(answer) => Came::Answer(answer),
+                    Err(_) => Came::Panicked,
+                };
+                self.returned(&landing, caller, came);
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(
+                error = %e,
+                caller = ?caller,
+                "lock_state: a lock reading could not start its thread; read as a probe that did not return"
+            );
+            self.returned(&flight, caller, Came::Panicked);
+        }
+    }
+
+    /// A read returned: it frees its kind's slot and lands for its callers;
+    /// moved out past its ceiling, it frees its place under the cap and
+    /// lands nothing for anyone.
+    fn returned(&self, flight: &Arc<Flight<T>>, caller: Caller, came: Came<T>) {
+        let lands = {
+            let mut held = self.held();
+            if matches!(came, Came::Answer(_)) {
+                held.panicking = false;
+            }
+            if !flight.shared {
+                true
+            } else if held
+                .flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, flight))
+            {
+                held.flight = None;
+                true
+            } else {
+                held.parked = held.parked.saturating_sub(1);
+                held.capped = false;
+                tracing::info!(
+                    caller = ?caller,
+                    after_ms = flight.started.elapsed().as_millis() as u64,
+                    parked = held.parked,
+                    "lock_state: a lock reading past its ceiling returned; nobody takes its answer"
+                );
+                false
+            }
+        };
+        if lands {
+            flight.land(came);
+        }
+    }
+
+    /// [`Warns::Once`]: a read past a caller's bound says so once per read,
+    /// and a run of reads whose probe panicked once per run.
+    fn say(&self, flight: &Flight<T>, came: &Came<T>, caller: Caller, bound: Duration) {
+        match came {
+            Came::Answer(_) => {}
+            Came::Late => {
+                if !flight.said_late.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        bound_ms = bound.as_millis() as u64,
+                        caller = ?caller,
+                        "lock_state: a lock reading has been in flight longer than its caller's bound; \
+                         read as nothing answered, and the reading finishes on its own"
+                    );
+                }
+            }
+            Came::Panicked => {
+                if !std::mem::replace(&mut self.held().panicking, true) {
+                    tracing::warn!(
+                        caller = ?caller,
+                        "lock_state: a lock reading did not return; read as nothing answered until one does"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl<T> Slot<T> {
+    /// Reads of this kind moved out past their ceiling, still in flight.
+    pub(crate) fn parked(&self) -> usize {
+        self.held().parked
+    }
+
+    /// This kind holds a read in flight.
+    pub(crate) fn in_flight(&self) -> bool {
+        self.held().flight.is_some()
+    }
+
+    /// The callers holding this kind's read in flight: every reference to it
+    /// but the slot's own and its reader thread's.
+    pub(crate) fn callers(&self) -> usize {
+        self.held()
+            .flight
+            .as_ref()
+            .map_or(0, |f| Arc::strong_count(f).saturating_sub(2))
+    }
+}
+
+/// FR-164 P2a — one read of `slot`'s kind, on this thread: its read in flight
+/// joined or started, and waited for `bound` at most. The thread waits; the
+/// read does not run on it. Under the kill switch the read runs on this
+/// thread, as long as it takes, as it did before P2a: it makes no thread, so
+/// a caller that reads again and again does not leave a thread at each read
+/// while the session manager does not answer.
+fn read_here<T, F>(
+    slot: &'static Slot<T>,
+    sharing: Sharing,
+    caller: Caller,
+    bound: Duration,
+    warns: Warns,
+    read: F,
+) -> Came<T>
+where
+    T: Clone + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if !(sharing.on)() {
+        return Came::Answer(read());
+    }
+    let Some(flight) = slot.join_or_start(sharing, caller, read) else {
+        return Came::Late;
+    };
+    let came = flight.wait_here(bound);
+    if warns == Warns::Once {
+        slot.say(&flight, &came, caller, bound);
+    }
+    came
+}
+
+/// FR-164 P2a — [`read_here`] for an async caller: no thread is held while it
+/// waits.
+pub(crate) async fn read_soon<T, F>(
+    slot: &'static Slot<T>,
+    sharing: Sharing,
+    caller: Caller,
+    bound: Duration,
+    warns: Warns,
+    read: F,
+) -> Came<T>
+where
+    T: Clone + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let Some(flight) = slot.join_or_start(sharing, caller, read) else {
+        return Came::Late;
+    };
+    let came = flight.wait(Some(tokio::time::Instant::now() + bound)).await;
+    if warns == Warns::Once {
+        slot.say(&flight, &came, caller, bound);
+    }
+    came
 }
 
 /// FR-164 — readings as each source gives them, for the callers' cells.
@@ -1409,6 +2022,39 @@ pub(crate) mod stand_in {
 
     /// How long a stand-in probe waits at a [`Gate`].
     pub(crate) const WITHIN: Duration = Duration::from_secs(5);
+
+    fn on() -> bool {
+        true
+    }
+
+    fn off() -> bool {
+        false
+    }
+
+    /// FR-164 P2a — a kind's reads shared, whatever the kill switch another
+    /// module's cell flips, with a ceiling far past any stand-in's wait.
+    pub(crate) const SHARED: Sharing = Sharing {
+        on,
+        stale: WITHIN.saturating_mul(4),
+        cap: STALE_CAP,
+    };
+
+    /// FR-164 P2a — the kill switch off: every read its own.
+    pub(crate) const OWN: Sharing = Sharing {
+        on: off,
+        stale: WITHIN.saturating_mul(4),
+        cap: STALE_CAP,
+    };
+
+    /// FR-164 P2a — reads shared, with this ceiling and this cap.
+    pub(crate) fn sharing(stale: Duration, cap: usize) -> Sharing {
+        Sharing { on, stale, cap }
+    }
+
+    /// FR-164 P2a — a kind of a cell's own: no other cell's reads meet it.
+    pub(crate) fn fresh<T>() -> &'static Slot<T> {
+        Box::leak(Box::new(Slot::new()))
+    }
 
     /// FR-164 — a gate a stand-in probe waits at until a task on the runtime
     /// lets it through. On a current-thread runtime no task can run while a
@@ -1533,8 +2179,14 @@ mod tests {
     async fn the_monitor_ends_with_its_session_even_while_a_consumer_waits() {
         const TICK: Duration = Duration::from_millis(10);
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) =
-            spawn_monitor_with(at(TICK), until.clone(), system_arm(), observe).await;
+        let (rx, monitor) = spawn_monitor_with(
+            at(TICK),
+            stand_in::fresh(),
+            until.clone(),
+            system_arm(),
+            observe,
+        )
+        .await;
         // The host-locked emitter's shape: parked on `changed()`, which
         // only ends when the sender (the monitor's) drops.
         let mut waiting = rx.clone();
@@ -1568,7 +2220,8 @@ mod tests {
     async fn the_monitor_also_ends_when_every_receiver_is_gone() {
         const TICK: Duration = Duration::from_millis(10);
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) = spawn_monitor_with(at(TICK), until, system_arm(), observe).await;
+        let (rx, monitor) =
+            spawn_monitor_with(at(TICK), stand_in::fresh(), until, system_arm(), observe).await;
         drop(rx);
         tokio::time::timeout(TICK * 50, monitor)
             .await
@@ -1889,31 +2542,38 @@ mod tests {
     /// The kill switch resolves in one place: the environment when set, then
     /// the device's `lock_from_session`, then on. Every row of the table: the
     /// variable unset, on and off, against the key true, false and unset.
+    /// FR-164 P2a — and its own switch, `lock_one_flight`, the same way.
     #[test]
     fn the_switch_reads_the_environment_then_the_device_then_on() {
-        for (env, device, want) in [
-            (None, None, true),
-            (None, Some(true), true),
-            (None, Some(false), false),
-            (Some("1"), None, true),
-            (Some("1"), Some(true), true),
-            (Some("1"), Some(false), true),
-            (Some("0"), None, false),
-            (Some("0"), Some(true), false),
-            (Some("0"), Some(false), false),
-        ] {
-            assert_eq!(
-                from_session_setting(env, device),
-                want,
-                "env {env:?}, device {device:?}"
-            );
-        }
-        // Each spelling of off turns it off; anything else set reads on.
-        for off in ["0", "false", " OFF ", "no", "off"] {
-            assert!(!from_session_setting(Some(off), Some(true)), "{off:?}");
-        }
-        for on in ["1", "true", "yes", "on"] {
-            assert!(from_session_setting(Some(on), Some(false)), "{on:?}");
+        let settings: [(&str, fn(Option<&str>, Option<bool>) -> bool); 2] = [
+            ("lock_from_session", from_session_setting),
+            ("lock_one_flight", one_flight_setting),
+        ];
+        for (key, setting) in settings {
+            for (env, device, want) in [
+                (None, None, true),
+                (None, Some(true), true),
+                (None, Some(false), false),
+                (Some("1"), None, true),
+                (Some("1"), Some(true), true),
+                (Some("1"), Some(false), true),
+                (Some("0"), None, false),
+                (Some("0"), Some(true), false),
+                (Some("0"), Some(false), false),
+            ] {
+                assert_eq!(
+                    setting(env, device),
+                    want,
+                    "{key}: env {env:?}, device {device:?}"
+                );
+            }
+            // Each spelling of off turns it off; anything else set reads on.
+            for off in ["0", "false", " OFF ", "no", "off"] {
+                assert!(!setting(Some(off), Some(true)), "{key}: {off:?}");
+            }
+            for on in ["1", "true", "yes", "on"] {
+                assert!(setting(Some(on), Some(false)), "{key}: {on:?}");
+            }
         }
     }
 
@@ -2176,6 +2836,7 @@ mod tests {
             every,
             bound: stand_in::WITHIN * 2,
             after_a_panic: every,
+            sharing: stand_in::SHARED,
         }
     }
 
@@ -2207,7 +2868,8 @@ mod tests {
             calm(system)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (_rx, monitor) = spawn_monitor_with(at(TICK), until.clone(), false, probe).await;
+        let (_rx, monitor) =
+            spawn_monitor_with(at(TICK), stand_in::fresh(), until.clone(), false, probe).await;
         let through = tokio::time::timeout(stand_in::WITHIN * 2, heard.recv())
             .await
             .expect("the gated read ran")
@@ -2254,7 +2916,8 @@ mod tests {
             calm(system)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (mut rx, monitor) = spawn_monitor_with(at(TICK), until.clone(), false, probe).await;
+        let (mut rx, monitor) =
+            spawn_monitor_with(at(TICK), stand_in::fresh(), until.clone(), false, probe).await;
         assert_eq!(*rx.borrow(), calm(false).0);
         tokio::time::timeout(stand_in::WITHIN, rx.changed())
             .await
@@ -2301,7 +2964,8 @@ mod tests {
     /// the signalling loop, so that wait is bounded: a first read that does
     /// not return within its bound starts the monitor on a failed probe's row,
     /// with one WARN that names the bound and the caller, and is left to
-    /// finish on its own. The next poll reads again.
+    /// finish on its own. FR-164 P2a — its polls wait on that read, and take
+    /// its answer once it returns.
     #[tokio::test(flavor = "current_thread")]
     async fn a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe() {
         const TICK: Duration = Duration::from_millis(20);
@@ -2321,7 +2985,7 @@ mod tests {
         let until = tokio_util::sync::CancellationToken::new();
         let (mut rx, monitor) = tokio::time::timeout(
             stand_in::WITHIN,
-            spawn_monitor_with(pace, until.clone(), false, probe),
+            spawn_monitor_with(pace, stand_in::fresh(), until.clone(), false, probe),
         )
         .await
         .expect("the monitor started within its bound, though its first read did not return");
@@ -2341,9 +3005,10 @@ mod tests {
             text.contains("bound_ms=100") && text.contains("caller=Monitor"),
             "{text}"
         );
+        let_go.send(()).expect("the first read waits");
         tokio::time::timeout(stand_in::WITHIN, rx.changed())
             .await
-            .expect("the next poll reads again")
+            .expect("a poll takes the first read's answer once it returns")
             .unwrap();
         assert_eq!(*rx.borrow(), calm(false).0);
         until.cancel();
@@ -2351,7 +3016,6 @@ mod tests {
             .await
             .expect("the monitor ends with its session")
             .unwrap();
-        drop(let_go);
     }
 
     /// FR-164 — a poll's read in flight longer than its bound WARNs once, and
@@ -2377,7 +3041,8 @@ mod tests {
             ..at(TICK)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (_rx, monitor) = spawn_monitor_with(pace, until.clone(), false, probe).await;
+        let (_rx, monitor) =
+            spawn_monitor_with(pace, stand_in::fresh(), until.clone(), false, probe).await;
         tokio::time::timeout(stand_in::WITHIN, async {
             while !heard.text().contains(SAID) {
                 tokio::time::sleep(TICK).await;
@@ -2439,7 +3104,8 @@ mod tests {
             ..at(TICK)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (_rx, monitor) = spawn_monitor_with(pace, until.clone(), false, probe).await;
+        let (_rx, monitor) =
+            spawn_monitor_with(pace, stand_in::fresh(), until.clone(), false, probe).await;
         let said = || heard.text().matches(SAID).count();
         async fn by(done: impl Fn() -> bool, what: &str) {
             tokio::time::timeout(stand_in::WITHIN, async {
@@ -2492,7 +3158,8 @@ mod tests {
             ..at(TICK)
         };
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) = spawn_monitor_with(pace, until.clone(), false, probe).await;
+        let (rx, monitor) =
+            spawn_monitor_with(pace, stand_in::fresh(), until.clone(), false, probe).await;
         tokio::time::timeout(stand_in::WITHIN, async {
             while reads.lock().unwrap_or_else(|p| p.into_inner()).len() < 3 {
                 tokio::time::sleep(TICK).await;
@@ -2522,6 +3189,587 @@ mod tests {
             .await
             .expect("the monitor ends with its session")
             .unwrap();
+    }
+
+    /// FR-164 P2a — a stand-in read that counts each time it is entered, and
+    /// does not return until its cell lets `stuck` go.
+    fn held_up<T: Send + 'static>(
+        entered: &Arc<std::sync::atomic::AtomicUsize>,
+        stuck: &Arc<stand_in::Stuck>,
+        answer: T,
+    ) -> impl FnOnce() -> T + Send + 'static {
+        let (entered, stuck) = (Arc::clone(entered), Arc::clone(stuck));
+        move || {
+            entered.fetch_add(1, Ordering::Relaxed);
+            stuck.wait();
+            answer
+        }
+    }
+
+    /// Wait until `done`, [`stand_in::WITHIN`] at most.
+    async fn until(done: impl Fn() -> bool, what: &str) {
+        tokio::time::timeout(stand_in::WITHIN, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// FR-164 P2a — each caller is a kind of its own.
+    #[test]
+    fn each_caller_is_a_kind_of_its_own() {
+        let mut kinds = [
+            Caller::LockOnEnd,
+            Caller::KeepBusy,
+            Caller::Presence,
+            Caller::Monitor,
+            Caller::Consent,
+            Caller::GpuCross,
+        ]
+        .map(Caller::kind);
+        kinds.sort_unstable();
+        assert_eq!(kinds, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(kinds.len(), KINDS);
+    }
+
+    /// FR-164 P2a — a caller past its bound, or whose read's probe panicked,
+    /// reads nothing answered: D3's `source=none`, which the cross-adapter
+    /// trigger reads as a wait and keep busy, presence and `auto` as locked.
+    #[test]
+    fn a_read_past_its_bound_reads_as_nothing_answered() {
+        let lock = ConsoleLock::NOTHING;
+        assert!(lock.neither() && !lock.is_locked() && !lock.no_console_session());
+        assert_eq!((lock.state_word(), lock.source_word()), ("unknown", "none"));
+        let read = LockedOrSecure::NOTHING;
+        assert_eq!(read.held(), None);
+        assert_eq!((read.state_word(), read.source_word()), ("unknown", "none"));
+    }
+
+    /// FR-164 P2a (AC8) — a WTS that does not answer leaves one read in flight
+    /// per kind, whatever the number of callers: eight sessions' monitors,
+    /// eight callers on threads of their own and eight on the runtime enter
+    /// their kind's probe once per kind, and each caller answers within its
+    /// bound as nothing answered. Let go, each read finishes on its own and
+    /// frees its kind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wts_that_does_not_answer_leaves_one_read_in_flight_per_kind() {
+        const N: usize = 8;
+        const BOUND: Duration = Duration::from_millis(200);
+        // Far inside what a caller would wait without its bound.
+        const SLACK: Duration = Duration::from_secs(2);
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let stuck = Arc::new(stuck);
+        let entered: [Arc<std::sync::atomic::AtomicUsize>; 3] = Default::default();
+        let monitors = stand_in::fresh::<(Observed, String)>();
+        let threads = stand_in::fresh::<ConsoleLock>();
+        let tasks = stand_in::fresh::<ConsoleLock>();
+        let probe = {
+            let (entered, stuck) = (Arc::clone(&entered[0]), Arc::clone(&stuck));
+            move |system: bool| {
+                entered.fetch_add(1, Ordering::Relaxed);
+                stuck.wait();
+                calm(system)
+            }
+        };
+        let pace = Pace {
+            bound: BOUND,
+            ..at(Duration::from_millis(20))
+        };
+        let until_end = tokio_util::sync::CancellationToken::new();
+        let mut sessions = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            let (probe, until_end) = (probe.clone(), until_end.clone());
+            sessions.spawn(async move {
+                let began = std::time::Instant::now();
+                let started = spawn_monitor_with(pace, monitors, until_end, false, probe).await;
+                (started, began.elapsed())
+            });
+        }
+        let on_threads: Vec<_> = (0..N)
+            .map(|_| {
+                let read = held_up(&entered[1], &stuck, session_says(LockState::Unlocked));
+                std::thread::spawn(move || {
+                    let began = std::time::Instant::now();
+                    let came = read_here(
+                        threads,
+                        stand_in::SHARED,
+                        Caller::Presence,
+                        BOUND,
+                        Warns::Once,
+                        read,
+                    );
+                    (came, began.elapsed())
+                })
+            })
+            .collect();
+        let mut on_runtime = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            let read = held_up(&entered[2], &stuck, session_says(LockState::Unlocked));
+            on_runtime.spawn(async move {
+                let began = std::time::Instant::now();
+                let came = read_soon(
+                    tasks,
+                    stand_in::SHARED,
+                    Caller::Consent,
+                    BOUND,
+                    Warns::Once,
+                    read,
+                )
+                .await;
+                (came, began.elapsed())
+            });
+        }
+        let mut handles = Vec::new();
+        while let Some(joined) = sessions.join_next().await {
+            let ((rx, monitor), took) = joined.unwrap();
+            let started = *rx.borrow();
+            assert_eq!(started.desktop, failed_read(false).0.desktop, "{started:?}");
+            assert!(took < BOUND + SLACK, "a monitor started {took:?} on");
+            handles.push((rx, monitor));
+        }
+        for thread in on_threads {
+            let (came, took) = thread.join().unwrap();
+            assert_eq!(came, Came::Late);
+            assert!(
+                took < BOUND + SLACK,
+                "a caller on a thread answered {took:?} on"
+            );
+        }
+        while let Some(joined) = on_runtime.join_next().await {
+            let (came, took) = joined.unwrap();
+            assert_eq!(came, Came::Late);
+            assert!(
+                took < BOUND + SLACK,
+                "a caller on the runtime answered {took:?} on"
+            );
+        }
+        // The monitors' polls joined the read in flight too.
+        tokio::time::sleep(BOUND * 2).await;
+        let counts = entered.each_ref().map(|e| e.load(Ordering::Relaxed));
+        assert_eq!(counts, [1, 1, 1], "one read in flight per kind");
+        assert!(monitors.in_flight() && threads.in_flight() && tasks.in_flight());
+        assert_eq!(
+            [monitors.parked(), threads.parked(), tasks.parked()],
+            [0, 0, 0]
+        );
+        until_end.cancel();
+        drop(let_go);
+        until(
+            || !monitors.in_flight() && !threads.in_flight() && !tasks.in_flight(),
+            "each read, let go, frees its kind",
+        )
+        .await;
+        for (_rx, monitor) in handles {
+            tokio::time::timeout(stand_in::WITHIN, monitor)
+                .await
+                .expect("the monitor ends with its session")
+                .unwrap();
+        }
+    }
+
+    /// FR-164 P2a — the callers that join a read in flight take its answer:
+    /// eight on threads of their own and eight on the runtime enter the probe
+    /// once and all read what it answered, none of them failed. Two monitors
+    /// of different arms that join one read each read it as their own arm: a
+    /// User worker holds on a locked reading, the SystemContext arm never
+    /// does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joiners_take_the_answer_of_the_one_read_in_flight() {
+        const N: usize = 8;
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let stuck = Arc::new(stuck);
+        let entered: [Arc<std::sync::atomic::AtomicUsize>; 2] = Default::default();
+        let slot = stand_in::fresh::<ConsoleLock>();
+        let monitors = stand_in::fresh::<(Observed, String)>();
+        let locked = session_says(LockState::Locked);
+        let on_threads: Vec<_> = (0..N)
+            .map(|_| {
+                let read = held_up(&entered[0], &stuck, locked);
+                std::thread::spawn(move || {
+                    read_here(
+                        slot,
+                        stand_in::SHARED,
+                        Caller::Presence,
+                        stand_in::WITHIN * 2,
+                        Warns::Once,
+                        read,
+                    )
+                })
+            })
+            .collect();
+        let mut on_runtime = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            let read = held_up(&entered[0], &stuck, locked);
+            on_runtime.spawn(read_soon(
+                slot,
+                stand_in::SHARED,
+                Caller::Presence,
+                stand_in::WITHIN * 2,
+                Warns::Once,
+                read,
+            ));
+        }
+        let probe = {
+            let (entered, stuck) = (Arc::clone(&entered[1]), Arc::clone(&stuck));
+            move |system: bool| {
+                entered.fetch_add(1, Ordering::Relaxed);
+                stuck.wait();
+                let row = seen(system, LockState::Locked, session_says(LockState::Locked));
+                (row, "Winlogon".to_string())
+            }
+        };
+        let until_end = tokio_util::sync::CancellationToken::new();
+        let mut arms = tokio::task::JoinSet::new();
+        // No poll within the cell: only the first reads read.
+        let pace = at(stand_in::WITHIN * 4);
+        for system in [false, true] {
+            let (probe, until_end) = (probe.clone(), until_end.clone());
+            arms.spawn(async move {
+                let started = spawn_monitor_with(pace, monitors, until_end, system, probe).await;
+                (system, started)
+            });
+        }
+        until(
+            || slot.callers() == 2 * N && monitors.callers() == 2,
+            "every caller joins the read in flight",
+        )
+        .await;
+        // The stuck reads wait on one receiver in turn: each send lets one go.
+        let_go.send(()).expect("a read waits");
+        let_go.send(()).expect("the other read waits");
+        for thread in on_threads {
+            assert_eq!(thread.join().unwrap(), Came::Answer(locked));
+        }
+        while let Some(came) = on_runtime.join_next().await {
+            assert_eq!(came.unwrap(), Came::Answer(locked));
+        }
+        let mut ends = Vec::new();
+        while let Some(joined) = arms.join_next().await {
+            let (system, (rx, monitor)) = joined.unwrap();
+            let row = *rx.borrow();
+            assert_eq!(row.system, system, "{row:?}");
+            assert_eq!(row.holds(), !system, "{row:?}");
+            assert!(row.console_locked(), "{row:?}");
+            ends.push(monitor);
+        }
+        let counts = entered.each_ref().map(|e| e.load(Ordering::Relaxed));
+        assert_eq!(counts, [1, 1], "the joiners entered no probe of their own");
+        until_end.cancel();
+        for monitor in ends {
+            tokio::time::timeout(stand_in::WITHIN, monitor)
+                .await
+                .expect("the monitor ends with its session")
+                .unwrap();
+        }
+    }
+
+    /// FR-164 P2a — a read whose probe panics answers failed to every caller
+    /// that joined it, on a thread or on the runtime, and frees its kind: the
+    /// next read starts a new one, which answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_that_panics_answers_failed_to_every_joiner_and_frees_its_slot() {
+        const N: usize = 4;
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let stuck = Arc::new(stuck);
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = stand_in::fresh::<ConsoleLock>();
+        let panics = || {
+            let (entered, stuck) = (Arc::clone(&entered), Arc::clone(&stuck));
+            move || -> ConsoleLock {
+                entered.fetch_add(1, Ordering::Relaxed);
+                stuck.wait();
+                panic!("a stand-in probe that panics")
+            }
+        };
+        let on_threads: Vec<_> = (0..N)
+            .map(|_| {
+                let read = panics();
+                std::thread::spawn(move || {
+                    read_here(
+                        slot,
+                        stand_in::SHARED,
+                        Caller::KeepBusy,
+                        stand_in::WITHIN * 2,
+                        Warns::Once,
+                        read,
+                    )
+                })
+            })
+            .collect();
+        let mut on_runtime = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            on_runtime.spawn(read_soon(
+                slot,
+                stand_in::SHARED,
+                Caller::KeepBusy,
+                stand_in::WITHIN * 2,
+                Warns::Once,
+                panics(),
+            ));
+        }
+        until(|| slot.callers() == 2 * N, "every caller joins the read").await;
+        let_go.send(()).expect("the read waits");
+        for thread in on_threads {
+            assert_eq!(thread.join().unwrap(), Came::Panicked);
+        }
+        while let Some(came) = on_runtime.join_next().await {
+            assert_eq!(came.unwrap(), Came::Panicked);
+        }
+        assert!(!slot.in_flight(), "a read that panicked frees its kind");
+        assert_eq!(entered.load(Ordering::Relaxed), 1);
+        let next = read_soon(
+            slot,
+            stand_in::SHARED,
+            Caller::KeepBusy,
+            stand_in::WITHIN,
+            Warns::Once,
+            held_up(&entered, &stuck, session_says(LockState::Unlocked)),
+        );
+        let next = tokio::spawn(next);
+        until(
+            || entered.load(Ordering::Relaxed) == 2,
+            "the next read starts a new one",
+        )
+        .await;
+        let_go.send(()).expect("the next read waits");
+        assert_eq!(
+            next.await.unwrap(),
+            Came::Answer(session_says(LockState::Unlocked))
+        );
+    }
+
+    /// FR-164 P2a (Change 1) — a read that never returns does not wedge its
+    /// kind. The first call never returns, and later calls answer: past the
+    /// ceiling a read answers again, with the stuck read parked and the probe
+    /// entered twice, and a monitor whose first read never returned has its
+    /// polls move again. Let go, a parked read lands nothing and frees its
+    /// place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_that_never_returns_does_not_wedge_its_kind() {
+        const BOUND: Duration = Duration::from_millis(100);
+        const CEILING: Duration = Duration::from_millis(300);
+        let sharing = stand_in::sharing(CEILING, STALE_CAP);
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let stuck = Arc::new(stuck);
+        // Reads on this thread; the monitor's on the runtime's.
+        let reads = stand_in::fresh::<ConsoleLock>();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = || {
+            let (calls, stuck) = (Arc::clone(&calls), Arc::clone(&stuck));
+            move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    stuck.wait();
+                }
+                session_says(LockState::Unlocked)
+            }
+        };
+        let here = |read| read_here(reads, sharing, Caller::Presence, BOUND, Warns::Once, read);
+        assert_eq!(here(read()), Came::Late);
+        assert_eq!(here(read()), Came::Late, "a fresh read in flight is joined");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        std::thread::sleep(CEILING);
+        assert_eq!(
+            here(read()),
+            Came::Answer(session_says(LockState::Unlocked)),
+            "past the ceiling, a read answers again"
+        );
+        assert_eq!(reads.parked(), 1, "the stuck read is parked");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // A monitor whose first read never returns.
+        let monitors = stand_in::fresh::<(Observed, String)>();
+        let probe = {
+            let (polls, stuck) = (
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                Arc::clone(&stuck),
+            );
+            move |system: bool| {
+                if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    stuck.wait();
+                }
+                calm(system)
+            }
+        };
+        let pace = Pace {
+            bound: BOUND,
+            sharing,
+            ..at(Duration::from_millis(20))
+        };
+        let until_end = tokio_util::sync::CancellationToken::new();
+        let (mut rx, monitor) =
+            spawn_monitor_with(pace, monitors, until_end.clone(), false, probe).await;
+        assert_eq!(
+            rx.borrow().desktop,
+            failed_read(false).0.desktop,
+            "the first read never returned"
+        );
+        tokio::time::timeout(stand_in::WITHIN, rx.changed())
+            .await
+            .expect("a poll moves again past the ceiling")
+            .unwrap();
+        assert_eq!(*rx.borrow(), calm(false).0);
+        assert_eq!(monitors.parked(), 1, "the monitor's stuck read is parked");
+        drop(let_go);
+        until(
+            || reads.parked() == 0 && monitors.parked() == 0,
+            "a parked read that returns frees its place",
+        )
+        .await;
+        until_end.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
+    }
+
+    /// FR-164 P2a (Change 1) — with [`STALE_CAP`] reads past their ceiling
+    /// parked and its own read past its ceiling too, a kind starts nothing: a
+    /// read answers at once as past its bound, and the run says so once. When
+    /// one stuck read returns, the next read starts one again.
+    #[test]
+    fn stale_reads_stop_at_the_cap() {
+        const BOUND: Duration = Duration::from_millis(50);
+        const CEILING: Duration = Duration::from_millis(150);
+        const SAID: &str = "are at their cap";
+        let (heard, _log) = hear();
+        let slot = stand_in::fresh::<ConsoleLock>();
+        let sharing = stand_in::sharing(CEILING, STALE_CAP);
+        // Each call waits on a receiver of its own, so the cell lets one go.
+        let mut let_go = Vec::new();
+        let mut stuck = Vec::new();
+        for _ in 0..8 {
+            let (one, go) = stand_in::Stuck::new();
+            stuck.push(one);
+            let_go.push(go);
+        }
+        let stuck = Arc::new(stuck);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = || {
+            let (stuck, calls) = (Arc::clone(&stuck), Arc::clone(&calls));
+            move || {
+                stuck[calls.fetch_add(1, Ordering::Relaxed)].wait();
+                session_says(LockState::Unlocked)
+            }
+        };
+        let once = || {
+            let began = std::time::Instant::now();
+            let came = read_here(slot, sharing, Caller::Presence, BOUND, Warns::Once, read());
+            (came, began.elapsed())
+        };
+        let entered = || calls.load(Ordering::Relaxed);
+        // Three reads, each started past the ceiling of the one before: two
+        // parked, and the kind's own past its ceiling.
+        for n in 1..=3 {
+            assert_eq!(once().0, Came::Late);
+            assert_eq!(entered(), n);
+            std::thread::sleep(CEILING + BOUND);
+        }
+        assert_eq!(slot.parked(), STALE_CAP);
+        for _ in 0..2 {
+            let (came, took) = once();
+            assert_eq!(came, Came::Late);
+            assert!(took < BOUND, "a read at the cap answered {took:?} on");
+            assert_eq!(entered(), 3, "a read at the cap started one");
+        }
+        assert_eq!(heard.text().matches(SAID).count(), 1, "{}", heard.text());
+        // The first stuck read returns: it frees its place.
+        let_go[0].send(()).expect("the first read waits");
+        let deadline = std::time::Instant::now() + stand_in::WITHIN;
+        while slot.parked() == STALE_CAP {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked read returned"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(once().0, Came::Late);
+        assert_eq!(entered(), 4, "the next read started one");
+        assert_eq!(slot.parked(), STALE_CAP);
+        drop(let_go);
+    }
+
+    /// FR-164 P2a (Change 2) — with the kill switch off the reads are as they
+    /// were before P2a. A read asked on a thread runs on that thread, as long
+    /// as it takes, and makes none. Concurrent reads on the runtime each enter
+    /// the probe on a thread of their own, none joins another, and each
+    /// caller waits its bound only. The kind holds no read either way.
+    #[test]
+    fn with_the_switch_off_every_read_is_its_own() {
+        const N: usize = 6;
+        const BOUND: Duration = Duration::from_millis(100);
+        const SLACK: Duration = Duration::from_secs(2);
+        // On a thread: the read runs on its caller's thread, past the bound,
+        // and answers.
+        let ran_on = stand_in::fresh::<(std::thread::ThreadId, Option<String>)>();
+        let began = std::time::Instant::now();
+        let came = read_here(
+            ran_on,
+            stand_in::OWN,
+            Caller::Presence,
+            BOUND,
+            Warns::Once,
+            || {
+                std::thread::sleep(BOUND * 2);
+                let here = std::thread::current();
+                (here.id(), here.name().map(str::to_owned))
+            },
+        );
+        let caller = std::thread::current();
+        let (id, name) = match came {
+            Came::Answer(ran) => ran,
+            other => panic!("a read on a thread answers, as long as it takes: {other:?}"),
+        };
+        assert_eq!(id, caller.id(), "the read ran on its caller's thread");
+        assert_eq!(name.as_deref(), caller.name());
+        assert_ne!(name.as_deref(), Some("lock-read"), "it made no thread");
+        assert!(began.elapsed() >= BOUND * 2, "its caller waited it out");
+        assert!(!ran_on.in_flight() && ran_on.parked() == 0);
+        // On the runtime: each read its own, on a thread of its own, bounded.
+        let (stuck, let_go) = stand_in::Stuck::new();
+        let stuck = Arc::new(stuck);
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = stand_in::fresh::<ConsoleLock>();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reads: Vec<_> = (0..N)
+                .map(|_| {
+                    let read = held_up(&entered, &stuck, session_says(LockState::Unlocked));
+                    tokio::spawn(async move {
+                        let began = tokio::time::Instant::now();
+                        let came = read_soon(
+                            slot,
+                            stand_in::OWN,
+                            Caller::Consent,
+                            BOUND,
+                            Warns::Once,
+                            read,
+                        )
+                        .await;
+                        (came, began.elapsed())
+                    })
+                })
+                .collect();
+            for read in reads {
+                let (came, took) = read.await.unwrap();
+                assert_eq!(came, Came::Late);
+                assert!(took < BOUND + SLACK, "a caller answered {took:?} on");
+            }
+            until(
+                || entered.load(Ordering::Relaxed) == N,
+                "each read entered the probe",
+            )
+            .await;
+        });
+        assert_eq!(entered.load(Ordering::Relaxed), N, "no read joined another");
+        assert!(
+            !slot.in_flight() && slot.parked() == 0,
+            "the kind holds no read"
+        );
+        drop(let_go);
     }
 
     /// Each line of a Rust source with its comments left out: `//` to the end

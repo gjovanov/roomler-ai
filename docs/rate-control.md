@@ -4274,8 +4274,8 @@ reads through `node_env` (`crates/tunnel-core/src/env.rs:254`): `ROOMLERD_PATH_P
 it once, beside `ROOMLERD_PATH_MODEL` (`DeliverySampler::from_env`,
 `agents/roomlerd/src/media_delivery.rs:759`), and an entry point reads it each time it may write a
 skip line. The key is built as `video_deadline`'s: the field, its env fallback, the key's metadata,
-its echo and its check (`crates/agent-core/src/config.rs:1272`, `:3688`;
-`crates/agent-core/src/config_surface.rs:1492`, `:2212`, `:2813`). `config set` stores `off` or
+its echo and its check (`crates/agent-core/src/config.rs:1272`, `:3701`;
+`crates/agent-core/src/config_surface.rs:1492`, `:2222`, `:2825`). `config set` stores `off` or
 `open`, trimmed and lowercased, refuses any other word, and clears the key on a blank; a change
 takes a restart. Remote config cannot set it: `DesiredConfigBody` has no field for it, so a push
 naming it is dropped unread with the body's other unknown keys ([remote-config.md](remote-config.md)).
@@ -4331,7 +4331,7 @@ passed.
 | `media_delivery::probe_switch::path_model_off_forces_the_probe_off` (`media_delivery.rs:13699`) | over the three path models and the two words, the pump's answer is `open` only for `open` beside `shadow` or `on`; a sampler not built from the environment reads `off`; and `from_env` reads the switch once, after the path model's own read | a `beside` that keeps the switch under `PATH_MODEL=off` |
 | `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8709`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
 | `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:8772`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
-| `config_surface::path_probe_surface_tests::path_probe_sets_echoes_refuses_and_clears` (`crates/agent-core/src/config_surface.rs:6387`) | `config set` stores ` Open ` as `open`, echoes it and registers `PATH_PROBE=open` as the env fallback; keeps `off`; clears the key and its fallback on a blank; refuses `train`, `on`, `shadow`, `1`, `true`, `open,off` and `opened`, each leaving the key unset; the key takes a restart and declares `off` and `open` | a kind that declares `train` too |
+| `config_surface::path_probe_surface_tests::path_probe_sets_echoes_refuses_and_clears` (`crates/agent-core/src/config_surface.rs:6423`) | `config set` stores ` Open ` as `open`, echoes it and registers `PATH_PROBE=open` as the env fallback; keeps `off`; clears the key and its fallback on a blank; refuses `train`, `on`, `shadow`, `1`, `true`, `open,off` and `opened`, each leaving the key unset; the key takes a restart and declares `off` and `open` | a kind that declares `train` too |
 | `config_enum_pins::path_probe_declares_every_mode_the_pump_reads` (`agents/roomlerd/src/config_enum_pins.rs:122`) | every declared word is taken by the setter, and `mode_of` reads each as a mode of its own; each mode is read from one | the same kind: `train` and `off` both read `off` |
 | `remote_config::path_probe_tests::desired_config_carries_no_path_probe` (`crates/modules/fleet/src/remote_config.rs:901`) | a push naming `path_probe` leaves it in the body's unknown keys, which neither the device-owned refusal nor a device switch names; and the desired config a device reconciles, read with the key and written back, carries none | a body with a `path_probe` field: the key never reached the unknown keys |
 
@@ -5274,7 +5274,7 @@ pump's 4 s wait), `carrier_unknown`, `no_user`, or `learner_off` (`relay_max_hi_
 
 **Where the viewer's facts come from.** `PairFacts` (`media_pair_memory.rs:61`) is
 registered by session id in `AgentPeer::new`, before the pump starts. The user comes from
-the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:6076`). The srflx addresses
+the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:6071`). The srflx addresses
 are taken from the candidates the viewer trickles (`AgentPeer::add_remote_candidate`), at
 most 16. They are not read through `get_stats`: the vendored ICE agent's accessor is
 crate-private, and a stats read takes the ICE and SCTP locks. **Limit**: a candidate
@@ -7740,7 +7740,7 @@ encoder is never handed.
 | the sampler and the line | `agents/roomlerd/src/media_delivery.rs:694` (the field), `:1304` (`on_frame`), `:1387` (`on_pair_check`), `:1403` (`on_pair`), `:1416` (`note_gate`), `:1570` (`on_handed`), `:1579` (`pump_count`), `:1218` (`report`), `:1700` (`emit`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4435` (the send task's count), `:4449` and `:4477` (each frame taken, each chunk released), `:4532` (the pair), `:4651` (the gate's count), `:4670` (the step), `:5381` (the watermark), `:5416` (`on_handed`), `:5433` (a full channel) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:7516` (the send task's count), `:7537` and `:7592` (each frame taken, each chunk released), `:7921` (the pair), `:8324` (the gate's count, the ledger beside the channel), `:8399` (the step), `:10151` (`on_handed`), `:10168` (a full channel) |
-| the config key | `crates/agent-core/src/config.rs:1256` (the field), `:3680` (the env fallback); `crates/agent-core/src/config_surface.rs:1476` (the key), `:2210` (its echo), `:2809` (its check) |
+| the config key | `crates/agent-core/src/config.rs:1256` (the field), `:3693` (the env fallback); `crates/agent-core/src/config_surface.rs:1476` (the key), `:2220` (its echo), `:2821` (its check) |
 | the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:5727` (`Outages`), `:6007` (`out_direction`), `:8702` (`outaged`), `:9852` (`print_releases`), `:9912` (`recoveries`), `:10068` (`stalls_against_today`), `:10297` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:640` (`Over`), `:913` (`over`), `:970` (`held_each`), `:851` (`still_after`), `:864` (`take_mark`), `:755` (the mark in `step`), `:1924` (`Shadow::take_mark`); the opening: `:659` (`Over::opening`), `:942` (its reading in `over`), `:751` (the first measured rate, in `step`), `:1223` (the rate's provenance, in `rate_at`), `:1033` (a new association's opening, in `on_new_association`) |
 | B2's push-backs | `agents/roomlerd/src/media_delivery.rs:261` (`SamplePushBack`), `:283` (`Burst`), `:327` (`BURST`), `:337` (`settle`), `:446` (`push_back_of`), `:488` (P3, with the opening's), `:1155` (`Budget::over` at a sample's close), `:954` (`heartbeat`), `:987` (the hand-off, in `beat`), `:1032` (`due_read`), `:1042` (`on_mark`), `:1304` (`on_frame`, the mark) |
@@ -8017,8 +8017,8 @@ frame asked or waited for (`Lane::mark`, `:1756`).
 Unlike the in-flight budget's, this switch acts with `ROOMLERD_PATH_MODEL=off`: only its counts ride
 that line, and its own lines are written either way. The config key is built as `inflight_budget`'s: the
 field, its env fallback, the key's metadata, its echo and its check
-(`crates/agent-core/src/config.rs:1264`, `:3683`; `crates/agent-core/src/config_surface.rs:1484`,
-`:2211`, `:2811`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
+(`crates/agent-core/src/config.rs:1264`, `:3696`; `crates/agent-core/src/config_surface.rs:1484`,
+`:2221`, `:2823`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
 at `config set`, and remote config cannot set it ([remote-config.md](remote-config.md)). The read is
 inside the FR-135 ratchet's media path, so the ratchet counts it (ledger `p4:DEADLINE-1`, which
 retires with FR-148 P5).

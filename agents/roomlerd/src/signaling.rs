@@ -5768,19 +5768,14 @@ async fn handle_server_msg(
                 // reads (`lock_state::console_lock`): WTS first, the desktop
                 // name (right for a perUser/attended daemon already on
                 // WinSta0) only where WTS cannot answer. When neither can,
-                // no notice: it is advisory.
-                let lock = crate::lock_state::console_lock(crate::lock_state::Caller::Consent);
-                if lock.is_locked() {
-                    info!(
-                        session = %session_hex,
-                        source = %lock.source_word(),
-                        "consent prompt on a LOCKED host — signalling the controller to unlock + approve"
-                    );
-                    let _ = outbound_tx.try_send(ClientMsg::ConsentPending {
-                        session_id,
-                        host_locked: true,
-                    });
-                }
+                // no notice: it is advisory. FR-164 P2a — read on a task of
+                // its own ([`tell_if_locked`]): this loop goes on at once.
+                tell_if_locked(
+                    crate::lock_state::console_lock_soon(crate::lock_state::Caller::Consent),
+                    outbound_tx.clone(),
+                    session_id,
+                    session_hex.clone(),
+                );
             }
             if let Some(prompt) = prompt {
                 // FR-52 P4 — only an external session carries the config in.
@@ -9928,9 +9923,121 @@ fn withdraw_exec(
     (withdrawn, withdrawn && broker.cancel(request_id))
 }
 
+/// FR-164 P2a — consent's notice to the controller (FR-34), on a task of its
+/// own: the signalling loop goes on at once while `read`, the console's lock
+/// as consent reads it (`lock_state::console_lock_soon`), waits its bound
+/// there. Locked: `rc:consent.pending` with `host_locked`. Past the bound, or a
+/// read whose probe panicked: no notice, as when nothing could answer, since
+/// it is advisory. A notice that comes late is harmless: the viewer takes it
+/// only while it awaits consent, and the server relays it to a live session
+/// only.
+fn tell_if_locked<R>(
+    read: R,
+    outbound_tx: mpsc::Sender<ClientMsg>,
+    session_id: bson::oid::ObjectId,
+    session_hex: String,
+) -> tokio::task::JoinHandle<()>
+where
+    R: std::future::Future<Output = crate::lock_state::Came<crate::lock_state::ConsoleLock>>
+        + Send
+        + 'static,
+{
+    tokio::spawn(async move {
+        let crate::lock_state::Came::Answer(lock) = read.await else {
+            return;
+        };
+        if lock.is_locked() {
+            info!(
+                session = %session_hex,
+                source = %lock.source_word(),
+                "consent prompt on a LOCKED host — signalling the controller to unlock + approve"
+            );
+            let _ = outbound_tx.try_send(ClientMsg::ConsentPending {
+                session_id,
+                host_locked: true,
+            });
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-164 P2a — consent's notice waits off the signalling loop's thread:
+    /// on a one-thread runtime the call returns at once while its read waits
+    /// at a gate that only a task on that runtime opens, and the notice
+    /// follows. A read past its bound, a read whose probe panicked and a
+    /// reading of unlocked send none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn consent_s_notice_waits_off_the_signalling_loop_s_thread() {
+        use crate::lock_state::stand_in::{self, Gate, Stuck, WITHIN};
+        use crate::lock_state::{Caller, Came, ConsoleLock, LockState, Warns, read_soon};
+        let session_id = bson::oid::ObjectId::new();
+        let locked = stand_in::wts(LockState::Locked).lock;
+        let (gate, keeper) = Gate::kept_by_a_task();
+        let (tx, mut rx) = mpsc::channel(4);
+        let read = read_soon(
+            stand_in::fresh::<ConsoleLock>(),
+            stand_in::SHARED,
+            Caller::Consent,
+            WITHIN * 2,
+            Warns::Once,
+            move || {
+                assert!(gate.wait(), "the read was let through");
+                locked
+            },
+        );
+        let telling = tell_if_locked(read, tx.clone(), session_id, session_id.to_hex());
+        // Back at once, before anything was read: the loop went on.
+        assert!(rx.try_recv().is_err());
+        let notice = tokio::time::timeout(WITHIN * 2, rx.recv())
+            .await
+            .expect("the notice follows its read")
+            .expect("a notice");
+        assert!(
+            matches!(notice, ClientMsg::ConsentPending { session_id: s, host_locked: true } if s == session_id),
+            "{notice:?}"
+        );
+        telling.await.unwrap();
+        keeper.abort();
+        // Past its bound: no notice.
+        let (stuck, let_go) = Stuck::new();
+        let late = read_soon(
+            stand_in::fresh::<ConsoleLock>(),
+            stand_in::SHARED,
+            Caller::Consent,
+            std::time::Duration::from_millis(50),
+            Warns::Once,
+            move || {
+                stuck.wait();
+                locked
+            },
+        );
+        tell_if_locked(late, tx.clone(), session_id, session_id.to_hex())
+            .await
+            .unwrap();
+        drop(let_go);
+        // A probe that panicked, or a reading of unlocked: no notice.
+        tell_if_locked(
+            async { Came::Panicked },
+            tx.clone(),
+            session_id,
+            session_id.to_hex(),
+        )
+        .await
+        .unwrap();
+        let unlocked = stand_in::wts(LockState::Unlocked).lock;
+        tell_if_locked(
+            async move { Came::Answer(unlocked) },
+            tx,
+            session_id,
+            session_id.to_hex(),
+        )
+        .await
+        .unwrap();
+        assert!(rx.recv().await.is_none(), "no other notice was sent");
+    }
 
     /// #3656 — the control socket's URL names the role and the tenant, and the
     /// token goes with it as the dial's credential, never in the URL.

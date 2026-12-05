@@ -1696,6 +1696,18 @@ pub struct AgentConfig {
     /// person at the console or the daemon's own account.
     #[serde(default)]
     pub lock_from_session: Option<bool>,
+    /// FR-164 P2a — how this device's lock readings wait. Unset or `true`
+    /// (the built-in): each kind of reading shares one reading in flight,
+    /// which its callers join and wait on for a bounded time. `false`, the
+    /// kill switch: every reading is one of its own, on a thread of its own.
+    /// `ROOMLERD_LOCK_ONE_FLIGHT` wins when set. Read LIVE: re-seeded after a
+    /// local `ConfigSet` of the key.
+    ///
+    /// ⚠️ Device-owned, as `lock_from_session` is: never pushed, absent from
+    /// `DesiredConfig`, and set over the LocalAPI only by the person at the
+    /// console or the daemon's own account.
+    #[serde(default)]
+    pub lock_one_flight: Option<bool>,
     /// FR-108 — whether a controller's display match may switch this host's
     /// display mode: `auto` (the default: only while nobody is using this
     /// screen), `always` (whenever asked, rc.191's behaviour) or `never`. Read
@@ -3283,6 +3295,7 @@ pub fn test_fixture() -> AgentConfig {
         privacy_mode_allowed: false,
         lock_on_end: Default::default(),
         lock_from_session: None,
+        lock_one_flight: None,
         display_match: Default::default(),
         peer_auth: Default::default(),
         rc_clipboard: Default::default(),

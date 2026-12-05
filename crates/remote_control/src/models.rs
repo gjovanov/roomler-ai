@@ -10884,6 +10884,8 @@ mod tests {
             // FR-164 — how the device reads its console's lock: set at the
             // device, as `lock_on_end` is, never pushed.
             "lock_from_session",
+            // FR-164 P2a — and how its lock readings wait.
+            "lock_one_flight",
             // FR-108 — whether a controller may switch this device's display.
             // A server that could set it could take every screen it reaches.
             "display_match",

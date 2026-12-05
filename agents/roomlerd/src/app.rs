@@ -5475,6 +5475,9 @@ async fn run_cmd(
     // `ConfigSet` re-seeds it; the server cannot reach it), and before
     // presence's first reading, which reads the lock through it.
     roomlerd::lock_state::adopt_from_session(cfg.lock_from_session);
+    // FR-164 P2a — and how the lock readings wait (live too; a daemon that
+    // starts with the switch off says so once).
+    roomlerd::lock_state::adopt_one_flight(cfg.lock_one_flight);
     // FR-108 — the owner's display-match policy, likewise device-only, and the
     // presence sampler from here on (Windows), so a request mid-session can
     // tell the controller's input from a person's.
