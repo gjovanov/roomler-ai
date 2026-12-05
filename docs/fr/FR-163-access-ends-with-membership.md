@@ -326,10 +326,11 @@ its merge.
   feature's right (`EXEC_DEVICE` or `SSH_DEVICE`; `ADMINISTRATOR` holds every bit) and their place on the device's
   allow-list for the feature. The org's switch, the device's mode, its shells and the origin's `can_originate` are
   not decided again.
-- **D8, how often a device is told.** Decided: once per connection of the device, by a connection serial on the
-  hub's entry. The device's revoke and flow end are idempotent, and a new connection is told again. An SSH grant the
-  device's SYSTEM service claimed is told at every pass that refuses it instead, so it is ended within one re-check
-  period of that pass while the device stays connected and its SYSTEM service answers it.
+- **D8, how often a device is told.** Decided: once per connection of the device, by a memory that lives in the
+  connection's own hub entry, so a new connection starts with none. The device's revoke and flow end are idempotent,
+  and a new connection is told again. An SSH grant the device's SYSTEM service claimed is told at every pass that
+  refuses it instead, so it is ended within one re-check period of that pass while the device stays connected and
+  its SYSTEM service answers it.
 - **D9, the steps.** Decided: three PRs in order, each green on its own and each merged before the next starts:
   PR-1 exec, with the pass machinery moved to fleet and re-exported by remote; PR-2 SSH; PR-3 forwards.
 - **D10, the names.** Decided: the verbs `ssh-revoke` and `tunnel-flow-end`, each matched by equality (`ssh`
