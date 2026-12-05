@@ -187,10 +187,11 @@ nothing new.
 
 ```mermaid
 flowchart LR
-    W["P1's changes, and an edit of a device's SSH allow-list"] --> H["core.hooks"]
+    W["P1's changes"] --> H["core.hooks"]
     H --> F["fleet: the exec calls its hub holds"]
     H --> N["network: SSH grants and open forwards"]
     X["an edit of a device's exec allow-list"] --> F
+    Y["an edit of a device's SSH allow-list"] --> N
     F --> FB["PodBus rc.exec_access_recheck → the other pods"]
     N --> NB["PodBus net.access_recheck → the other pods"]
     T["each pod, every rc.access_recheck_secs"] --> F
@@ -203,7 +204,7 @@ flowchart LR
 | What | Where the server finds it | How it ends | On the device |
 |---|---|---|---|
 | An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4036`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3515`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7357`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
-| An SSH session | the granted `ssh_audit` rows (`crates/modules/network/src/routes/agent_ssh.rs:354`) whose session can be live, read through the `{tenant_id, user_id, at}` and `{agent_id, at}` indexes (`crates/modules/network/src/lib.rs:947-948`) | `rc:ssh.revoke {grant_ids}` to the device, once per connection (D8); a grant that waits for the SYSTEM service has its `ssh_pending` row withdrawn | each session a named grant authenticated ends, and a named grant not yet redeemed is dropped and refused if it arrives again (#3558's rule for a copy); a worker passes the revoke to its SYSTEM service (FR-105) |
+| An SSH session | the granted `ssh_audit` rows (`crates/modules/network/src/routes/agent_ssh.rs:354`) of the devices on this pod that advertise `ssh-revoke`, whose session can be live (`window_floor`, `in_window`, `crates/modules/network/src/access.rs:88`, `:97`), read by `granted_pairs` and `granted_rows` (`crates/services/src/dao/ssh_audit.rs:94`, `:145`) through the `{agent_id, at}` and `{tenant_id, user_id, at}` indexes (`crates/modules/network/src/lib.rs:947-948`) | `rc:ssh.revoke {grant_ids}` to the device, once per connection (D8; `tell_ssh_revoke`, `crates/modules/fleet/src/hub/access.rs:202`); a refused grant for the SYSTEM service has its `ssh_pending` row withdrawn while the service has not claimed it (`crates/modules/network/src/access.rs:340`) | each session a named grant authenticated ends, and a named grant not yet redeemed is dropped and refused if it arrives again (#3558's rule for a copy); a worker passes the ids it holds nothing of to its SYSTEM service (FR-105) (`revoke_grants`, `agents/roomlerd/src/ssh.rs:4123`) |
 | An open forward | a flow table on each pod: a flow is recorded when the gate allows it (`crates/modules/network/src/tunnel.rs:1756-1760`) and dropped at its close, its reject or its session's end | `rc:tunnel.tcp.end` or `rc:tunnel.udp.end {session_id, flow_id}` to the exit, and to a device that opened the flow | a cancel per flow beside the session's (`FlowCanceller`, `crates/tunnel-core/src/forward.rs:530`), on every transport; the exit's close carries `server_terminated` |
 
 - **The re-check.** Fleet decides the exec calls its hub holds; network decides the grants of the devices whose
@@ -213,8 +214,9 @@ flowchart LR
 - **The triggers.** P1's; an edit of a device's exec allow-list (`set_policy`,
   `crates/modules/fleet/src/agent_exec.rs:980`), which queues fleet's own pass over the org's exec calls when its
   allowed users or roles change, and only while `rc.device_access_ends` is on (`:1054`); and an edit of its SSH
-  allow-list (`crates/modules/network/src/routes/agent_ssh.rs:935`), which fires `org_roles_changed` when its
-  allowed users or roles change.
+  allow-list (`set_policy`, `crates/modules/network/src/routes/agent_ssh.rs:935`), which queues network's own pass
+  over the org's SSH grants when its allowed users or roles change (`:1033`), and only while
+  `rc.device_access_ends` is on (`roles_changed`, `crates/modules/network/src/access.rs:398`).
 - **The wire.** New `ServerMsg` tags `rc:ssh.revoke`, `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` (and
   `rc:tunnel.flows`, D6), each sent only to a connection whose `AgentCaps.rpc` holds its verb, `ssh-revoke` or
   `tunnel-flow-end`, matched by equality (`RpcCap`, `crates/remote_control/src/models.rs:1020`). A device that
@@ -226,13 +228,15 @@ flowchart LR
 - **The switch (D4).** `rc.device_access_ends`, default `true`, beside `rc.access_ends`; off, nothing in this
   section ends. On a device, `ROOMLERD_ACCESS_ENDS=0` withdraws both verbs at each announcement. A cancel that
   withdraws a command still waiting on the device's person has no switch.
+- **The deadline.** A granted session's deadline runs from the moment it authenticates (`auth_succeeded`,
+  `agents/roomlerd/src/ssh.rs:1971`).
 
 #### P2 tests (planned)
 
 | PR | Integration (`crates/tests/src/access_ends_on_devices_tests.rs`) | Unit |
 |---|---|---|
 | exec | an in-process agent: a removed member's command in flight is answered within 10 s and its process ends; a role taken, a mask edit, an exec allow-list edit; an edit that keeps the right; a pod that drops the change message | the decision; the end and the device's answer exclusive in either order; a cancel during the question and between the question and the run |
-| SSH | a device socket that advertises `ssh-revoke`: the removal, the role, the mask, the SSH allow-list edit and a pod that drops the message each bring `rc:ssh.revoke` naming the person's grants alone; a grant for the SYSTEM service is withdrawn; a device without the verb hears nothing new and its next grant is confirmed | in the agent (`ssh-server`): a live session ends on a revoke that names its grant while another stays; a grant not yet redeemed is dropped and refused on arrival; the caps word |
+| SSH | `crates/tests/src/access_ends_ssh_tests.rs`, a device socket that advertises `ssh-revoke`: the removal, the role, the mask, the SSH allow-list edit, a removal through the other pod and a pod that drops the message each bring `rc:ssh.revoke` naming the person's grants alone; a refused grant for the SYSTEM service is named and its unclaimed row withdrawn; a device without the verb hears nothing new and its next grant is confirmed; with the switch off, an SSH allow-list edit starts no pass | in the agent (`ssh-server`): a live session ends on a revoke that names its grant while another stays; a grant not yet redeemed is dropped and refused on arrival; the doorbell carries a revoke to the SYSTEM service; a granted session's deadline runs from the moment it authenticates; the caps word and its switch. On the server: the decision's three outcomes, the window, a grant told once per connection and the connection's bounded memory, one line per grant on a pod, and `ssh` not implying `ssh-revoke` |
 | forwards | an in-process exit: a flow under a grant naming the owner closes within 10 s of the removal while one under a grant to the device carries bytes; a role taken; a pod that drops the message; an exit without the verb keeps its flow and hears nothing new; TCP and UDP, on webrtc-dc-v1 and quic-v1 | the flow table on each close path; the decision's reads, once per pass; the cancel per flow |
 
 The tests crate builds the agent without its SSH server, so the SSH cells drive a device socket, and the device's end
@@ -246,7 +250,8 @@ is in the agent's unit cells.
 3. Forwards: the tags and their verb, the cancel per flow, the exit's and the origin's end, the flow table and its
    pass.
 
-Each PR is green on its own and carries its docs; one agent release carries the three.
+Each PR is green on its own and carries its docs, and each PR's agent half ships in the next agent release after
+its merge.
 
 ## Phases
 

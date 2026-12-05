@@ -6804,6 +6804,18 @@ A cell that reads a session after a pass waits on the pod's passes, counted by k
 each ends (`AccessPasses`, `crates/modules/remote/src/access.rs:244`): a test's seam
 that nothing reads in production.
 
+**Roomler SSH (P2).** A granted SSH session rests on the same membership, on
+`SSH_DEVICE` and on the device's SSH allow-list, and is decided again at the same
+changes and at each pod's re-check, by the network module's own pass. Its end is a
+server frame, `rc:ssh.revoke {grant_ids}` (`ServerMsg::SshRevoke`,
+`crates/remote_control/src/signaling.rs:3112`), sent only to a connection that
+advertises the verb `ssh-revoke` (`RpcCap::SshRevoke`,
+`crates/remote_control/src/models.rs:1301`); a device without it is sent nothing. The
+server matches the verb by equality: `ssh` is its prefix, and says only that the device
+runs an SSH server. The device ends the sessions the named grants admitted and drops
+those still pending. What ends, where, and within what time:
+[roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163).
+
 ## 12. Performance targets & budget
 
 ### 12.0 Input to photon, measured (FR-98)

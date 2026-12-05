@@ -381,9 +381,19 @@ admitted ends with it, on every pod.** The spec is
   is answered at once, refused `no_permission` or `caller_not_allowed`, and its device
   is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:336`;
   [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
+- **A roomler SSH session ends at a change.** The same changes, and an edit of a
+  device's SSH allow-list in its users or roles, have the grants on the org's devices
+  decided again for the person each was granted to, on the pod that holds each
+  device, and so does each pod's re-check: a member of the device's org, holding
+  `SSH_DEVICE` there, and on the device's SSH allow-list (`the_right`,
+  `the_allow_list`, `crates/modules/network/src/access.rs:119`, `:141`). A device
+  that advertises `ssh-revoke` is told once per connection, `rc:ssh.revoke`, of
+  each grant the decision does not admit, and ends the sessions that grant admitted
+  (`pass_here`, `crates/modules/network/src/access.rs:239`;
+  [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC
-  call as it is until the next pass; a request whose membership or
+  call or an SSH grant as it is until the next pass; a request whose membership or
   role read fails is refused as one whose access could not be checked, never as a person
   without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1370`); a
   tunnel client's is answered as a row read that fails. A session
@@ -393,17 +403,18 @@ admitted ends with it, on every pod.** The spec is
   `crates/modules/remote/src/access.rs:79`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
   or `rc access ended`, with `user`, `agent`, `session` (a Fleet RPC call's:
-  `exec_request`), `cause` (`member_removed`, `right_removed` or `recheck`) and `why`.
+  `exec_request`; an SSH grant's: `ssh_grant`), `cause` (`member_removed`,
+  `right_removed` or `recheck`) and `why`.
 - **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
   `true`) turns off the ends of sessions at a change and the re-check, and
-  `rc.device_access_ends` (`:1287`, default `true`) those of Fleet RPC calls; neither
-  turns off a gate's rule.
+  `rc.device_access_ends` (`:1287`, default `true`) those of Fleet RPC calls and
+  roomler SSH sessions; neither turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.
 
 `crates/tests/src/access_ends_with_membership_tests.rs` pins each gate and each end of a
-session, and `crates/tests/src/access_ends_on_devices_tests.rs` each end of a Fleet RPC
-call.
+session, `crates/tests/src/access_ends_on_devices_tests.rs` each end of a Fleet RPC
+call, and `crates/tests/src/access_ends_ssh_tests.rs` each end of a roomler SSH grant.
 
 ### A tunnel policy is a grant: `MANAGE_AGENTS`, reads included
 

@@ -363,7 +363,7 @@ re-clamps the grant against its OWN clock"*), and it matters more here: the spec
 tooling records CORPLAP-1 running **21.4 s** behind the dev box, against a 30 s bind deadline
 compared across three hosts.
 P5 is `CLAUDE.md` as it was then. Today the device holds an SSH grant for its TTL from
-arrival, on its own clock (`docs/roomler-ssh.md:1437-1441`).
+arrival, on its own clock (`docs/roomler-ssh.md:1438-1442`).
 
 ---
 
@@ -501,7 +501,7 @@ The bullets below describe the design *once #888 lands*:
 precedents this FR claims equivalence with do enforce one, deliberately after the identity
 gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:386` (30/min)
 and `crates/modules/network/src/routes/agent_ssh.rs:422` (20/min). `CLAUDE.md` recorded why
-when this was written (the text is now `docs/security-baseline.md:595-597`):
+when this was written (the text is now `docs/security-baseline.md:606-608`):
 *"The HTTP `tower_governor` is per-IP and never saw the device-originated
 `rc:rpc.request` / `rc:ssh.request` WS legs, so those had no ceiling at all."* A mint is
 another device-originated WS leg and is **more** expensive, because it writes state onto a
