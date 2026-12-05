@@ -1428,7 +1428,7 @@ pub async fn run_flow_quic_stoppable(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::transport::webrtc_dc::TunnelPeer;
     use std::sync::Arc;
@@ -2037,7 +2037,7 @@ mod tests {
     /// A QUIC connection over loopback, both ends, with the endpoints that
     /// carry it (kept for the test's life). Both endpoints are on the
     /// loopback test socket, so nothing binds off loopback (#4548).
-    async fn quic_pair() -> (
+    pub(crate) async fn quic_pair() -> (
         quinn::Connection,
         quinn::Connection,
         (
