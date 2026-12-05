@@ -1299,6 +1299,14 @@ pub enum RpcCap {
     /// ⚠️ `ssh` is its prefix and NOT the same promise: `ssh` says only that
     /// the device runs an SSH server. Equality-matched, locked by test.
     SshRevoke,
+    /// FR-163 P2 — this device reads `rc:tunnel.tcp.end` and
+    /// `rc:tunnel.udp.end`: it ends a named flow of a tunnel session it
+    /// serves as the exit, or originated, and the exit closes it with
+    /// `server_terminated`. The server sends the frames only to a connection
+    /// advertising this. Advertised by every build with the tunnel acceptor
+    /// while the device's own switch is on (`ROOMLERD_ACCESS_ENDS`, default
+    /// on). Equality-matched, locked by test.
+    TunnelFlowEnd,
 }
 
 impl RpcCap {
@@ -1338,11 +1346,12 @@ impl RpcCap {
             Self::TunnelResume => "tunnel-resume",
             Self::UpdateWait => "update-wait",
             Self::SshRevoke => "ssh-revoke",
+            Self::TunnelFlowEnd => "tunnel-flow-end",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 28] = [
+    pub const ALL: [RpcCap; 29] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1371,6 +1380,7 @@ impl RpcCap {
         Self::TunnelResume,
         Self::UpdateWait,
         Self::SshRevoke,
+        Self::TunnelFlowEnd,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -12748,5 +12758,49 @@ mod fr163_ssh_revoke_tests {
         }
         let both = caps(&["ssh", "ssh-revoke"]);
         assert!(both.has_rpc(RpcCap::Ssh) && both.has_rpc(RpcCap::SshRevoke));
+    }
+
+    /// `tunnel-flow-end` matches no other verb, and no other verb matches it:
+    /// the server sends `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` only where
+    /// it holds, and it says nothing a device's other words say.
+    #[test]
+    fn tunnel_flow_end_matches_no_other_verb() {
+        assert_eq!(RpcCap::TunnelFlowEnd.wire(), "tunnel-flow-end");
+        assert_eq!(
+            RpcCap::from_wire("tunnel-flow-end"),
+            Some(RpcCap::TunnelFlowEnd)
+        );
+        assert!(!RETIRED_RPC_VERBS.contains(&"tunnel-flow-end"));
+
+        let end = caps(&["tunnel-flow-end"]);
+        for other in RpcCap::ALL {
+            if other == RpcCap::TunnelFlowEnd {
+                continue;
+            }
+            assert!(
+                !end.has_rpc(other),
+                "`tunnel-flow-end` must not read as {}",
+                other.wire()
+            );
+            assert!(
+                !caps(&[other.wire()]).has_rpc(RpcCap::TunnelFlowEnd),
+                "`{}` must not read as tunnel-flow-end",
+                other.wire()
+            );
+        }
+        for near in [
+            "tunnel-flow",
+            "tunnel-flow-end ",
+            "tunnel-flow-ends",
+            "TUNNEL-FLOW-END",
+            "flow-end",
+            "tunnel",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::TunnelFlowEnd),
+                "{near:?} must not read as tunnel-flow-end"
+            );
+        }
+        assert!(end.has_rpc(RpcCap::TunnelFlowEnd));
     }
 }
