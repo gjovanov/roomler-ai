@@ -545,8 +545,8 @@ mod tests {
     const GIVE_UP: Duration = Duration::from_secs(20);
 
     /// A server that accepts every connection and never says a word: a
-    /// TLS-inspecting middlebox, a proxy that holds the connection open, a
-    /// half-open path. Its port, held until the test ends.
+    /// TLS-inspecting middlebox, a proxy that keeps the connection and never
+    /// answers, a path whose far end is gone. Its port, held until the test ends.
     async fn silent_server() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

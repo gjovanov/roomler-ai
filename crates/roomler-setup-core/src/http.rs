@@ -3,10 +3,10 @@
 //! #3432 — the wizard's HTTP client, and the two failures it raises as
 //! types of its own, so that the wizard can tell a person which one it was.
 //!
-//! Every request the wizard sends a server is built from [`builder`]: reqwest's
-//! default client with two changes. Every request it sends has a [`Bound`]
+//! Every request the wizard sends a server is built from [`builder`]: a plain
+//! reqwest client with two changes. Every request it sends has a [`Bound`]
 //! (#4815), which the caller states beside its request. And names are resolved
-//! by [`Resolver`], which does what reqwest's default resolver does (the
+//! by [`Resolver`], which does what reqwest's built-in resolver does (the
 //! system's `getaddrinfo`, on a blocking thread) and fails with
 //! [`NameNotResolved`]. reqwest hands its own
 //! resolver's error over inside hyper-util's `ConnectError("dns error")`, a type

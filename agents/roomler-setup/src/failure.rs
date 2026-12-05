@@ -194,8 +194,8 @@ pub fn conclude(on_event: &Channel<ProgressEvent>, failure: &Failure) {
 /// #4815 — what a timed-out enroll adds when its request was sent: the
 /// server may have spent the single-use token and lost its answer, and the
 /// wizard cannot tell. A request that ran out in its connect phase sent
-/// nothing, and says nothing of the token. Which way a Retry should go is open
-/// (`docs/installation.md`): until it is decided, a Retry uses the same token.
+/// nothing, and says nothing of the token. A Retry sends the same token
+/// (`docs/installation.md`, "The token on that Retry").
 pub(crate) const MAY_HAVE_SPENT_THE_TOKEN: &str = "The server may have used the enrollment token \
      before its answer was lost: if Retry then says the token was already used, get a new one (or \
      pair again) and Retry.";

@@ -81,7 +81,7 @@ ahead) used to refuse tokens the server would still accept. The server verifies 
 token at enrollment either way.
 
 - **The reading** is the `Date` header of the server's answer to the setup-features
-  request the page sends when it opens (`agents/roomler-setup/src/features.rs:285`). It
+  request the page sends when it loads (`agents/roomler-setup/src/features.rs:285`). It
   counts only when the answer is the server's own: a 2xx JSON object from the origin that
   was asked (`agents/roomler-setup/src/features.rs:241`, `tells_the_servers_clock`). The
   target of a redirect to another origin, a proxy's or a captive portal's page, and an
@@ -213,8 +213,8 @@ so it could not serve this right now". Each with the whole chain under it, from
 
 Up to #4815 the enroll's request had no timeout at all: its client was the
 shared builder with nothing added. A network that accepts the connection and
-never answers (a TLS-inspecting middlebox or a proxy that holds the connection
-open, a half-open path) left the Enroll row on its hourglass, with no words and
+never answers (a TLS-inspecting middlebox, a proxy that keeps the connection, a
+path whose far end is gone) left the Enroll row on its hourglass, with no words and
 no Retry, for as long as the person waited. Two other requests, the Welcome
 page's features fetch and the opt-in diagnostics' send, built their clients
 beside the shared builder.
@@ -278,21 +278,17 @@ get a new one (or pair again) and Retry." (`MAY_HAVE_SPENT_THE_TOKEN`,
 `failure.rs:199`). A request that ran out in its connect phase sent nothing,
 says nothing of the token, and its Retry can use it.
 
-<!-- #4815 open decision: the single-use token on a Retry after a lost answer.
-     The paragraph below states the default this build ships; replace it with the
-     decision once it is made. -->
-**The token on that Retry (open, #4815).** No enroll path in the wizard can mint
-a fresh token by itself: Setup has no sign-in, and a pairing delivers its token
-once (`crates/agent-core/src/pairing.rs:21`). So, as built, every path's Retry
-sends the same token, and the words above say what to do when the server answers
-that it was used. A lost answer leaves nothing to clean up: an enroll with a new
-token for the same machine refreshes the row the lost one made
-(`crates/modules/fleet/src/agent.rs:404-410`). Whether a Retry should instead get
-a new token, or the server answer a repeat of the same token for the same
-machine as it answered the first, is the open decision; the second needs a
-binding to the client that sent the first request, or a spent token would work
-again for anyone who holds it.
-<!-- end #4815 open decision -->
+**The token on that Retry.** No enroll path in the wizard can mint a fresh token
+by itself: Setup has no sign-in, and a pairing delivers its token once
+(`crates/agent-core/src/pairing.rs:21`). So every path's Retry sends the same
+token. A Retry that the server refuses as the token's second use, after a
+timeout that came once the request was sent, is fixed with a new token, or with
+a new pairing, as the words above say. A lost answer leaves nothing to clean up:
+an enroll with a new token for the same machine refreshes the row the lost one
+made (`crates/modules/fleet/src/agent.rs:404-410`). The server does not answer a
+repeat of a spent token as it answered the first: without a binding to the
+client that sent the first request, a spent token would work again for anyone
+who holds it and knows the machine id, which is no secret.
 
 ## Enrollment — what every path does
 

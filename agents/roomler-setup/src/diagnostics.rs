@@ -49,7 +49,7 @@ use wizard_shared::http::Bound;
 
 /// How long one send may take, its connect phase as long as the whole. A
 /// step never waits on it, but a wizard that exits right after its last
-/// boundary should not hold a socket open for long either.
+/// boundary should not keep a socket for long either.
 pub const SEND_BOUND: Bound = Bound::new(Duration::from_secs(3), Duration::from_secs(3));
 
 /// The path every record is posted to, under the enrolling server's origin.
