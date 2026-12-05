@@ -298,32 +298,38 @@ async fn run_flow_dc(
     // reports UDP throughput. Datagram bytes (not framed) = the true payload.
     let _gauge = FlowGauge::new(session.clone());
 
-    let reason = loop {
-        tokio::select! {
-            out = outbound_rx.recv() => match out {
-                Some(dg) => {
-                    if let Err(e) = send_udp_datagram_dc(&dc, flow_id, &dg).await {
-                        debug!(%session_id, flow_id, %e, "udp flow DC send failed");
-                        break CloseReason::IoError;
+    let reason = {
+        // The flow's end, taken once for the whole loop; it latches, so an
+        // end that fired before the loop or between two turns still breaks it.
+        let ended = live.end().ended();
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                out = outbound_rx.recv() => match out {
+                    Some(dg) => {
+                        if let Err(e) = send_udp_datagram_dc(&dc, flow_id, &dg).await {
+                            debug!(%session_id, flow_id, %e, "udp flow DC send failed");
+                            break CloseReason::IoError;
+                        }
+                        session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
                     }
-                    session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                }
-                None => break CloseReason::ClientShutdown,
-            },
-            inb = from_dc.recv() => match inb {
-                Some(bytes) => {
-                    if let Some(dg) = deframe_udp_datagram(&bytes) {
-                        session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                        let framed = crate::socks5::encode_udp_datagram(&host, port, dg);
-                        if let Err(e) = relay.send_to(&framed, app_src).await {
-                            debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
+                    None => break CloseReason::ClientShutdown,
+                },
+                inb = from_dc.recv() => match inb {
+                    Some(bytes) => {
+                        if let Some(dg) = deframe_udp_datagram(&bytes) {
+                            session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
+                            let framed = crate::socks5::encode_udp_datagram(&host, port, dg);
+                            if let Err(e) = relay.send_to(&framed, app_src).await {
+                                debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
+                            }
                         }
                     }
-                }
-                None => break CloseReason::Eof,
-            },
-            () = live.end().ended() => break CloseReason::ServerTerminated,
-            _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+                    None => break CloseReason::Eof,
+                },
+                () = &mut ended => break CloseReason::ServerTerminated,
+                _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+            }
         }
     };
 
@@ -375,36 +381,41 @@ async fn run_flow_quic(
     // P3b-4: active_flows gauge + per-datagram byte accounting (see run_flow_dc).
     let _gauge = FlowGauge::new(session.clone());
 
-    let reason = loop {
-        tokio::select! {
-            out = outbound_rx.recv() => match out {
-                Some(dg) => {
-                    if let Err(e) = quic_write_datagram(&mut send, &dg).await {
-                        debug!(%session_id, flow_id, %e, "udp flow quic write failed");
+    let reason = {
+        // As in `run_flow_dc`: the flow's end, taken once for the whole loop.
+        let ended = live.end().ended();
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                out = outbound_rx.recv() => match out {
+                    Some(dg) => {
+                        if let Err(e) = quic_write_datagram(&mut send, &dg).await {
+                            debug!(%session_id, flow_id, %e, "udp flow quic write failed");
+                            break CloseReason::IoError;
+                        }
+                        session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
+                    }
+                    None => break CloseReason::ClientShutdown,
+                },
+                inb = quic_read_datagram(&mut recv) => match inb {
+                    Ok(Some(dg)) => {
+                        session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
+                        let framed = crate::socks5::encode_udp_datagram(&host, port, &dg);
+                        if let Err(e) = relay.send_to(&framed, app_src).await {
+                            debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
+                        }
+                    }
+                    Ok(None) => break CloseReason::Eof,
+                    Err(e) => {
+                        debug!(%session_id, flow_id, %e, "udp flow quic read failed");
                         break CloseReason::IoError;
                     }
-                    session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                }
-                None => break CloseReason::ClientShutdown,
-            },
-            inb = quic_read_datagram(&mut recv) => match inb {
-                Ok(Some(dg)) => {
-                    session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                    let framed = crate::socks5::encode_udp_datagram(&host, port, &dg);
-                    if let Err(e) = relay.send_to(&framed, app_src).await {
-                        debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
-                    }
-                }
-                Ok(None) => break CloseReason::Eof,
-                Err(e) => {
-                    debug!(%session_id, flow_id, %e, "udp flow quic read failed");
-                    break CloseReason::IoError;
-                }
-            },
-            // The stream's halves drop with this function: the exit reads the
-            // end as the stream's finish.
-            () = live.end().ended() => break CloseReason::ServerTerminated,
-            _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+                },
+                // The stream's halves drop with this function: the exit reads
+                // the end as the stream's finish.
+                () = &mut ended => break CloseReason::ServerTerminated,
+                _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+            }
         }
     };
     drop(live);
