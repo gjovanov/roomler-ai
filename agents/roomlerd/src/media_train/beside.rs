@@ -10,25 +10,41 @@
 //! stream it is not alone. [`Beside`] drives the same machine, its samples,
 //! rounds, runs and dispersion ([`Train`]'s own helpers), through a step of its
 //! own, which changes five things (P3's design, §2.4):
-//! - It starts from the stream's rate, the in-flight budget's, not from the
-//!   window: the first round's target is a quarter above it ([`Given`]).
+//! - It starts from the stream, not from the window ([`Given`]): its pace
+//!   from the in-flight budget's rate, its pipe from what the stream
+//!   delivered over the acknowledgement clock's newest window.
 //! - It counts the association's bytes, acknowledged, in flight and pending,
 //!   the stream's and its own together. It writes padding only to top a
 //!   round's offered bytes up to the round's target, so the stream's bytes
 //!   count first, and a round whose stream bytes alone pass the target writes
 //!   no padding and is judged all the same.
-//! - Its target grows by a quarter a round at most, from what the association
-//!   offered over the two rounds before (D43's gentler growth: doubling
-//!   overflows a queue shorter than half the pipe, and here a stream lives
-//!   behind it).
+//! - FR-148 D95 (R1′, R1″, R1‴): what it keeps in flight follows what the
+//!   link was shown to carry ([`Beside::pipe`]). Each sample proves J, what
+//!   its packet left in flight less two messages, carried in the time it
+//!   stood, both halves read by the association at the packet's departure,
+//!   and the pipe grows to F times J and a message, F the least and
+//!   [`STANDING`] over that time ([`Beside::judge`]); the pipe starts at the
+//!   same rule applied to what the stream delivered over the acknowledgement
+//!   clock's newest window ([`start_pipe`]); samples over the slack
+//!   of packets within the pipe judge it full, and two full judgements in a
+//!   row are the plateau. So a frame waits behind the probe for [`STANDING`],
+//!   a message's serialisation and the one padding message ahead of it at
+//!   most, by construction, in every round and at every round trip, before
+//!   any stop fires.
+//! - Its target, the padding's pace, grows by a quarter a round at most, from
+//!   what the association offered over the two rounds before (D43's gentler
+//!   growth), so that the pipe, and not the pace, holds the writer wherever
+//!   the path has room.
 //! - It judges rounds against the session's least acknowledgement delay from
 //!   the first round ([`Given::least`]): O29's case, a stall before the first
-//!   SACK inflating the least, does not arise.
-//! - The stream is variable. The in-flight cap leaves room above the target's
-//!   pipe for the stream's next frame ([`Seen::frame`]); padding goes only
-//!   into an empty pending queue, a message a step, so a frame written during
-//!   a probe waits behind one padding message at most; and an event the writer
-//!   saw ([`Events`]) stops the probe at its next step.
+//!   SACK inflating the least, does not arise. The delay stop stays as the
+//!   open train's, the safety stop: under the pipe the probe's own queue
+//!   cannot reach it, so a stand there is the link moving under the probe.
+//! - The stream is variable. The in-flight cap leaves room above the pipe for
+//!   the stream's next frame ([`Seen::frame`]); padding goes only into an
+//!   empty pending queue, a message a step, so a frame written during a probe
+//!   waits behind one padding message at most; and an event the writer saw
+//!   ([`Events`]) stops the probe at its next step.
 //!
 //! It never restores the window: the restore needs nothing pending and
 //! nothing in flight, which a running stream never gives. Its [`Exit`] lowers
@@ -40,28 +56,37 @@
 //! The open-time train is untouched: [`Train::step`], its helpers and every
 //! constant it reads are as they were, and this module only calls the
 //! helpers. The mode never engages the train's cap on trial or its claims
-//! (`Train::judge`): beside a stream the cap is the target's from the first
-//! step, so no round is held at a cap and `close_round` judges delay alone.
+//! (`Train::judge`): beside a stream the cap is the pipe's from the first
+//! step, so no round is held at a cap and `close_round` judges delay alone;
+//! its plateau, the open train's 10 % rule, never fires here, and the pipe's
+//! own judgement ends a probe on `plateau` instead.
 
 use std::time::Duration;
 
 use webrtc::sctp::association::delivery::Delivery;
-use webrtc::sctp::association::gauges::Gauges;
+use webrtc::sctp::association::gauges::{AckSample, Gauges};
 use webrtc::sctp::association::pacer::WHOLE;
 use webrtc::sctp::association::windows::{Lowered, RestoreRefusal, Windows};
 
 use super::{
-    BUDGET, CAP_FLOOR_MESSAGES, DEADLINE, DEADLINE_LEAD, DELAYED_ACK, Pace, Pacing, QUEUE_FLOOR,
-    Round, STANDING, Start, Stop, Train, Unit, bytes_in, rate, wire_bytes,
+    BUDGET, CAP_FLOOR_MESSAGES, DEADLINE, DEADLINE_LEAD, DELAYED_ACK, EARLY_SPAN, PLATEAU_ROUNDS,
+    Pace, Pacing, QUEUE_FLOOR, ROUND_SAMPLES, Round, SACK_PACKETS, STANDING, Start, Stop, Train,
+    Unit, bytes_in, rate, time_of, wire_bytes,
 };
 
 /// A round's target over the round before's, at most: five quarters (D43's
-/// gentler growth, P3's design §2.4).
+/// gentler growth, P3's design §2.4). F, the pipe's growth over a judged
+/// sample's proof, is never more ([`factor_of`]).
 const GROWTH: (u64, u64) = (5, 4);
 
-/// The most rounds [`padding_budget`] counts: a quarter a round passes any
-/// top within them.
-const PLANNED_ROUNDS: u32 = 64;
+/// The most pipes [`padding_budget`] plans: F's least above 1 passes any top
+/// within them, or [`BUDGET`] is spent first.
+const PLANNED_PIPES: u32 = 256;
+
+/// The padding message a plan counts in ([`padding_budget`]), bytes: SCTP's
+/// largest DATA payload in a 1,228-byte packet, the association's default,
+/// before a probe reads its own from the gauges.
+pub const PLAN_MESSAGE: u64 = 1_200;
 
 /// The most the padding meter holds past the stream's next frame, in
 /// messages ([`Beside::meter`]), and all it holds after a pause: one
@@ -88,8 +113,11 @@ pub const RECOVERY_WAIT: Duration = Duration::from_millis(2 * DEADLINE.as_millis
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Given {
     /// The stream's rate, bits a second of SCTP payload: the in-flight
-    /// budget's (`media_inflight::Budget::rate_bps`). The first round's target
-    /// is a quarter above it.
+    /// budget's (`media_inflight::Budget::rate_bps`), which holds the most
+    /// of the acknowledgement clock's figures over application-limited
+    /// seconds. The first round's target, the padding's pace, is a quarter
+    /// above it, and the slack ([`Beside::slack`]) reads a message at it;
+    /// the pipe never starts from it ([`Given::delivered`]).
     pub rate_bps: u64,
     /// The session's least acknowledgement delay (`media_inflight::Budget::least`):
     /// every round is judged against it from the first, and a lower sample
@@ -97,9 +125,16 @@ pub struct Given {
     pub least: Duration,
     /// The most the plan would use if the path carried it, bits a second of
     /// SCTP payload: the want's `top` (P3's design §2.1). The padding budget
-    /// is what the targets add above `rate_bps` over the rounds they take to
-    /// reach it ([`padding_budget`]).
+    /// is what the pipes add above the stream's own until each is judged,
+    /// over the judgements they take to reach it ([`padding_budget`]).
     pub top_bps: u64,
+    /// FR-148 D95 (R1″) — what the stream itself delivered: the
+    /// acknowledgement clock's newest figure
+    /// (`media_inflight::Budget::newest`), B bytes acknowledged over the
+    /// budget's last window W, a second or longer. The pipe starts from it
+    /// ([`start_pipe`]), and the plan from the same pipe; a rate a hold or
+    /// the opening keeps never enters the pipe.
+    pub delivered: (u64, Duration),
 }
 
 /// An event that stops a probe beside a stream at its next step: the writer
@@ -202,11 +237,15 @@ impl Ended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probed {
     /// The best whole round's delivery rate, or the run's that stopped it on
-    /// `delay`, as the train's (`Reading::low_bps`).
+    /// `delay`, as the train's (`Reading::low_bps`). At `plateau`, the most
+    /// a sample proved the link carries (D95's J over the time it stood);
+    /// the stream's where none was.
     pub low_bps: u64,
     /// The offered rate of the round that pushed back with a standing queue
     /// and delivered less than it was offered; `None` otherwise, on a floor,
-    /// and where it would be below the low edge (P-c).
+    /// and where it would be below the low edge (P-c). At `plateau`, the
+    /// rate the full pipe offered over the least and the slack, which the
+    /// link did not carry: the bracket is then about F wide.
     pub high_bps: Option<u64>,
     pub ended: Ended,
     /// The low edge is only a floor: every end but `delay`, `plateau` and
@@ -226,6 +265,11 @@ pub struct Probed {
     /// The rate it started from, and its last round's target.
     pub start_bps: u64,
     pub target_bps: u64,
+    /// D95 — the rate of the pipe at the stop, over the least and
+    /// [`STANDING`]; and the most a sample proved the link carries (`None`
+    /// where no sample was).
+    pub pipe_bps: u64,
+    pub judged_bps: Option<u64>,
     /// The least acknowledgement delay its rounds were judged against: the
     /// session's, or a lower sample's.
     pub least: Duration,
@@ -236,6 +280,10 @@ pub struct Probed {
     /// The offered rate of the round that ended it: the closed round that
     /// pushed back, or the round in progress at the stop.
     pub round_offered_bps: u64,
+    /// FR-148 P3-3 (R3) — at a `loss` end, the rate offered in the round
+    /// that lost (`round_offered_bps`): a policer's high edge, the least that
+    /// pushed back. `None` at every other end.
+    pub lost_at_bps: Option<u64>,
     /// Fast retransmissions and T3-rtx expiries during the probe.
     pub fast_retransmits: u64,
     pub t3_expiries: u64,
@@ -293,6 +341,22 @@ pub struct Beside {
     /// The largest round least delay over the least so far.
     queue: Option<Duration>,
     stopped: Option<Probed>,
+    /// D95 — the pipe, bytes: what the padding keeps in flight within
+    /// ([`Beside::pipe`]); and the most the samples proved the link carries,
+    /// bytes a second: J, what a sample's packet left in flight less two
+    /// messages, over the time it stood ([`Beside::judge`]).
+    pipe: u64,
+    judged: Option<u64>,
+    /// The pipe's full judgement in progress: its samples over the slack so
+    /// far and the step of its first; and its full judgements in a row.
+    full: Option<(u32, Duration)>,
+    fulls: u32,
+    /// The plateau's edges, bytes a second: J's best carried rate, and the
+    /// full pipe's offered rate ([`Beside::edge`]).
+    bracket: Option<(u64, u64)>,
+    /// The J and the F of the pipe's last growth: the pipe is a message and
+    /// F times J.
+    grown: Option<(u64, (u64, u64))>,
 }
 
 impl Beside {
@@ -301,12 +365,20 @@ impl Beside {
     pub fn new(max_payload: u32, given: Given) -> Self {
         let mut train = Train::new(max_payload);
         train.min = (given.least > Duration::ZERO).then_some(given.least);
+        let least = train.min.unwrap_or(QUEUE_FLOOR);
         let round = given.least.max(QUEUE_FLOOR) + STANDING;
         // At least a message a round, so that a stream too thin to have a
         // rate still gives the target something to grow from.
         let start_rate = (given.rate_bps / 8).max(rate(train.msg, round));
         let first_target = grow(start_rate);
-        let budget = padding_budget(start_rate, given.top_bps / 8, given.least);
+        let budget = padding_budget(given.delivered, given.top_bps / 8, given.least);
+        // D95 (R1″): the start obeys D95's bound as every growth does, from
+        // what the stream itself delivered over the clock's newest window.
+        // The held rate stood a queue the link never carried: on the
+        // harness's relay it read 0.95 and 0.99 of the link at 80 and 150 ms
+        // where the stream delivered 0.77, and every frame over the bar fell
+        // in a probe's first 130 ms, its pipe still the start's.
+        let pipe = start_pipe(given.delivered, least, train.msg);
         Self {
             train,
             start_rate,
@@ -324,6 +396,12 @@ impl Beside {
             frame: 0,
             queue: None,
             stopped: None,
+            pipe,
+            judged: None,
+            full: None,
+            fulls: 0,
+            bracket: None,
+            grown: None,
         }
     }
 
@@ -356,10 +434,29 @@ impl Beside {
         })
     }
 
-    /// The in-flight cap: the target's pipe ([`Beside::pipe`]), and room above
-    /// it for the stream's next frame at the size the last step was told.
+    /// The in-flight cap: the pipe ([`Beside::pipe`]), and room above it for
+    /// the stream's next frame at the size the last step was told and for
+    /// the acknowledgement clock's grain. The receiver acknowledges every
+    /// second packet, and a frame's odd last one when the next frame's first
+    /// comes, so what the stream has in flight when a frame is written
+    /// stands up to [`SACK_PACKETS`] messages over where the padding left
+    /// it, and those bytes wait in no queue. Under D95 the pipe holds the
+    /// writer, so what is in flight stands at the pipe when a frame comes:
+    /// with the frame's room alone, the model at 4 Mbit/s and 250 ms held a
+    /// frame's last message under the cap and ended on `no_room` 170 ms in,
+    /// before its first sample.
     pub fn cap(&self) -> u64 {
-        self.pipe().saturating_add(self.frame)
+        self.pipe()
+            .saturating_add(self.frame)
+            .saturating_add(SACK_PACKETS * self.train.msg)
+    }
+
+    /// FR-148 P3-3 (R4) — the association's acknowledged bytes once all it
+    /// was offered up to the probe's last step is acknowledged, its padding
+    /// among them: its span ends there. `None` before its first step.
+    pub fn written_through(&self) -> Option<u64> {
+        let start = self.train.start?;
+        Some(start.acked.saturating_add(self.offered))
     }
 
     /// Whether a frame of `len` bytes, written with `inflight` bytes in
@@ -368,11 +465,132 @@ impl Beside {
         self.stopped.is_some() || inflight.saturating_add(len) <= self.cap()
     }
 
-    /// The target's pipe: what the round's target carries in the least round
-    /// trip and [`STANDING`] (P3's design §4, the T3 row), never under
-    /// [`CAP_FLOOR_MESSAGES`]. Padding keeps what is in flight within it.
+    /// D95 — the pipe: what the padding keeps in flight within, never under
+    /// [`CAP_FLOOR_MESSAGES`]. It starts at a message and F₀ times what the
+    /// stream delivered over the least ([`start_pipe`]), and is never more
+    /// than F times J and a message, J what a sample proved
+    /// ([`Beside::judge`]): the same bound from the start on.
     fn pipe(&self) -> u64 {
-        bytes_in(self.target, self.least() + STANDING).max(CAP_FLOOR_MESSAGES * self.train.msg)
+        self.pipe
+    }
+
+    /// The rate a pipe of `bytes` carries over the least and [`STANDING`],
+    /// bytes a second: the `pipe_bps` a reading reports.
+    fn carried(&self, bytes: u64) -> u64 {
+        rate(bytes, self.least() + STANDING)
+    }
+
+    /// The plateau's high edge for a full pipe of `bytes`, bytes a second:
+    /// its offered rate over the least and the slack, the round trip its
+    /// samples passed, so a rate the link did not carry. The low edge is
+    /// J's best carried rate ([`Beside::judge`]), which the link did.
+    fn edge(&self, bytes: u64) -> u64 {
+        rate(bytes, self.least() + self.slack())
+    }
+
+    /// D95's slack, the plateau's: what a sample stands over the least with
+    /// no queue. The sample is the second packet of a SACK's pair, and a
+    /// pair written in one step reads the first's serialisation ahead of
+    /// it, the one [`Train::standing`] counts at the train's estimate; here
+    /// at the most of that estimate and the rate the probe started from,
+    /// that rate before any estimate. It judges nothing the pipe's growth
+    /// needs ([`Beside::judge`]).
+    fn slack(&self) -> Duration {
+        time_of(self.train.msg, self.start_rate.max(self.train.estimate()))
+    }
+
+    /// D95 items 2 to 4 — `sample`, the sample of the least delay among the
+    /// SACKs this step took (`Gauges::ack_sample_min`), at `at`.
+    ///
+    /// Growth. Every sample proves something, at once, whatever it stood.
+    /// The sample is one packet's, read at one instant (R1‴). Where the
+    /// association stamps a chunk's first transmission, when the cap and
+    /// the pacer's tokens let it leave at t₀, it records what was in flight
+    /// ahead of it: the user data of the chunks sent and not yet
+    /// acknowledged, cumulatively or in a gap block, those marked for
+    /// retransmission among them. The SACK that finds it the newest chunk
+    /// sent once that it acknowledges gives its delay s, and that count and
+    /// its own length, lo, as one pair. Each byte of lo left by t₀, and is
+    /// acknowledged by t₀ + s. So each crossed the bottleneck by t₀ + s − r,
+    /// r the path's return from the bottleneck to the sender, and after
+    /// t₀ − r, or its SACK would have come back by t₀ and it would not be
+    /// counted, but for h, the packet the receiver holds unacknowledged (it
+    /// acknowledges every second packet, and a packet carries one message's
+    /// chunk at most).
+    /// That window is s long, and a FIFO bottleneck at the link's rate C
+    /// finishes C·s bytes in it and b, the packet it began before the
+    /// window. So J = lo − 2·msg ≤ lo − h − b ≤ C·s: J stood s at C at most,
+    /// C ≥ J/s (J's carried rate), and the pipe grows to a message and F·J
+    /// where that is more, F = (least + [`STANDING`])/s ([`factor_of`]): it
+    /// stands at most C·(least + STANDING) and a message, C·(least +
+    /// STANDING + m) over the path, m a message's serialisation, in every
+    /// step and whatever held the writer. Both halves are the packet's own,
+    /// so the proof no longer depends on when the padding leaves: the
+    /// pacer's tokens can hold a padding message, and what is acknowledged
+    /// while they do is not counted in flight. Read at the step that wrote
+    /// the message instead, a hold under a step counted it, and J read 1.045
+    /// times the link on the model
+    /// (`a_padding_message_the_pacer_held_is_sampled_at_its_departure`) and
+    /// 1.052 on the harness. A SACK that
+    /// waited on the way back, or one that acknowledges the packet in a gap
+    /// block past a chunk lost ahead of it, leaves bytes in lo that did not
+    /// cross in the window: a steady return path is assumed, and a loss
+    /// ends the probe. With h alone, J = lo − msg, the low edges read up to
+    /// 1.088 times the link on the model at 20 ms, 1.024 at 80 and 1.013 at
+    /// 150 with the exact pair: b is needed too. The design's judgement, J
+    /// the pipe the samples of packets sent while it held the writer stood within a slack of the least,
+    /// is the case s ≤ least + slack, and needs those packets: a bursty
+    /// stream leaves what is in flight under the pipe where the padding
+    /// refills it and over it after each frame, a frame's packets queue
+    /// behind their own frame, and at 4 Mbit/s and 80 ms the pipe never
+    /// grew again after 186 ms. A sample under the pipe proves too little
+    /// to grow it, so a round the pipe did not hold proves nothing.
+    ///
+    /// The plateau. A full judgement is [`ROUND_SAMPLES`] samples that
+    /// stood over the slack ([`Beside::slack`]), of packets that left
+    /// within the pipe, over the span a run stands over: the least of them
+    /// over it. Any clean sample starts it again, so two full judgements
+    /// with a clean one between them are not in a row; a frame's packets
+    /// queue behind their own frame, so only the packet that drains the
+    /// queue, a clean one, tells the pipe has room. True at
+    /// [`PLATEAU_ROUNDS`] full judgements in a row: the plateau, its edges
+    /// kept, J's best carried rate and the full pipe's offered rate.
+    fn judge(&mut self, sample: AckSample, at: Duration) -> bool {
+        let Some(least) = self.train.min else {
+            return false;
+        };
+        let (s, lo) = (sample.delay, sample.inflight);
+        let pipe = self.pipe;
+        let j = lo.saturating_sub(2 * self.train.msg);
+        let carried = rate(j, s);
+        self.judged = Some(self.judged.map_or(carried, |r| r.max(carried)));
+        let f = factor_of(least, s);
+        let reach = self.train.msg.saturating_add(times(j, f));
+        if reach > pipe {
+            self.pipe = reach;
+            self.grown = Some((j, f));
+        }
+        if s.saturating_sub(least) <= self.slack() {
+            self.fulls = 0;
+            self.full = None;
+            return false;
+        }
+        if lo > pipe {
+            return false;
+        }
+        let (n, first) = self.full.get_or_insert((0, at));
+        *n += 1;
+        if *n < ROUND_SAMPLES || at.saturating_sub(*first) < (least / 2).max(EARLY_SPAN) {
+            return false;
+        }
+        self.full = None;
+        self.fulls += 1;
+        if self.fulls < PLATEAU_ROUNDS {
+            return false;
+        }
+        let low = self.judged.unwrap_or(self.start_rate);
+        self.bracket = Some((low, self.edge(pipe).max(low)));
+        true
     }
 
     /// The least acknowledgement delay rounds are judged against.
@@ -441,19 +659,25 @@ impl Beside {
         let offered = sent.saturating_add(gauges.pending_bytes).max(self.offered);
         self.sent = sent;
         self.offered = offered;
+        let acked_before = self.train.last_acked;
         if self.train.sends.last().is_none_or(|&(_, s)| sent > s) {
             self.train.sends.push((at, sent));
         }
         self.meter(at);
-        let step_acked = acked.saturating_sub(self.train.last_acked);
+        let step_acked = acked.saturating_sub(acked_before);
         // A SACK of one message is a lone packet's, and may have waited for
         // the receiver's delayed acknowledgement: it is not a sample.
         let mut ran = false;
+        let mut sampled = None;
         if step_acked > msg
             && let Some(s) = gauges.ack_delay_min
         {
             self.train.sample(s);
             ran = self.train.extend_run(s, at, acked, sent);
+            // D95 (R1‴): the pipe's judgement reads the least-delay
+            // sample's two halves, one packet's, as the association paired
+            // them.
+            sampled = gauges.ack_sample_min;
         }
         if step_acked > 0 {
             self.train.last_acked = acked;
@@ -506,6 +730,15 @@ impl Beside {
             self.note_queue(self.train.run.map(|r| r.min));
             return self.end(Ended::Stop(Stop::Delay), at, gauges, run_offered);
         }
+        // D95: the pipe's judgement, after the delay stop and before the
+        // deadline and the budget, so a plateau found in their step is the
+        // push-back it is.
+        if let Some(sample) = sampled
+            && self.judge(sample, at)
+        {
+            let bps = self.round_bps(at);
+            return self.end(Ended::Stop(Stop::Plateau), at, gauges, bps);
+        }
         let elapsed = at.saturating_sub(start.at);
         let lead = DEADLINE_LEAD.max(2 * at.saturating_sub(self.train.last_at));
         if elapsed + lead >= DEADLINE {
@@ -528,10 +761,14 @@ impl Beside {
 
     /// The padding of one step. Only into an empty pending queue, one message
     /// at most: a frame written next waits behind one padding message at
-    /// most, and the pacer never holds padding a frame could queue behind.
-    /// Only while what is in flight leaves room for it within the target's
-    /// pipe: the cap's room above the pipe stays the frame's. And only while
-    /// the meter holds a message: the stream's bytes count first.
+    /// most. The pacer's tokens can hold that message, up to a step where
+    /// the writer's step is long, and a frame written meanwhile waits behind
+    /// it for them; D95's proof does not depend on when it leaves, since the
+    /// association reads what it left with at its departure
+    /// ([`Beside::judge`]). Only while what is in flight leaves room for it
+    /// within the pipe (D95): the cap's room above the pipe stays the
+    /// frame's. And only while the meter holds a message: the stream's bytes
+    /// count first.
     fn pad(&mut self, at: Duration, gauges: &Gauges) -> BesideStep {
         let msg = self.train.msg;
         self.train.last_at = at;
@@ -625,12 +862,19 @@ impl Beside {
             first_window: 0,
         });
         let floor_only = !ended.is_push_back();
-        let low_bps = self.train.best * 8;
-        let high_bps = self
-            .train
-            .high
-            .map(|h| h * 8)
-            .filter(|&h| !floor_only && h >= low_bps);
+        let (low_bps, high_bps) = match self.bracket.filter(|_| ended == Ended::Stop(Stop::Plateau))
+        {
+            Some((low, high)) => (low * 8, Some(high * 8)),
+            None => {
+                let low_bps = self.train.best * 8;
+                let high_bps = self
+                    .train
+                    .high
+                    .map(|h| h * 8)
+                    .filter(|&h| !floor_only && h >= low_bps);
+                (low_bps, high_bps)
+            }
+        };
         let probed = Probed {
             low_bps,
             high_bps,
@@ -644,9 +888,12 @@ impl Beside {
             offered_bytes: self.offered.saturating_sub(self.offered_at_start),
             start_bps: self.start_rate * 8,
             target_bps: self.target * 8,
+            pipe_bps: self.carried(self.pipe) * 8,
+            judged_bps: self.judged.map(|r| r * 8),
             least: self.least(),
             queue: self.queue,
             round_offered_bps: round_offered * 8,
+            lost_at_bps: (ended == Ended::Stop(Stop::Loss)).then_some(round_offered * 8),
             fast_retransmits: gauges
                 .fast_retransmits
                 .saturating_sub(start.fast_retransmits),
@@ -668,31 +915,93 @@ fn micro(bytes: u64) -> i128 {
     i128::from(bytes) * 1_000_000
 }
 
-/// FR-148 P3-2 — the padding a probe beside a stream writes at most, bytes:
-/// what its targets add above the stream's `start` (bytes a second) over the
-/// rounds they take to reach `top` (bytes a second), a quarter more a round,
-/// each round the least round trip and [`STANDING`] long ([`QUEUE_FLOOR`]
-/// where no least is given); never more than D38's [`BUDGET`]. It is P3's
-/// design's per-probe budget (§2.1), "the target curve's surplus over its
-/// planned rounds", counted to the round whose target reaches the top: from
-/// 2 Mbit/s to three times that at 100 ms, 145 kB; from 0.4 Mbit/s to twice
-/// that at 250 ms, 42 kB (the design wrote 130 and 22, counting the rounds
-/// to the round before).
-pub fn padding_budget(start: u64, top: u64, least: Duration) -> u64 {
-    let round = if least > Duration::ZERO {
+/// D95's F for a sample that stood `s`, as `(numerator, denominator)`: the
+/// least and [`STANDING`] over `s` ([`Beside::judge`]), never more than
+/// [`GROWTH`], and under 1 for a sample that stood STANDING or more over the
+/// least, which still proves what it carried.
+fn factor_of(least: Duration, s: Duration) -> (u64, u64) {
+    let num = (least + STANDING).as_micros();
+    let den = s.as_micros().max(1);
+    if num * u128::from(GROWTH.1) >= den * u128::from(GROWTH.0) {
+        GROWTH
+    } else {
+        (
+            u64::try_from(num).unwrap_or(u64::MAX),
+            u64::try_from(den).unwrap_or(u64::MAX),
+        )
+    }
+}
+
+/// `bytes` times `num` over `den`.
+fn times(bytes: u64, (num, den): (u64, u64)) -> u64 {
+    let v = u128::from(bytes) * u128::from(num) / u128::from(den.max(1));
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
+/// FR-148 D95 (R1″) — the pipe a probe starts from, bytes: D95's growth
+/// ([`Beside::judge`]) applied to what the stream itself delivered,
+/// `(B, W)`, the acknowledgement clock's newest figure ([`Given::delivered`]),
+/// at the least `least` and messages of `msg` bytes.
+///
+/// The bytes newly acknowledged over W crossed the bottleneck in a window W
+/// long, but for the message the bottleneck began before it and the one the
+/// receiver held unacknowledged at a reading: B − 2·msg ≤ C·W, C the link's
+/// payload rate. So J₀ = (B − 2·msg)·L/W ≤ C·L, and with F₀ = (L +
+/// [`STANDING`])/L ([`factor_of`] at s = L, at most [`GROWTH`]) the pipe, a
+/// message and F₀·J₀, stands at most C·(L + STANDING) and a message: the
+/// bound every growth keeps, by the same proof, with the same two messages
+/// off. It assumes a steady acknowledgement path across W. Where the stream
+/// delivers its held rate and L ≥ 4·STANDING, it is that rate's pipe over L
+/// and STANDING, one message more, and 2·msg·(L + STANDING)/W less; under
+/// 40 ms GROWTH caps F₀ and it is lower; an application-limited stream
+/// starts lower. Never under [`CAP_FLOOR_MESSAGES`].
+pub fn start_pipe((bytes, over): (u64, Duration), least: Duration, msg: u64) -> u64 {
+    let j = u128::from(bytes.saturating_sub(2 * msg)) * least.as_micros() / over.as_micros().max(1);
+    let j = u64::try_from(j).unwrap_or(u64::MAX);
+    msg.saturating_add(times(j, factor_of(least, least)))
+        .max(CAP_FLOOR_MESSAGES * msg)
+}
+
+/// FR-148 P3-3 (R2, D95) — the padding a probe beside a stream writes at
+/// most, bytes: what each pipe it plans keeps in flight above the stream's
+/// own pipe (what it `delivered`, `(B, W)`, at its rate over the least)
+/// until that pipe is judged, over the pipes it takes to reach `top` (bytes
+/// a second), and the last one's [`PLATEAU_ROUNDS`] full judgements; never
+/// more than D38's [`BUDGET`]. The plan is the probe's own growth on a path
+/// that carries the top: the first pipe the start's ([`start_pipe`], as
+/// [`Beside::new`] starts it), and each after it F above the one before
+/// ([`factor_of`]) for a sample that stood a [`PLAN_MESSAGE`]'s serialisation
+/// over the least, a pair's second packet on an idle link, at what the pipe
+/// before delivers over the least as its best round would read it. A pipe's
+/// judgement comes about a least round trip after it filled, so it keeps its
+/// surplus in flight about that long: P3's design's per-probe budget (§2.1),
+/// the pipes' surplus over their planned judgements. Where F is not above 1
+/// (D95 item 7, a slow link), the plan is the start's pipe and its
+/// judgements. [`QUEUE_FLOOR`] is the least where none is given.
+/// `Schedule::decide` checks the minute's share against the same plan.
+pub fn padding_budget(delivered: (u64, Duration), top: u64, least: Duration) -> u64 {
+    let least = if least > Duration::ZERO {
         least
     } else {
         QUEUE_FLOOR
-    } + STANDING;
-    let (mut target, mut sum) = (start, 0_u64);
-    for _ in 0..PLANNED_ROUNDS {
-        target = grow(target);
-        sum = sum.saturating_add(bytes_in(target.saturating_sub(start), round));
-        if target >= top || sum >= BUDGET {
+    };
+    let round = least + STANDING;
+    let start = rate(delivered.0, delivered.1);
+    let stream = bytes_in(start, least);
+    let top_pipe = bytes_in(top, round);
+    let mut pipe = start_pipe(delivered, least, PLAN_MESSAGE);
+    let mut sum = 0_u64;
+    for _ in 0..PLANNED_PIPES {
+        sum = sum.saturating_add(pipe.saturating_sub(stream));
+        let m = time_of(PLAN_MESSAGE, rate(pipe, least).max(start));
+        let f = factor_of(least, least + m);
+        if pipe >= top_pipe || f.0 <= f.1 || sum >= BUDGET {
             break;
         }
+        pipe = times(pipe, f);
     }
-    sum.min(BUDGET)
+    let plateau = u64::from(PLATEAU_ROUNDS).saturating_mul(pipe.saturating_sub(stream));
+    sum.saturating_add(plateau).min(BUDGET)
 }
 
 /// How a probe beside a stream ended its hold on the association

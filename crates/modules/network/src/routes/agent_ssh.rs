@@ -1016,11 +1016,23 @@ pub async fn set_policy(
         &agent.ssh_policy.allowed_role_ids,
     )
     .await?;
-    state
+    let written = state
         .fleet
         .agents
         .update_ssh_policy(tid, agent.id.unwrap_or_default(), &policy)
-        .await?;
+        .await;
+    // FR-163 P2 — an allow-list write changes who may hold an SSH session on
+    // the device, so network's own pass over the org's SSH grants is queued
+    // right after the write is tried, whatever it answers: a write that
+    // answers an error may still have landed. A pass that finds nothing
+    // changed ends nothing. None while `rc.device_access_ends` is off.
+    let was = &agent.ssh_policy;
+    if policy.allowed_user_ids != was.allowed_user_ids
+        || policy.allowed_role_ids != was.allowed_role_ids
+    {
+        crate::access::ssh_roles_changed(&state, tid);
+    }
+    written?;
     warn!(
         agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode,
         account_mode = ?policy.account_mode,

@@ -308,7 +308,7 @@ of the org it decides for, read at that decision**, and nothing else. The
 permission mask (`TenantDao::get_member_permissions`) and every rule that names a
 role (the tunnel forward, the overlay ACL, a device's remote-control, SSH and exec
 allow-lists) read through one filter, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:672`). Each reader, each writer and the delete
+(`crates/services/src/dao/tenant.rs:707`). Each reader, each writer and the delete
 are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used).
 
 - **Scoped to the org like any id.** A role of another org never satisfies a rule
@@ -367,7 +367,7 @@ admitted ends with it, on every pod.** The spec is
   decides the sessions its own hub holds, and asks every other pod that holds one of
   the org's devices to do the same (`PodBus` `rc.access_recheck`). A session the
   decision does not admit ends, both ends told `rc:terminate` `admin_terminated` with
-  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:71`).
+  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:82`).
 - **Each pod re-checks its own sessions** every `rc.access_recheck_secs` (60 s) from
   the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`), so a
   session ends within that period even when the message about a change never reached
@@ -377,13 +377,24 @@ admitted ends with it, on every pod.** The spec is
   person who asked, on the pod that holds each, and so does each pod's re-check: a
   member of the device's org, holding `EXEC_DEVICE` there, and on the device's exec
   allow-list, by the rules a new call's gates 2 and 3 run (`the_right`, `the_allow_list`,
-  `crates/modules/fleet/src/access.rs:219`, `:249`). A call the decision does not admit
+  `crates/modules/fleet/src/access.rs:226`, `:256`). A call the decision does not admit
   is answered at once, refused `no_permission` or `caller_not_allowed`, and its device
-  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:329`;
+  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:337`;
   [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
+- **A roomler SSH session ends at a change.** The same changes, and an edit of a
+  device's SSH allow-list in its users or roles, have the grants on the org's devices
+  decided again for the person each was granted to, on the pod that holds each
+  device, and so does each pod's re-check: a member of the device's org, holding
+  `SSH_DEVICE` there, and on the device's SSH allow-list (`ssh_right`,
+  `ssh_allow_list`, `crates/modules/network/src/access.rs:126`, `:148`). A device
+  that advertises `ssh-revoke` is told `rc:ssh.revoke` of each grant the decision
+  does not admit, once per connection for a grant its worker holds and at every
+  pass for one its SYSTEM service claimed, and ends the sessions that grant admitted
+  (`pass_here`, `crates/modules/network/src/access.rs:251`;
+  [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC
-  call as it is until the next pass; a request whose membership or
+  call or an SSH grant as it is until the next pass; a request whose membership or
   role read fails is refused as one whose access could not be checked, never as a person
   without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1370`); a
   tunnel client's is answered as a row read that fails. A session
@@ -393,17 +404,18 @@ admitted ends with it, on every pod.** The spec is
   `crates/modules/remote/src/access.rs:79`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
   or `rc access ended`, with `user`, `agent`, `session` (a Fleet RPC call's:
-  `exec_request`), `cause` (`member_removed`, `right_removed` or `recheck`) and `why`.
+  `exec_request`; an SSH grant's: `ssh_grant`), `cause` (`member_removed`,
+  `right_removed` or `recheck`) and `why`.
 - **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
   `true`) turns off the ends of sessions at a change and the re-check, and
-  `rc.device_access_ends` (`:1287`, default `true`) those of Fleet RPC calls; neither
-  turns off a gate's rule.
+  `rc.device_access_ends` (`:1287`, default `true`) those of Fleet RPC calls and
+  roomler SSH sessions; neither turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.
 
 `crates/tests/src/access_ends_with_membership_tests.rs` pins each gate and each end of a
-session, and `crates/tests/src/access_ends_on_devices_tests.rs` each end of a Fleet RPC
-call.
+session, `crates/tests/src/access_ends_on_devices_tests.rs` each end of a Fleet RPC
+call, and `crates/tests/src/access_ends_ssh_tests.rs` each end of a roomler SSH grant.
 
 ### A tunnel policy is a grant: `MANAGE_AGENTS`, reads included
 
@@ -754,26 +766,26 @@ At the machine-global location, an elevated save (Setup, `roomlerd enroll
 the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
-(`crates/agent-core/src/config.rs:4035`; `open_config` and `may_fold`,
-`crates/agent-core/src/machine_tree.rs:1563`, `:1614`). A file it could not
+(`crates/agent-core/src/config.rs:4038`; `open_config` and `may_fold`,
+`crates/agent-core/src/machine_tree.rs:1686`, `:1737`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
 reads. A file that does not open for any other reason is still judged, by the
 same rule, and a refusal reads as a config that is not the machine's
-(`may_recover`, `crates/agent-core/src/machine_tree.rs:1639`).
+(`may_recover`, `crates/agent-core/src/machine_tree.rs:1762`).
 
 Each elevated save of the machine config, the service's own included, keeps
 aside each file in the machine folder that a reader loads and that was not the
 machine's as found, by the same rule: the `.prev`, each key file in
 `peer-auth\`, and a config it refuses or keeps nothing of. Each goes to a name
 no reader loads, and none is deleted (`keep_aside_what_was_not_the_machines`,
-`crates/agent-core/src/machine_tree.rs:3858`). While such a save reads the
+`crates/agent-core/src/machine_tree.rs:4002`). While such a save reads the
 machine folder, no other account can change what it holds: the folder, its
 parent and `peer-auth\` are closed to every account but SYSTEM and
 Administrators, each through its own handle and on that entry alone, and each
 is then set by the save's own writes as they always set it, or written back as
 it was found (`close_and_keep_aside`,
-`crates/agent-core/src/machine_tree.rs:4120`). One it cannot move stops the save
+`crates/agent-core/src/machine_tree.rs:4264`). One it cannot move stops the save
 with every owner and entry as found, and so does the parent or `peer-auth\` when
 it must close and this process may not change its DACL, or any of the three when
 the write that closes it fails; Setup, its seal of `%ProgramData%\roomler`
@@ -783,8 +795,8 @@ owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5247`; `may_load`,
-`crates/agent-core/src/machine_tree.rs:1692`). The as-found rule reads the
+(`crates/agent-core/src/config.rs:5406`; `may_load`,
+`crates/agent-core/src/machine_tree.rs:1815`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
 refused, or with `ROOMLERD_MACHINE_TREE_CHECK=0` logged and loaded. A link, a
@@ -795,7 +807,7 @@ start would restore it from (#4176).
 
 On the same host, the desktop companion of a machine-wide service uses the
 machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
-`read_machine_config`, `crates/agent-core/src/config.rs:5179`) only when it
+`read_machine_config`, `crates/agent-core/src/config.rs:5338`) only when it
 judged that file the machine's as found, by the same rule, read through the same
 open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
 (that switch is the service's). Choosing and reading the machine config repairs
@@ -823,7 +835,7 @@ removal deletes, by handle, what the same walk opened.
 Why: a check made by path and an act made by path are two lookups of the same name, and
 the name can change in between; a walk by handle looks each name up once, and every act
 goes through the handle that was checked. One helper carries the rule,
-`machine_tree::HeldPath` (`crates/agent-core/src/machine_tree/held.rs:342`), so a new
+`machine_tree::HeldPath` (`crates/agent-core/src/machine_tree/held.rs:375`), so a new
 SYSTEM writer gets it by calling the helper rather than by re-deriving it
 ([FR-145](fr/FR-145-machine-tree-by-handle.md)). `OBJ_DONT_REPARSE` goes on every
 relative open as a second lock where the build honours it, and nothing relies on it
@@ -880,19 +892,19 @@ The sites on it since P1:
 | A crash record SYSTEM writes: the supervisor's `crashes`, a SYSTEM worker's `service-logs\crashes` | `HeldPath::machine(.., Seal::Readable)`, then `write_file`. A link on the way leaves the crash unrecorded, never written anywhere else | `crates/agent-core/src/crash_recorder.rs:401` |
 | Reading the records, setting a malformed one aside, the uploader's delete | `below`, `entries`, `read_file`; `rename_file` into `malformed`; `remove_file` through the folder the record was read from | `crates/agent-core/src/crash_recorder.rs:654`, `crates/agent-core/src/crash_recorder.rs:541` |
 | The uploader's verdicts ledger in a SYSTEM worker's `service-logs` (`crash-verdicts.txt`) | `HeldPath::machine(.., Seal::Readable)`, then `append_file`; read with `read_file`. A link, or a file with more than one name, at its name is deleted as itself and the file made again | `crates/agent-core/src/crash_recorder.rs:752` |
-| #3799 — the service's sweep of `crashes`: a record a person's worker sent and may not delete | `crashes` reached `below` `ProgramData` and listed with `entries`; each profile's ledger read with `read_file_tail`, its last 1 MiB, after `base` and `walk` from the profile the system records for the SID (`ProfileList`), never through a link and never a file of two names. A record goes, by `remove_file`, only when a ledger line equals the signature SYSTEM made from its own listing of a plain `<digits>-<digits>.json` file: no line names what is removed, and nothing is sent | `crates/agent-core/src/crash_recorder.rs:936`, `crates/agent-core/src/machine_tree/held.rs:610`, `agents/roomlerd/src/win_service/supervisor/crash_sweep.rs:220` |
+| #3799 — the service's sweep of `crashes`: a record a person's worker sent and may not delete | `crashes` reached `below` `ProgramData` and listed with `entries`; each profile's ledger read with `read_file_tail`, its last 1 MiB, after `base` and `walk` from the profile the system records for the SID (`ProfileList`), never through a link and never a file of two names. A record goes, by `remove_file`, only when a ledger line equals the signature SYSTEM made from its own listing of a plain `<digits>-<digits>.json` file: no line names what is removed, and nothing is sent | `crates/agent-core/src/crash_recorder.rs:936`, `crates/agent-core/src/machine_tree/held.rs:751`, `agents/roomlerd/src/win_service/supervisor/crash_sweep.rs:220` |
 | The install clean-up's per-Machine arm | `roomler\<segment>` walked below `ProgramData`, then `remove_tree("service-logs")` | `agents/roomlerd/src/install_cleanup.rs:1160` |
 | The install clean-up's per-user arm | the profile the system records for the session account's SID (`ProfileList`), never `C:\Users\<name>`, which can be another account's folder or none; then `AppData\<area>\roomler` walked and `remove_tree(<segment>)` | `agents/roomlerd/src/install_cleanup.rs:1042`, `agents/roomlerd/src/system_context/user_profile.rs:62` |
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:349` |
-| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2071` |
-| The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:453` |
+| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2202` |
+| The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:544` |
 
 P2 put the service logs on it (next table). P3 moves the remaining SYSTEM writers below
 the machine folder, with a test that fails on a new path-based one; until then those
 sites write by path as before. `ROOMLERD_MACHINE_TREE_HELD=0` in the service's
 environment sends the crash recorder, the machine config's key files and the service
 logs back to their writes by path, each with one WARN naming the switch
-(`crates/agent-core/src/machine_tree.rs:465`). The clean-up's removals have no switch: a
+(`crates/agent-core/src/machine_tree.rs:475`). The clean-up's removals have no switch: a
 removal that follows a link has no safe old way to return to.
 
 The service logs since P2: a process with a `ServiceLogRole` (the service host, the
@@ -990,8 +1002,8 @@ as it is only after a check of its own shape:
 | Logged as it is | The check it passed |
 |---|---|
 | an upload's id (`files:end`, `files:cancel`, `files:resume`, a chunk) | `transfer_id` (above) |
-| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11728`) |
-| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11028`) |
+| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11749`) |
+| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11049`) |
 
 The daemon's own ids (`anative-N`, `ahtml-N`, `aimg-N`, `ev-N`) and an error the
 host returns (its clipboard's, a socket's) hold nothing a viewer sent, and are
@@ -1014,12 +1026,12 @@ escaping, on every line that holds it:
 |---|---|---|
 | `user` | the name the client logs in as | `ssh: authenticated (server grant)`, `ssh: authenticated (ssh_authorized_keys)`, `ssh: rejected — no live grant …` |
 | `term` | the terminal the client asks for | `ssh: pty requested`, `ssh: interactive session started` |
-| `request` | a subsystem's name the client asks for, or the `sftp` or `shell` the device refuses | `ssh: refused an unsupported request` (`agents/roomlerd/src/ssh.rs:2594`) |
-| `host`, `why` | where the client asks to forward to, and the refusal, which names it (`forward_allowed`, `agents/roomlerd/src/ssh.rs:2457`) | the four `ssh: forward …` lines |
+| `request` | a subsystem's name the client asks for, or the `sftp` or `shell` the device refuses | `ssh: refused an unsupported request` (`agents/roomlerd/src/ssh.rs:2639`) |
+| `host`, `why` | where the client asks to forward to, and the refusal, which names it (`forward_allowed`, `agents/roomlerd/src/ssh.rs:2502`) | the four `ssh: forward …` lines |
 | `caller` | the grant's caller as the server words it; in a session `ssh:«caller»@«address»`, or `ssh:«user»@«address» (key-list)` with the client's own login name (`agents/roomlerd/src/ssh.rs:930`, `:953`) | the six `rc:ssh.grant` lines in `agents/roomlerd/src/signaling.rs`, the SYSTEM service's claim (`agents/roomlerd/src/ssh_service.rs:677`), every line of a session, the question to the person at the device, and the exec engine's lines for the command (`fleet-rpc: running command`, `exec: streaming command`, `exec: refusing to run …`, in `agents/roomlerd/src/exec.rs`) |
 | `run_as` | `daemon`, `console_user` or `named:«account»` (`RunAs::label`, `agents/roomlerd/src/exec.rs:794`) | `ssh: sftp session started`, `ssh: interactive session started`, `ssh: exec finished`, `exec: refusing to run …` |
 | `e` | the terminal's start error, which on Windows quotes `named:«account»` | `ssh: could not start the terminal session` |
-| `msg` | what `sftp-server` writes to its stderr, which can quote a path the client sent: its first 4 KiB, with `cut_bytes` counting the rest (`SftpStderr`, `agents/roomlerd/src/ssh.rs:2542`, #3890) | `ssh: sftp-server stderr`, one line a session, written when the child closes its stderr, from both spawns (a Windows `console_user` session's too) |
+| `msg` | what `sftp-server` writes to its stderr, which can quote a path the client sent: its first 4 KiB, with `cut_bytes` counting the rest (`SftpStderr`, `agents/roomlerd/src/ssh.rs:2587`, #3890) | `ssh: sftp-server stderr`, one line a session, written when the child closes its stderr, from both spawns (a Windows `console_user` session's too) |
 
 Logged as they are: the server's ids (`grant_id`) and the daemon's own (a
 question's id), which the SYSTEM service checks with `valid_object_id` before it
@@ -1450,7 +1462,7 @@ Disconnect, and on Wayland no consent prompt. The root daemon therefore also ser
 `/run/user/<uid>/roomler.sock`:
 - it belongs to the person signed in at the machine's own screen: logind's active session
   on `seat0`, when that session is a person's (`companion::seat0_uid`,
-  `agents/roomlerd/src/companion.rs:5212` — the rule received files and `console_user`
+  `agents/roomlerd/src/companion.rs:5222` — the rule received files and `console_user`
   already used). Never a remote login (xrdp, GNOME Remote Login), which sits on no seat
   although logind calls it active. Until #2871's review the socket went to the first
   active graphical session anywhere, which on a host with remote logins could be one;

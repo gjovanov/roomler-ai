@@ -77,7 +77,17 @@
 //!   what the same walk opened. #3737's readers ([`PrivateFolder`]) walk the
 //!   same way. The crash records, the install clean-up (FR-145 P1), the key
 //!   files in `peer-auth` (#3956: as R leaves them) and a role process's
-//!   `service-logs` (P2) use it; the other SYSTEM writers follow in P3.
+//!   `service-logs` (P2) use it. P3a: the machine config's saves, the copy of
+//!   a config that does not load, the attempt record, the machine attention
+//!   file, the companion's launch marker and the peer-presence lock write
+//!   through it; each writer of the machine folder or its parent holds them
+//!   with [`HeldPath::machine_owned`], which refuses, before it changes
+//!   anything, a parent or machine folder owned by an account other than an
+//!   administrator. R, the adoption, Setup's seal of the parent and a save's
+//!   close open each entry they change below a walk from `%ProgramData%`
+//!   (`open_by_walk`): a link on the way is refused, and what they change
+//!   through the handle is as before. The segment move and the gate follow in
+//!   P3b.
 //!
 //! Kill switches, read from the process environment only (the service's
 //! `Environment` block), never from the config: `ROOMLERD_MACHINE_TREE_REPAIR=0`
@@ -489,6 +499,89 @@ impl Switches {
     }
 }
 
+/// FR-145 — whether the writers that moved onto [`HeldPath`] use it
+/// ([`Switches::held`]). Off, `site` says so in one WARN, once per process,
+/// and writes by path as before.
+#[cfg(windows)]
+pub fn held_switch_on(site: &'static str) -> bool {
+    static WARNED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let on = Switches::from_env().held;
+    if !on {
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if !warned.contains(&site) {
+            warned.push(site);
+            tracing::warn!("{site}: ROOMLERD_MACHINE_TREE_HELD=0: written by path, not by handle");
+        }
+    }
+    on
+}
+
+/// FR-145 P3a — [`win::open`] for an entry whose owner or DACL the repair, the
+/// adoption, Setup's seal of the parent or a save's close changes through the
+/// handle: `base` opened as itself ([`HeldPath::base`]), each folder down to
+/// the entry's opened below the one above it, and the entry opened below
+/// that handle as itself, its final path checked. A link anywhere on the way
+/// is refused, never followed; the entry is judged in [`win::open`]'s own
+/// words, so what is left and why reads as before. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, [`win::open`].
+#[cfg(windows)]
+fn open_by_walk(
+    base: &Path,
+    path: &Path,
+    kind: win::Kind,
+    write: bool,
+) -> Result<Option<win::Entry>, String> {
+    use held::Below;
+    if !held_switch_on("machine tree") {
+        return win::open(path, kind, false, write);
+    }
+    // A name that is not valid Unicode refuses the path, as HeldPath's walks do.
+    let names: Option<Vec<&str>> = crate::appdirs::names_below(path, base)
+        .unwrap_or_default()
+        .into_iter()
+        .map(std::ffi::OsStr::to_str)
+        .collect();
+    let Some((last, way)) = names.as_deref().and_then(<[&str]>::split_last) else {
+        return Err(match &names {
+            None => format!("{} holds a name that is not valid Unicode", path.display()),
+            Some(_) => format!("{} is not below {}", path.display(), base.display()),
+        });
+    };
+    let base = HeldPath::base(base).map_err(|r| r.to_string())?;
+    let folder = if way.is_empty() {
+        base
+    } else {
+        match base.walk_to(way).map_err(|r| r.to_string())? {
+            Some(folder) => folder,
+            None => return Ok(None),
+        }
+    };
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let open = |access: u32| match folder.open_any_below(last, access) {
+        Ok(found) => Ok(found),
+        Err(Below::Failed(e)) => Err(failed(e)),
+        Err(Below::Elsewhere(final_path)) => Err(format!(
+            "{} ends elsewhere ({})",
+            path.display(),
+            final_path.display()
+        )),
+    };
+    const READ_CONTROL: u32 = 0x2_0000;
+    const WRITE_DAC: u32 = 0x4_0000;
+    const WRITE_OWNER: u32 = 0x8_0000;
+    let (file, writable) = match write.then(|| open(READ_CONTROL | WRITE_DAC | WRITE_OWNER)) {
+        Some(Ok(Some(file))) => (file, true),
+        _ => match open(READ_CONTROL)? {
+            Some(file) => (file, false),
+            None => return Ok(None),
+        },
+    };
+    win::judged_kind(path, &file, kind).map_err(|not| match not {
+        win::NotOpened::Failed(_, why) | win::NotOpened::NotPlain(why) => why,
+    })?;
+    Ok(Some(win::Entry { file, writable }))
+}
+
 fn switched_off(suffix: &str) -> bool {
     ["ROOMLERD_", "ROOMLER_NODE_"]
         .iter()
@@ -571,6 +664,12 @@ impl MachineTree {
 
     pub fn parent(&self) -> &Path {
         &self.parent
+    }
+
+    /// FR-145 P3a — the `%ProgramData%` the chain is under: the base every
+    /// walk of it starts from ([`HeldPath::machine_owned`], [`open_by_walk`]).
+    pub fn program_data(&self) -> &Path {
+        self.parent.parent().unwrap_or(&self.parent)
     }
 
     pub fn folder(&self) -> &Path {
@@ -732,7 +831,8 @@ pub fn repair(tree: &MachineTree, writing: bool) -> Repairs {
 #[cfg(windows)]
 pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -> Repairs {
     let mut out = Repairs::default();
-    let parent = match win::open(tree.parent(), win::Kind::Dir, false, true) {
+    let base = tree.program_data();
+    let parent = match open_by_walk(base, tree.parent(), win::Kind::Dir, true) {
         Ok(Some(entry)) => entry,
         Ok(None) => return out,
         Err(why) => {
@@ -749,21 +849,35 @@ pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -
         if !holds_a_file {
             left_until_a_save(tree, &parent, &mut out);
         }
-        repair_path(&tree.record(), win::Kind::File, Role::Record, &mut out);
+        repair_path(
+            base,
+            &tree.record(),
+            win::Kind::File,
+            Role::Record,
+            &mut out,
+        );
         return out;
     }
-    match win::open(tree.folder(), win::Kind::Dir, false, true) {
+    match open_by_walk(base, tree.folder(), win::Kind::Dir, true) {
         Ok(Some(folder)) => {
             if writing || holds_a_file {
-                repair_path(&tree.config(), win::Kind::File, Role::Private, &mut out);
-                repair_path_if_closed(&tree.prev(), win::Kind::File, Role::Private, &mut out);
-                match win::open(&tree.keys(), win::Kind::Dir, false, true) {
+                repair_path(
+                    base,
+                    &tree.config(),
+                    win::Kind::File,
+                    Role::Private,
+                    &mut out,
+                );
+                let prev = tree.prev();
+                repair_path_if_closed(base, &prev, win::Kind::File, Role::Private, &mut out);
+                match open_by_walk(base, &tree.keys(), win::Kind::Dir, true) {
                     Ok(Some(keys)) => {
                         for key in key_files(&tree.keys()) {
                             if writing {
-                                repair_path(&key, win::Kind::File, Role::Private, &mut out);
+                                repair_path(base, &key, win::Kind::File, Role::Private, &mut out);
                             } else {
                                 repair_path_if_closed(
+                                    base,
                                     &key,
                                     win::Kind::File,
                                     Role::Private,
@@ -786,7 +900,13 @@ pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -
         Ok(None) => {}
         Err(why) => out.left.push(why),
     }
-    repair_path(&tree.record(), win::Kind::File, Role::Record, &mut out);
+    repair_path(
+        base,
+        &tree.record(),
+        win::Kind::File,
+        Role::Record,
+        &mut out,
+    );
     let spare = !writing && holds_a_file;
     let held = Some((closed, Closes::Parent));
     repair_entry_as(
@@ -926,8 +1046,8 @@ fn closed_entry(path: &Path, entry: &win::Entry, out: &mut Repairs) -> bool {
 /// found ([`closed_entry`]): one another account could have written is left
 /// as it is, for the check (or, for `.prev`, [`read_checked`]) to refuse.
 #[cfg(windows)]
-fn repair_path_if_closed(path: &Path, kind: win::Kind, role: Role, out: &mut Repairs) {
-    match win::open(path, kind, false, true) {
+fn repair_path_if_closed(base: &Path, path: &Path, kind: win::Kind, role: Role, out: &mut Repairs) {
+    match open_by_walk(base, path, kind, true) {
         Ok(Some(entry)) => {
             if closed_entry(path, &entry, out) {
                 repair_entry(path, &entry, role, out);
@@ -938,9 +1058,11 @@ fn repair_path_if_closed(path: &Path, kind: win::Kind, role: Role, out: &mut Rep
     }
 }
 
+/// The entry at `path`, opened through the walk from `base` ([`open_by_walk`]),
+/// repaired as `role`.
 #[cfg(windows)]
-fn repair_path(path: &Path, kind: win::Kind, role: Role, out: &mut Repairs) {
-    match win::open(path, kind, false, true) {
+fn repair_path(base: &Path, path: &Path, kind: win::Kind, role: Role, out: &mut Repairs) {
+    match open_by_walk(base, path, kind, true) {
         Ok(Some(entry)) => repair_entry(path, &entry, role, out),
         Ok(None) => {}
         Err(why) => out.left.push(why),
@@ -1097,7 +1219,7 @@ pub(crate) fn adopt_machine_folder_under(
     closed: &Closed,
 ) -> Result<bool, String> {
     let folder = tree.folder();
-    let Some(entry) = win::open(folder, win::Kind::Dir, false, true)? else {
+    let Some(entry) = open_by_walk(tree.program_data(), folder, win::Kind::Dir, true)? else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Folder) {
@@ -1147,7 +1269,7 @@ pub(crate) fn adopt_machine_parent_under(
     closed: &Closed,
 ) -> Result<bool, String> {
     let parent = tree.parent();
-    let Some(entry) = win::open(parent, win::Kind::Dir, false, true)? else {
+    let Some(entry) = open_by_walk(tree.program_data(), parent, win::Kind::Dir, true)? else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Parent) {
@@ -1207,7 +1329,8 @@ pub fn seal_machine_parent(parent: &Path) -> Result<(), String> {
 /// the seal is planned from its DACL as found.
 #[cfg(windows)]
 pub(crate) fn seal_machine_parent_under(parent: &Path, closed: &Closed) -> Result<(), String> {
-    let Some(entry) = win::open(parent, win::Kind::Dir, false, true)? else {
+    let base = parent.parent().unwrap_or(parent);
+    let Some(entry) = open_by_walk(base, parent, win::Kind::Dir, true)? else {
         return Err(format!("{} is not there", parent.display()));
     };
     let sd = match closed.found(Closes::Parent) {
@@ -1968,6 +2091,14 @@ impl HeldFile {
         win::read_to_end(&self.file, &self.path, max_len).map(Some)
     }
 
+    /// FR-145 P3a — when the file was last written, read through this handle.
+    pub fn modified(&self) -> Result<std::time::SystemTime, String> {
+        self.file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
     /// Delete the file through this handle (`FileDispositionInfo`), never by
     /// its name. Opened [`OpenFor::Delete`].
     pub fn delete(self) -> Result<(), String> {
@@ -2197,7 +2328,20 @@ mod win {
                 Err(e) => return Err(failed(e)),
             },
         };
-        let meta = file.metadata().map_err(failed)?;
+        judged_kind(path, &file, kind)?;
+        Ok(Some(Entry { file, writable }))
+    }
+
+    /// The entry behind `file`, opened as itself, is a plain `kind` and not a
+    /// link: in [`open`]'s words, naming `path`.
+    pub(super) fn judged_kind(
+        path: &Path,
+        file: &std::fs::File,
+        kind: Kind,
+    ) -> Result<(), NotOpened> {
+        let meta = file
+            .metadata()
+            .map_err(|e| NotOpened::Failed(e.kind(), format!("{}: {e}", path.display())))?;
         let noun = match kind {
             Kind::Dir => "folder",
             Kind::File => "file",
@@ -2214,7 +2358,7 @@ mod win {
                 path.display()
             )));
         }
-        Ok(Some(Entry { file, writable }))
+        Ok(())
     }
 
     /// Read at most `max_len` bytes of `file`, opened with `read_data`.
@@ -4125,10 +4269,11 @@ pub(crate) fn close_and_keep_aside(
     if !switches.repair {
         return Ok(Closed::nothing());
     }
-    let Ok(Some(parent)) = win::open(tree.parent(), win::Kind::Dir, false, true) else {
+    let base = tree.program_data();
+    let Ok(Some(parent)) = open_by_walk(base, tree.parent(), win::Kind::Dir, true) else {
         return Ok(Closed::nothing());
     };
-    let Ok(Some(folder)) = win::open(tree.folder(), win::Kind::Dir, false, true) else {
+    let Ok(Some(folder)) = open_by_walk(base, tree.folder(), win::Kind::Dir, true) else {
         return Ok(Closed::nothing());
     };
     if !folder.writable {
@@ -4141,7 +4286,7 @@ pub(crate) fn close_and_keep_aside(
     };
     let parent_found = read(tree.parent(), &parent);
     let folder_found = read(tree.folder(), &folder);
-    let (keys_found, keys) = match win::open(&keys_path, win::Kind::Dir, false, true) {
+    let (keys_found, keys) = match open_by_walk(base, &keys_path, win::Kind::Dir, true) {
         Ok(None) => (KeysFound::Absent, None),
         Err(why) => (KeysFound::Refused(why), None),
         Ok(Some(entry)) => (KeysFound::Found(read(&keys_path, &entry)), Some(entry)),
@@ -6944,6 +7089,65 @@ pub(crate) mod tests {
                 "the reason names the entry: {why}"
             );
             assert_eq!(sddl(&elsewhere), target);
+        }
+
+        /// FR-145 P3a — the adoption takes nothing through a link on the way:
+        /// with a junction where the parent goes, to a tree whose machine
+        /// folder another account owns, the machine folder's adoption is
+        /// refused, naming the link, and the folder it leads to keeps its
+        /// owner and DACL. The parent's adoption and the repair leave it too.
+        #[test]
+        fn the_adoption_takes_nothing_through_a_link_on_the_way() {
+            if !elevated_or_skip("the adoption beside a junction on the way") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let program_data = root.path().join("ProgramData");
+            std::fs::create_dir(&program_data).unwrap();
+            set_dacl(&program_data, PROGRAM_DATA);
+            let elsewhere = root.path().join("elsewhere");
+            let theirs = elsewhere.join("roomler");
+            std::fs::create_dir_all(&theirs).unwrap();
+            let other = local_guest().unwrap_or_else(|| USERS.to_string());
+            assert!(icacls(&theirs, &["/setowner", &format!("*{other}")]));
+            let parent = program_data.join("roomler");
+            junction(&parent, &elsewhere);
+            let tree = MachineTree::under(&parent);
+            let target = sddl(&theirs);
+            let why = adopt_machine_folder(&tree).expect_err("never taken over");
+            assert!(
+                why.contains(&parent.display().to_string()),
+                "the reason names the link: {why}"
+            );
+            assert_eq!(sddl(&theirs), target, "the folder it leads to");
+            assert!(adopt_machine_parent(&tree).is_err(), "the parent, never");
+            let _ = repair(&tree, true);
+            assert_eq!(sddl(&theirs), target, "after the repair too");
+        }
+
+        /// FR-145 P3a — the walk of the repair, the adoption, the parent's
+        /// seal and a save's close refuses a path that holds a name that is
+        /// not valid Unicode, saying so, and opens nothing, with or without
+        /// the rights to change an owner or a DACL: below a stand-in whose
+        /// machine folder is there, a name below that folder made of `k` and
+        /// a lone surrogate.
+        #[test]
+        fn a_walk_refuses_a_name_that_is_not_valid_unicode() {
+            use std::os::windows::ffi::OsStringExt as _;
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path().join("ProgramData");
+            let folder = base.join("roomler").join("roomler");
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join(std::ffi::OsString::from_wide(&[u16::from(b'k'), 0xD800]));
+            for write in [false, true] {
+                let Err(why) = open_by_walk(&base, &path, win::Kind::Dir, write) else {
+                    panic!("write {write}: {} was not refused", path.display());
+                };
+                assert!(
+                    why.contains("holds a name that is not valid Unicode"),
+                    "{why}"
+                );
+            }
         }
 
         /// `path` opened for reading by a handle that shares reading and

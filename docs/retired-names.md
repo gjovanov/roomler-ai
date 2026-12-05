@@ -52,7 +52,7 @@ flowchart TD
 |---|---|---|---|
 | **ANCHOR** | `RETIRED-NAME-ANCHOR` followed by `:` or `(N):`, or a `-BEGIN` … `-END` pair | code that resolves, matches or writes the retired name at runtime — a read-fallback over a pre-rename tree, a sweep that deletes the old unit, a wire value a deployed peer still sends | `anchors` must equal the baseline in both directions (`:563`, `:581`): a deleted anchor and a stale floor both fail |
 | **RECORD** | `RETIRED-NAME-RECORD` followed by `:` or `(N):`, or a `-BEGIN` … `-END` pair | prose and fixtures that name the retired thing *in order to explain it* — a field log quoting real output, a migration note, the table above | `records` must equal the baseline in both directions (`:595`) |
-| unclassified | none | nobody has decided | `--check --strict` requires 0 (`:609`); the `name-audit` job in `.github/workflows/ci.yml:2906` runs it on every PR (`:2948`) |
+| unclassified | none | nobody has decided | `--check --strict` requires 0 (`:609`); the `name-audit` job in `.github/workflows/ci.yml:2907` runs it on every PR (`:2949`) |
 
 🔑 **The falsifiable rule**: *if deleting the live code would also delete this
 occurrence, it is an ANCHOR; if the occurrence would survive, it is a RECORD.*
@@ -70,7 +70,7 @@ comment would otherwise have exempted the regression.
 Both counts move only with `scripts/name-audit.sh --update-baseline`, committed
 in the same PR, whose body says which anchor retired (and which field state no
 longer exists) or which record was added (and what it records). The CI job
-prints the summary beside its verdict (`ci.yml:2951`), so a reviewer can diff
+prints the summary beside its verdict (`ci.yml:2952`), so a reviewer can diff
 the number against the claim. A marker that covers nothing fails `--check`
 (`:567`): an empty exemption is the one that silently widens.
 
@@ -84,13 +84,13 @@ on a *condition*, each one named:
 | Class | Site | Goes when |
 |---|---|---|
 | appdirs read-fallback | `crates/agent-core/src/appdirs.rs:811`, `:877` | **kept on purpose** — `migrate_legacy_trees` skips whenever the desktop companion is running, and the daemon respawns that companion, so on a GUI host the fallback is the *primary* path, not a safety net. The one-time move converges (#3746): a data folder whose move failed, or whose new folder was already there, is merged into the new one at a later start; of a name both hold, the copy modified last keeps the name and the other is kept beside it as `<name>.older`, nothing overwritten ([installation.md](installation.md#where-a-step-on-the-service-account-finds-its-folders-3702), *How the folder move runs*) |
-| already-published release assets | `agents/roomlerd/src/updater.rs:839`, `agents/roomler-cli/src/update.rs:396` | no picker matches them. The daemon lane has published `roomlerd-*` since 0.4.38 (field-proven across the rename on 0.4.40). The **tunnel lane still publishes the retired prefix** (`.github/workflows/release-tunnel.yml:178`), and that rename is its own two-release migration (FR-46 P1c): the CLI's updater took a tarball only under that spelling of its inner directory, and since step 1 it takes both, the current one first; the rename waits until no tunnel-only host runs a CLI older than step 1 |
+| already-published release assets | `agents/roomlerd/src/updater.rs:839`, `agents/roomler-cli/src/update.rs:438` | no picker matches them. The daemon lane has published `roomlerd-*` since 0.4.38 (field-proven across the rename on 0.4.40). The **tunnel lane still publishes the retired prefix** (`.github/workflows/release-tunnel.yml:178`), and that rename is its own two-release migration (FR-46 P1c): the CLI's updater took a tarball only under that spelling of its inner directory, and since step 1 it takes both, the current one first; the rename waits until no tunnel-only host runs a CLI older than step 1 |
 | sweeps that delete the old thing | `agents/roomlerd/src/win_service/mod.rs:105`, `agents/roomlerd/packaging/macos/postinstall`, `scripts/install.sh --uninstall` | no host can still have the thing swept — a sweep must *name* what it removes |
 | MSI installer identity | the WiX FileKeys, the Component and Feature Ids and the UpgradeCodes | a major-upgrade decision, not a rename. The ProductName (what Apps & Features lists) was only ever a display name, since an upgrade matches the UpgradeCode: FR-133 P1 renamed it |
 | the Apps & Features names from before FR-133 P1 | `scripts/install.ps1:109`, `agents/roomlerd/scripts/m3-a1-verify-win11.ps1:387` | no machine still carries an install from before P1: its next update replaces the entry, under the new name |
 | wire values | `crates/tunnel-core/src/transport/quic.rs:61` | **step 2 of 3 shipped with this page**: the server has answered both ALPNs since 0.4.45; the client now offers only the current one; the legacy arm goes once no client can still offer it |
 | env fallbacks | `crates/tunnel-core/src/env.rs:195`, `:205` | the retired prefix is **searched, never read** — a host that still sets one is told at startup and on `roomler status` — and the arm goes once no host can have one |
-| a Windows rendezvous path | `agents/roomlerd/src/system_context/peer_presence.rs:83` | written today by the SystemContext worker and read by the supervisor, which can be different versions mid-update: a dual-read window first, then the rename |
+| a Windows rendezvous path | `agents/roomlerd/src/system_context/peer_presence.rs:75` | written today by the SystemContext worker and read by the supervisor, which can be different versions mid-update: a dual-read window first, then the rename |
 
 ⚠️ **An anchor's stated reason is a claim, not a fact.** Six have been found
 false on inspection so far, each then free to remove. The latest (2026-10-26)
@@ -139,7 +139,7 @@ its memory limit — an 80-second read outage, self-healed.
 
 ## The sister guard: the word "agent" (FR-133)
 
-The `name-audit` job runs a second guard as its last step (`.github/workflows/ci.yml:2954`):
+The `name-audit` job runs a second guard as its last step (`.github/workflows/ci.yml:2955`):
 `scripts/says-roomlerd.cjs`, FR-133 P4's. It hunts a retired *word*, not a retired name: nothing a
 person reads calls the daemon an "agent", except the wire and OS identities FR-133 keeps, each
 listed in the script with its reason. It has this page's shape (one script, a committed baseline
@@ -170,11 +170,11 @@ build and no test. It surfaces in the field. Before you add a permission bit, an
 |---|---|---|---|
 | Role bits 32–34 (`HIVE_RUN`, `KNOWHOW_VIEW`, `KNOWHOW_EDIT`), reserved | [permissions.md](permissions.md#reserved-bits-32-34-fr-137) | `RESERVED` (`crates/db/src/models/role.rs:122`) | never (D1): stored roles hold them, and the reconcile only adds |
 | FR-90's collections (13 in production, 48 indexes), with their TTLs still running | [data-model.md](data-model.md#parked-fr-90-data-fr-137) | nothing: no code reads or writes them | the operator decides (D2) |
-| The 21 `RpcCap` spellings, the tag families `rc:hive.` · `rc:vault.` · `rc:knowhow.`, the user socket's `hive:` and the module ids `hive` · `vault` · `knowhow` | [real-time.md](real-time.md#the-rc-plane-agents-tunnel-clients-controllers), the `rc:*` table | `RETIRED_RPC_VERBS` and its siblings (`crates/remote_control/src/models.rs:1380`) | never |
+| The 21 `RpcCap` spellings, the tag families `rc:hive.` · `rc:vault.` · `rc:knowhow.`, the user socket's `hive:` and the module ids `hive` · `vault` · `knowhow` | [real-time.md](real-time.md#the-rc-plane-agents-tunnel-clients-controllers), the `rc:*` table | `RETIRED_RPC_VERBS` and its siblings (`crates/remote_control/src/models.rs:1392`) | never |
 | A 0.4.199 peer's `RMHIVE01` DERP frame, dropped and counted first | [overlay-nat-traversal.md](overlay-nat-traversal.md#path-selection-the-two-plane-pathmonitor-cc1-lives-on) | `HIVE_MAGIC` (`crates/tunnel-core/src/transport/derp.rs:171`) | no deployed agent can send it: past the rollback reach of the last release that compiled Hive |
-| `ssh_ticket` on `rc:ssh.request`, refused, and the deny reasons `ticket_refused` · `session_not_allowed` · `target_too_old` | [roomler-ssh.md](roomler-ssh.md#what-parked-agent-sessions-left-behind-fr-137) | `crates/remote_control/src/signaling.rs:899`, `models.rs:5782` | the field: when the last ≤0.4.199 agent is gone (D8). The reasons: no sooner than 90 days after P1's roll (D7) |
+| `ssh_ticket` on `rc:ssh.request`, refused, and the deny reasons `ticket_refused` · `session_not_allowed` · `target_too_old` | [roomler-ssh.md](roomler-ssh.md#what-parked-agent-sessions-left-behind-fr-137) | `crates/remote_control/src/signaling.rs:899`, `models.rs:5794` | the field: when the last ≤0.4.199 agent is gone (D8). The reasons: no sooner than 90 days after P1's roll (D7) |
 | `net_grant` on `rc:tunnel.open`, refused | [tunnels.md](tunnels.md#a-retired-agent-session-grant-is-refused-fr-137) | `NET_GRANT_REFUSED` (`crates/remote_control/src/signaling.rs:126`), the field at `:1404` | when the last ≤0.4.199 agent is gone (D8) |
-| The 23 agent-config keys (`hive_*`, `vault_*`, `knowhow_*`), kept through every save and never warned about | the [public configuration reference](../ui/docs/content/reference/configuration.md) | `RETIRED_KEYS` (`crates/agent-core/src/config.rs:4741`) and the unknown-key merge (`:4562`) | never: and never add `deny_unknown_fields` to `AgentConfig` |
+| The 23 agent-config keys (`hive_*`, `vault_*`, `knowhow_*`), kept through every save and never warned about | the [public configuration reference](../ui/docs/content/reference/configuration.md) | `RETIRED_KEYS` (`crates/agent-core/src/config.rs:4755`) and the unknown-key merge (`:4576`) | never: and never add `deny_unknown_fields` to `AgentConfig` |
 | `roomler hive hook`, hidden, exits 0 | its doc comment (`agents/roomler-cli/src/cli.rs:342`) | adopted terminals' Claude Code hooks | those accounts are unadopted (D6) |
 
 ```mermaid

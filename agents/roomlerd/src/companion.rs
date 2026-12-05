@@ -614,16 +614,26 @@ pub(crate) fn retry_off_where_it_runs(
 /// What [`sync_enabled`] reads, after one of `tunnel_core::env::PREFIXES`.
 const SYNC_SWITCH: &str = "COMPANION_SYNC";
 
-/// #3814 — [`sync_enabled`] over the service's `Environment` value: the switch
-/// under the first of `tunnel_core::env::PREFIXES` it is named with, in any
-/// case (Windows names a variable in any case), read as `flag` reads it. A
-/// value that could not be read (`None`), or one that does not name the
-/// switch, leaves the retry on: `status` never says it is off on a guess.
+/// #3814 — [`sync_enabled`] over the service's `Environment` value
+/// ([`switch_on_in`]). A value that could not be read (`None`), or one that
+/// does not name the switch, leaves the retry on: `status` never says it is
+/// off on a guess.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn sync_enabled_in(service_env: Option<&[(String, String)]>) -> bool {
+    switch_on_in(service_env, SYNC_SWITCH)
+}
+
+/// #3814, FR-163 P2 — a node switch that is on unless set off
+/// (`tunnel_core::env::flag(switch, true)`), over a service's `Environment`
+/// value: the switch under the first of `tunnel_core::env::PREFIXES` it is
+/// named with, in any case (Windows names a variable in any case), read as
+/// `flag` reads it. A value that could not be read (`None`), or one that does
+/// not name the switch, leaves it on.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &str) -> bool {
     let value = service_env.and_then(|env| {
         tunnel_core::env::PREFIXES.iter().find_map(|prefix| {
-            let name = format!("{prefix}{SYNC_SWITCH}");
+            let name = format!("{prefix}{switch}");
             env.iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(&name))
                 .map(|(_, v)| v.as_str())

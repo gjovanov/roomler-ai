@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use webrtc::sctp::association::gauges::AckSample;
 use webrtc::sctp::association::pacer::PaceSwitch;
 
 use super::super::PACKET_OVERHEAD;
@@ -22,18 +23,22 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-/// 2 Mbit/s of stream over a least of 60 ms, toward 8 Mbit/s: a first
-/// target of 312,500 B/s, whose pipe over 70 ms is 21,875 bytes.
+/// 2 Mbit/s of stream over a least of 60 ms, toward 8 Mbit/s, the stream
+/// delivering its rate over the last second: a first target of 312,500 B/s,
+/// and a first pipe of a message and F₀ = 70/60 times what it delivered over
+/// the least less two messages (D95, R1″), 1,200 + 7/6 × 247,600 × 0.06:
+/// 18,532 bytes.
 fn given() -> Given {
     Given {
         rate_bps: 2_000_000,
         least: ms(60),
         top_bps: 8_000_000,
+        delivered: (250_000, Duration::from_secs(1)),
     }
 }
 
 const FIRST_TARGET: u64 = 312_500;
-const FIRST_PIPE: u64 = 21_875;
+const FIRST_PIPE: u64 = 18_532;
 
 /// The gauges of an association with `inflight` and `pending` bytes, its
 /// windows wide open.
@@ -49,9 +54,12 @@ fn gauges(inflight: u64, pending: u64) -> Gauges {
     }
 }
 
+/// The gauges with one sample of `delay`, its packet having left with
+/// `inflight` in flight (D95, R1‴: the association's pair).
 fn sampled(inflight: u64, delay: Duration) -> Gauges {
     Gauges {
         ack_delay_min: Some(delay),
+        ack_sample_min: Some(AckSample { delay, inflight }),
         ..gauges(inflight, 0)
     }
 }
@@ -92,13 +100,18 @@ fn its_first_target_is_a_quarter_above_the_rate_it_is_given() {
     let b = Beside::new(1_200, given());
     assert_eq!(b.message_len(), 1_200);
     assert_eq!(b.target_bps(), FIRST_TARGET * 8);
+    // D95 (R1″): the pipe is what the stream delivered, grown as a sample
+    // grows it, not the first target's (21,875 bytes, a quarter above).
+    assert_eq!(b.pipe, FIRST_PIPE);
+    assert_eq!(start_pipe(given().delivered, ms(60), MSG), FIRST_PIPE);
+    assert_eq!(b.judged, None);
     let b = started(0);
-    assert_eq!(b.cap(), FIRST_PIPE + 4_000);
+    assert_eq!(b.cap(), FIRST_PIPE + 4_000 + 2 * MSG);
     assert_eq!(
         b.pace(),
         Some(Pace {
             share: WHOLE,
-            cap: Some(FIRST_PIPE + 4_000)
+            cap: Some(FIRST_PIPE + 4_000 + 2 * MSG)
         })
     );
 }
@@ -233,8 +246,9 @@ fn the_target_grows_a_quarter_a_round_at_most() {
     assert!(b.target > grow(FIRST_TARGET));
 }
 
-/// D94 P3-2 item 5: padding keeps what is in flight within the target's pipe,
-/// and the cap leaves the frame's room above it.
+/// D94 P3-2 item 5: padding keeps what is in flight within the pipe, and the
+/// cap leaves the frame's room above it, and the acknowledgement clock's
+/// grain of two messages.
 #[test]
 fn padding_leaves_room_under_the_cap_for_the_next_frame() {
     let mut b = started(0);
@@ -249,9 +263,9 @@ fn padding_leaves_room_under_the_cap_for_the_next_frame() {
         BesideStep::Write(0),
         "a message more would pass the pipe"
     );
-    assert_eq!(b.cap(), FIRST_PIPE + 16_000);
-    assert!(b.fits(16_000, FIRST_PIPE));
-    assert!(!b.fits(16_001, FIRST_PIPE));
+    assert_eq!(b.cap(), FIRST_PIPE + 16_000 + 2 * MSG);
+    assert!(b.fits(16_000, FIRST_PIPE + 2 * MSG));
+    assert!(!b.fits(16_001, FIRST_PIPE + 2 * MSG));
     let mut b = started(0);
     assert_eq!(
         b.step(
@@ -500,25 +514,53 @@ fn the_deadline_ends_it_with_a_floor() {
     assert!(p.duration + DEADLINE_LEAD >= DEADLINE, "{:?}", p.duration);
 }
 
-/// The per-probe budget (P3's design §2.1): the target curve's surplus over
-/// the rounds to the top, at most D38's.
+/// The per-probe budget (P3's design §2.1, R2): each planned pipe's surplus
+/// over the stream's own pipe until it is judged, F a judgement, up to the
+/// top, and the last pipe's two full judgements; at most D38's.
 #[test]
-fn the_padding_budget_is_the_targets_surplus_up_to_the_top() {
-    // 2 Mbit/s to 6 at 100 ms: five rounds, 144.6 kB.
-    let b = padding_budget(250_000, 750_000, ms(100));
-    assert!((144_000..145_000).contains(&b), "{b}");
-    // 0.4 Mbit/s to 0.8 at 250 ms: four rounds, 41.7 kB, inside P-f's 64 kB.
-    let b = padding_budget(50_000, 100_000, ms(250));
-    assert!((41_000..42_000).contains(&b), "{b}");
-    // A top under the start: one round's surplus.
-    assert_eq!(padding_budget(250_000, 0, ms(60)), bytes_in(62_500, ms(70)));
+fn the_padding_budget_is_each_pipe_s_surplus_until_it_is_judged() {
+    let second = Duration::from_secs(1);
+    // A top under the start: the start's pipe (D95, R1″, as `Beside::new`
+    // starts it), a message and STANDING above the stream's own less two
+    // messages' share, 3,532 bytes, judged once and full twice.
+    let start = start_pipe((250_000, second), ms(60), PLAN_MESSAGE);
+    let surplus = start - bytes_in(250_000, ms(60));
+    assert_eq!(surplus, 3_532);
+    assert_eq!(padding_budget((250_000, second), 0, ms(60)), 3 * surplus);
+    // D95 item 7: at 0.4 Mbit/s a message's serialisation at the rate the
+    // start's pipe delivers, 22 ms, passes STANDING; F is under 1 and the
+    // plan is the start's pipe alone, 3,228 bytes.
+    let start = start_pipe((50_000, second), ms(250), PLAN_MESSAGE);
+    assert_eq!(
+        padding_budget((50_000, second), 100_000, ms(250)),
+        3 * (start - bytes_in(50_000, ms(250)))
+    );
+    // The harness's relay, its stream delivering 3 Mbit/s over the last
+    // second, toward 6 Mbit/s: at 80 ms a start of 36.2 kB and nine pipes,
+    // 269.9 kB; at 150 ms, 62.3 kB and sixteen, D38's budget. The start
+    // from the held rate (W-207's, 3.696 Mbit/s) planned six and ten, 203.2
+    // and 404.8 kB: the start lower, the growth to the top longer.
+    let b = padding_budget((375_000, second), 750_000, ms(84));
+    assert!((269_000..271_000).contains(&b), "{b}");
+    assert_eq!(padding_budget((375_000, second), 750_000, ms(154)), BUDGET);
+    // R2's case, a fresh high edge 1.22 times the held rate: at 80 ms six
+    // pipes, 128.9 kB, where a quarter a round planned one round, 10.8 kB;
+    // at 150 ms ten, 270.0 kB.
+    let b = padding_budget((375_000, second), 563_640, ms(84));
+    assert!((128_000..130_000).contains(&b), "{b}");
+    let b = padding_budget((375_000, second), 563_640, ms(154));
+    assert!((269_000..271_000).contains(&b), "{b}");
     // Never more than D38's budget.
-    assert_eq!(padding_budget(6_250_000, u64::MAX, ms(250)), BUDGET);
+    assert_eq!(
+        padding_budget((6_250_000, second), u64::MAX, ms(250)),
+        BUDGET
+    );
 }
 
 #[test]
 fn a_spent_padding_budget_ends_it_with_a_floor() {
-    // A top at the stream's rate: one round's surplus, 4,375 bytes, three
+    // A top at the stream's rate: the start's pipe, its 3,532 bytes over the
+    // stream's own 15,000 judged once and full twice: 10,596 bytes, eight
     // messages.
     let mut b = Beside::new(
         1_200,
@@ -527,7 +569,7 @@ fn a_spent_padding_budget_ends_it_with_a_floor() {
             ..given()
         },
     );
-    assert_eq!(b.budget(), 4_375);
+    assert_eq!(b.budget(), 10_596);
     b.step(ms(0), &acked(0), &gauges(0, 0), quiet(4_000));
     let mut written = 0;
     let mut t = 0;
@@ -539,8 +581,8 @@ fn a_spent_padding_budget_ends_it_with_a_floor() {
         }
     };
     assert_eq!((p.ended, p.floor_only), (Ended::Stop(Stop::Budget), true));
-    assert_eq!(p.padding_bytes, 3 * MSG);
-    assert_eq!(p.wire_bytes, 3 * (MSG + PACKET_OVERHEAD));
+    assert_eq!(p.padding_bytes, 8 * MSG);
+    assert_eq!(p.wire_bytes, 8 * (MSG + PACKET_OVERHEAD));
 }
 
 /// What the association's windows do, as `WindowHandle::try_lower` writes
@@ -754,14 +796,16 @@ fn a_dropped_exit_turns_the_pacer_off() {
 }
 
 /// The packet model: the association sends what the in-flight cap lets out
-/// at once, in the order it was written (no congestion window, no pacer
-/// tokens: the probe's rules do not read them); a bottleneck of `bps` (wire
-/// bits a second) serialises each packet, the payload and SCTP's 28 bytes,
-/// after the one before, and drops at its tail a packet that would wait more
-/// than `queue`; each way takes `one_way`; the viewer acknowledges every
-/// second packet at once and a lone one after [`DELAYED_ACK`], each SACK
-/// carrying the delay of the newest packet it acknowledges; a packet lost
-/// is reported as a fast retransmission by the first arrival after it.
+/// at once, in the order it was written (no congestion window, and no pacer
+/// tokens unless a cell gives the link a `hold`: the probe's rules do not
+/// read them); a bottleneck of `bps` (wire bits a second) serialises each
+/// packet, the payload and SCTP's 28 bytes, after the one before, and drops
+/// at its tail a packet that would wait more than `queue`; each way takes
+/// `one_way`; the viewer acknowledges every second packet at once and a lone
+/// one after [`DELAYED_ACK`], each SACK carrying the sample of the newest
+/// packet it acknowledges, its delay and what it left with in flight, as the
+/// association's gauges pair them (D95, R1‴); a packet lost is reported as a
+/// fast retransmission by the first arrival after it.
 mod model {
     use super::*;
 
@@ -772,6 +816,9 @@ mod model {
         pub(super) wait: Duration,
         pub(super) arrives: Option<Duration>,
         pub(super) padding: bool,
+        /// The bytes in flight once it left, its own among them: what the
+        /// association records where it stamps the chunk's send.
+        pub(super) left_with: u64,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -780,6 +827,7 @@ mod model {
             at: Duration,
             bytes: u64,
             delay: Duration,
+            left_with: u64,
         },
         Loss {
             at: Duration,
@@ -798,9 +846,17 @@ mod model {
         bps: u64,
         one_way: Duration,
         queue: Duration,
-        /// Written, not yet sent: each message's bytes, and whether it is
-        /// padding.
-        pending: VecDeque<(u64, bool)>,
+        /// The pacer's tokens, as a cell gives them: a padding message at the
+        /// head of the pending queue leaves this long after its write at the
+        /// earliest, and what was written after it waits behind it.
+        hold: Duration,
+        /// The link's time, as `advance` last brought it.
+        now: Duration,
+        /// Written, not yet sent: each message's bytes, whether it is
+        /// padding, and when it was written.
+        pending: VecDeque<(u64, bool, Duration)>,
+        /// The last [`Link::send`] stopped at the cap: what waits, waits on it.
+        capped: bool,
         pub(super) log: Vec<Packet>,
         next_free: Duration,
         sent: u64,
@@ -814,6 +870,8 @@ mod model {
         back: VecDeque<Back>,
         fast_retransmits: u64,
         delay_min: Option<Duration>,
+        /// The least delay's sample since the last read, whole (D95, R1‴).
+        sample_min: Option<AckSample>,
     }
 
     impl Link {
@@ -822,7 +880,10 @@ mod model {
                 bps,
                 one_way,
                 queue,
+                hold: Duration::ZERO,
+                now: Duration::ZERO,
                 pending: VecDeque::new(),
+                capped: false,
                 log: Vec::new(),
                 next_free: Duration::ZERO,
                 sent: 0,
@@ -833,35 +894,50 @@ mod model {
                 back: VecDeque::new(),
                 fast_retransmits: 0,
                 delay_min: None,
+                sample_min: None,
             }
+        }
+
+        /// The link with the pacer's tokens holding each padding message
+        /// `hold` after its write ([`Link::hold`]).
+        pub(super) fn held(self, hold: Duration) -> Self {
+            Self { hold, ..self }
         }
 
         pub(super) fn write(&mut self, bytes: u64, padding: bool) {
             let mut left = bytes;
             while left > 0 {
                 let len = left.min(MSG);
-                self.pending.push_back((len, padding));
+                self.pending.push_back((len, padding, self.now));
                 left -= len;
             }
         }
 
         pub(super) fn pending_bytes(&self) -> u64 {
-            self.pending.iter().map(|&(len, _)| len).sum()
+            self.pending.iter().map(|&(len, _, _)| len).sum()
         }
 
-        /// Whether a frame's bytes wait in the pending queue.
+        /// Whether a frame's bytes wait in the pending queue on the cap, the
+        /// writer's `Beside::fits`: bytes behind a padding message the
+        /// pacer's tokens hold wait on the tokens, not on the cap.
         pub(super) fn frame_waits(&self) -> bool {
-            self.pending.iter().any(|&(_, padding)| !padding)
+            self.capped && self.pending.iter().any(|&(_, padding, _)| !padding)
         }
 
         fn inflight(&self) -> u64 {
             self.sent - self.acked
         }
 
-        /// Sends what the cap lets out at `now`.
+        /// Sends what the cap, and the pacer's tokens where the link holds
+        /// padding, let out at `now`.
         pub(super) fn send(&mut self, now: Duration, cap: Option<u64>) {
-            while let Some(&(len, padding)) = self.pending.front() {
+            self.capped = false;
+            while let Some(&(len, padding, written)) = self.pending.front() {
                 if cap.is_some_and(|c| self.inflight() >= c) {
+                    self.capped = true;
+                    break;
+                }
+                if padding && now < written + self.hold {
                     break;
                 }
                 self.pending.pop_front();
@@ -881,6 +957,7 @@ mod model {
                     wait,
                     arrives,
                     padding,
+                    left_with: self.inflight(),
                 });
             }
         }
@@ -888,6 +965,7 @@ mod model {
         /// Everything that happened by `now`: the viewer's arrivals and
         /// SACKs, in time order, and what reached the agent.
         pub(super) fn advance(&mut self, now: Duration) {
+            self.now = now;
             loop {
                 let next = self.log.get(self.rx).map(|p| p.arrives);
                 if let Some(None) = next {
@@ -909,9 +987,27 @@ mod model {
             }
             while self.back.front().is_some_and(|b| b.at() <= now) {
                 match self.back.pop_front() {
-                    Some(Back::Sack { bytes, delay, .. }) => {
+                    Some(Back::Sack {
+                        bytes,
+                        delay,
+                        left_with,
+                        ..
+                    }) => {
                         self.acked += bytes;
                         self.delay_min = Some(self.delay_min.map_or(delay, |d| d.min(delay)));
+                        // The gauges' order: the least delay, and of two
+                        // equal ones the less in flight.
+                        let sample = AckSample {
+                            delay,
+                            inflight: left_with,
+                        };
+                        self.sample_min = Some(self.sample_min.map_or(sample, |s| {
+                            if (sample.delay, sample.inflight) < (s.delay, s.inflight) {
+                                sample
+                            } else {
+                                s
+                            }
+                        }));
                     }
                     Some(Back::Loss { .. }) => self.fast_retransmits += 1,
                     None => {}
@@ -931,6 +1027,7 @@ mod model {
                     at: back,
                     bytes: first.len + p.len,
                     delay: back - p.at,
+                    left_with: p.left_with,
                 }),
                 None => self.lone = Some((t, p)),
             }
@@ -943,16 +1040,18 @@ mod model {
                     at: back,
                     bytes: p.len,
                     delay: back - p.at,
+                    left_with: p.left_with,
                 });
             }
         }
 
         /// The gauges as the probe reads them: the least delay since the
-        /// last read is taken.
+        /// last read is taken, and its sample with it.
         pub(super) fn gauges(&mut self) -> Gauges {
             Gauges {
                 fast_retransmits: self.fast_retransmits,
                 ack_delay_min: self.delay_min.take(),
+                ack_sample_min: self.sample_min.take(),
                 ..gauges(self.inflight(), self.pending_bytes())
             }
         }
@@ -980,6 +1079,9 @@ struct Shape {
     /// The writer's step, ms: the probe task's 1 ms tick, which a Windows
     /// host stretches to about 2.3 ms.
     tick: u64,
+    /// The pacer's tokens: each padding message leaves this long after its
+    /// write at the earliest ([`model::Link::held`]); zero is none.
+    hold: Duration,
 }
 
 impl Shape {
@@ -996,6 +1098,7 @@ impl Shape {
             top_bps: 2 * payload,
             event_at: None,
             tick: 1,
+            hold: Duration::ZERO,
         }
     }
 
@@ -1052,7 +1155,7 @@ struct Outcome {
 /// The stream alone for 3 s, then the probe beside it until it stops.
 fn run(shape: &Shape) -> Outcome {
     const WARM: u64 = 3_000;
-    let mut link = model::Link::new(shape.bps, shape.rtt / 2, shape.queue);
+    let mut link = model::Link::new(shape.bps, shape.rtt / 2, shape.queue).held(shape.hold);
     let frame = frame_of(shape);
     let every = 1_000 / shape.fps;
     let mut least: Option<Duration> = None;
@@ -1070,10 +1173,12 @@ fn run(shape: &Shape) -> Outcome {
             acked_at_2s = link.delivery().acked_bytes;
         }
     }
+    let delivered = link.delivery().acked_bytes - acked_at_2s;
     let given = Given {
-        rate_bps: (link.delivery().acked_bytes - acked_at_2s) * 8,
+        rate_bps: delivered * 8,
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
+        delivered: (delivered, Duration::from_secs(1)),
     };
     let mut b = Beside::new(1_200, given);
     let budget = b.budget();
@@ -1293,30 +1398,43 @@ grid! {
     beside_a_stream_at_8_mbps_250_ms: 8_000_000, 250;
 }
 
-/// The grid's push-backs read the link, so P-a is proven and not skipped:
-/// every cell at 2 Mbit/s and at 8 Mbit/s under 250 ms ends on `delay` or
-/// `loss`. The other three end on their budget with a floor within 20 % of
-/// the link, P-a's margin. At 0.4 Mbit/s a standing queue is 10 ms and one message's
-/// serialisation, 34.6 ms, and the per-probe budget is spent before the
-/// queue stands so long (at 20 ms the planned rounds' surplus is 15.8 kB).
-/// At 8 Mbit/s and 250 ms D38's 512 KiB is spent first, as the open train
-/// nearly spends it there (D66: 523,200 B).
+/// The grid's readings under D95, so P-a is proven and not skipped. At 2 and
+/// 8 Mbit/s under 250 ms every probe reads the link within 20 %, P-a's
+/// margin: a push-back (`plateau`) whose low edge is within it, or a floor
+/// there (2 Mbit/s at 80 ms reaches 1.00 of the link and ends on its
+/// deadline: its trough's queue never stood over the slack for a round, so
+/// no judgement found the pipe full). At 250 ms a sample grows the pipe by
+/// (least + STANDING) over the least, 4 % a round trip, and DEADLINE ends
+/// the probe on a floor above the stream's rate and under the link (0.66
+/// and 0.76 of it at 2 and 8 Mbit/s; 0.74 at 2 Mbit/s before R1″ started
+/// the pipe from what the stream delivered): its reach is O32's. At 0.4 Mbit/s a
+/// message's serialisation, 24.6 ms, passes STANDING, so a pair's second
+/// packet proves no growth (D95 item 7): the probe ends on a floor no lower
+/// than the stream's rate where a round closed (0.79 and 0.77 of the link at
+/// 20 and 80 ms, the stream at 0.49), and at 250 ms its budget, the start's
+/// surplus judged once and full twice, 2,283 bytes since R1″ (its start is
+/// a message over the stream's pipe and STANDING), is under two messages, so
+/// it writes one and ends on its budget before any round closes, with no
+/// reading (R3).
 #[test]
 fn the_grid_pushes_back() {
     for bps in [400_000, 2_000_000, 8_000_000] {
         for rtt in [20, 80, 250] {
             let shape = Shape::grid(bps, rtt);
             let o = run(&shape);
-            let floors = bps == 400_000 && rtt < 250 || bps == 8_000_000 && rtt == 250;
-            if floors {
-                let c = payload_bps(bps);
-                assert!(
-                    o.probed.floor_only && o.probed.low_bps.abs_diff(c) <= c / 5,
-                    "{}",
-                    describe(&shape, &o)
-                );
+            let line = describe(&shape, &o);
+            let p = &o.probed;
+            let c = payload_bps(bps);
+            if bps == 400_000 && rtt == 250 {
+                assert_eq!((p.rounds, p.padding_bytes), (0, MSG), "{line}");
+                assert_eq!(p.ended, Ended::Stop(Stop::Budget), "{line}");
+                assert!(p.floor_only, "{line}");
+            } else if bps == 400_000 || rtt == 250 {
+                assert!(p.floor_only, "{line}");
+                assert!(p.low_bps >= p.start_bps && p.low_bps <= c, "{line}");
             } else {
-                assert!(o.probed.ended.is_push_back(), "{}", describe(&shape, &o));
+                assert!(p.ended.is_push_back() || p.floor_only, "{line}");
+                assert!(p.low_bps.abs_diff(c) <= c / 5, "{line}");
             }
         }
     }
@@ -1396,5 +1514,433 @@ fn the_stream_s_frames_never_wait_for_the_cap_on_the_grid() {
             let o = run(&shape);
             assert_eq!(o.frames_held, 0, "{}", describe(&shape, &o));
         }
+    }
+}
+
+/// D95 on the model: what a probe beside a stream does to the stream's
+/// frames, and how its pipe grows.
+struct Explored {
+    probed: Probed,
+    start: u64,
+    /// What the stream delivered over its last second, and the pipe the
+    /// probe started from (D95, R1″).
+    delivered: (u64, Duration),
+    pipe0: u64,
+    /// The pipe's growths, their F, the least and the most, and when the
+    /// last came, into the probe.
+    growths: u32,
+    f: (f64, f64),
+    grown_at: Duration,
+    /// When the pipe first carried twice the rate it started from.
+    twice_at: Option<Duration>,
+    /// The most the pipe stood over a message and F times J of its last
+    /// growth, and over what the link carries over the least, STANDING and a
+    /// packet's serialisation, bytes: 0 is never.
+    over_fj: u64,
+    over_link: u64,
+    /// The most a frame waited, from its write to its first packet's turn at
+    /// the bottleneck: during the probe, and in the second after it.
+    frame_q: Duration,
+    frame_q_after: Duration,
+    least: Duration,
+}
+
+/// The stream's frames in the model's log: frame k's first packet is the
+/// stream's packet k times the messages a frame.
+struct Frames {
+    per_frame: usize,
+    written: Vec<Duration>,
+    sent: usize,
+    read: usize,
+}
+
+impl Frames {
+    fn new(frame: u64) -> Self {
+        Self {
+            per_frame: frame.div_ceil(MSG) as usize,
+            written: Vec::new(),
+            sent: 0,
+            read: 0,
+        }
+    }
+
+    /// The most a frame waited whose first packet left since the last read:
+    /// from its write to its turn at the bottleneck.
+    fn worst(&mut self, log: &[model::Packet]) -> Duration {
+        let mut worst = Duration::ZERO;
+        for p in log[self.read..].iter().filter(|p| !p.padding) {
+            if self.sent.is_multiple_of(self.per_frame) {
+                let written = self.written[self.sent / self.per_frame];
+                worst = worst.max(p.at - written + p.wait);
+            }
+            self.sent += 1;
+        }
+        self.read = log.len();
+        worst
+    }
+}
+
+/// The stream alone for 3 s, then the probe beside it until it stops, then
+/// the stream alone for a second; `rate_bps` the rate it is given, the
+/// stream's delivery over the last second where `None`.
+fn explore(shape: &Shape, rate_bps: Option<u64>) -> Explored {
+    const WARM: u64 = 3_000;
+    let mut link = model::Link::new(shape.bps, shape.rtt / 2, shape.queue).held(shape.hold);
+    let frame = frame_of(shape);
+    let every = 1_000 / shape.fps;
+    let mut frames = Frames::new(frame);
+    let mut least: Option<Duration> = None;
+    let mut acked_at_2s = 0;
+    for t in 0..WARM {
+        link.advance(ms(t));
+        if t.is_multiple_of(every) {
+            link.write(frame, false);
+            frames.written.push(ms(t));
+        }
+        link.send(ms(t), None);
+        frames.worst(&link.log);
+        if let Some(d) = link.gauges().ack_delay_min {
+            least = Some(least.map_or(d, |l| l.min(d)));
+        }
+        if t == 2_000 {
+            acked_at_2s = link.delivery().acked_bytes;
+        }
+    }
+    // What the stream delivered over its last second: the acknowledgement
+    // clock's newest figure, the pipe's start (D95, R1″), whatever rate
+    // the probe is given.
+    let delivered = link.delivery().acked_bytes - acked_at_2s;
+    let given = Given {
+        rate_bps: rate_bps.unwrap_or(delivered * 8),
+        least: least.expect("the stream's samples"),
+        top_bps: shape.top_bps,
+        delivered: (delivered, Duration::from_secs(1)),
+    };
+    let room = bytes_in(
+        payload_bps(shape.bps) / 8,
+        given.least + STANDING + packet_time(shape),
+    );
+    let mut b = Beside::new(1_200, given);
+    let start = b.start_rate;
+    let pipe0 = b.pipe;
+    let (mut no_room, mut frame_q) = (false, Duration::ZERO);
+    let (mut growths, mut f, mut grown_at) = (0, (f64::MAX, 0.0_f64), Duration::ZERO);
+    let mut twice_at = None;
+    let (mut over_fj, mut over_link) = (0, 0);
+    let mut t = WARM;
+    let probed = loop {
+        link.advance(ms(t));
+        if (t - WARM).is_multiple_of(shape.tick) {
+            let g = link.gauges();
+            let d = link.delivery();
+            let events = Events {
+                no_room: std::mem::take(&mut no_room),
+                ..Events::default()
+            };
+            let pipe = b.pipe;
+            let step = b.step(ms(t), &d, &g, Seen { frame, events });
+            if b.pipe != pipe {
+                growths += 1;
+                grown_at = ms(t - WARM);
+                if b.carried(b.pipe) >= 2 * start {
+                    twice_at.get_or_insert(grown_at);
+                }
+                if let Some((_, by)) = b.grown {
+                    let by = by.0 as f64 / by.1 as f64;
+                    f = (f.0.min(by), f.1.max(by));
+                }
+            }
+            if let Some((j, by)) = b.grown {
+                over_fj = over_fj.max(b.pipe.saturating_sub(MSG + times(j, by)));
+            }
+            over_link = over_link.max(b.pipe.saturating_sub(room));
+            match step {
+                BesideStep::Write(n) => link.write(n, true),
+                BesideStep::Stopped(p) => break p,
+            }
+        }
+        if t.is_multiple_of(every) {
+            link.write(frame, false);
+            frames.written.push(ms(t));
+        }
+        link.send(ms(t), b.pace().and_then(|p| p.cap));
+        frame_q = frame_q.max(frames.worst(&link.log));
+        if link.frame_waits() {
+            no_room = true;
+        }
+        t += 1;
+    };
+    let mut frame_q_after = Duration::ZERO;
+    for t in t..t + 1_000 {
+        link.advance(ms(t));
+        if t.is_multiple_of(every) {
+            link.write(frame, false);
+            frames.written.push(ms(t));
+        }
+        link.send(ms(t), None);
+        frame_q_after = frame_q_after.max(frames.worst(&link.log));
+    }
+    Explored {
+        probed,
+        start,
+        delivered: given.delivered,
+        pipe0,
+        growths,
+        f: if growths == 0 { (1.0, 1.0) } else { f },
+        grown_at,
+        twice_at,
+        over_fj,
+        over_link,
+        frame_q,
+        frame_q_after,
+        least: given.least,
+    }
+}
+
+/// One packet's serialisation on the model's link, the payload and SCTP's 28
+/// bytes: m.
+fn packet_time(shape: &Shape) -> Duration {
+    Duration::from_nanos((MSG + PACKET_OVERHEAD) * 8_000_000_000 / shape.bps)
+}
+
+fn ms_f(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn shown(what: &str, shape: &Shape, e: &Explored) -> String {
+    let p = &e.probed;
+    let c = payload_bps(shape.bps) as f64;
+    let of_c = |bps: u64| format!("{:.3}C", bps as f64 / c);
+    let delivered = rate(e.delivered.0, e.delivered.1);
+    let link_pipe = bytes_in(payload_bps(shape.bps) / 8, e.least) as f64;
+    format!(
+        "d95 {what} {}: {} at {} ms, rounds {}; {} growths (the last at {} ms, \
+         twice the start's at {}), F {:.4} to {:.4}, over F x J {} B, over the link {} B; start {} \
+         delivered {} pipe0 {} B ({:.3} C x least) pipe {} (x{:.3} the start) judged {}; \
+         low {} high {}; a frame waited {:.2} ms (after {:.2}; STANDING + 2m {:.2}), least {:.2} ms; \
+         padding {} B of {}",
+        shape.name(),
+        p.ended.as_str(),
+        p.duration.as_millis(),
+        p.rounds,
+        e.growths,
+        e.grown_at.as_millis(),
+        e.twice_at
+            .map_or("-".to_owned(), |t| format!("{} ms", t.as_millis())),
+        e.f.0,
+        e.f.1,
+        e.over_fj,
+        e.over_link,
+        of_c(e.start * 8),
+        of_c(delivered * 8),
+        e.pipe0,
+        e.pipe0 as f64 / link_pipe,
+        of_c(p.pipe_bps),
+        p.pipe_bps as f64 / (e.start as f64 * 8.0),
+        p.judged_bps.map_or("-".to_owned(), of_c),
+        of_c(p.low_bps),
+        p.high_bps.map_or("-".to_owned(), of_c),
+        ms_f(e.frame_q),
+        ms_f(e.frame_q_after),
+        ms_f(STANDING + 2 * packet_time(shape)),
+        ms_f(e.least),
+        p.padding_bytes,
+        padding_budget(e.delivered, shape.top_bps / 8, e.least),
+    )
+}
+
+/// D95's invariant on the model, at 20, 80, 150 and 250 ms: on a link far
+/// under the top (4 Mbit/s, the stream at half of it, the top at four times
+/// the link), the pipe grows on what its samples proved, never past a
+/// message and F times J nor past what the link carries over the least,
+/// STANDING and a packet's serialisation m; F is never more than GROWTH; no
+/// sample proves more than the link carries; and a frame waits for STANDING
+/// and 2m at most, from its write to its first packet's turn at the
+/// bottleneck: the message the pipe's bound allows over the least and
+/// STANDING, and the one padding message ahead of it.
+#[test]
+fn the_pipe_follows_what_a_judged_round_proved() {
+    for rtt in [20, 80, 150, 250] {
+        let shape = Shape {
+            top_bps: 4 * payload_bps(4_000_000),
+            tick: 2,
+            ..Shape::grid(4_000_000, rtt)
+        };
+        let e = explore(&shape, None);
+        let line = shown("invariant", &shape, &e);
+        println!("{line}");
+        assert!(e.growths > 0, "{line}");
+        assert_eq!((e.over_fj, e.over_link), (0, 0), "{line}");
+        assert!(e.f.1 <= 1.25, "{line}");
+        let c = payload_bps(shape.bps);
+        assert!(e.probed.judged_bps.is_some_and(|j| j <= c), "{line}");
+        assert!(e.frame_q <= STANDING + 2 * packet_time(&shape), "{line}");
+    }
+}
+
+/// D95 (R1″) on the model: the start obeys D95's bound as every growth does.
+/// On the harness's relay, a 4 Mbit/s link under a 3 Mbit/s stream,
+/// application-limited at 0.77 of the link, and given the held rate its
+/// budget would read, 0.94 of it: the probe starts at a message and F₀ times
+/// what the stream delivered over the least at most (F₀ = (least +
+/// STANDING)/least, at most GROWTH), never from the held rate, and what it
+/// stands behind a frame, from the frame's write to its first packet's turn
+/// at the bottleneck, stays within STANDING and 2m at 20, 80, 150 and
+/// 250 ms. From the held rate's pipe over the least and STANDING (W-207's
+/// start), the frame waited 22.04 ms at 250 ms.
+#[test]
+fn the_start_obeys_the_bound_whatever_rate_the_budget_holds() {
+    let mut broken = Vec::new();
+    for rtt in [20, 80, 150, 250] {
+        let relay = Shape {
+            stream_bps: 3_000_000,
+            top_bps: 6_000_000,
+            tick: 2,
+            ..Shape::grid(4_000_000, rtt)
+        };
+        let held = payload_bps(relay.bps) * 94 / 100;
+        let e = explore(&relay, Some(held));
+        let line = shown("start", &relay, &e);
+        println!("{line}");
+        let r_new = rate(e.delivered.0, e.delivered.1);
+        assert!(
+            r_new * 8 * 100 <= payload_bps(relay.bps) * 80,
+            "{line}: the stream is application-limited under the link"
+        );
+        let bound = MSG + times(bytes_in(r_new, e.least), factor_of(e.least, e.least));
+        if e.pipe0 > bound {
+            broken.push(format!("{rtt} ms: a start of {} over {bound}", e.pipe0));
+        }
+        let most = STANDING + 2 * packet_time(&relay);
+        if e.frame_q > most {
+            broken.push(format!(
+                "{rtt} ms: a frame waited {:?} over {most:?}",
+                e.frame_q
+            ));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
+/// D95 (R1‴) on the model: the sample is one packet's, at one instant. The
+/// writer steps every 5 ms (a Windows host stretches the probe task's step
+/// to 2.3 ms and at times to 7.67), the pacer's tokens hold each padding
+/// message 4 ms after its write while the acknowledgements come, and the
+/// stream runs at 0.77 of the link, as it delivered on the harness's relay,
+/// so the padding fills the link. A sample's J, what its packet left in
+/// flight less two messages, is the association's own reading at the
+/// packet's departure, so it proves no more than the link carried in the
+/// time the sample stood: J's best carried rate stays at or under the link,
+/// and the pipe within what the link carries over the least, STANDING and a
+/// packet, at 20, 80, 150 and 250 ms. Read at the step that wrote the
+/// padding (the flight log's note, before R1‴), the acknowledgements of the
+/// hold counted as still in flight: J's carried rate read 1.034, 1.045 and
+/// 1.015 times the link at 20, 80 and 150 ms, and the pipe stood 2,028 B
+/// over the link's at 80 ms.
+#[test]
+fn a_padding_message_the_pacer_held_is_sampled_at_its_departure() {
+    let mut broken = Vec::new();
+    for rtt in [20, 80, 150, 250] {
+        let shape = Shape {
+            stream_bps: payload_bps(4_000_000) * 77 / 100,
+            top_bps: 4 * payload_bps(4_000_000),
+            tick: 5,
+            hold: ms(4),
+            ..Shape::grid(4_000_000, rtt)
+        };
+        let e = explore(&shape, None);
+        let line = shown("held", &shape, &e);
+        println!("{line}");
+        let c = payload_bps(shape.bps);
+        if e.probed.judged_bps.is_none_or(|j| j > c) {
+            broken.push(format!("{rtt} ms: J's carried rate over the link: {line}"));
+        }
+        if e.over_link > 0 {
+            broken.push(format!("{rtt} ms: the pipe over the link's: {line}"));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// D95 item 4 on the model: at 150 ms a probe with room is not stopped while
+/// it grows. Its pipe grows about 5 % a judgement there, so the open train's
+/// plateau, two held rounds each delivering less than 10 % more than the one
+/// before (`Train::close_round`), would stop it with the room unread. On a
+/// link four times the stream, it grows at every judgement to its deadline
+/// and ends on a floor, never on `plateau`.
+#[test]
+fn a_probe_with_room_is_not_stopped_while_it_grows() {
+    let shape = Shape {
+        stream_bps: 2_000_000,
+        top_bps: 16_000_000,
+        tick: 2,
+        ..Shape::grid(8_000_000, 150)
+    };
+    let e = explore(&shape, None);
+    let line = shown("room", &shape, &e);
+    println!("{line}");
+    assert_ne!(e.probed.ended, Ended::Stop(Stop::Plateau), "{line}");
+    assert!(!e.probed.ended.is_push_back(), "{line}");
+    assert!(e.growths >= 5, "{line}");
+}
+
+/// R2 on the model: a probe whose top is 1.22 times its rate, a fresh high
+/// edge there, gets a reading at 80 and at 150 ms: a round closes, or the
+/// link pushes back, before its budget ends it. The open train's quarter a
+/// round planned one round's surplus there, 10.8 kB on the harness's relay
+/// at 80 ms, spent before the first round closed: three probes in a row
+/// ended on `budget` in round 0 with no reading (W-204's up-step run).
+#[test]
+fn a_probe_toward_a_top_near_its_rate_gets_a_reading() {
+    for rtt in [80, 150] {
+        let rate = payload_bps(4_000_000) * 94 / 100;
+        let shape = Shape {
+            stream_bps: 3_000_000,
+            top_bps: rate * 122 / 100,
+            tick: 2,
+            ..Shape::grid(4_000_000, rtt)
+        };
+        let e = explore(&shape, Some(rate));
+        let line = shown("near top", &shape, &e);
+        println!("{line}");
+        let p = &e.probed;
+        assert!(p.rounds > 0 || p.ended.is_push_back(), "{line}");
+    }
+}
+
+/// D95's numbers (an exploration, not a gate), at 20, 80, 150 and 250 ms:
+/// on the harness's relay, a 4 Mbit/s link under a 3 Mbit/s stream given
+/// 0.94 of the link, as its budget reads it, toward 6 Mbit/s, and the same
+/// relay given what the stream delivered as its rate too (since R1″ both
+/// start their pipe from what it delivered; the rate moves the pace and the
+/// slack alone); and on a 20 Mbit/s link under a 2 Mbit/s stream, a probe
+/// from its rate to twice it. The queue a frame met, the pipe's growth, when
+/// it carried twice its start and its reach at the stop, inside DEADLINE.
+#[test]
+#[ignore = "D95's numbers, an exploration"]
+fn r1_numbers() {
+    for rtt in [20, 80, 150, 250] {
+        let relay = Shape {
+            stream_bps: 3_000_000,
+            top_bps: 6_000_000,
+            tick: 2,
+            ..Shape::grid(4_000_000, rtt)
+        };
+        let rate = payload_bps(relay.bps) * 94 / 100;
+        let e = explore(&relay, Some(rate));
+        println!("{}", shown("relay", &relay, &e));
+        // The same relay given what the stream delivered over its last
+        // second, 0.77 of the link, as its rate, where the budget's 0.94 is
+        // more.
+        let e = explore(&relay, None);
+        println!("{}", shown("relay as delivered", &relay, &e));
+        let double = Shape {
+            stream_bps: 2_000_000,
+            top_bps: 4_000_000,
+            tick: 2,
+            ..Shape::grid(20_000_000, rtt)
+        };
+        let e = explore(&double, None);
+        println!("{}", shown("double", &double, &e));
     }
 }
