@@ -167,10 +167,10 @@ exec roomlerd run
   ([`wix-perMachine/main.wxs:698-700`](../agents/roomlerd/wix-perMachine/main.wxs#L698-L700),
   [`win_service/lifecycle.rs:293`](../agents/roomlerd/src/win_service/lifecycle.rs#L293)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6148-6155`](../agents/roomlerd/src/app.rs#L6148-L6155)), finds no
+  ([`app.rs:6152-6159`](../agents/roomlerd/src/app.rs#L6152-L6159)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6262-6271`](../agents/roomlerd/src/app.rs#L6262-L6271)).
+  ([`app.rs:6266-6275`](../agents/roomlerd/src/app.rs#L6266-L6275)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -254,7 +254,7 @@ A device's `ephemeral` (`crates/agent-core/src/config.rs:45-55`) is what the
 server answered the enrollment that wrote the file, on every enrollment. One
 that folds into a file already there keeps that file's settings and takes the
 rest from the fresh enrollment: the identity fields, and `ephemeral`
-(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1055-1068`).
+(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1201-1214`).
 That covers the three folds of `apply_enrollment` into the primary: onto a file
 with no enrollment in it (a one-row Mac person's), a `--replace`, and a
 re-enrollment into the same server and org. Before #4331 a fold kept the old
@@ -297,8 +297,8 @@ A secondary org (`[[orgs]]`) has no `ephemeral` (`OrgEntry`,
 its run started as ([below](#a-stop-removes-only-the-row-its-run-started-as-4352)),
 so nothing would ever remove an ephemeral secondary's row. An enrollment whose
 answer is ephemeral, and which would add an `[[orgs]]` entry or refresh one, is
-refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:802-823`,
-decided in `apply_enrollment` at `:945-951`):
+refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:948-969`,
+decided in `apply_enrollment` at `:1091-1097`):
 
 | The answer | The config file | The row |
 |---|---|---|
@@ -326,11 +326,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:4901`). On an OS stop the gate
+`agents/roomlerd/src/app.rs:4905`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:477-483`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:6203-6232`, at
-`agents/roomlerd/src/app.rs:6262-6290`):
+`agents/roomlerd/src/app.rs:6266-6294`):
 
 | The file at the stop | The stop removes |
 |---|---|

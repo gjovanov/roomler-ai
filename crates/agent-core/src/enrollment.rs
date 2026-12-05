@@ -7,6 +7,8 @@
 //! `POST /api/agent/enroll` with machine metadata, gets back a long-lived
 //! agent token, and persists everything to the config file.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use roomler_ai_remote_control::models::OsKind;
 pub use roomler_ai_remote_control::models::{
@@ -15,6 +17,31 @@ pub use roomler_ai_remote_control::models::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentConfig;
+use crate::http::{Bound, RanOut};
+
+/// #4865 — the bound of every enrollment this crate sends for its callers:
+/// `roomlerd enroll` and `re-enroll`, an org join the server pushed, and the
+/// companion's enroll and re-enroll. 60 seconds for the whole request, and 30
+/// for its connect phase, so a request that could not even be sent ends
+/// sooner, and its words say nothing of the token ([`explained`]). Before it
+/// the enrollment had no bound at all (`reqwest::Client::new()`): a network
+/// that accepted the connection and never answered left `roomlerd enroll` with
+/// no message, an org join with no end and the companion on its spinner.
+///
+/// The setup wizard's bound for the same request (#4815, `ENROLL` in
+/// `agents/roomler-setup/src/enroll_step.rs`), from the same measurement: when
+/// it was chosen, the slowest successful enroll step the wizard's opt-in
+/// diagnostics had recorded took 5.7 s, and the server's own log held no
+/// enroll answer that took a second or more. The daemon and the companion send
+/// the same request to the same route, so nothing here calls for another
+/// bound: ten times the slowest, with room for a slow corporate proxy.
+pub const ENROLL: Bound = Bound::new(Duration::from_secs(60), Duration::from_secs(30));
+
+/// #4865 — the bound of [`self_unenroll`]: 3 seconds for the whole request,
+/// as before, and its connect phase as long as the whole. Its callers are a
+/// device mid-shutdown and the cleanup of a refused enrollment, and the
+/// server's reaper is the backstop for a removal that never arrives.
+const UNENROLL: Bound = Bound::new(Duration::from_secs(3), Duration::from_secs(3));
 
 /// Env fallbacks for the install trace (FR-102 P3): what `roomlerd enroll`
 /// reads when `--install-method` / `--install-scope` are not passed. The
@@ -256,7 +283,16 @@ impl std::fmt::Debug for Issued {
 }
 
 pub async fn enroll(inputs: EnrollInputs<'_>) -> Result<AgentConfig> {
-    enroll_issued(inputs).await.map(Issued::into_config)
+    enroll_within(inputs, ENROLL).await
+}
+
+/// #4865 — [`enroll`] with `bound` for its request: [`ENROLL`], a shorter one
+/// where the caller holds something while it waits (a pushed join inside the
+/// one-row lock), or a test's.
+pub async fn enroll_within(inputs: EnrollInputs<'_>, bound: Bound) -> Result<AgentConfig> {
+    enroll_issued_within(inputs, bound)
+        .await
+        .map(Issued::into_config)
 }
 
 /// [`enroll`] on a client the caller built.
@@ -271,7 +307,16 @@ pub async fn enroll_with(
 
 /// [`enroll`] up to the server's answer, before it becomes a config.
 pub async fn enroll_issued(inputs: EnrollInputs<'_>) -> Result<Issued> {
-    enroll_issued_with(&reqwest::Client::new(), inputs).await
+    enroll_issued_within(inputs, ENROLL).await
+}
+
+/// #4865 — [`enroll_issued`] with `bound` for its request ([`enroll_within`]),
+/// on a client from [`crate::http::builder`].
+pub async fn enroll_issued_within(inputs: EnrollInputs<'_>, bound: Bound) -> Result<Issued> {
+    let client = crate::http::builder(bound)
+        .build()
+        .context("building the enrollment's HTTP client")?;
+    enroll_issued_with(&client, inputs).await
 }
 
 /// The server answered the enrollment, and refused it. A type (#3432), so the
@@ -296,9 +341,109 @@ impl std::fmt::Display for EnrollRejected {
 
 impl std::error::Error for EnrollRejected {}
 
+/// #4865 — where an enrollment was asked for, so that its failure says what
+/// to do next in that place's own terms ([`explained`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// `roomlerd enroll`, at a terminal, with a token or `--pair`.
+    Enroll,
+    /// `roomlerd re-enroll`, at a terminal.
+    ReEnroll,
+    /// A join the server pushed (`rc:agent.join_org`). Nobody is at the
+    /// device: an administrator reads the failure in its log.
+    PushedJoin,
+    /// The companion's enroll form.
+    CompanionEnroll,
+    /// The companion's re-enroll form.
+    CompanionReEnroll,
+}
+
+impl Asked {
+    /// What an enrollment that ran out as `ran_out` says here ([`explained`]).
+    pub fn words(self, ran_out: RanOut) -> String {
+        match ran_out {
+            RanOut::Connecting => self.late().to_string(),
+            RanOut::Sent => format!("{} {}", self.late(), self.spent()),
+        }
+    }
+
+    /// What an enrollment that ran out of its bound says here: the server did
+    /// not answer in time, and what to do next.
+    fn late(self) -> &'static str {
+        match self {
+            Asked::Enroll => {
+                "the server did not answer in time. Check this computer's network or proxy, then \
+                 run `roomlerd enroll` again."
+            }
+            Asked::ReEnroll => {
+                "the server did not answer in time. Check this computer's network or proxy, then \
+                 run `roomlerd re-enroll` again."
+            }
+            Asked::PushedJoin => {
+                "the server did not answer in time. Add the device to that organization again \
+                 (Add to another organization)."
+            }
+            Asked::CompanionEnroll | Asked::CompanionReEnroll => {
+                "the server did not answer in time. Check this computer's network or proxy, then \
+                 try again."
+            }
+        }
+    }
+
+    /// #4815's sentence, in this place's terms: what a request that was sent
+    /// before the time ran out adds. The token is single-use, and the server
+    /// may have spent it and lost its answer; nothing here can tell.
+    fn spent(self) -> &'static str {
+        match self {
+            Asked::Enroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 `roomlerd enroll` then says the token was already used, get a new one (or pair \
+                 again) and run it again."
+            }
+            Asked::ReEnroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 `roomlerd re-enroll` then says the token was already used, get a new one and run \
+                 it again."
+            }
+            Asked::PushedJoin => {
+                "The server may have used the pushed enrollment token before its answer was lost: \
+                 if that organization then lists the device as already added, remove it on that \
+                 organization's Devices page and add it again."
+            }
+            Asked::CompanionEnroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 trying again says the token was already used, get a new one and enroll with it."
+            }
+            Asked::CompanionReEnroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 trying again says the token was already used, get a new one and re-enroll with \
+                 it."
+            }
+        }
+    }
+}
+
+/// #4865 — `err`, a failed enrollment, with words on top when it ran out of
+/// its bound: that the server did not answer in time and what to do next, in
+/// `asked`'s terms, and, when the request was sent before the time ran out
+/// ([`RanOut::Sent`]), that the single-use token may have been used and what a
+/// retry the server then refuses needs. That is #4815's sentence, in each
+/// caller's voice. A request that ran out in its connect phase sent nothing,
+/// and says nothing of the token. Any other failure comes back as it was.
+pub fn explained(err: anyhow::Error, asked: Asked) -> anyhow::Error {
+    match RanOut::of(&err) {
+        Some(ran_out) => {
+            let words = asked.words(ran_out);
+            err.context(words)
+        }
+        None => err,
+    }
+}
+
 /// [`enroll_issued`] on a client the caller built: the setup wizard's, whose
-/// resolver fails with a type of its own (#3432). The daemon's own enroll is
-/// [`enroll_issued`], on `reqwest::Client::new()` as before.
+/// resolver fails with a type of its own (#3432) and whose bound is the
+/// wizard's own (#4815). The daemon's and the companion's enroll is
+/// [`enroll_issued`], on a client with [`ENROLL`] (#4865).
 pub async fn enroll_issued_with(
     client: &reqwest::Client,
     inputs: EnrollInputs<'_>,
@@ -648,17 +793,18 @@ fn fresh_config(issued: Issued) -> AgentConfig {
 /// stop removes it in seconds instead of on the reap deadline.
 ///
 /// Best-effort by design: the caller is mid-shutdown, so this is bounded (one
-/// short attempt) and every failure is merely logged — the reaper is the
+/// short attempt, `UNENROLL`) and every failure is merely logged — the reaper is the
 /// backstop for exactly the exits that never reach this call. A 401/404 back
 /// counts as SUCCESS: the row is already gone (reaped, or admin-deleted),
 /// which is the state this call exists to reach.
 pub async fn self_unenroll(server_url: &str, agent_token: &str) -> Result<()> {
     let server_url = normalize_server_url(server_url);
     let url = format!("{server_url}/api/agent/self/unenroll");
-    let resp = reqwest::Client::new()
+    let resp = crate::http::builder(UNENROLL)
+        .build()
+        .context("building the removal's HTTP client")?
         .post(&url)
         .bearer_auth(agent_token)
-        .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
         .context("POST /api/agent/self/unenroll")?;
@@ -2413,5 +2559,193 @@ mod tests {
         let other = remove_refused_row(anyhow::anyhow!("--label \"x\" is already in use")).await;
         assert_eq!(other.to_string(), "--label \"x\" is already in use");
         assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// #4865 — a bound short enough for a test, shaped like [`ENROLL`]: the
+    /// connect phase is half of the whole.
+    const SHORT: Bound = Bound::new(Duration::from_secs(2), Duration::from_secs(1));
+
+    /// How late past its bound a request may end on a loaded runner.
+    const SLACK: Duration = Duration::from_secs(5);
+
+    /// An enrollment of this machine on `server_url`, as `roomlerd enroll`
+    /// sends one.
+    fn enrolling_on(server_url: &str) -> EnrollInputs<'_> {
+        EnrollInputs {
+            server_url,
+            enrollment_token: "single-use",
+            machine_id: "mid",
+            machine_name: "Front desk",
+            install: None,
+            program: EnrollingProgram::new(EnrollingProgramName::Roomlerd, "0.4.0"),
+        }
+    }
+
+    /// The error of an enrollment on `server_url` with `bound`, and how long
+    /// it took. The test fails when the enrollment is still waiting at a time
+    /// no bound of the test reaches, as every enrollment did before #4865.
+    async fn enroll_failing(server_url: &str, bound: Bound) -> (anyhow::Error, Duration) {
+        let started = std::time::Instant::now();
+        let enrolled = tokio::time::timeout(
+            bound.total() + SLACK * 2,
+            enroll_within(enrolling_on(server_url), bound),
+        );
+        match enrolled.await {
+            Ok(Err(e)) => (e, started.elapsed()),
+            Ok(Ok(_)) => panic!("{server_url} enrolled"),
+            Err(_) => panic!("{server_url}: still waiting past every bound"),
+        }
+    }
+
+    /// #4865 — an enrollment that was sent and gets no answer (a network that
+    /// accepts the connection and never answers) ends at its bound, as a
+    /// timeout after its connect phase. The server may have used the token,
+    /// and the words say so.
+    #[tokio::test]
+    async fn an_enrollment_that_gets_no_answer_ends_at_its_bound() {
+        let port = crate::http::silent_server().await;
+        let (err, took) = enroll_failing(&format!("http://127.0.0.1:{port}"), SHORT).await;
+        assert!(
+            took >= SHORT.total() && took < SHORT.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            SHORT.total()
+        );
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
+        let said = format!("{:#}", explained(err, Asked::Enroll));
+        // What it reads, and when (shown with `--nocapture`).
+        println!("after {took:?}: {said}");
+        assert!(
+            said.starts_with("the server did not answer in time."),
+            "{said}"
+        );
+        assert!(
+            said.contains("may have used the enrollment token"),
+            "{said}"
+        );
+        assert!(
+            said.contains("POST /api/agent/enroll"),
+            "the cause stays: {said}"
+        );
+    }
+
+    /// #4865 — an enrollment whose TLS handshake never finishes (a middlebox
+    /// that never answers the hello) ends at its connect phase's bound.
+    /// Nothing was sent, so the words say nothing of the token.
+    #[tokio::test]
+    async fn an_enrollment_whose_handshake_never_finishes_ends_at_the_connect_bound() {
+        let port = crate::http::silent_server().await;
+        let (err, took) = enroll_failing(&format!("https://127.0.0.1:{port}"), SHORT).await;
+        assert!(
+            took >= SHORT.connect() && took < SHORT.total(),
+            "ended after {took:?}, its connect phase's bound is {:?}",
+            SHORT.connect()
+        );
+        assert_eq!(RanOut::of(&err), Some(RanOut::Connecting), "{err:#}");
+        let said = format!("{:#}", explained(err, Asked::Enroll));
+        // What it reads, and when (shown with `--nocapture`).
+        println!("after {took:?}: {said}");
+        assert!(
+            said.starts_with("the server did not answer in time."),
+            "{said}"
+        );
+        assert!(!said.contains("may have used"), "nothing was sent: {said}");
+    }
+
+    /// #4865 — an answer is not a timeout: a refusal (here the one a spent
+    /// token gets) comes back as it was, with no words added.
+    #[tokio::test]
+    async fn a_refused_enrollment_is_not_read_as_a_late_one() {
+        use crate::pairing::test_http::scripted_server;
+        let (server, seen) = scripted_server(vec![(
+            "401 Unauthorized",
+            "This enrollment token has already been used",
+        )])
+        .await;
+        let err = enroll_within(enrolling_on(&server), SHORT)
+            .await
+            .expect_err("refused");
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request");
+        assert_eq!(RanOut::of(&err), None, "{err:#}");
+        let before = format!("{err:#}");
+        let said = explained(err, Asked::Enroll);
+        assert_eq!(format!("{said:#}"), before);
+        assert!(said.downcast_ref::<EnrollRejected>().is_some(), "{said:#}");
+    }
+
+    /// #4865 — each place says a late enrollment in its own terms: what to do
+    /// again there, and, only when the request was sent, #4815's sentence on
+    /// the single-use token.
+    #[test]
+    fn each_place_says_a_late_enrollment_in_its_own_terms() {
+        let every = [
+            Asked::Enroll,
+            Asked::ReEnroll,
+            Asked::PushedJoin,
+            Asked::CompanionEnroll,
+            Asked::CompanionReEnroll,
+        ];
+        for asked in every {
+            let connecting = asked.words(RanOut::Connecting);
+            let sent = asked.words(RanOut::Sent);
+            assert!(
+                connecting.starts_with("the server did not answer in time."),
+                "{asked:?}: {connecting}"
+            );
+            assert!(!connecting.contains("token"), "{asked:?}: {connecting}");
+            assert!(sent.starts_with(&connecting), "{asked:?}: {sent}");
+            assert!(
+                sent.contains("may have used the") && sent.contains("token"),
+                "{asked:?}: {sent}"
+            );
+        }
+        let sent = |asked: Asked| asked.words(RanOut::Sent);
+        let enroll = sent(Asked::Enroll);
+        assert!(enroll.contains("run `roomlerd enroll` again."), "{enroll}");
+        assert!(enroll.contains("get a new one (or pair again)"), "{enroll}");
+        let re_enroll = sent(Asked::ReEnroll);
+        assert!(
+            re_enroll.contains("run `roomlerd re-enroll` again."),
+            "{re_enroll}"
+        );
+        assert!(
+            re_enroll.contains("already used, get a new one"),
+            "{re_enroll}"
+        );
+        let join = sent(Asked::PushedJoin);
+        assert!(join.contains("(Add to another organization)"), "{join}");
+        // The picker greys out an organization that holds the device's row,
+        // so a row the lost answer made is removed before the next push.
+        assert!(
+            join.contains("already added, remove it on that organization's Devices page"),
+            "{join}"
+        );
+        for companion in [Asked::CompanionEnroll, Asked::CompanionReEnroll] {
+            let said = sent(companion);
+            assert!(said.contains("then try again."), "{said}");
+            assert!(said.contains("already used, get a new one"), "{said}");
+            assert!(!said.contains("roomlerd"), "a form, not a command: {said}");
+        }
+        assert!(sent(Asked::CompanionEnroll).ends_with(" enroll with it."));
+        assert!(sent(Asked::CompanionReEnroll).ends_with(" re-enroll with it."));
+    }
+
+    /// #4865 — the removal of a row that gets no answer ends at its bound
+    /// ([`UNENROLL`], the 3 seconds it had before), as a timeout.
+    #[tokio::test]
+    async fn a_removal_that_gets_no_answer_ends_at_its_bound() {
+        let server = format!("http://127.0.0.1:{}", crate::http::silent_server().await);
+        let started = std::time::Instant::now();
+        let removal = self_unenroll(&server, "tok");
+        let err = tokio::time::timeout(UNENROLL.total() + SLACK * 2, removal)
+            .await
+            .expect("still waiting past every bound")
+            .expect_err("no answer");
+        let took = started.elapsed();
+        assert!(
+            took >= UNENROLL.total() && took < UNENROLL.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            UNENROLL.total()
+        );
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
     }
 }
