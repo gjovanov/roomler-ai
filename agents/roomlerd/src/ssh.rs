@@ -9467,10 +9467,12 @@ mod tests {
         }
 
         /// The SYSTEM service's doorbell carries a revoke: the service ends
-        /// what the grants admitted in its own tables and answers whether it
-        /// held any of them. A request past the bound, or with an id that is
-        /// not an object id, does nothing; the worker's requests never are
-        /// one of those.
+        /// what the grants admitted in its own tables and answers whether
+        /// that ended anything, so a grant named again, as the server names
+        /// one the service holds at every pass that refuses it, answers that
+        /// it ended nothing more. A request past the bound, or with an id
+        /// that is not an object id, does nothing; the worker's requests never
+        /// are one of those.
         #[tokio::test]
         async fn the_doorbell_carries_a_revoke_to_the_service() {
             use crate::exec_service::{
@@ -9527,6 +9529,11 @@ mod tests {
                 grant(&held, &line, 0),
                 Err(GrantRejected::Duplicate(GrantSeen::Revoked))
             ));
+            assert_eq!(
+                ring(revoke(std::slice::from_ref(&held))).await,
+                DoorbellReply::Cancelled { found: false },
+                "named again, the grant it ended ends nothing more"
+            );
 
             let past: Vec<String> = (0..=MAX_REVOKE_IDS).map(object_id).collect();
             assert!(matches!(

@@ -22,12 +22,14 @@
 //! * **The end** ([`pass_here`]): every refused grant of a device goes into
 //!   one `rc:ssh.revoke`, sent only to a device connected to this pod that
 //!   advertises `ssh-revoke`
-//!   ([`roomler_ai_mod_fleet::hub::Hub::tell_ssh_revoke`]): each grant once
-//!   per connection, and a new connection is told again. A device without
-//!   the verb is sent nothing. A refused grant of the device's SYSTEM service
-//!   also has its pending row withdrawn. The first time this pod tells a
-//!   grant it writes one INFO line, `rc access ended`, with the grant
-//!   (`ssh_grant`).
+//!   ([`roomler_ai_mod_fleet::hub::Hub::tell_ssh_revoke`]): a grant the
+//!   device's worker holds once per connection, and a new connection is told
+//!   again; a grant its SYSTEM service holds at every pass that refuses it,
+//!   so the service ends it within one re-check period of that pass while the
+//!   device stays connected. A device without the verb is sent nothing. A
+//!   refused grant of the device's SYSTEM service also has its pending row
+//!   withdrawn. The first time this pod tells a grant it writes one INFO
+//!   line, `rc access ended`, with the grant (`ssh_grant`).
 //! * **When**: a removal from the org queues a pass over the person's grants
 //!   on this pod; a change of roles or rights in the org, and an edit of a
 //!   device's SSH allow-list in its users or roles, queue one over the org's
@@ -328,8 +330,21 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
             continue;
         }
         let tenant = orgs[&agent];
-        let ids: Vec<String> = grants.iter().map(|(id, _)| id.clone()).collect();
-        let told = match state.fleet.rc_hub.tell_ssh_revoke(agent, tenant, &ids) {
+        // A grant the device's worker holds is told once per connection; one
+        // its SYSTEM service holds at every pass that refuses it.
+        let grant_ids = |via_service: bool| -> Vec<String> {
+            grants
+                .iter()
+                .filter(|(_, r)| r.via_service == via_service)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let told = match state.fleet.rc_hub.tell_ssh_revoke(
+            agent,
+            tenant,
+            &grant_ids(false),
+            &grant_ids(true),
+        ) {
             Ok(told) => told,
             Err(e) => {
                 warn!(%agent, cause = cause.as_str(), %e,
@@ -554,7 +569,8 @@ pub struct SshAccessPasses {
     pub asked: AtomicU64,
     /// This pod's re-checks ([`spawn_recheck`]).
     pub recheck: AtomicU64,
-    /// The grants this pod's passes told a device to end.
+    /// The grants this pod's passes told a device to end, each counted at
+    /// every pass that tells it.
     pub told: AtomicU64,
 }
 

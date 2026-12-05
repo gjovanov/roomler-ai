@@ -4,9 +4,10 @@
 //! device's org, their `SSH_DEVICE` right there, or their place on the
 //! device's SSH allow-list. The pod that holds the device sends it one
 //! `rc:ssh.revoke` naming the person's grants and no one else's, within
-//! FR-163's bound; a grant of the device's SYSTEM service that the service
-//! has not claimed is withdrawn; a device that does not say `ssh-revoke` is
-//! sent nothing.
+//! FR-163's bound; a refused grant the device's SYSTEM service claimed is
+//! named again at every pass that refuses it; a grant of the device's SYSTEM
+//! service that the service has not claimed is withdrawn; a device that does
+//! not say `ssh-revoke` is sent nothing.
 //!
 //! The device is a RAW agent socket (the `ssh_grant_ack_tests` harness): the
 //! test crate builds the agent without `ssh-server`, and what these lock is
@@ -553,6 +554,72 @@ async fn a_refused_grant_of_the_system_service_is_named_and_withdrawn() {
         pending_state(&app, &owners).await,
         SshPending::PENDING,
         "the owner's grant"
+    );
+}
+
+/// A refused grant that the device's SYSTEM service claimed is told again at
+/// the next re-check, on the same connection: every pass that refuses it
+/// names it. The controls: the owner's grant through the service is never
+/// named, and the member's grant on a device whose worker holds it is told
+/// once on its connection over the same passes.
+#[tokio::test]
+async fn a_refused_grant_of_the_system_service_is_told_again_at_the_next_recheck() {
+    let app = TestApp::spawn_with_settings(|s| s.rc.access_recheck_secs = 1).await;
+    let seeded = app.seed_tenant("fr163p2sshagain").await;
+    enable_org_ssh(&app, &seeded).await;
+    let role = member_holds_ssh(&app, &seeded).await;
+    let mut svc = service_device(
+        &app,
+        &seeded,
+        "fr163p2sshagain-device",
+        "100.64.0.72",
+        "daemon",
+        "system",
+        SERVICE_REVOKING,
+    )
+    .await;
+    let mut wkr = device(
+        &app,
+        &seeded,
+        "fr163p2sshagain-worker",
+        "100.64.0.73",
+        REVOKING,
+    )
+    .await;
+    let claimed = claimed_by_the_service(&app, &seeded, &mut svc, &seeded.member).await;
+    claimed_by_the_service(&app, &seeded, &mut svc, &seeded.admin).await;
+    let on_worker = granted(&app, &seeded, &mut wkr, &seeded.member).await;
+
+    set_mask(&app, &seeded, &role, permissions::VIEW_SSH_AUDIT).await;
+    told(
+        &mut svc.ws,
+        std::slice::from_ref(&claimed),
+        "the first pass that refuses the service's grant",
+    )
+    .await;
+    told(
+        &mut wkr.ws,
+        std::slice::from_ref(&on_worker),
+        "the worker's grant",
+    )
+    .await;
+    let rechecked = passes(&app).recheck.load(Ordering::SeqCst);
+    told(
+        &mut svc.ws,
+        std::slice::from_ref(&claimed),
+        "a later pass, on the same connection",
+    )
+    .await;
+    reaches(
+        || passes(&app).recheck.load(Ordering::SeqCst),
+        rechecked + 2,
+        "two re-checks after the worker's grant was told",
+    )
+    .await;
+    let heard = frames(&mut wkr.ws, Duration::from_millis(500)).await;
+    assert!(
+        heard.iter().all(|f| f["t"] != "rc:ssh.revoke"),
+        "the worker's grant was told again on its connection: {heard:?}"
     );
 }
 

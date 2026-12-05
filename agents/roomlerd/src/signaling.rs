@@ -7541,12 +7541,22 @@ async fn handle_server_msg(
                 );
             } else {
                 let revoked = crate::ssh::revoke_grants(&grant_ids);
-                info!(
-                    grants = grant_ids.len(),
-                    dropped = revoked.dropped,
-                    ended = revoked.ended,
-                    "rc:ssh.revoke"
-                );
+                // A grant the SYSTEM service holds is named again at every
+                // pass that refuses it, so a frame that ends nothing here, and
+                // a ring that ends nothing there, log at debug.
+                if revoked.dropped + revoked.ended > 0 {
+                    info!(
+                        grants = grant_ids.len(),
+                        dropped = revoked.dropped,
+                        ended = revoked.ended,
+                        "rc:ssh.revoke"
+                    );
+                } else {
+                    debug!(
+                        grants = grant_ids.len(),
+                        "rc:ssh.revoke: nothing this process holds ended"
+                    );
+                }
                 // Only Windows runs a SYSTEM service; one that serves SSH for
                 // this device is told at warn level when it cannot be.
                 if cfg!(windows) && !revoked.unknown.is_empty() {
@@ -7554,9 +7564,13 @@ async fn handle_server_msg(
                     let ids = revoked.unknown;
                     tokio::spawn(async move {
                         match crate::exec_service::ring_ssh_revoke(&ids).await {
-                            Ok(found) => info!(
+                            Ok(true) => info!(
                                 grants = ids.len(),
-                                found, "rc:ssh.revoke handed to the SYSTEM service"
+                                "rc:ssh.revoke handed to the SYSTEM service, which ended access"
+                            ),
+                            Ok(false) => debug!(
+                                grants = ids.len(),
+                                "rc:ssh.revoke handed to the SYSTEM service, which ended nothing"
                             ),
                             Err(e) if served => warn!(
                                 grants = ids.len(), %e,

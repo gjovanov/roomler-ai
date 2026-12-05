@@ -1600,8 +1600,8 @@ was granted to, by gate 2 and gate 3's allow-lists, as a new request is: the
 session ends when that person is not a member of the device's org, does not
 hold `SSH_DEVICE` there, or is not on the device's SSH allow-list, by its users
 or by its roles, as the device's row holds it now (`ssh_right`,
-[`access.rs:120`](../crates/modules/network/src/access.rs#L120);
-`ssh_allow_list`, [`access.rs:142`](../crates/modules/network/src/access.rs#L142)).
+[`access.rs:122`](../crates/modules/network/src/access.rs#L122);
+`ssh_allow_list`, [`access.rs:144`](../crates/modules/network/src/access.rs#L144)).
 Gate 1 (`remote_ssh_enabled`), the device's mode and account, the device a
 request came from (`can_originate`) and the rate limit are not decided again.
 A session that a key in `ssh_authorized_keys` admitted holds no grant, so
@@ -1609,22 +1609,22 @@ nothing here ends it.
 
 | What changes | Where and when the grants are decided | Which grants |
 |---|---|---|
-| a removal from the org | on the pod that took the removal, 750 ms after it, one pass per person and org at a time (`ssh_member_removed`, [`access.rs:375`](../crates/modules/network/src/access.rs#L375)); then every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`net.access_recheck`), answers at once and runs its pass 750 ms later (`wire_recheck`, [`access.rs:435`](../crates/modules/network/src/access.rs#L435)) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's SSH allow-list edited in its users or roles ([`agent_ssh.rs:1033`](../crates/modules/network/src/routes/agent_ssh.rs#L1033), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`ssh_roles_changed`, [`access.rs:407`](../crates/modules/network/src/access.rs#L407)) | every grant on the org's devices |
-| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_recheck`, [`access.rs:474`](../crates/modules/network/src/access.rs#L474)) | every grant on the devices whose sockets it holds |
+| a removal from the org | on the pod that took the removal, 750 ms after it, one pass per person and org at a time (`ssh_member_removed`, [`access.rs:390`](../crates/modules/network/src/access.rs#L390)); then every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`net.access_recheck`), answers at once and runs its pass 750 ms later (`wire_recheck`, [`access.rs:450`](../crates/modules/network/src/access.rs#L450)) | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's SSH allow-list edited in its users or roles ([`agent_ssh.rs:1033`](../crates/modules/network/src/routes/agent_ssh.rs#L1033), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`ssh_roles_changed`, [`access.rs:422`](../crates/modules/network/src/access.rs#L422)) | every grant on the org's devices |
+| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_recheck`, [`access.rs:489`](../crates/modules/network/src/access.rs#L489)) | every grant on the devices whose sockets it holds |
 
 **Which grants a pass reads.** The granted `ssh_audit` rows of the devices
 connected to this pod that advertise `ssh-revoke`
-([`hub/access.rs:181`](../crates/modules/fleet/src/hub/access.rs#L181)), as
+([`hub/access.rs:183`](../crates/modules/fleet/src/hub/access.rs#L183)), as
 long as a session they admitted can still be live: written in the last 12 h
 6 min (`MAX_SESSION_SECS`, `GRANT_TTL_SECS` and 300 s of slack, `window_floor`,
-[`access.rs:89`](../crates/modules/network/src/access.rs#L89)), and with the
+[`access.rs:91`](../crates/modules/network/src/access.rs#L91)), and with the
 row's own `session_secs`, 60 s and 300 s not yet past (`in_window`,
-[`access.rs:98`](../crates/modules/network/src/access.rs#L98)). A row is
+[`access.rs:100`](../crates/modules/network/src/access.rs#L100)). A row is
 written once the device holds its grant, a session authenticates at most 60 s
 after its grant arrived, and the device ends it `session_secs` after it
 authenticated. A pass takes its time once, before it reads a grant or a
-decision ([`access.rs:261`](../crates/modules/network/src/access.rs#L261)),
+decision ([`access.rs:263`](../crates/modules/network/src/access.rs#L263)),
 and reads only the rows written before it: from the window's floor up to, and
 not including, that time (`granted_on`,
 [`ssh_audit.rs:193`](../crates/services/src/dao/ssh_audit.rs#L193)). A grant
@@ -1632,33 +1632,37 @@ written at or after it is the next pass's. The bound compares the clock of the
 pod that wrote the row with the clock of the pod that runs the pass. A pass
 decides each person once on each device and reads each membership, roles and
 device row once (`ssh_decision_for`,
-[`access.rs:173`](../crates/modules/network/src/access.rs#L173)). It decides at
+[`access.rs:175`](../crates/modules/network/src/access.rs#L175)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,
-[`access.rs:72`](../crates/modules/network/src/access.rs#L72); reaching it is a
+[`access.rs:74`](../crates/modules/network/src/access.rs#L74); reaching it is a
 WARN, and the rest are decided at a later pass) and reads at most 20 000 grants
 of one person on one device (`MAX_GRANTS_PER_PAIR`,
-[`access.rs:78`](../crates/modules/network/src/access.rs#L78)), above the
+[`access.rs:80`](../crates/modules/network/src/access.rs#L80)), above the
 14 520 the rate limit lets one caller ask for on one device in that window. A
 read that fails decides nothing: the grants stand until the next pass, and a
 WARN names it.
 
-**The end** (`pass_here`, [`access.rs:244`](../crates/modules/network/src/access.rs#L244)):
+**The end** (`pass_here`, [`access.rs:246`](../crates/modules/network/src/access.rs#L246)):
 
 1. Every refused grant of a device goes into one `rc:ssh.revoke {grant_ids}`,
    sent to the device's connection on this pod (`tell_ssh_revoke`,
-   [`hub/access.rs:202`](../crates/modules/fleet/src/hub/access.rs#L202)). Each
-   grant is sent once per connection: the send and the connection's memory of
-   it are one step under the hub entry's lock, a grant whose send failed is
-   sent at the next pass, and the device's next connection is told again. The
-   memory holds 4096 grants a connection, the oldest forgotten first
-   (`TOLD_PER_CONNECTION`,
-   [`hub/access.rs:248`](../crates/modules/fleet/src/hub/access.rs#L248)); a
-   grant sent again is taken as the first was. A device that does not advertise
+   [`hub/access.rs:214`](../crates/modules/fleet/src/hub/access.rs#L214)). A
+   grant the device's worker holds is sent once per connection: the send and
+   the connection's memory of it are one step under the hub entry's lock, a
+   grant whose send failed is sent at the next pass, and the device's next
+   connection is told again. The memory holds 4096 grants a connection, the
+   oldest forgotten first (`TOLD_PER_CONNECTION`,
+   [`hub/access.rs:268`](../crates/modules/fleet/src/hub/access.rs#L268)); a
+   grant sent again is taken as the first was. A grant the device's SYSTEM
+   service claimed (FR-105, `ran_as` `system` or `console_user`) is sent at
+   every pass that refuses it and never remembered, so it is ended within one
+   re-check period (`rc.access_recheck_secs`) of the pass that refuses it,
+   while the device stays connected. A device that does not advertise
    `ssh-revoke` is sent nothing, and nothing here ends its sessions.
 2. A refused grant of the device's SYSTEM service (FR-105, `ran_as` `system` or
    `console_user`) also has its `ssh_pending` row withdrawn while the service
    has not claimed it (`ssh_pending.cancel`,
-   [`access.rs:349`](../crates/modules/network/src/access.rs#L349)), so no claim
+   [`access.rs:364`](../crates/modules/network/src/access.rs#L364)), so no claim
    takes it after the end. A grant the service claimed is ended on the device,
    through its worker (below).
 
@@ -1684,7 +1688,7 @@ sequenceDiagram
 | pending: no session redeemed it yet | drops it from the table, writes one INFO line, `ssh: access to this device ended — dropped the grant, no session redeemed it`, and remembers its id as revoked, so a copy that arrives later is refused `invalid` ([above](#a-grant-id-is-honoured-at-most-once-3558)) |
 | redeemed: a live session authenticated with it | disconnects that session with `roomler-ssh: access to this device ended`, as at its deadline, writes one INFO line, `ssh: access to this device ended — ending the session its grant admitted`, with the grant and the caller, and remembers the id as revoked |
 | redeemed a moment before, its session not yet registered | the session is ended as it authenticates ([`ssh.rs:1971`](../agents/roomlerd/src/ssh.rs#L1971)) |
-| one this process holds nothing of | on Windows, handed to the device's SYSTEM service through its doorbell (`DoorbellRequest::SshRevoke`, [`exec_service.rs:213`](../agents/roomlerd/src/exec_service.rs#L213); at most 64 ids a request, `MAX_REVOKE_IDS`, [`:599`](../agents/roomlerd/src/exec_service.rs#L599)), whose answer runs `revoke_grants` over the service's own tables ([`exec_service.rs:1926`](../agents/roomlerd/src/exec_service.rs#L1926)); elsewhere, nothing more |
+| one this process holds nothing of | on Windows, handed to the device's SYSTEM service through its doorbell (`DoorbellRequest::SshRevoke`, [`exec_service.rs:213`](../agents/roomlerd/src/exec_service.rs#L213); at most 64 ids a request, `MAX_REVOKE_IDS`, [`:599`](../agents/roomlerd/src/exec_service.rs#L599)), whose answer runs `revoke_grants` over the service's own tables ([`exec_service.rs:1933`](../agents/roomlerd/src/exec_service.rs#L1933)); elsewhere, nothing more |
 
 - **The registry.** A granted session takes its place in a registry of live
   granted sessions as it authenticates (`register_live`,
@@ -1697,13 +1701,24 @@ sequenceDiagram
 - **The remembered ids** keep #3558's horizon and bound (ten minutes, 256 ids).
   An id the process never held is not remembered, so a long list cannot push
   out the ids the memory keeps, and naming a grant again ends nothing more.
+- **A grant named again.** The server names a grant the SYSTEM service holds
+  at every pass that refuses it. The worker writes its `rc:ssh.revoke` line at
+  INFO when it dropped a grant or ended a session, and at debug otherwise
+  ([`signaling.rs:7543`](../agents/roomlerd/src/signaling.rs#L7543)). It
+  writes the doorbell's answer at INFO when the service ended something, at
+  debug when it ended nothing, and at WARN when a service that serves SSH for
+  the device did not take the request
+  ([`:7566`](../agents/roomlerd/src/signaling.rs#L7566)). The service writes
+  its own line as the worker does, and answers whether it ended something
+  (`answer_ssh_revoke`,
+  [`exec_service.rs:653`](../agents/roomlerd/src/exec_service.rs#L653)).
 - **The deadline.** A granted session's deadline runs from the moment it
   authenticates ([`ssh.rs:1971`](../agents/roomlerd/src/ssh.rs#L1971)).
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:4999`](../agents/roomlerd/src/encode/caps.rs#L4999)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it at the next announcement (`access_ends`,
-  [`signaling.rs:8766`](../agents/roomlerd/src/signaling.rs#L8766);
-  `apply_revoke_word`, [`:8773`](../agents/roomlerd/src/signaling.rs#L8773)).
+  [`signaling.rs:8780`](../agents/roomlerd/src/signaling.rs#L8780);
+  `apply_revoke_word`, [`:8787`](../agents/roomlerd/src/signaling.rs#L8787)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
@@ -1716,13 +1731,15 @@ A device is sent `rc:ssh.revoke` about a second after the change when its
 socket is on the pod that took it, and a little later when it is on another. A
 pod that missed the message sends it at its own re-check, within
 `rc.access_recheck_secs` (60 s). The device ends the session when the frame
-arrives.
+arrives. A grant the SYSTEM service claimed is named again at every pass that
+refuses it, so it is ended within one re-check period of the first of them,
+while the device stays connected.
 
 Each pod writes one INFO line per grant, the first time it sends it, `rc access
 ended`, with `user`, `agent`, `ssh_grant`, `cause` and `why` (`ended`,
 [`access.rs:106`](../crates/modules/fleet/src/access.rs#L106)); it remembers
 16 384 grants, the oldest forgotten first (`MAX_LOGGED`,
-[`access.rs:82`](../crates/modules/network/src/access.rs#L82)). The grant's
+[`access.rs:84`](../crates/modules/network/src/access.rs#L84)). The grant's
 `ssh_audit` row stays as it was written. `rc.device_access_ends` (default
 `true`) is the kill switch: off, nothing in this section ends a session, an SSH
 allow-list edit queues no pass, and no pod re-checks the grants. Who a new
@@ -1737,14 +1754,21 @@ after the removal's pass began is not named by that pass
 (`a_pass_ends_only_the_grants_written_before_it_began`; the filter itself is
 `dao::ssh_audit::tests::a_pass_reads_only_the_grants_written_before_it_began`);
 a refused grant of the SYSTEM service is named and its unclaimed row
-withdrawn; a device without the verb is sent nothing over a pass and two
-re-checks, and its next grant is still
-confirmed; with the switch off, an SSH allow-list edit starts no pass. The
-device's end is in `ssh::tests::access_ends_tests` (the `ssh-server` lane): a
-revoke ends the session its grant admitted and no other, a revoked grant no
-session redeemed is dropped and its copy refused, the doorbell carries a revoke
-to the service, and a granted session's deadline runs from the moment it
-authenticates. `signaling::announce_tests::the_revoke_word_follows_the_build_and_the_switch`
+withdrawn; a refused grant the service claimed is told again at the next
+re-check on the same connection, while the member's grant on a device whose
+worker holds it is told once
+(`a_refused_grant_of_the_system_service_is_told_again_at_the_next_recheck`);
+a device without the verb is sent nothing over a pass and two re-checks, and
+its next grant is still confirmed; with the switch off, an SSH allow-list edit
+starts no pass. On the server,
+`hub::access::tests::on_one_connection_a_service_grant_is_told_at_every_call_and_a_worker_grant_once`
+holds the two rules of `tell_ssh_revoke`. The device's end is in
+`ssh::tests::access_ends_tests` (the `ssh-server` lane): a revoke ends the
+session its grant admitted and no other, a revoked grant no session redeemed
+is dropped and its copy refused, the doorbell carries a revoke to the service,
+which answers that a grant named again ended nothing more, and a granted
+session's deadline runs from the moment it authenticates.
+`signaling::announce_tests::the_revoke_word_follows_the_build_and_the_switch`
 locks the verb and its switch.
 
 ### Operator consent (P5d — shipped)

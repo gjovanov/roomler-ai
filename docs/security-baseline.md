@@ -367,7 +367,7 @@ admitted ends with it, on every pod.** The spec is
   decides the sessions its own hub holds, and asks every other pod that holds one of
   the org's devices to do the same (`PodBus` `rc.access_recheck`). A session the
   decision does not admit ends, both ends told `rc:terminate` `admin_terminated` with
-  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:81`).
+  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:83`).
 - **Each pod re-checks its own sessions** every `rc.access_recheck_secs` (60 s) from
   the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`), so a
   session ends within that period even when the message about a change never reached
@@ -386,10 +386,11 @@ admitted ends with it, on every pod.** The spec is
   decided again for the person each was granted to, on the pod that holds each
   device, and so does each pod's re-check: a member of the device's org, holding
   `SSH_DEVICE` there, and on the device's SSH allow-list (`ssh_right`,
-  `ssh_allow_list`, `crates/modules/network/src/access.rs:120`, `:142`). A device
-  that advertises `ssh-revoke` is told once per connection, `rc:ssh.revoke`, of
-  each grant the decision does not admit, and ends the sessions that grant admitted
-  (`pass_here`, `crates/modules/network/src/access.rs:244`;
+  `ssh_allow_list`, `crates/modules/network/src/access.rs:122`, `:144`). A device
+  that advertises `ssh-revoke` is told `rc:ssh.revoke` of each grant the decision
+  does not admit, once per connection for a grant its worker holds and at every
+  pass for one its SYSTEM service claimed, and ends the sessions that grant admitted
+  (`pass_here`, `crates/modules/network/src/access.rs:246`;
   [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC

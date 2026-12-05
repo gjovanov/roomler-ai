@@ -25,8 +25,10 @@
 //! * **Roomler SSH grants** (P2): the devices connected here that end a
 //!   grant's sessions on `rc:ssh.revoke` ([`Hub::ssh_revoke_devices`]), and
 //!   the frame the network module's decision sends one
-//!   ([`Hub::tell_ssh_revoke`]): each grant once per connection, the send and
-//!   the connection's memory of it one step under the entry's lock.
+//!   ([`Hub::tell_ssh_revoke`]): a grant the device's worker holds once per
+//!   connection, the send and the connection's memory of it one step under
+//!   the entry's lock, and a grant its SYSTEM service holds at every pass
+//!   that refuses it.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -192,18 +194,29 @@ impl Hub {
     }
 
     /// FR-163 P2 — tell `agent_id`'s connection, a device of `tenant_id`, to
-    /// end the sessions of those `grant_ids` it was not told yet: one
-    /// `rc:ssh.revoke` naming all of them. The send and the connection's
-    /// memory of it are one step under the entry's lock, so two passes at
-    /// once tell each grant once, and a grant whose send failed is not
-    /// remembered and is told at the next pass. A device of another org, or
-    /// one without the word, is sent nothing. Returns the grants this call
-    /// told, in the order given.
+    /// end the sessions of grants, in one `rc:ssh.revoke`: each of
+    /// `once_per_connection` it was not told yet, and each of `every_call`
+    /// whether it was or not.
+    ///
+    /// A grant the device's worker holds goes in `once_per_connection`: the
+    /// worker ends it in its own tables, so the connection is told it once
+    /// (D8). The send and the connection's memory of it are one step under
+    /// the entry's lock, so two passes at once tell such a grant once, and
+    /// one whose send failed is not remembered and is told at the next pass.
+    /// A grant the device's SYSTEM service holds goes in `every_call`: it is
+    /// named at every pass that refuses it and never remembered, so the
+    /// service ends it within one re-check period of the pass that refuses
+    /// it, while the device stays connected.
+    ///
+    /// A device of another org, or one without the word, is sent nothing.
+    /// Returns the grants this call told, `once_per_connection`'s first, each
+    /// in the order given.
     pub fn tell_ssh_revoke(
         &self,
         agent_id: ObjectId,
         tenant_id: ObjectId,
-        grant_ids: &[String],
+        once_per_connection: &[String],
+        every_call: &[String],
     ) -> Result<Vec<String>> {
         let mut entry = self
             .inner
@@ -214,18 +227,25 @@ impl Hub {
             return Ok(Vec::new());
         }
         let mut seen = HashSet::new();
-        let fresh: Vec<String> = grant_ids
+        let fresh: Vec<String> = once_per_connection
             .iter()
             .filter(|id| !entry.ssh_revoke.told.contains(id.as_str()) && seen.insert(id.as_str()))
             .cloned()
             .collect();
-        if fresh.is_empty() {
-            return Ok(fresh);
+        let again: Vec<String> = every_call
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        if fresh.is_empty() && again.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut told = fresh.clone();
+        told.extend(again);
         entry
             .tx
             .try_send(ServerMsg::SshRevoke {
-                grant_ids: fresh.clone(),
+                grant_ids: told.clone(),
             })
             .map_err(|e| match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => Error::SendFailed,
@@ -233,10 +253,10 @@ impl Hub {
                     Error::AgentOffline(agent_id.to_hex())
                 }
             })?;
-        for id in &fresh {
-            entry.ssh_revoke.told.remember(id.clone());
+        for id in fresh {
+            entry.ssh_revoke.told.remember(id);
         }
-        Ok(fresh)
+        Ok(told)
     }
 }
 
@@ -373,7 +393,7 @@ mod tests {
 
         assert!(hub.ssh_revoke_devices(None).is_empty());
         assert!(
-            hub.tell_ssh_revoke(agent, tenant, std::slice::from_ref(&a))
+            hub.tell_ssh_revoke(agent, tenant, std::slice::from_ref(&a), &[])
                 .unwrap()
                 .is_empty()
         );
@@ -385,24 +405,24 @@ mod tests {
         assert_eq!((first[0].agent_id, first[0].tenant_id), (agent, tenant));
         assert!(hub.ssh_revoke_devices(Some(ObjectId::new())).is_empty());
         assert!(
-            hub.tell_ssh_revoke(agent, ObjectId::new(), std::slice::from_ref(&a))
+            hub.tell_ssh_revoke(agent, ObjectId::new(), &[], std::slice::from_ref(&a))
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(next_revoke(&mut rx), None, "named with another org");
 
         let told = hub
-            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), a.clone()])
+            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), a.clone()], &[])
             .unwrap();
         assert_eq!(told, vec![a.clone(), b.clone()]);
         assert_eq!(next_revoke(&mut rx), Some(vec![a.clone(), b.clone()]));
         let told = hub
-            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()])
+            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()], &[])
             .unwrap();
         assert_eq!(told, vec![c.clone()], "told once on this connection");
         assert_eq!(next_revoke(&mut rx), Some(vec![c.clone()]));
         assert!(
-            hub.tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()])
+            hub.tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()], &[])
                 .unwrap()
                 .is_empty()
         );
@@ -417,7 +437,7 @@ mod tests {
             "a new connection has its own serial"
         );
         let told = hub
-            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()])
+            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()], &[])
             .unwrap();
         assert_eq!(told, vec![a.clone(), b.clone(), c.clone()], "told again");
         assert_eq!(next_revoke(&mut rx2), Some(vec![a, b, c]));
@@ -447,13 +467,59 @@ mod tests {
         hub.set_agent_ssh_revoke(agent, true);
         while hub.send_to_agent(agent, ServerMsg::Pong { id: 0 }).is_ok() {}
         assert!(matches!(
-            hub.tell_ssh_revoke(agent, tenant, &[grant(1)]),
+            hub.tell_ssh_revoke(agent, tenant, &[grant(1)], &[]),
             Err(Error::SendFailed)
         ));
         let _ = rx.try_recv();
         assert_eq!(
-            hub.tell_ssh_revoke(agent, tenant, &[grant(1)]).unwrap(),
+            hub.tell_ssh_revoke(agent, tenant, &[grant(1)], &[])
+                .unwrap(),
             vec![grant(1)]
+        );
+    }
+
+    /// On one connection, a grant the device's SYSTEM service holds is told
+    /// at every call and never remembered, and a grant the worker holds is
+    /// told once.
+    #[tokio::test]
+    async fn on_one_connection_a_service_grant_is_told_at_every_call_and_a_worker_grant_once() {
+        let hub = hub().await;
+        let (agent, tenant) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut rx) = hub.register_agent(
+            agent,
+            tenant,
+            ObjectId::new(),
+            OsKind::Windows,
+            1,
+            false,
+            false,
+        );
+        hub.set_agent_ssh_revoke(agent, true);
+        let (worker, service) = (grant(1), grant(2));
+        let workers = std::slice::from_ref(&worker);
+        let services = std::slice::from_ref(&service);
+
+        let told = hub
+            .tell_ssh_revoke(agent, tenant, workers, services)
+            .unwrap();
+        assert_eq!(told, vec![worker.clone(), service.clone()]);
+        assert_eq!(next_revoke(&mut rx), Some(told));
+        for pass in 2..=3 {
+            let told = hub
+                .tell_ssh_revoke(agent, tenant, workers, services)
+                .unwrap();
+            assert_eq!(
+                told,
+                vec![service.clone()],
+                "pass {pass}: the service's grant again, and the worker's not"
+            );
+            assert_eq!(next_revoke(&mut rx), Some(told));
+        }
+        let entry = hub.inner.agents.get(&agent).unwrap();
+        assert!(entry.ssh_revoke.told.contains(&worker));
+        assert!(
+            !entry.ssh_revoke.told.contains(&service),
+            "the service's grant is not remembered"
         );
     }
 

@@ -118,11 +118,11 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10000`](../agents/roomlerd/src/signaling.rs#L10000)).
+(`withdraw_exec`, [`signaling.rs:10014`](../agents/roomlerd/src/signaling.rs#L10014)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
-[`exec_service.rs:2336`](../agents/roomlerd/src/exec_service.rs#L2336)). A
+[`exec_service.rs:2343`](../agents/roomlerd/src/exec_service.rs#L2343)). A
 running command is killed with its process tree (`ExecEngine::cancel`,
 [`exec.rs:2113`](../agents/roomlerd/src/exec.rs#L2113)).
 What each caller does with the delivery:
@@ -207,7 +207,7 @@ Gate 1, the device's mode and shells, the device a command came from and
 org and the person who asked (`ExecCall`,
 [`hub.rs:4044`](../crates/modules/fleet/src/hub.rs#L4044)), so the pod that
 holds it lists its calls without a read (`exec_holders`,
-[`hub/access.rs:103`](../crates/modules/fleet/src/hub/access.rs#L103)).
+[`hub/access.rs:105`](../crates/modules/fleet/src/hub/access.rs#L105)).
 
 | What changes | Where and when the calls are decided | Which calls |
 |---|---|---|
@@ -233,7 +233,7 @@ An end (`end_call`, [`access.rs:336`](../crates/modules/fleet/src/access.rs#L336
    it. The admin list reads it as "access ended", the gate's label after it. The
    end and the device's answer each take the call's waiter in one step
    (`end_exec_for_access`,
-   [`hub/access.rs:129`](../crates/modules/fleet/src/hub/access.rs#L129)):
+   [`hub/access.rs:131`](../crates/modules/fleet/src/hub/access.rs#L131)):
    whichever takes it answers the caller, and only it. The caller of a command
    for the device's SYSTEM service is answered the same way, through its wait
    (`await_service_result`,
@@ -241,7 +241,7 @@ An end (`end_call`, [`access.rs:336`](../crates/modules/fleet/src/access.rs#L336
    When the service claimed the command and the worker answered first, the
    caller waits for the row's result, parked again for its person on that device
    (`park_service_exec_again`,
-   [`hub/access.rs:154`](../crates/modules/fleet/src/hub/access.rs#L154)), so a
+   [`hub/access.rs:156`](../crates/modules/fleet/src/hub/access.rs#L156)), so a
    pass still ends the call. It is parked again once
    ([`exec_service.rs:495`](../crates/modules/fleet/src/exec_service.rs#L495)).
    A pass that runs between the worker's answer and that re-park finds no call
@@ -350,7 +350,7 @@ to a local pipe. What each attempt to get around that meets:
 **An update waits for the command (#4244).** The worker's periodic update
 cannot see a command the service runs, so the service counts each one it
 holds, from its claim until its result is posted, and never past 8 min
-(`HeldRuns`, `agents/roomlerd/src/exec_service.rs:723`). Its health answer
+(`HeldRuns`, `agents/roomlerd/src/exec_service.rs:730`). Its health answer
 carries that count (`exec_runs`): a number, never which command or whose, to
 the callers the pipe already admits. The worker asks for it at each decision,
 and defers on it as on a command of its own

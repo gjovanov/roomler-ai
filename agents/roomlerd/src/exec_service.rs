@@ -615,9 +615,10 @@ pub fn revoke_requests(grant_ids: &[String]) -> Vec<DoorbellRequest> {
 
 /// FR-163 P2 — hand the server's revoke to the service, which ends the
 /// sessions these grants admitted on its own SSH endpoint and drops the ones
-/// it holds unredeemed ([`revoke_requests`]). `Ok(true)` = the service held
-/// at least one of them. A service that does not know the request answers
-/// `Refused`, an `Err` here.
+/// it holds unredeemed ([`revoke_requests`]). `Ok(true)` = the service ended
+/// a session or dropped a grant; `Ok(false)` = it ended nothing, as when it
+/// holds none of them or ended them at an earlier revoke. A service that does
+/// not know the request answers `Refused`, an `Err` here.
 pub async fn ring_ssh_revoke(grant_ids: &[String]) -> Result<bool, String> {
     let requests = revoke_requests(grant_ids);
     if requests.is_empty() {
@@ -643,9 +644,12 @@ pub async fn ring_ssh_revoke(grant_ids: &[String]) -> Result<bool, String> {
 
 /// FR-163 P2 — the service's answer to [`DoorbellRequest::SshRevoke`]: at most
 /// [`MAX_REVOKE_IDS`] ids, each an object id, or nothing is done; then its
-/// own grants and sessions are ended (`ssh::revoke_grants`). Not rate
-/// limited, as a cancel is not: it costs the server nothing and admits
-/// nobody. Every platform builds it, so its test runs on every lane.
+/// own grants and sessions are ended (`ssh::revoke_grants`), and the answer's
+/// `found` says whether that ended a session or dropped a grant. The server
+/// names a grant this service holds at every pass that refuses it, so a
+/// revoke that ends nothing logs at debug. Not rate limited, as a cancel is
+/// not: it costs the server nothing and admits nobody. Every platform builds
+/// it, so its test runs on every lane.
 pub fn answer_ssh_revoke(grant_ids: &[String]) -> DoorbellReply {
     if grant_ids.len() > MAX_REVOKE_IDS || !grant_ids.iter().all(|id| valid_object_id(id)) {
         return DoorbellReply::Refused {
@@ -655,18 +659,21 @@ pub fn answer_ssh_revoke(grant_ids: &[String]) -> DoorbellReply {
     #[cfg(feature = "ssh-server")]
     {
         let revoked = crate::ssh::revoke_grants(grant_ids);
-        tracing::info!(
-            grants = grant_ids.len(),
-            dropped = revoked.dropped,
-            ended = revoked.ended,
-            "ssh-service: the server ended these grants' access to this device"
-        );
-        // `unknown` names each id once, so it is weighed against the ids
-        // named, each once.
-        let named: std::collections::HashSet<&str> = grant_ids.iter().map(String::as_str).collect();
-        DoorbellReply::Cancelled {
-            found: revoked.unknown.len() < named.len(),
+        let found = revoked.dropped + revoked.ended > 0;
+        if found {
+            tracing::info!(
+                grants = grant_ids.len(),
+                dropped = revoked.dropped,
+                ended = revoked.ended,
+                "ssh-service: the server ended these grants' access to this device"
+            );
+        } else {
+            tracing::debug!(
+                grants = grant_ids.len(),
+                "ssh-service: the server named grants this service ended nothing of"
+            );
         }
+        DoorbellReply::Cancelled { found }
     }
     #[cfg(not(feature = "ssh-server"))]
     {

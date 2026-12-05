@@ -3087,8 +3087,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:8911`](../agents/roomlerd/src/signaling.rs#L8911)), built
-into the caps by one function ([`:8978`](../agents/roomlerd/src/signaling.rs#L8978)).
+`rc_*` floor ([`signaling.rs:8925`](../agents/roomlerd/src/signaling.rs#L8925)), built
+into the caps by one function ([`:8992`](../agents/roomlerd/src/signaling.rs#L8992)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -4464,9 +4464,9 @@ what `Busy` reads at that look:
 | one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9116` |
+| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9130` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9102` |
+| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9116` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:333` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
@@ -4706,21 +4706,21 @@ sequenceDiagram
 
 | The service's health answer | What the gate counts for the service | Where |
 |---|---|---|
-| a count, `exec_runs` (a service with #4244) | that count: each run from its claim until its result is posted, and never past 8 min after its claim | `HeldRuns`, `agents/roomlerd/src/exec_service.rs:723`; `HELD_AT_MOST`, `agents/roomlerd/src/exec_service.rs:712` |
-| no count: a service older than #4244 (`older`) | the runs this worker handed the service in the last 8 min, each a ring the service answered `claimed: true` | `ServiceRuns::of`, `agents/roomlerd/src/exec_service.rs:837` |
-| no answer within 5 s: no service on the machine, a busy or refused doorbell, a lost pipe (`no_answer`) | the same | `service_runs`, `agents/roomlerd/src/exec_service.rs:884` |
+| a count, `exec_runs` (a service with #4244) | that count: each run from its claim until its result is posted, and never past 8 min after its claim | `HeldRuns`, `agents/roomlerd/src/exec_service.rs:730`; `HELD_AT_MOST`, `agents/roomlerd/src/exec_service.rs:719` |
+| no count: a service older than #4244 (`older`) | the runs this worker handed the service in the last 8 min, each a ring the service answered `claimed: true` | `ServiceRuns::of`, `agents/roomlerd/src/exec_service.rs:844` |
+| no answer within 5 s: no service on the machine, a busy or refused doorbell, a lost pipe (`no_answer`) | the same | `service_runs`, `agents/roomlerd/src/exec_service.rs:891` |
 
 - **Read at the decision.** The gate reads it once a cycle, with the rest of
   `Busy` (`busy::gate_now`, `agents/roomlerd/src/busy.rs:170`, read at
   `agents/roomlerd/src/updater.rs:3700`): one health exchange, bounded at 5 s
-  (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:879`). The
+  (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:886`). The
   service's answer stands over the worker's record: a service started again
   since a run was handed to it holds nothing and says 0, and nothing is
   counted twice.
 - **Held from the claim until the result is posted.** The service takes the
-  hold before it claims (`agents/roomlerd/src/exec_service.rs:2051`) and lets
+  hold before it claims (`agents/roomlerd/src/exec_service.rs:2058`) and lets
   it go once the result is posted, or given up on
-  (`agents/roomlerd/src/exec_service.rs:2177`): an update between the
+  (`agents/roomlerd/src/exec_service.rs:2184`): an update between the
   command's end and the post would leave the caller without its answer too. A
   ring for a command the server never queued is counted only while its claim
   is in flight, and the server refuses it there.
