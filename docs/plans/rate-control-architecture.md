@@ -86,7 +86,7 @@ sized it `maxrate × hrd_pct/100` (:297) — store `hrd_pct` on the struct. (Shi
 targets when `|Δ| ≥ 3 %` (a QSV Reset flushes the pipeline). Kill switch `encoder_inplace_rate`
 (env `ROOMLERD_ENCODER_INPLACE_RATE`), **default OFF in the PR, ON after A0 passes on CORPLAP-1**
 (six places: `config_surface.rs` KEYS near :1547 / get :2177 / set :2769; `config.rs` field :1298,
-default :1996, `env_bridge_bools` :2122 array 72→73; `enrollment.rs:280`; parity test :1935).
+default :1996, `env_bridge_bools` :2122 array 72→73; `enrollment.rs:325`; parity test :1935).
 Counters `rate_moves, rebuilds, idr_count` on `FfmpegEncoder` → heartbeat (`peer.rs:10479–10687`) with
 `rate_mode`; read `idr_count` against `keyframe_requests` (`session_telemetry.rs:30`). A startup
 `probe_and_cache_rate_reconfig` (like `VP9_QSV_IDR_VERDICT`, encoder.rs:73): open 640×480, change

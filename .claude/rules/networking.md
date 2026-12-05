@@ -267,3 +267,14 @@ each folder opened below the handle above it, never through a link, its final pa
 checked; what it makes sealed when made; a write is a fresh file renamed in by handle;
 a removal deletes what the same walk opened. ⚠️ Never check a path, then act on it.
 The walk, the seals and the leaf policy: `docs/security-baseline.md`.
+
+⚠️ **Every request the daemon's crate sends has a bound, and the one builder sets it (#4865).**
+`roomler_node_core::http::builder` takes a `Bound` (the whole request, and its connect phase), and
+it is the only place `crates/agent-core` builds a reqwest client or sets a timeout:
+`request_gate.rs` parses the crate and fails on either anywhere else. A new request states its own
+bound in a `const` beside it; there is no unbounded `Bound`. The enrollment's client had none, and
+on a network that accepted the connection and never answered, `roomlerd enroll`, a re-enroll, a
+pushed join and the companion's enroll waited forever. A caller passes a failed enrollment through
+`enrollment::explained` with where it was asked (`Asked`): one that ran out after its request was
+sent (`!reqwest::Error::is_connect()`) may have spent its single-use token, and its words say so;
+one that ran out connecting sent nothing (`docs/installation.md`, #4865).
