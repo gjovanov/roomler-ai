@@ -5921,6 +5921,86 @@ pub(crate) mod tests {
             );
         }
 
+        /// The names in `dir`, sorted.
+        fn entry_names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// FR-145 P3b — a save's close, where the machine folder or its
+        /// parent is owned by an account that is not an administrator and the
+        /// folder holds a config, its copy and a key file that were not the
+        /// machine's as found: nothing in the machine folder is kept aside,
+        /// and every entry keeps its name, owner, DACL and contents. The
+        /// check still refuses the tree.
+        #[test]
+        fn a_saves_close_leaves_a_folder_or_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("a save's close in a tree another account owns") {
+                return;
+            }
+            let other = another_account();
+            for (cell, theirs) in [
+                ("P3b-A2-f", "the machine folder"),
+                ("P3b-A2-p", "the parent"),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = unsealed_tree(root.path());
+                let key = tree.keys().join("66f0c0ffee00000000000a01.json");
+                let entries = vec![
+                    tree.parent().to_path_buf(),
+                    tree.folder().to_path_buf(),
+                    tree.config(),
+                    tree.prev(),
+                    tree.keys(),
+                    key.clone(),
+                ];
+                let dir = match theirs {
+                    "the parent" => tree.parent(),
+                    _ => tree.folder(),
+                };
+                assert!(
+                    icacls(dir, &["/setowner", &format!("*{other}")]),
+                    "{theirs} to {other}"
+                );
+                let held = entry_names(tree.folder());
+                let found = sddls(&format!("{cell}-before"), &entries);
+                assert_eq!(
+                    keep_aside_what_was_not_the_machines(
+                        &tree,
+                        Outgoing::Fresh(&tree.config()),
+                        Switches::ON
+                    ),
+                    Ok(()),
+                    "{theirs}"
+                );
+                assert_eq!(
+                    entry_names(tree.folder()),
+                    held,
+                    "{theirs}: nothing in the machine folder is kept aside"
+                );
+                assert_eq!(
+                    sddls(&format!("{cell}-after"), &entries),
+                    found,
+                    "{theirs}: every owner and DACL as found"
+                );
+                assert_eq!(
+                    std::fs::read(tree.config()).unwrap(),
+                    b"agent_token = \"t\"\n"
+                );
+                assert_eq!(
+                    std::fs::read(tree.prev()).unwrap(),
+                    b"agent_token = \"p\"\n"
+                );
+                assert_eq!(std::fs::read(&key).unwrap(), br#"{"version":1}"#);
+                assert!(check(&tree).is_err(), "{theirs}: still refused");
+            }
+        }
+
         /// A waiting host's tree whose parent has entries of its own that let
         /// Guests change and delete what it holds, with a file and a folder
         /// holding a file beside the machine folder, and a file in the machine

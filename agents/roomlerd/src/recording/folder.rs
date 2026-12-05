@@ -79,6 +79,14 @@ pub fn unattended_default() -> Option<PathBuf> {
 /// is refused, never followed: a service writing through a link someone
 /// planted is the primitive the identity rule exists to prevent.
 pub fn prepare_unattended(dir: &Path) -> Result<()> {
+    prepare_unattended_in(None, dir)
+}
+
+/// [`prepare_unattended`] for `dir` in the machine folder below `machine`
+/// (the machine's `%PROGRAMDATA%`, or a test's stand-in), or, with `None`,
+/// anywhere else.
+pub fn prepare_unattended_in(machine: Option<&Path>, dir: &Path) -> Result<()> {
+    let _ = machine;
     if let Some(link) = link_component(dir) {
         anyhow::bail!(
             "{} is a symbolic link or junction: an unattended recording is never written through one",
@@ -473,5 +481,166 @@ mod tests {
     fn a_folder_that_is_gone_reads_as_cant_tell() {
         let gone = scratch("space-gone").join("unplugged");
         assert_eq!(available_space(&gone), None);
+    }
+
+    /// FR-145 P3b — the unattended folder in the machine folder, made and
+    /// sealed by handle at the end of a walk from `%ProgramData%`. On trees
+    /// made by `machine_tree::test_support`, never the computer's own; they
+    /// run on CI's elevated runner.
+    #[cfg(windows)]
+    mod in_the_machine_folder {
+        use super::super::*;
+        use roomler_node_core::machine_tree::test_support::*;
+
+        /// The machine folder below a stand-in for `%ProgramData%` under
+        /// `root`, it and its parent Administrators': the stand-in, and the
+        /// folder.
+        fn machine_folder(root: &Path) -> (PathBuf, PathBuf) {
+            let pd = program_data(root);
+            let folder = pd.join("roomler").join("roomler");
+            std::fs::create_dir_all(&folder).unwrap();
+            for dir in [pd.join("roomler"), folder.clone()] {
+                assert!(
+                    icacls(&dir, &["/setowner", "*S-1-5-32-544"]),
+                    "{}",
+                    dir.display()
+                );
+            }
+            (pd, folder)
+        }
+
+        /// The names in `dir`, sorted; none when it is not there.
+        fn entries_of(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// SYSTEM and Administrators alone, the DACL protected.
+        fn service_side_only(sddl: &str) -> bool {
+            let entries = aces(sddl);
+            protected(sddl)
+                && !entries.is_empty()
+                && entries
+                    .iter()
+                    .all(|ace| ace.ends_with(";SY") || ace.ends_with(";BA"))
+        }
+
+        /// Made with Administrators its owner and SYSTEM and Administrators
+        /// alone on it; one someone loosened is sealed again. A junction where
+        /// the machine folder goes is refused, and nothing is made where it
+        /// leads.
+        #[test]
+        fn the_unattended_folder_is_made_sealed_below_the_machine_folder_it_holds() {
+            if !elevated_or_skip("the unattended folder in the machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (pd, folder) = machine_folder(root.path());
+            let dir = folder.join("recordings");
+            prepare_unattended_in(Some(&pd), &dir).unwrap();
+            let made = sddl(&dir);
+            assert!(
+                owner(&made) == "BA" && service_side_only(&made),
+                "made sealed: {made}"
+            );
+            assert!(icacls(&dir, &["/grant", "*S-1-5-32-545:(OI)(CI)F"]));
+            prepare_unattended_in(Some(&pd), &dir).unwrap();
+            let again = sddl(&dir);
+            assert!(
+                owner(&again) == "BA" && service_side_only(&again),
+                "sealed again: {again}"
+            );
+
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let parent = pd.join("roomler");
+            std::fs::create_dir(&parent).unwrap();
+            assert!(icacls(&parent, &["/setowner", "*S-1-5-32-544"]));
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            junction(&parent.join("roomler"), &elsewhere);
+            let made = prepare_unattended_in(Some(&pd), &parent.join("roomler").join("recordings"));
+            assert!(made.is_err(), "refused");
+            assert!(
+                entries_of(&elsewhere).is_empty(),
+                "nothing made where the junction leads: {:?}",
+                entries_of(&elsewhere)
+            );
+        }
+
+        /// FR-145 P3b — a machine folder, or its parent, that an account that
+        /// is not an administrator owns is left as found: no unattended folder
+        /// is made in it, and both keep their owner and DACL.
+        #[test]
+        fn the_unattended_folder_leaves_a_folder_or_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("the unattended folder in a folder another account owns") {
+                return;
+            }
+            let other = another_account();
+            for theirs in ["the machine folder", "the parent"] {
+                let root = tempfile::tempdir().unwrap();
+                let (pd, folder) = machine_folder(root.path());
+                let parent = pd.join("roomler");
+                let dir = if theirs == "the parent" {
+                    &parent
+                } else {
+                    &folder
+                };
+                assert!(icacls(dir, &["/setowner", &format!("*{other}")]));
+                let found = [sddl(&parent), sddl(&folder)];
+                let made = prepare_unattended_in(Some(&pd), &folder.join("recordings"));
+                assert!(made.is_err(), "{theirs}: refused: {made:?}");
+                assert!(
+                    entries_of(&folder).is_empty(),
+                    "{theirs}: {:?}",
+                    entries_of(&folder)
+                );
+                assert_eq!([sddl(&parent), sddl(&folder)], found, "{theirs}: as found");
+            }
+        }
+
+        /// FR-145 P3b — an unattended folder that another account owns is
+        /// never taken over where it is: it is moved aside whole, by its
+        /// handle, holding what it held, and a sealed, empty one is made in
+        /// its place.
+        #[test]
+        fn an_unattended_folder_another_account_owns_is_moved_aside_whole() {
+            if !elevated_or_skip("an unattended folder another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (pd, folder) = machine_folder(root.path());
+            let dir = folder.join("recordings");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("kept.mp4"), b"k").unwrap();
+            assert!(icacls(
+                &dir,
+                &["/setowner", &format!("*{}", another_account())]
+            ));
+            prepare_unattended_in(Some(&pd), &dir).unwrap();
+            let made = sddl(&dir);
+            assert!(
+                owner(&made) == "BA" && service_side_only(&made) && entries_of(&dir).is_empty(),
+                "a sealed, empty folder in its place: {made} {:?}",
+                entries_of(&dir)
+            );
+            let moved: Vec<String> = entries_of(&folder)
+                .into_iter()
+                .filter(|name| name.starts_with("recordings.moved-"))
+                .collect();
+            assert_eq!(moved.len(), 1, "{:?}", entries_of(&folder));
+            assert_eq!(
+                std::fs::read(folder.join(&moved[0]).join("kept.mp4")).unwrap(),
+                b"k",
+                "moved aside whole"
+            );
+        }
     }
 }

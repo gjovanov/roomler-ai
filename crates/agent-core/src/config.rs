@@ -10446,6 +10446,118 @@ tenant_id = "tid2"
                 );
             }
         }
+
+        /// FR-145 P3b — `%ProgramData%\roomler` alone, below a stand-in for
+        /// `%ProgramData%` under `root`, inheriting all it holds and owned by
+        /// `owner` (a SID): the machine folder is not there yet.
+        fn parent_alone(root: &std::path::Path, owner: &str) -> MachineTree {
+            let parent = program_data(root).join("roomler");
+            std::fs::create_dir(&parent).unwrap();
+            assert!(icacls(&parent, &["/reset"]), "the parent inherits");
+            assert!(icacls(&parent, &["/setowner", &format!("*{owner}")]));
+            MachineTree::under(&parent)
+        }
+
+        /// FR-145 P3b — Setup's probe of the machine path makes what a save
+        /// there makes, by handle: a machine folder that is not there is made
+        /// with SYSTEM and Administrators alone, and no probe file is left in
+        /// it.
+        #[test]
+        fn the_probe_makes_a_missing_machine_folder_sealed_and_leaves_nothing_in_it() {
+            if !elevated_or_skip("Setup's probe of a missing machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), crate::machine_tree::ADMINISTRATORS);
+            stand_in(&tree);
+            probe_writable(&tree.config()).unwrap();
+            let made = sddls("P3b-B5-made", &[tree.folder().to_path_buf()]).remove(0);
+            assert!(
+                owner(&made) == "BA" && sealed(&made, true),
+                "made sealed: {made}"
+            );
+            assert_eq!(
+                names_in(tree.folder()),
+                Vec::<String>::new(),
+                "no probe file is left"
+            );
+        }
+
+        /// FR-145 P3b — Setup's probe where `%ProgramData%\roomler` is owned
+        /// by an account that is not an administrator, and the machine folder
+        /// is not there: nothing is made or written in that parent, which
+        /// keeps its owner and DACL. The probe answers that the path may be
+        /// written: the take that follows decides that parent.
+        #[test]
+        fn the_probe_leaves_a_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("Setup's probe under a parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), &other_account());
+            let parent = [tree.parent().to_path_buf()];
+            let found = sddls("P3b-B5-before", &parent);
+            stand_in(&tree);
+            let probed = probe_writable(&tree.config());
+            assert!(probed.is_ok(), "{probed:?}");
+            assert_eq!(
+                names_in(tree.parent()),
+                Vec::<String>::new(),
+                "nothing made in that parent"
+            );
+            assert_eq!(sddls("P3b-B5-after", &parent), found, "as found");
+        }
+
+        /// FR-145 P3b — an elevated writer's take where the machine folder is
+        /// not there, below a parent another account owns that hands an entry
+        /// for Guests down: the parent is taken for Administrators first, and
+        /// the machine folder is then made by handle with SYSTEM and
+        /// Administrators alone, holding nothing that parent hands down.
+        #[test]
+        fn the_take_makes_a_missing_machine_folder_sealed_below_the_parent_it_took() {
+            if !elevated_or_skip("the take of a missing machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), &other_account());
+            set_own_entries(tree.parent(), "D:(A;OICI;FA;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_folder(&tree.config()), Ok(true));
+            let [parent, folder] = <[String; 2]>::try_from(sddls(
+                "P3b-B6-taken",
+                &[tree.parent().to_path_buf(), tree.folder().to_path_buf()],
+            ))
+            .unwrap();
+            assert_eq!(owner(&parent), "BA", "the parent is taken: {parent}");
+            assert!(
+                owner(&folder) == "BA" && sealed(&folder, true),
+                "made sealed, holding nothing the parent hands down: {folder}"
+            );
+        }
+
+        /// FR-145 P3b — Setup's seal of `%ProgramData%\roomler` makes that
+        /// folder by a walk that never follows a link: where `%ProgramData%`
+        /// is reached through a junction, the seal is refused and nothing is
+        /// made where the junction leads.
+        #[test]
+        fn the_parents_seal_makes_nothing_through_a_link() {
+            if !elevated_or_skip("the parent's seal beside a junction") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let link = root.path().join("ProgramData-link");
+            junction(&link, &pd);
+            let tree = MachineTree::under(&link.join("roomler"));
+            stand_in(&tree);
+            let sealed = seal_machine_parent(&tree.config());
+            assert!(sealed.is_err(), "refused: {sealed:?}");
+            assert!(
+                names_in(&pd).is_empty(),
+                "nothing made where it leads: {:?}",
+                names_in(&pd)
+            );
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only
