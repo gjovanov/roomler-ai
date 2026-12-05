@@ -425,16 +425,33 @@ fn marker_path() -> Option<PathBuf> {
         .map(|d| d.join(MARKER))
 }
 
+/// FR-145 P3b-2 — in a process that holds its `service-logs`, the marker is
+/// written there by handle (`logging::held_logs::held_file`); in any other
+/// process, by path, as before.
 fn write_marker() {
-    if let Some(p) = marker_path() {
-        let _ = std::fs::write(p, b"pinned\n");
+    let Some(p) = marker_path() else {
+        return;
+    };
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
+        let _ = held.write_file(name, b"pinned\n");
+        return;
     }
+    let _ = std::fs::write(p, b"pinned\n");
 }
 
+/// [`write_marker`]'s removal: by handle where the marker is written by
+/// handle, never through a link; by path otherwise.
 fn remove_marker() {
-    if let Some(p) = marker_path() {
-        let _ = std::fs::remove_file(p);
+    let Some(p) = marker_path() else {
+        return;
+    };
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
+        let _ = held.remove_file(name);
+        return;
     }
+    let _ = std::fs::remove_file(p);
 }
 
 struct State {

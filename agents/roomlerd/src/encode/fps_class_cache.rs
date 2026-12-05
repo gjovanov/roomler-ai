@@ -101,8 +101,9 @@ pub(crate) fn verdict_for(entries: &[Entry], class: &ClassKey) -> Option<Verdict
 }
 
 /// Record a trial's verdict: replace that class's entry, keep the rest, and
-/// write the file atomically (temp file, then rename), as the probe cache
-/// does.
+/// write the file atomically (temp file, then rename) with the probe cache's
+/// own write ([`caps_cache::write_atomic`]). FR-145 P3b-2: so in a process
+/// that holds its `service-logs`, by handle below that folder.
 pub(crate) fn record(
     path: &Path,
     key: &CacheKey,
@@ -122,17 +123,8 @@ pub(crate) fn record(
         key: key.clone(),
         classes,
     };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let json = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, json)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    caps_cache::write_atomic(path, &json)
 }
 
 #[cfg(test)]

@@ -17,7 +17,8 @@
 //! | the prune (`prune_old_logs`) | `entries()`, the same name and age rule, `remove_file` |
 //! | the panic file | `write_file("panic-<pid>-<ts>.log")` |
 //! | stderr's file (#3292, #3438) | `append_file` of the day's log, twice; its length from the file itself |
-//! | the daemon's encoder caps cache, install record, wedged MSI log and update-attempt marker | `write_file`, `read_file` and `rename_file`, through [`held_file`] |
+//! | the daemon's encoder caps cache (and `gpu-cross.json` beside it), install record, push record, wedged MSI log and update-attempt marker | `write_file`, `read_file` and `rename_file`, through [`held_file`] |
+//! | the GPU clock pin's marker, and the rate-class cache through the caps cache's write (FR-145 P3b-2) | `write_file` and `remove_file`, through [`held_file`] |
 //!
 //! Every handle a writer keeps open appends and reads attributes, nothing
 //! more ([`for_appending`]), as tracing-appender's did: a reader that does not
@@ -113,15 +114,11 @@ impl HeldLogDir {
         self.act(|held| held.rename_file(from, held, to, true))
     }
 
-    /// The file `name` deleted. `Ok(false)`: it is not there.
-    ///
-    /// FR-145 P3b-2 seam: by path, as the GPU clock pin's marker is removed.
+    /// FR-145 P3b-2 — the file `name` deleted by its own handle, opened below
+    /// the folder ([`HeldPath::remove_file`]): a link at the name is refused,
+    /// never followed. `Ok(false)`: it is not there.
     pub fn remove_file(&self, name: &str) -> io::Result<bool> {
-        match std::fs::remove_file(self.dir.join(name)) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
+        self.act(|held| held.remove_file(name))
     }
 
     /// The prune: [`super::is_pruned`]'s names older than `cutoff`, read
