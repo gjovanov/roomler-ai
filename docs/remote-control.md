@@ -242,7 +242,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 | How the overlay gets in | Filter (off) | Where |
 |---|---|---|
 | A **host** candidate on the overlay interface. On macOS that is a kernel-named `utunN`, which the name rule cannot see | `SettingEngine` IP filter: `RcOverlay::keeps_local` | `agents/roomlerd/src/peer.rs:502` |
-| An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:544`, `crates/modules/fleet/src/hub.rs:2629` |
+| An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:544`, `crates/modules/fleet/src/hub.rs:2625` |
 | A **remote** candidate on a mesh address. The agent's srflx and relay sockets are bound to `0.0.0.0`, so a check to it routes into the TUN even though the agent offered no overlay candidate | Dropped when trickled, again after an mDNS name resolves, and from the offer SDP | `peer.rs:1967`, `peer.rs:2006`, `peer.rs:1932` |
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
@@ -343,8 +343,8 @@ flowchart LR
   - The gate waits at most 500 ms, then sends no hint. A slow read costs the hint, never the session.
 - **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:736`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:106`, `:127`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:4448`).
 - **The target folds in its own netcheck** at the offer (D8): one LocalAPI `status` call beside the `peers` call (`own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). If that netcheck found no UDP out, the far TURN is dead whatever the server saw (`with_own_reach`, `:787`). This is what measures a Mac: its RC target is the GUI worker's row, and that row has no overlay node for the hook to find (`find_live_by_agent`, `crates/services/src/dao/overlay_node.rs:537`). The per-user half answers `status` itself, so it lends the root daemon's netcheck along with the rest of the machine's network fields (`with_machine_network`, `agents/roomlerd/src/person_socket.rs:305`).
-- **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3190`). It decides this once per request, for the relay and the session alike.
-- **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3348`; `forward_offer`, `:2629`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
+- **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3186`). It decides this once per request, for the relay and the session alike.
+- **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3344`; `forward_offer`, `:2625`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
 - **Across pods** the relay envelope carries `rc_overlay_auto` and `rc_overlay_far_turn` beside the bool (`rc_overlay_to_relay`, `crates/modules/remote/src/relay.rs:595`; `rc_overlay_from_relay`, `:608`). An older pod reads only the bool, so `auto` reaches it as `off`.
 - **Status:** live since 2026-10-29, on agents from 0.4.185 and server images from `hosted-20261029-2ae4ffd`. P2b (the hint reads `stun_udp` alone) and P2c's server half (D8: the browser's best device) are live since `hosted-20261030-ff00741`; P2c's agent half (the target's own netcheck) since agent 0.4.189. The field record is FR-128 §8.
 
@@ -641,8 +641,8 @@ Chrome gates only the second. A public page's WebRTC reaches a TURN server on 12
 same organization whose `rc_overlay` is on, or `auto` on an agent that decides it (FR-128), and otherwise answers
 `local_relay_refused`: `not_your_device`,
 `other_network`, `device_offline`, `rc_overlay_off` or `same_device` (`resolve_local_relay`,
-`crates/modules/fleet/src/hub.rs:3348`). The report lives in the Hub's memory with the agent's connection
-(`set_agent_local_relay`, `crates/modules/fleet/src/hub.rs:3328`) and is never stored. ⚠️ It carries a live
+`crates/modules/fleet/src/hub.rs:3344`). The report lives in the Hub's memory with the agent's connection
+(`set_agent_local_relay`, `crates/modules/fleet/src/hub.rs:3324`) and is never stored. ⚠️ It carries a live
 credential, minted by the device and re-minted every 30 minutes, so nothing logs it.
 
 > ⚠️ **On Chrome 156, a TURN server on 127.0.0.1 is no path from roomler.ai** (measured on neo16, 2026-10-29). There
@@ -656,8 +656,8 @@ loopback, each agent with its own relay on its own probe port, and their overlay
 completely: on neo16 the Windows agent is direct to every peer while the WSL one rides DERP, and a relay reached over
 DERP carries no media. So the viewer takes every answer, not the first: it names every own device, the Hub resolves
 each on its own (`named_devices`, `crates/modules/fleet/src/hub.rs:127`) and hands the target every `turn:` with the
-offer (`crates/modules/fleet/src/hub.rs:2628`), at most `LOCAL_RELAYS_MAX` (4), and ICE checks a pair through each. A
-target whose `rc_overlay` is off is refused that first (`crates/modules/fleet/src/hub.rs:3790`). Otherwise a refusal
+offer (`crates/modules/fleet/src/hub.rs:2624`), at most `LOCAL_RELAYS_MAX` (4), and ICE checks a pair through each. A
+target whose `rc_overlay` is off is refused that first (`crates/modules/fleet/src/hub.rs:3786`). Otherwise a refusal
 is told only when no named device got a relay, and then it is the first one's.
 
 > ⚠️ Chrome ranks its relay candidates by the order of its TURN servers, so among relays that all work, the first in
@@ -3251,7 +3251,7 @@ crates/
 
 A session is the only thing that can hold a mediasoup transport open in this subsystem; closing it tears down the routers and frees worker slots.
 
-A session also marks its viewer's connection in the socket table of the pod that holds that connection, from the `rc:session.request` or rejoin that binds it until it reaches `Closed` or that connection ends, and until that connection ends for a session a hub on another pod holds and for one a rejoin is answered `rc:session.detached` for (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1616`; `crates/modules/remote/src/seat.rs`), so at `act` the socket budget never ends the page that drives a session ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)). A mark kept when a frame is forwarded to another pod stays with the connection whatever that pod then does with the session, and a request that pod's hub refuses in its answer keeps none. A session kept for its device's claim keeps its mark until its viewer's connection ends or asks to replace it (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`). When the viewer's connection ends and its page dials again, the new connection carries the mark from its rejoin frame on.
+A session also marks its viewer's connection in the socket table of the pod that holds that connection, from the `rc:session.request` or rejoin that binds it until it reaches `Closed` or that connection ends, and until that connection ends for a session a hub on another pod holds and for one a rejoin is answered `rc:session.detached` for (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1612`; `crates/modules/remote/src/seat.rs`), so at `act` the socket budget never ends the page that drives a session ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)). A mark kept when a frame is forwarded to another pod stays with the connection whatever that pod then does with the session, and a request that pod's hub refuses in its answer keeps none. A session kept for its device's claim keeps its mark until its viewer's connection ends or asks to replace it (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`). When the viewer's connection ends and its page dials again, the new connection carries the mark from its rejoin frame on.
 
 ## 10. Frontend additions
 
@@ -3388,8 +3388,8 @@ live viewer to the consent page, and the device hung its session up.
 
 The mapping is `ConsentMode::asks`
 ([`models.rs:1580`](../crates/remote_control/src/models.rs#L1580)), sent at
-[`hub.rs:2257`](../crates/modules/fleet/src/hub.rs#L2257). A duplicate request
-coalesced onto a live session gets the same value (`:1977`).
+[`hub.rs:2253`](../crates/modules/fleet/src/hub.rs#L2253). A duplicate request
+coalesced onto a live session gets the same value (`:1973`).
 
 The viewer words two things for the person actually asked:
 - its wait (`awaitingConsentLabel`,
@@ -4091,7 +4091,7 @@ session goes without it, with a reason:
   bypassed hub, is masked to no `FILES` when the floor says `off`
   (`the_device_floor_holds_when_the_server_sends_no_policy`). Field-verified on 0.4.136, with the red
   on 0.4.132 (FR-101 AC4).
-- The hub decides in [`feature_grant`, `hub.rs:670`](../crates/modules/fleet/src/hub.rs#L670). The
+- The hub decides in [`feature_grant`, `hub.rs:667`](../crates/modules/fleet/src/hub.rs#L667). The
   viewer reads `features_refused` into words naming whose decision it was
   ([`useSessionFeatures.ts:53`](../ui/src/composables/useSessionFeatures.ts#L53)). A reason it does
   not know still greys the control, so a newer server's refusal is never ignored.
@@ -4197,7 +4197,7 @@ machine is a new identity until a person says otherwise.
 **The other direction: the device judges the browser (P1c).** The daemon judges the browser behind every in-org
 offer as it notes it ([`judge_offer`, `peer_auth.rs:231`](../agents/roomlerd/src/peer_auth.rs#L231)),
 and the hub records the verdict on the session's `session_started` audit row
-([`forward_answer`, `hub.rs:2677`](../crates/modules/fleet/src/hub.rs#L2677)). Nothing is refused
+([`forward_answer`, `hub.rs:2673`](../crates/modules/fleet/src/hub.rs#L2673)). Nothing is refused
 before FR-100 P3; the record is what the fleet's audit week is counted over.
 
 | Verdict | Means | The device |
@@ -4528,9 +4528,9 @@ sequenceDiagram
 | Decided by | the **agent**, the one party holding both halves: the codec its RTP track sends and the offer (`rtp_track_unanswerable`, `agents/roomlerd/src/peer.rs:15015`). A DataChannel transport is never refused: its track is a placeholder and takes VP8 instead (#2231, `rtp_track_codec`, `:14993`). An offer with no `m=video` is answered without the track |
 | Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:5955`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:15024`) |
 | Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
-| Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:740`), on both ends' `rc:terminate` and in the `session_ended` audit row |
+| Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:737`), on both ends' `rc:terminate` and in the `session_ended` audit row |
 | Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:353`) and says: *"This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:944`). An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:483`, #2326) |
-| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4932`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
+| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4928`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
 
 ⚠️ **The consent prompt has already been answered** by the time the offer
 arrives, so the person at the device approved a session that then cannot start.
@@ -5675,7 +5675,7 @@ default.
 
 A device that advertises `rc-resume` and is in the scope is told `rc:agent.resume_window {secs}` right after its hello,
 and the viewer of every session created on it is told `resume_secs` on `rc:session.created` (`create_session_full`,
-`crates/modules/fleet/src/hub.rs:2208`). An external session (FR-52) is never told it: D3.
+`crates/modules/fleet/src/hub.rs:2204`). An external session (FR-52) is never told it: D3.
 
 ```mermaid
 sequenceDiagram
@@ -5828,7 +5828,7 @@ slot first (claimed before the hub's own dispatch), the pod that holds the devic
 claims one (`before_request`, `crates/modules/remote/src/row_end.rs:208`; `Hub::end_replaced`,
 `crates/modules/fleet/src/hub/hold.rs:290`; `Hub::reap_held_for`, `:341`). The hub's own orphan reap spares a held
 session against another person's request and never takes a session with no controller for an orphan
-(`crates/modules/fleet/src/hub.rs:1864`). When no pod holds the session the redial names, because its device's
+(`crates/modules/fleet/src/hub.rs:1860`). When no pod holds the session the redial names, because its device's
 socket went (the row is detached), it ends at its row instead, as `agent_disconnect`, inferred, and its slot is given
 back there, still before the gate (D5 = A; the end table below). A redial sends `replaces` again on every attempt until it is
 answered, so it may name a session that has already ended: that ends nothing and refuses nothing, and the request
@@ -5881,7 +5881,7 @@ design accepts:
 
 **The `external` marker** (review 1, L6). An external session (FR-52) requested while its device's connection holds a
 window is marked `external: true` on its row: the hub writes the marker into the `session_requested` audit event
-(`crates/modules/fleet/src/hub.rs:2294`), which projects it onto the row (`crates/remote_control/src/audit.rs:188`),
+(`crates/modules/fleet/src/hub.rs:2290`), which projects it onto the row (`crates/remote_control/src/audit.rs:188`),
 and a claim of a marked row is refused `agent_disconnect` and ended at the number read, whatever the gate says
 (`crates/modules/remote/src/resume.rs:241`; D3). It is written only under a window, so with none the event and the
 row are what they always were. One gap remains: an external session requested before its device was announced a
@@ -5994,7 +5994,7 @@ detached session's redial's or the one-time close's) was written because the ses
 already ended (a half-open socket kept it), whose reason and `now` would rewrite the row's end and leave the mark on
 it. An asked end still replaces an earlier SEEN end, as every end did before FR-138, and at window 0 that is
 load-bearing: FR-27 audits a device with no prompt surface as `consent_timeout` and then ends it `no_prompt_surface`
-on the same row (`crates/modules/fleet/src/hub.rs:2480`), and the growth digest's `by_end_reason` reads the second
+on the same row (`crates/modules/fleet/src/hub.rs:2476`), and the growth digest's `by_end_reason` reads the second
 (`crates/api/src/growth/digest.rs:2362`). A filter of `ended_at: null` (first end wins) would turn every such row into
 `consent_timeout`.
 
@@ -6783,7 +6783,7 @@ no deadline: its session's end removes it, or a sweep that finds no peer holding
 limit reads nothing and is refused.
 
 **What reads the refusal.** The hub keeps only the device limits it knows (`device_end_limit`,
-`crates/modules/fleet/src/hub.rs:740`) and drops `no_request`, so the session ends as the plain `error`, and the
+`crates/modules/fleet/src/hub.rs:737`) and drops `no_request`, so the session ends as the plain `error`, and the
 viewer reads `error` as a reason to ask again with a fresh request (`isRetryableTerminateReason`,
 `ui/src/composables/useRemoteControl.ts:353`). The server does not change.
 
@@ -6853,7 +6853,7 @@ Each pass decides a session as a resume does (`access_decision`,
 `crates/modules/remote/src/controller.rs:1194`), from the database. A session it does
 not admit leaves the hub only while it names the same controller and device, and ends
 as every session the hub holds ends, fenced at the number the hub holds
-(`Hub::end_for_access`, `crates/modules/fleet/src/hub/access.rs:83`). The hub lists
+(`Hub::end_for_access`, `crates/modules/fleet/src/hub/access.rs:82`). The hub lists
 every session but an external one (FR-52, which has gates of its own), in any phase.
 
 ```mermaid
@@ -6874,7 +6874,7 @@ sequenceDiagram
 
 **On the wire** the end is `admin_terminated`, a reason every reader knows, with the
 additive `limit` `access_ended` on `rc:terminate` and in the `session_ended` audit row
-(`LIMIT_ACCESS_ENDED`, `crates/modules/fleet/src/hub/access.rs:47`). `limit` is a
+(`LIMIT_ACCESS_ENDED`, `crates/modules/fleet/src/hub/access.rs:46`). `limit` is a
 string on the wire (`crates/remote_control/src/signaling.rs:2697`): a device logs it
 and passes it on in `rc:ended`, and the viewer names only the limits it knows, so it
 says the reason's own words and does not retry (`friendlyEndReason`,
@@ -7040,7 +7040,7 @@ flowchart LR
 | `session_created` | **one server hop**: the request reached a live hub | `rc:session.created` | `remote_audit` `consent_prompted` | ✅ |
 | `ready` | a human, on a Prompt-mode device | `rc:ready` | `remote_audit` `consent_granted` | ✅ |
 | `offer_sent` | the browser building its offer | after `setLocalDescription` | — | ✅ |
-| `answer` | the agent receiving the offer and answering | `rc:sdp.answer` | `remote_audit` `session_started` (`crates/modules/fleet/src/hub.rs:2734`, `crates/remote_control/src/audit.rs:204`) | ✅ |
+| `answer` | the agent receiving the offer and answering | `rc:sdp.answer` | `remote_audit` `session_started` (`crates/modules/fleet/src/hub.rs:2730`, `crates/remote_control/src/audit.rs:204`) | ✅ |
 | `pc_connected` | ICE + DTLS | `RTCPeerConnection` `connected` | — | ✅ |
 | `dc_open` | SCTP — the `video-bytes` DataChannel | DC `open` | — | ✅ |
 | `first_frame` | the decode worker's first output frame | worker `first-frame` | — | ✅ |
@@ -7096,7 +7096,7 @@ sequenceDiagram
     participant R as Redis presence
     participant O as Owner pod
     V->>P: rc:session.request
-    P->>P: Hub::create_session (hub.rs:1716)
+    P->>P: Hub::create_session (hub.rs:1712)
     alt the agent is registered on this pod
         P-->>V: rc:session.created
     else AgentOffline here
@@ -7434,7 +7434,7 @@ sequenceDiagram
 | The take: the look after starts, the connection ends by `Handover`, the tunnel peers are swept, and `connect_once` returns the replacement | `Handover::took`, `agents/roomlerd/src/handover.rs:1032`; `agents/roomlerd/src/signaling.rs:3282-3292` |
 | No outage stamp, no ladder, no wait and no dial: the backoff is 1 s, and the replacement is kept for the next connection | the `HandedOver` arm, `agents/roomlerd/src/signaling.rs:1983` |
 | The next connection starts on the replacement and says the ordinary hello, with the kept sessions | `connect_once`, `agents/roomlerd/src/signaling.rs:2351`; the hello, `:2557` |
-| The server replaces the old connection: `rc:goodbye ReplacedByNewerConnection` to it and its handler cancelled as `replaced`, the sessions the hello claims spared, and a request still waiting for consent pushed again | `crates/modules/fleet/src/hub.rs:1147`, `:1162`, `:1196`, `:1216-1238`, `:1239` |
+| The server replaces the old connection: `rc:goodbye ReplacedByNewerConnection` to it and its handler cancelled as `replaced`, the sessions the hello claims spared, and a request still waiting for consent pushed again | `crates/modules/fleet/src/hub.rs:1143`, `:1158`, `:1192`, `:1212-1234`, `:1235` |
 | The look after reads the old socket until 15 s past the rule's moment, and acts on nothing it reads | `look_after`, `agents/roomlerd/src/handover.rs:697` |
 | The record, and a wrong hand-over counted toward the hold | `Handover::finished`, `agents/roomlerd/src/handover.rs:1244` |
 
@@ -7503,7 +7503,7 @@ look a record at `shadow` takes too, so `wrong` has one definition at both
 levels: a frame inside 15 s of the rule's moment (`Facts::record`, `:289`).
 
 The server's goodbye to the replaced connection, `rc:goodbye` with
-`ReplacedByNewerConnection` (`crates/modules/fleet/src/hub.rs:1162`), and the
+`ReplacedByNewerConnection` (`crates/modules/fleet/src/hub.rs:1158`), and the
 close after it are told apart (`After::Bye`,
 `agents/roomlerd/src/handover.rs:657`; `is_replaced_goodbye`, `:678`). They are
 recorded as `bye_ms` and not counted. They are the hand-over's own echo: they
@@ -7543,7 +7543,7 @@ and a dial. Beyond that:
   ([tunnels.md](tunnels.md#the-exit-keeps-its-sessions-for-the-window-p3a)).
 - What the server sent on the old socket after the take is read by the look
   after only, and dropped. A request still waiting for consent is pushed again
-  at the new registration (`crates/modules/fleet/src/hub.rs:1239`).
+  at the new registration (`crates/modules/fleet/src/hub.rs:1235`).
 - A hello on the replacement that fails falls into the ordinary redial ladder,
   from 1 s: the `HandedOver` arm left the backoff there
   (`agents/roomlerd/src/signaling.rs:1990`).

@@ -421,9 +421,6 @@ pub struct ConnectedAgent {
     /// connections below the generation it makes
     /// ([`Hub::end_below_generation`]).
     pub generation: u32,
-    /// FR-163 P2 — this connection's serial: one counter for the process,
-    /// so a device's next connection has another.
-    pub conn_serial: u64,
     /// FR-163 P2 — whether this connection ends a grant's sessions on
     /// `rc:ssh.revoke` (`ssh-revoke`, [`Hub::set_agent_ssh_revoke`]), and the
     /// grants it was told to end ([`Hub::tell_ssh_revoke`]). Per CONNECTION,
@@ -1133,7 +1130,6 @@ impl Hub {
             // only ([`Hub::set_agent_tunnel_resume`]).
             tunnel_window: None,
             generation,
-            conn_serial: access::next_conn_serial(),
             // FR-163 P2 — its word is set right after registration.
             ssh_revoke: access::SshRevokeConn::default(),
         };

@@ -3936,9 +3936,10 @@ impl<T: Copy> RememberedIds<T> {
 
 /// The ids that left [`GRANTS`]: redeemed, expired unredeemed, or dropped.
 ///
-/// Locked only while `GRANTS` is held, and always after it: one lock order,
-/// and no moment at which a grant has left the table and its id is not yet
-/// remembered.
+/// One lock order: `GRANTS` before `SPENT` before [`LIVE`], and
+/// [`register_live`] takes `SPENT` then `LIVE` alone. A grant leaves `GRANTS`
+/// only while `SPENT` is held too, so there is no moment at which a grant has
+/// left the table and its id is not yet remembered.
 #[cfg(feature = "ssh-server")]
 static SPENT: std::sync::Mutex<RememberedIds<GrantSeen>> =
     std::sync::Mutex::new(RememberedIds::new());

@@ -31,7 +31,6 @@
 //!   that refuses it.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::error::{Error, Result};
@@ -169,8 +168,9 @@ impl Hub {
 
     /// FR-163 P2 — record whether this connection ends a grant's sessions on
     /// `rc:ssh.revoke` (`ssh-revoke`): at registration, and again at each caps
-    /// announcement, since the device's switch withdraws the word without a
-    /// reconnect. Equality-matched by the caller: `ssh` is its prefix.
+    /// announcement. The device reads its switch at each announcement, and the
+    /// switch changes only with the daemon's environment or config, so at a
+    /// restart. Equality-matched by the caller: `ssh` is its prefix.
     pub fn set_agent_ssh_revoke(&self, agent_id: ObjectId, revokes: bool) {
         if let Some(mut entry) = self.inner.agents.get_mut(&agent_id) {
             entry.ssh_revoke.revokes = revokes;
@@ -188,7 +188,6 @@ impl Hub {
             .map(|e| SshRevokeDevice {
                 agent_id: *e.key(),
                 tenant_id: e.tenant_id,
-                conn_serial: e.conn_serial,
             })
             .collect()
     }
@@ -267,15 +266,6 @@ impl Hub {
 /// this is at most about 100 KiB on a connection, and gone with it.
 pub const TOLD_PER_CONNECTION: usize = 4096;
 
-/// The serials connections take ([`next_conn_serial`]).
-static CONN_SERIALS: AtomicU64 = AtomicU64::new(1);
-
-/// FR-163 P2 — the next connection's serial: one counter for the process,
-/// never repeated, so a device's next connection holds another.
-pub(super) fn next_conn_serial() -> u64 {
-    CONN_SERIALS.fetch_add(1, Ordering::Relaxed)
-}
-
 /// FR-163 P2 — a connection's half of the SSH access end: whether it ends a
 /// grant's sessions on `rc:ssh.revoke`, and the grants it was told to end.
 #[derive(Debug, Default)]
@@ -283,6 +273,9 @@ pub struct SshRevokeConn {
     /// The connection advertises `ssh-revoke` ([`Hub::set_agent_ssh_revoke`]).
     pub revokes: bool,
     /// The grants this connection was told to end ([`Hub::tell_ssh_revoke`]).
+    /// It lives in the hub entry, which is built for each connection, so a
+    /// device's next connection starts with none and is told again (FR-163
+    /// D8).
     pub told: ToldGrants,
 }
 
@@ -315,13 +308,11 @@ impl ToldGrants {
 }
 
 /// FR-163 P2 — a device connected to this hub that advertises `ssh-revoke`
-/// ([`Hub::ssh_revoke_devices`]): its org, and the serial of the connection
-/// that advertises it.
+/// ([`Hub::ssh_revoke_devices`]), and its org.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SshRevokeDevice {
     pub agent_id: ObjectId,
     pub tenant_id: ObjectId,
-    pub conn_serial: u64,
 }
 
 /// FR-163 P2 — one Fleet RPC call in flight, as the access decision reads
@@ -431,10 +422,10 @@ mod tests {
         let (_tx2, _cancel2, mut rx2) =
             hub.register_agent(agent, tenant, owner, OsKind::Linux, 1, false, false);
         hub.set_agent_ssh_revoke(agent, true);
-        let second = hub.ssh_revoke_devices(Some(tenant));
-        assert_ne!(
-            second[0].conn_serial, first[0].conn_serial,
-            "a new connection has its own serial"
+        assert_eq!(
+            hub.ssh_revoke_devices(Some(tenant)),
+            first,
+            "the device, on its new connection"
         );
         let told = hub
             .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()], &[])

@@ -1467,7 +1467,7 @@ server's. These bounds hold whatever the device's clock says:
    session (`agents/roomler-cli/src/sshcmd.rs:46`) and drops it on any refusal
    (`:59-61`), so a grant that lands late admits a key nobody holds.
 4. **A queued grant dies with its connection.** It waits on the connection's
-   own queue (`crates/modules/fleet/src/hub.rs:3524`), so a reconnect drops it,
+   own queue (`crates/modules/fleet/src/hub.rs:3520`), so a reconnect drops it,
    and a connection that hears nothing for 80 s (`WS_RX_DEADLINE`,
    `agents/roomlerd/src/signaling.rs:70`, checked at `:2977`) reconnects. On a
    live connection a grant cannot be recorded much later than that.
@@ -1539,10 +1539,12 @@ flowchart TD
   forgotten first, a few KiB. The server mints one grant per session asked for,
   so 256 inside ten minutes is a scripted loop, not a person. The pending table
   keeps its own bound of 16.
-- **The memory**, `SPENT` ([`ssh.rs:3943`](../agents/roomlerd/src/ssh.rs#L3943)),
-  is locked only while the pending table is held, and always after it: one lock
-  order, and no moment at which a grant has left the table and its id is not
-  yet remembered.
+- **The memory**, `SPENT` ([`ssh.rs:3944`](../agents/roomlerd/src/ssh.rs#L3944)):
+  one lock order, the pending table (`GRANTS`) before `SPENT` before the
+  registry of live granted sessions (`LIVE`), and `register_live` takes `SPENT`
+  then `LIVE` alone. A grant leaves the pending table only while `SPENT` is
+  held too, so there is no moment at which a grant has left the table and its
+  id is not yet remembered.
 - **Forgotten:** an id past the horizon or pushed out by the bound, and every id
   at a restart. The memory belongs to the process, as the table does.
 
@@ -1563,7 +1565,7 @@ differently so that it does:
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
 | the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4167`](../agents/roomlerd/src/signaling.rs#L4167)), and its answers leave on one queue ([`signaling.rs:3593`](../agents/roomlerd/src/signaling.rs#L3593)). The server reads one socket's frames in order ([`socket.rs:745-768`](../crates/modules/fleet/src/socket.rs#L745)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:211-225`](../crates/modules/network/src/agent_socket.rs#L211)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7395-7404`](../agents/roomlerd/src/signaling.rs#L7395)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3971`](../agents/roomlerd/src/ssh.rs#L3971)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7395-7404`](../agents/roomlerd/src/signaling.rs#L7395)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3972`](../agents/roomlerd/src/ssh.rs#L3972)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1646,13 +1648,13 @@ WARN names it.
 
 1. Every refused grant of a device goes into one `rc:ssh.revoke {grant_ids}`,
    sent to the device's connection on this pod (`tell_ssh_revoke`,
-   [`hub/access.rs:214`](../crates/modules/fleet/src/hub/access.rs#L214)). A
+   [`hub/access.rs:213`](../crates/modules/fleet/src/hub/access.rs#L213)). A
    grant the device's worker holds is sent once per connection: the send and
    the connection's memory of it are one step under the hub entry's lock, a
    grant whose send failed is sent at the next pass, and the device's next
    connection is told again. The memory holds 4096 grants a connection, the
    oldest forgotten first (`TOLD_PER_CONNECTION`,
-   [`hub/access.rs:268`](../crates/modules/fleet/src/hub/access.rs#L268)); a
+   [`hub/access.rs:267`](../crates/modules/fleet/src/hub/access.rs#L267)); a
    grant sent again is taken as the first was. A grant the device's SYSTEM
    service claimed (FR-105, `ran_as` `system` or `console_user`) is sent at
    every pass that refuses it and never remembered, so it is ended within one
@@ -1680,7 +1682,7 @@ sequenceDiagram
 ```
 
 **On the device** (the arm, [`signaling.rs:7535`](../agents/roomlerd/src/signaling.rs#L7535);
-`revoke_grants`, [`ssh.rs:4123`](../agents/roomlerd/src/ssh.rs#L4123)):
+`revoke_grants`, [`ssh.rs:4124`](../agents/roomlerd/src/ssh.rs#L4124)):
 
 | A named grant | What the device does |
 |---|---|
@@ -1691,10 +1693,10 @@ sequenceDiagram
 
 - **The registry.** A granted session takes its place in a registry of live
   granted sessions as it authenticates (`register_live`,
-  [`ssh.rs:4063`](../agents/roomlerd/src/ssh.rs#L4063)) and gives it back when
+  [`ssh.rs:4064`](../agents/roomlerd/src/ssh.rs#L4064)) and gives it back when
   it ends (`Drop for Handler`, [`ssh.rs:1882`](../agents/roomlerd/src/ssh.rs#L1882)).
   It holds 1024 sessions (`MAX_LIVE_GRANT_SESSIONS`,
-  [`ssh.rs:3999`](../agents/roomlerd/src/ssh.rs#L3999)); a granted session past
+  [`ssh.rs:4000`](../agents/roomlerd/src/ssh.rs#L4000)); a granted session past
   it is ended as it authenticates, with `roomler-ssh: this device serves no
   more granted sessions now`.
 - **The remembered ids** keep #3558's horizon and bound (ten minutes, 256 ids).
@@ -1715,13 +1717,15 @@ sequenceDiagram
   authenticates ([`ssh.rs:1971`](../agents/roomlerd/src/ssh.rs#L1971)).
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:4999`](../agents/roomlerd/src/encode/caps.rs#L4999)), and
-  `ROOMLERD_ACCESS_ENDS=0` withdraws it at the next announcement (`access_ends`,
+  `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
   [`signaling.rs:8780`](../agents/roomlerd/src/signaling.rs#L8780);
   `apply_revoke_word`, [`:8787`](../agents/roomlerd/src/signaling.rs#L8787)).
-  While the switch is off, a frame that still arrives ends nothing. The server
+  The device reads its switch at each announcement, and the switch changes
+  only with the daemon's environment or config, so at a restart. While the
+  switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
-  [`:1048`](../crates/modules/fleet/src/socket.rs#L1048)), and matches it by
+  [`:1050`](../crates/modules/fleet/src/socket.rs#L1050)), and matches it by
   equality: `ssh` is its prefix, as it is of `ssh-consent` and `ssh-grant-ack`.
 
 **Within what time.** The pod that took a change runs its pass 750 ms after it

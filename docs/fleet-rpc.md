@@ -91,10 +91,10 @@ awaits.**
 
 **Only the target's answer resolves a command** (#4676). Each command's waiter
 holds the agent id of the device the command went to (`ExecWaiters`,
-[`hub.rs:4033`](../crates/modules/fleet/src/hub.rs#L4033)). Both places that
+[`hub.rs:4029`](../crates/modules/fleet/src/hub.rs#L4029)). Both places that
 park a command fill it: `exec_on_agent`
-([`hub.rs:3441`](../crates/modules/fleet/src/hub.rs#L3441)) and FR-94's
-`start_exec` ([`hub.rs:3491`](../crates/modules/fleet/src/hub.rs#L3491)). An
+([`hub.rs:3437`](../crates/modules/fleet/src/hub.rs#L3437)) and FR-94's
+`start_exec` ([`hub.rs:3487`](../crates/modules/fleet/src/hub.rs#L3487)). An
 answer reaches the hub from two places, and each passes the device that
 answered:
 
@@ -104,17 +104,17 @@ answered:
 | The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:410-441`](../crates/modules/fleet/src/exec_service.rs#L410)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
-([`hub.rs:3503`](../crates/modules/fleet/src/hub.rs#L3503)) resolves a waiter
+([`hub.rs:3499`](../crates/modules/fleet/src/hub.rs#L3499)) resolves a waiter
 only for its target. The check and the removal are one step (`remove_if` in
-`ExecWaiters::deliver`, [`hub.rs:4101`](../crates/modules/fleet/src/hub.rs#L4101)),
+`ExecWaiters::deliver`, [`hub.rs:4097`](../crates/modules/fleet/src/hub.rs#L4097)),
 and every other answer leaves the waiter where it is: the target's own answer,
 an end of the caller's access
 ([below](#a-call-in-flight-ends-with-its-callers-access-fr-163)), or the guard at
 the caller's deadline
-([`hub.rs:766`](../crates/modules/fleet/src/hub.rs#L766)), removes it, as for a
+([`hub.rs:763`](../crates/modules/fleet/src/hub.rs#L763)), removes it, as for a
 command nobody answers. A cancel resolves its caller the same way: the device
 answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
-([`hub.rs:3512`](../crates/modules/fleet/src/hub.rs#L3512)), at whatever point
+([`hub.rs:3508`](../crates/modules/fleet/src/hub.rs#L3508)), at whatever point
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
@@ -131,7 +131,7 @@ What each caller does with the delivery:
 |---|---|---|---|
 | `Resolved` | The answer came from the waiter's target, and its caller has the outcome. | nothing more | `delivered_here: true` |
 | `Unknown` | No caller on this pod waits on the request: it gave up, or it waits on another pod. | a DEBUG line | `delivered_here: false`; the shared row holds the outcome |
-| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2189`](../crates/modules/fleet/src/socket.rs#L2189)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
+| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2191`](../crates/modules/fleet/src/socket.rs#L2191)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
 
 **The prompt names the asking org** (#2815). `rc:rpc.exec` carries the org's
 display name, `tenant_name`, as `rc:request` does for a session. `authorize`
@@ -205,9 +205,9 @@ its roles. `authorize` and the decision share the two rules, `the_right`
 Gate 1, the device's mode and shells, the device a command came from and
 `exec_require_system` are not decided again. Each parked call holds the device's
 org and the person who asked (`ExecCall`,
-[`hub.rs:4044`](../crates/modules/fleet/src/hub.rs#L4044)), so the pod that
+[`hub.rs:4040`](../crates/modules/fleet/src/hub.rs#L4040)), so the pod that
 holds it lists its calls without a read (`exec_holders`,
-[`hub/access.rs:105`](../crates/modules/fleet/src/hub/access.rs#L105)).
+[`hub/access.rs:104`](../crates/modules/fleet/src/hub/access.rs#L104)).
 
 | What changes | Where and when the calls are decided | Which calls |
 |---|---|---|
@@ -233,7 +233,7 @@ An end (`end_call`, [`access.rs:336`](../crates/modules/fleet/src/access.rs#L336
    it. The admin list reads it as "access ended", the gate's label after it. The
    end and the device's answer each take the call's waiter in one step
    (`end_exec_for_access`,
-   [`hub/access.rs:131`](../crates/modules/fleet/src/hub/access.rs#L131)):
+   [`hub/access.rs:130`](../crates/modules/fleet/src/hub/access.rs#L130)):
    whichever takes it answers the caller, and only it. The caller of a command
    for the device's SYSTEM service is answered the same way, through its wait
    (`await_service_result`,
@@ -241,7 +241,7 @@ An end (`end_call`, [`access.rs:336`](../crates/modules/fleet/src/access.rs#L336
    When the service claimed the command and the worker answered first, the
    caller waits for the row's result, parked again for its person on that device
    (`park_service_exec_again`,
-   [`hub/access.rs:156`](../crates/modules/fleet/src/hub/access.rs#L156)), so a
+   [`hub/access.rs:155`](../crates/modules/fleet/src/hub/access.rs#L155)), so a
    pass still ends the call. It is parked again once
    ([`exec_service.rs:495`](../crates/modules/fleet/src/exec_service.rs#L495)).
    A pass that runs between the worker's answer and that re-park finds no call
@@ -258,8 +258,8 @@ An end (`end_call`, [`access.rs:336`](../crates/modules/fleet/src/access.rs#L336
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
    [`models.rs:1930`](../crates/remote_control/src/models.rs#L1930)), and its
    late result is dropped. The waiter is parked just before the call is sent
-   (`exec_on_agent`, [`hub.rs:3440-3449`](../crates/modules/fleet/src/hub.rs#L3440);
-   `start_exec`, [`hub.rs:3490-3497`](../crates/modules/fleet/src/hub.rs#L3490)),
+   (`exec_on_agent`, [`hub.rs:3436-3445`](../crates/modules/fleet/src/hub.rs#L3436);
+   `start_exec`, [`hub.rs:3486-3493`](../crates/modules/fleet/src/hub.rs#L3486)),
    so an end that lands in that instant can send its cancel first. A worker that
    does not hold the request then runs the command to its own limit. On the
    SYSTEM service path the row's withdrawal comes first (item 2), so the claim
@@ -681,7 +681,7 @@ run the command as root:
 |---|---|---|
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1013`](../crates/modules/fleet/src/agent_exec.rs#L1013) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:374`](../crates/modules/fleet/src/agent_exec.rs#L374) |
-| The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3435`](../crates/modules/fleet/src/hub.rs#L3435) |
+| The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3431`](../crates/modules/fleet/src/hub.rs#L3431) |
 | The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7088`](../agents/roomlerd/src/signaling.rs#L7088) |
 
 The word is kept per connection, never read from the stored row, for the reason
@@ -771,7 +771,7 @@ Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
 The target is a device name or a hex agent id, resolved by the server within
-the caller's org (`crates/modules/fleet/src/socket.rs:1525` `resolve_exec_target`:
+the caller's org (`crates/modules/fleet/src/socket.rs:1527` `resolve_exec_target`:
 hex id → exact name → case-insensitive name). A dashboard **display name** is
 turned into the hex id by the CLI before the request leaves — only when no
 device name matches it, and refused when two devices share it

@@ -367,7 +367,7 @@ admitted ends with it, on every pod.** The spec is
   decides the sessions its own hub holds, and asks every other pod that holds one of
   the org's devices to do the same (`PodBus` `rc.access_recheck`). A session the
   decision does not admit ends, both ends told `rc:terminate` `admin_terminated` with
-  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:83`).
+  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:82`).
 - **Each pod re-checks its own sessions** every `rc.access_recheck_secs` (60 s) from
   the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`), so a
   session ends within that period even when the message about a change never reached

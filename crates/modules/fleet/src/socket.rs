@@ -1042,9 +1042,11 @@ pub async fn handle_agent_socket(
                                         agent_id,
                                         caps.has_rpc(RpcCap::SshSystem),
                                     );
-                                    // FR-163 P2 — and its revoke word: the
-                                    // device's switch withdraws it without a
-                                    // reconnect.
+                                    // FR-163 P2 — and its revoke word. The
+                                    // device reads its switch at each
+                                    // announcement, and the switch changes
+                                    // only with the daemon's environment or
+                                    // config, so at a restart.
                                     state.rc_hub.set_agent_ssh_revoke(
                                         agent_id,
                                         caps.has_rpc(RpcCap::SshRevoke),
