@@ -613,6 +613,13 @@ async fn a_device_without_the_verb_is_sent_nothing_and_its_next_grant_acks() {
 /// through pod 2 asks pod 1 for remote's pass (`RemoteState::access_passes`),
 /// so pod 2's changes reach pod 1; and a pass on pod 1 ends the grant the
 /// edit left out. The role is given once pod 2 sees the device.
+///
+/// The negative waits for events, not for a time. After the edit, two
+/// changes through pod 2, one after the other, each ask pod 1 for remote's
+/// pass, and the cell waits for pod 1 to count each. Redis delivers one
+/// publisher's messages in order, and both modules run an asked pass the
+/// same delay after the ask, so a pass the edit had asked for would start
+/// before the first of them and end long before the second.
 #[tokio::test]
 async fn with_the_switch_off_an_ssh_allow_list_edit_starts_no_pass() {
     let (app1, app2) = TestApp::spawn_pair(|s| {
@@ -657,17 +664,30 @@ async fn with_the_switch_off_an_ssh_allow_list_edit_starts_no_pass() {
 
     let owner = seeded.admin.id.clone();
     ssh_allow_list(&app2, &seeded, &dev.agent_id, &[owner.as_str()]).await;
-    let sent = revoke_within(&mut dev.ws, Duration::from_secs(3)).await;
-    assert_eq!(sent, None, "the edit through pod 2 ended a grant");
+    for held in [true, false] {
+        let before = remote_asked();
+        hold_role(&app2, &seeded, &role, &seeded.admin, held).await;
+        reaches(
+            remote_asked,
+            before + 1,
+            "a change through pod 2 after the edit asks the device's pod for remote's pass",
+        )
+        .await;
+    }
+    assert_eq!(
+        passes(&app1).asked.load(Ordering::SeqCst),
+        0,
+        "pod 2 asked pod 1 for a pass"
+    );
     assert_eq!(
         passes(&app2).org.load(Ordering::SeqCst),
         0,
         "pod 2 ran a pass of its own"
     );
-    assert_eq!(
-        passes(&app1).asked.load(Ordering::SeqCst),
-        0,
-        "pod 2 asked pod 1 for a pass"
+    let heard = frames(&mut dev.ws, Duration::from_millis(500)).await;
+    assert!(
+        heard.iter().all(|f| f["t"] != "rc:ssh.revoke"),
+        "the edit through pod 2 ended a grant: {heard:?}"
     );
 
     let kept = permissions::SSH_DEVICE | permissions::VIEW_SSH_AUDIT;
