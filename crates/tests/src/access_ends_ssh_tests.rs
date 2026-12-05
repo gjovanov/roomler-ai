@@ -335,6 +335,70 @@ async fn an_ssh_allow_list_that_leaves_the_person_out_ends_the_grant() {
     .await;
 }
 
+/// A granted row of `user`'s on `agent_id`, for a session the device's worker
+/// serves, as the server writes it, stamped `at`: its grant id.
+async fn granted_row(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    agent_id: ObjectId,
+    user: &SeededUser,
+    at: bson::DateTime,
+) -> String {
+    let grant_id = ObjectId::new().to_hex();
+    app.state
+        .network()
+        .ssh_audit
+        .record(SshAuditEvent {
+            id: None,
+            tenant_id: oid(&seeded.tenant_id),
+            agent_id,
+            user_id: oid(&user.id),
+            origin_agent_id: None,
+            grant_id: Some(grant_id.clone()),
+            source: "api".to_string(),
+            caller: user.username.clone(),
+            account_mode: Some("daemon".to_string()),
+            session_secs: Some(3600),
+            at,
+            denied: None,
+            ran_as: Some("worker".to_string()),
+        })
+        .await
+        .unwrap();
+    grant_id
+}
+
+/// A pass ends only the grants written before it began. A grant of the
+/// member's on the device whose row is stamped after the removal's pass began
+/// is not named by that pass: it is the next pass's. The control: the
+/// member's grant written before the pass is named, and no one else's.
+#[tokio::test]
+async fn a_pass_ends_only_the_grants_written_before_it_began() {
+    let mut one = OnePod::new("fr163p2sshafter", "100.64.0.71").await;
+    let later = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() + 600_000);
+    let after = granted_row(
+        &one.app,
+        &one.seeded,
+        oid(&one.dev.agent_id),
+        &one.seeded.member,
+        later,
+    )
+    .await;
+    remove(&one.app, &one.seeded, &one.seeded.member).await;
+    let named = revoke_within(&mut one.dev.ws, ENDS_WITHIN)
+        .await
+        .expect("the removal's pass sends the device rc:ssh.revoke");
+    assert!(
+        !named.contains(&after),
+        "a grant written after the pass began is the next pass's: {named:?}"
+    );
+    assert_eq!(
+        named,
+        vec![one.mine.clone()],
+        "the control: the member's grant written before the pass, and no one else's"
+    );
+}
+
 /// A grant of `user`'s through the device's SYSTEM service, which claims it:
 /// its id.
 async fn claimed_by_the_service(

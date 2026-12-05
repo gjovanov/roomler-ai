@@ -6,7 +6,8 @@
 //! (`docs/fr/FR-163-access-ends-with-membership.md`).
 //!
 //! * **The grants** ([`window_floor`], [`in_window`]): a pass reads the
-//!   granted `ssh_audit` rows whose session may still be live. A row is
+//!   granted `ssh_audit` rows written before it began whose session may
+//!   still be live; a grant written later is the next pass's. A row is
 //!   written once the device holds its grant; a session authenticates at most
 //!   `GRANT_TTL_SECS` after its grant arrived, and the device ends it the
 //!   row's `session_secs` after it authenticated. [`SLACK_SECS`] more covers
@@ -235,11 +236,11 @@ struct Refused {
 }
 
 /// One pass over the SSH grants of the devices this pod holds that advertise
-/// `ssh-revoke`, in `scope`. Each person is decided once per device. Every
-/// grant of a refused person on a device, in the window, goes into one
-/// `rc:ssh.revoke` to that device; a read that fails decides nothing, and
-/// what it would have decided stands until the next pass. Returns how many
-/// grants this pass told.
+/// `ssh-revoke`, in `scope`, written before the pass began. Each person is
+/// decided once per device. Every grant of a refused person on a device, in
+/// the window, goes into one `rc:ssh.revoke` to that device; a read that
+/// fails decides nothing, and what it would have decided stands until the
+/// next pass. Returns how many grants this pass told.
 pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) -> usize {
     let (tenant, user) = match scope {
         Scope::Person(tenant, user) => (Some(tenant), Some(user)),
@@ -253,11 +254,15 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
     let orgs: HashMap<ObjectId, ObjectId> =
         devices.iter().map(|d| (d.agent_id, d.tenant_id)).collect();
     let ids: Vec<ObjectId> = devices.iter().map(|d| d.agent_id).collect();
+    // Taken before the pass reads a grant or a decision: it reads only the
+    // grants written before it, `at` in `[since, now)`, and a grant written
+    // at or after it is the next pass's. The bound compares the clock of the
+    // pod that wrote the row with this pod's.
     let now = DateTime::now();
     let since = window_floor(now);
     let pairs = match state
         .ssh_audit
-        .granted_pairs(tenant, user, &ids, since, MAX_PAIRS_PER_PASS)
+        .granted_pairs(tenant, user, &ids, since, now, MAX_PAIRS_PER_PASS)
         .await
     {
         Ok(pairs) => pairs,
@@ -291,7 +296,7 @@ pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) 
         };
         let rows = match state
             .ssh_audit
-            .granted_rows(pair, since, MAX_GRANTS_PER_PAIR)
+            .granted_rows(pair, since, now, MAX_GRANTS_PER_PAIR)
             .await
         {
             Ok(rows) => rows,

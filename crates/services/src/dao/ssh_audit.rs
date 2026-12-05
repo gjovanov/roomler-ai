@@ -86,24 +86,26 @@ impl SshAuditDao {
     }
 
     /// FR-163 P2 — the people with a grant on `agent_ids` written at or after
-    /// `since` (of `tenant_id`, and only `user_id`, when they are `Some`): the
-    /// distinct (org, person, device) of those granted rows, at most `limit`.
-    /// What an access pass decides, once per person and device, however many
-    /// grants they hold. Grouped in the database, so a pass reads one document
-    /// a person and device; served by the `{agent_id, at}` index.
+    /// `since` and before `until` (of `tenant_id`, and only `user_id`, when
+    /// they are `Some`): the distinct (org, person, device) of those granted
+    /// rows, at most `limit`. What an access pass decides, once per person and
+    /// device, however many grants they hold. Grouped in the database, so a
+    /// pass reads one document a person and device; served by the
+    /// `{agent_id, at}` index.
     pub async fn granted_pairs(
         &self,
         tenant_id: Option<ObjectId>,
         user_id: Option<ObjectId>,
         agent_ids: &[ObjectId],
         since: DateTime,
+        until: DateTime,
         limit: i64,
     ) -> DaoResult<Vec<GrantedPair>> {
         use futures::TryStreamExt;
         if agent_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut filter = granted_on(agent_ids, since);
+        let mut filter = granted_on(agent_ids, since, until);
         if let Some(tenant_id) = tenant_id {
             filter.insert("tenant_id", tenant_id);
         }
@@ -138,18 +140,19 @@ impl SshAuditDao {
         Ok(out)
     }
 
-    /// FR-163 P2 — `pair`'s granted rows written at or after `since`, newest
-    /// first, at most `limit`: the grants an access pass ends when it refuses
-    /// the person on the device. Read with a projection of the four fields it
-    /// uses; served by the `{tenant_id, user_id, at}` index.
+    /// FR-163 P2 — `pair`'s granted rows written at or after `since` and
+    /// before `until`, newest first, at most `limit`: the grants an access pass
+    /// ends when it refuses the person on the device. Read with a projection of
+    /// the four fields it uses; served by the `{tenant_id, user_id, at}` index.
     pub async fn granted_rows(
         &self,
         pair: GrantedPair,
         since: DateTime,
+        until: DateTime,
         limit: i64,
     ) -> DaoResult<Vec<GrantedRow>> {
         use futures::TryStreamExt;
-        let mut filter = granted_on(&[pair.agent_id], since);
+        let mut filter = granted_on(&[pair.agent_id], since, until);
         filter.insert("tenant_id", pair.tenant_id);
         filter.insert("user_id", pair.user_id);
         let mut cursor = self
@@ -183,11 +186,14 @@ impl SshAuditDao {
 }
 
 /// FR-163 P2 — the granted rows (a grant id and no refusal) on `agent_ids`
-/// written at or after `since`.
-fn granted_on(agent_ids: &[ObjectId], since: DateTime) -> Document {
+/// written at or after `since` and before `until`. A pass's `until` is the
+/// moment it began, so a grant written at or after it is the next pass's; the
+/// bound is strict, since a row stamped in that same millisecond may have been
+/// written after it.
+fn granted_on(agent_ids: &[ObjectId], since: DateTime, until: DateTime) -> Document {
     doc! {
         "agent_id": { "$in": agent_ids },
-        "at": { "$gte": since },
+        "at": { "$gte": since, "$lt": until },
         "grant_id": { "$exists": true },
         "denied": { "$exists": false },
     }
@@ -211,4 +217,40 @@ pub struct GrantedRow {
     pub at: DateTime,
     pub session_secs: Option<u64>,
     pub ran_as: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FR-163 P2 — both reads of a pass take the granted rows written from the
+    /// window's floor and strictly before the pass began, and no others.
+    #[test]
+    fn a_pass_reads_only_the_grants_written_before_it_began() {
+        let agent = ObjectId::new();
+        let since = DateTime::from_millis(1_000_000);
+        let until = DateTime::from_millis(2_000_000);
+        let filter = granted_on(&[agent], since, until);
+
+        let at = filter
+            .get_document("at")
+            .expect("a bound on the row's time");
+        assert_eq!(at.get_datetime("$gte"), Ok(&since), "from the floor: {at}");
+        assert_eq!(
+            at.get_datetime("$lt"),
+            Ok(&until),
+            "strictly before the pass began: {at}"
+        );
+        assert_eq!(at.len(), 2, "no other bound on the row's time: {at}");
+        assert_eq!(
+            filter.get_document("grant_id"),
+            Ok(&doc! { "$exists": true }),
+            "a grant"
+        );
+        assert_eq!(
+            filter.get_document("denied"),
+            Ok(&doc! { "$exists": false }),
+            "and no refusal"
+        );
+    }
 }
