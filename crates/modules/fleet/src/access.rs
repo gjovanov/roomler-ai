@@ -95,6 +95,9 @@ pub enum Ended<'a> {
     Session(ObjectId),
     /// A Fleet RPC call in flight (`exec_request`), by its request id.
     ExecRequest(&'a str),
+    /// FR-163 P2 — a roomler SSH grant (`ssh_grant`), by its id: the device
+    /// was told to end the sessions it admitted.
+    SshGrant(&'a str),
 }
 
 /// The INFO line of an end, `rc access ended`: the person (`user`), the
@@ -108,6 +111,10 @@ pub fn ended(user: ObjectId, agent: ObjectId, what: Ended<'_>, cause: Cause, why
         ),
         Ended::ExecRequest(request) => info!(
             %user, %agent, exec_request = %request, cause = cause.as_str(), %why,
+            "rc access ended"
+        ),
+        Ended::SshGrant(grant) => info!(
+            %user, %agent, ssh_grant = %grant, cause = cause.as_str(), %why,
             "rc access ended"
         ),
     }

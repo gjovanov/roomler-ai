@@ -22,9 +22,19 @@
 //!   fleet's decision refuses ([`Hub::end_exec_for_access`]). The end and the
 //!   device's answer each take the waiter out under the shard's lock, so
 //!   whichever comes first answers the caller, and only it.
+//! * **Roomler SSH grants** (P2): the devices connected here that end a
+//!   grant's sessions on `rc:ssh.revoke` ([`Hub::ssh_revoke_devices`]), and
+//!   the frame the network module's decision sends one
+//!   ([`Hub::tell_ssh_revoke`]): each grant once per connection, the send and
+//!   the connection's memory of it one step under the entry's lock.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bson::oid::ObjectId;
+use roomler_ai_remote_control::error::{Error, Result};
 use roomler_ai_remote_control::models::{EndReason, ExecDenyReason, ExecOutcome};
+use roomler_ai_remote_control::signaling::ServerMsg;
 
 use super::{EndWrite, ExecCall, Hub, StartedExec};
 
@@ -154,6 +164,144 @@ impl Hub {
             .exec_waiters
             .park(started._guard.request_id.clone(), call);
     }
+
+    /// FR-163 P2 — record whether this connection ends a grant's sessions on
+    /// `rc:ssh.revoke` (`ssh-revoke`): at registration, and again at each caps
+    /// announcement, since the device's switch withdraws the word without a
+    /// reconnect. Equality-matched by the caller: `ssh` is its prefix.
+    pub fn set_agent_ssh_revoke(&self, agent_id: ObjectId, revokes: bool) {
+        if let Some(mut entry) = self.inner.agents.get_mut(&agent_id) {
+            entry.ssh_revoke.revokes = revokes;
+        }
+    }
+
+    /// FR-163 P2 — the devices connected to this hub that advertise
+    /// `ssh-revoke`, of `tenant_id` when it is `Some`. A device without the
+    /// word is not listed: a pass reads nothing for it and sends it nothing.
+    pub fn ssh_revoke_devices(&self, tenant_id: Option<ObjectId>) -> Vec<SshRevokeDevice> {
+        self.inner
+            .agents
+            .iter()
+            .filter(|e| e.ssh_revoke.revokes && tenant_id.is_none_or(|t| t == e.tenant_id))
+            .map(|e| SshRevokeDevice {
+                agent_id: *e.key(),
+                tenant_id: e.tenant_id,
+                conn_serial: e.conn_serial,
+            })
+            .collect()
+    }
+
+    /// FR-163 P2 — tell `agent_id`'s connection, a device of `tenant_id`, to
+    /// end the sessions of those `grant_ids` it was not told yet: one
+    /// `rc:ssh.revoke` naming all of them. The send and the connection's
+    /// memory of it are one step under the entry's lock, so two passes at
+    /// once tell each grant once, and a grant whose send failed is not
+    /// remembered and is told at the next pass. A device of another org, or
+    /// one without the word, is sent nothing. Returns the grants this call
+    /// told, in the order given.
+    pub fn tell_ssh_revoke(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        grant_ids: &[String],
+    ) -> Result<Vec<String>> {
+        let mut entry = self
+            .inner
+            .agents
+            .get_mut(&agent_id)
+            .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+        if entry.tenant_id != tenant_id || !entry.ssh_revoke.revokes {
+            return Ok(Vec::new());
+        }
+        let mut seen = HashSet::new();
+        let fresh: Vec<String> = grant_ids
+            .iter()
+            .filter(|id| !entry.ssh_revoke.told.contains(id.as_str()) && seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        if fresh.is_empty() {
+            return Ok(fresh);
+        }
+        entry
+            .tx
+            .try_send(ServerMsg::SshRevoke {
+                grant_ids: fresh.clone(),
+            })
+            .map_err(|e| match e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => Error::SendFailed,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    Error::AgentOffline(agent_id.to_hex())
+                }
+            })?;
+        for id in &fresh {
+            entry.ssh_revoke.told.remember(id.clone());
+        }
+        Ok(fresh)
+    }
+}
+
+/// FR-163 P2 — the most grants one connection's memory of what it was told
+/// holds ([`Hub::tell_ssh_revoke`]). When it is full the oldest is forgotten
+/// first, and a forgotten grant may be told again, which the device takes as
+/// it took the first (its revoke is idempotent). A grant id is 24 bytes, so
+/// this is at most about 100 KiB on a connection, and gone with it.
+pub const TOLD_PER_CONNECTION: usize = 4096;
+
+/// The serials connections take ([`next_conn_serial`]).
+static CONN_SERIALS: AtomicU64 = AtomicU64::new(1);
+
+/// FR-163 P2 — the next connection's serial: one counter for the process,
+/// never repeated, so a device's next connection holds another.
+pub(super) fn next_conn_serial() -> u64 {
+    CONN_SERIALS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// FR-163 P2 — a connection's half of the SSH access end: whether it ends a
+/// grant's sessions on `rc:ssh.revoke`, and the grants it was told to end.
+#[derive(Debug, Default)]
+pub struct SshRevokeConn {
+    /// The connection advertises `ssh-revoke` ([`Hub::set_agent_ssh_revoke`]).
+    pub revokes: bool,
+    /// The grants this connection was told to end ([`Hub::tell_ssh_revoke`]).
+    pub told: ToldGrants,
+}
+
+/// FR-163 P2 — grant ids, oldest first, at most [`TOLD_PER_CONNECTION`].
+#[derive(Debug, Default)]
+pub struct ToldGrants {
+    order: VecDeque<String>,
+    ids: HashSet<String>,
+}
+
+impl ToldGrants {
+    /// Was the connection told `grant_id`, and does it still remember it?
+    pub fn contains(&self, grant_id: &str) -> bool {
+        self.ids.contains(grant_id)
+    }
+
+    /// Remember `grant_id`; a full memory forgets its oldest first.
+    fn remember(&mut self, grant_id: String) {
+        if self.ids.contains(&grant_id) {
+            return;
+        }
+        if self.order.len() >= TOLD_PER_CONNECTION
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        self.ids.insert(grant_id.clone());
+        self.order.push_back(grant_id);
+    }
+}
+
+/// FR-163 P2 — a device connected to this hub that advertises `ssh-revoke`
+/// ([`Hub::ssh_revoke_devices`]): its org, and the serial of the connection
+/// that advertises it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshRevokeDevice {
+    pub agent_id: ObjectId,
+    pub tenant_id: ObjectId,
+    pub conn_serial: u64,
 }
 
 /// FR-163 P2 — one Fleet RPC call in flight, as the access decision reads
@@ -178,4 +326,158 @@ pub enum ExecAnswer {
     /// waited ([`Hub::end_exec_for_access`]): the reason the call is refused
     /// with.
     Ended(ExecDenyReason),
+}
+
+#[cfg(test)]
+mod tests {
+    use roomler_ai_remote_control::audit::AuditSink;
+    use roomler_ai_remote_control::models::OsKind;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    async fn hub() -> Hub {
+        // The client connects lazily, and nothing here writes the audit.
+        let client = mongodb::Client::with_uri_str("mongodb://localhost:27017")
+            .await
+            .expect("a client for tests");
+        let (audit, _task) = AuditSink::spawn(client.database("rc_test"));
+        Hub::new(audit, None)
+    }
+
+    fn grant(n: u8) -> String {
+        format!("{n:024x}")
+    }
+
+    /// The next `rc:ssh.revoke` on a connection's queue, past anything else
+    /// the registration put there; `None` when there is none.
+    fn next_revoke(rx: &mut mpsc::Receiver<ServerMsg>) -> Option<Vec<String>> {
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMsg::SshRevoke { grant_ids } = msg {
+                return Some(grant_ids);
+            }
+        }
+        None
+    }
+
+    /// Each grant is told once per connection, a copy within one call is
+    /// told once, and a new connection of the device is told again. A device
+    /// without the word, or named with another org, is sent nothing.
+    #[tokio::test]
+    async fn a_grant_is_told_once_per_connection() {
+        let hub = hub().await;
+        let (agent, tenant, owner) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+        let (a, b, c) = (grant(1), grant(2), grant(3));
+        let (_tx, _cancel, mut rx) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 1, false, false);
+
+        assert!(hub.ssh_revoke_devices(None).is_empty());
+        assert!(
+            hub.tell_ssh_revoke(agent, tenant, std::slice::from_ref(&a))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(next_revoke(&mut rx), None, "a device without the word");
+
+        hub.set_agent_ssh_revoke(agent, true);
+        let first = hub.ssh_revoke_devices(Some(tenant));
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].agent_id, first[0].tenant_id), (agent, tenant));
+        assert!(hub.ssh_revoke_devices(Some(ObjectId::new())).is_empty());
+        assert!(
+            hub.tell_ssh_revoke(agent, ObjectId::new(), std::slice::from_ref(&a))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(next_revoke(&mut rx), None, "named with another org");
+
+        let told = hub
+            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), a.clone()])
+            .unwrap();
+        assert_eq!(told, vec![a.clone(), b.clone()]);
+        assert_eq!(next_revoke(&mut rx), Some(vec![a.clone(), b.clone()]));
+        let told = hub
+            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()])
+            .unwrap();
+        assert_eq!(told, vec![c.clone()], "told once on this connection");
+        assert_eq!(next_revoke(&mut rx), Some(vec![c.clone()]));
+        assert!(
+            hub.tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(next_revoke(&mut rx), None);
+
+        let (_tx2, _cancel2, mut rx2) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 1, false, false);
+        hub.set_agent_ssh_revoke(agent, true);
+        let second = hub.ssh_revoke_devices(Some(tenant));
+        assert_ne!(
+            second[0].conn_serial, first[0].conn_serial,
+            "a new connection has its own serial"
+        );
+        let told = hub
+            .tell_ssh_revoke(agent, tenant, &[a.clone(), b.clone(), c.clone()])
+            .unwrap();
+        assert_eq!(told, vec![a.clone(), b.clone(), c.clone()], "told again");
+        assert_eq!(next_revoke(&mut rx2), Some(vec![a, b, c]));
+
+        hub.set_agent_ssh_revoke(agent, false);
+        assert!(
+            hub.ssh_revoke_devices(None).is_empty(),
+            "the word withdrawn"
+        );
+    }
+
+    /// A send that fails remembers nothing, so the grant is told once the
+    /// connection's queue has room.
+    #[tokio::test]
+    async fn a_grant_whose_send_failed_is_told_at_the_next_pass() {
+        let hub = hub().await;
+        let (agent, tenant) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut rx) = hub.register_agent(
+            agent,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            1,
+            false,
+            false,
+        );
+        hub.set_agent_ssh_revoke(agent, true);
+        while hub.send_to_agent(agent, ServerMsg::Pong { id: 0 }).is_ok() {}
+        assert!(matches!(
+            hub.tell_ssh_revoke(agent, tenant, &[grant(1)]),
+            Err(Error::SendFailed)
+        ));
+        let _ = rx.try_recv();
+        assert_eq!(
+            hub.tell_ssh_revoke(agent, tenant, &[grant(1)]).unwrap(),
+            vec![grant(1)]
+        );
+    }
+
+    /// One connection remembers at most [`TOLD_PER_CONNECTION`] grants, and
+    /// forgets the oldest first.
+    #[test]
+    fn a_connections_memory_is_bounded() {
+        let mut told = ToldGrants::default();
+        for n in 0..=TOLD_PER_CONNECTION {
+            told.remember(format!("{n:024x}"));
+        }
+        assert_eq!(told.order.len(), TOLD_PER_CONNECTION);
+        assert_eq!(told.ids.len(), TOLD_PER_CONNECTION);
+        assert!(
+            !told.contains(&format!("{:024x}", 0)),
+            "the oldest is forgotten"
+        );
+        assert!(told.contains(&format!("{:024x}", 1)));
+        assert!(told.contains(&format!("{TOLD_PER_CONNECTION:024x}")));
+        told.remember(format!("{:024x}", 1));
+        assert_eq!(
+            told.order.len(),
+            TOLD_PER_CONNECTION,
+            "a known id is not added twice"
+        );
+    }
 }
