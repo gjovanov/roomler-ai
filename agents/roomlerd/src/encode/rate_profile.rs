@@ -70,6 +70,12 @@ pub struct FlipTracker {
 }
 
 impl FlipTracker {
+    /// FR-148 P3-3 (R7) — a flip seen and not yet confirmed or dropped: the
+    /// session probe task waits it out.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn new(initial_constrained: bool) -> Self {
         Self {
             stable: initial_constrained,

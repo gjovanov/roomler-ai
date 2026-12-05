@@ -1245,7 +1245,9 @@ impl AssociationInternal {
         let loss_mark = self.pending_queue.delivery().loss_mark();
         // roomler (FR-148 P0): the newest chunk this SACK newly acknowledges
         // of those sent once (Karn), for the gauges' acknowledgement delay.
-        let mut newest_sent_once: Option<(u32, SystemTime)> = None;
+        // roomler (FR-148 P3-3, D95): with the bytes in flight once it had
+        // left, its own among them: the same chunk's, so one sample.
+        let mut newest_sent_once: Option<(u32, SystemTime, u64)> = None;
 
         // New ack point, so pop all ACKed packets from inflight_queue
         // We add 1 because the "currentAckPoint" has already been popped from the inflight queue
@@ -1289,7 +1291,10 @@ impl AssociationInternal {
                     // roomler (FR-148 P0): the cumulative point goes up in
                     // TSN order, so the last one sent once is the newest.
                     if c.nsent == 1 {
-                        newest_sent_once = Some((c.tsn, c.since));
+                        // roomler (FR-148 P3-3, D95): popped whole, so its
+                        // user data is its length.
+                        let left_with = c.inflight_ahead.saturating_add(c.user_data.len() as u64);
+                        newest_sent_once = Some((c.tsn, c.since, left_with));
                     }
 
                     // RFC 4960 sec 6.3.1.  RTO Calculation
@@ -1361,9 +1366,14 @@ impl AssociationInternal {
                         // roomler (FR-148 P0): gap blocks lie above the
                         // cumulative point; the newest of them wins.
                         if c.nsent == 1
-                            && newest_sent_once.is_none_or(|(newest, _)| sna32gt(tsn, newest))
+                            && newest_sent_once.is_none_or(|(newest, _, _)| sna32gt(tsn, newest))
                         {
-                            newest_sent_once = Some((tsn, c.since));
+                            // roomler (FR-148 P3-3, D95): `mark_as_acked`
+                            // cleared its user data, so its length is the
+                            // bytes it acknowledged.
+                            let own = u64::try_from(n_bytes_acked).unwrap_or(0);
+                            newest_sent_once =
+                                Some((tsn, c.since, c.inflight_ahead.saturating_add(own)));
                         }
 
                         log::trace!("[{}] tsn={} has been sacked", self.name, c.tsn);
@@ -1410,9 +1420,12 @@ impl AssociationInternal {
 
         // roomler (FR-148 P0): the gauges' acknowledgement delay. A clock that
         // went backwards stores nothing, and the SACK goes on as it would.
-        if let Some((_, since)) = newest_sent_once {
+        if let Some((_, since, left_with)) = newest_sent_once {
             if let Ok(delay) = SystemTime::now().duration_since(since) {
                 self.pending_queue.gauges().on_ack_delay(delay);
+                // roomler (FR-148 P3-3, D95): the delay and the in flight of
+                // one chunk, from one instant, as one pair.
+                self.pending_queue.gauges().on_ack_sample(delay, left_with);
                 // roomler (FR-148 P0, D43): the pacer's round trip, kept only
                 // while it is on.
                 self.pacer.on_rtt(delay);
@@ -2088,6 +2101,14 @@ impl AssociationInternal {
 
             c.since = SystemTime::now(); // use to calculate RTT and also for maxPacketLifeTime
             c.nsent = 1; // being sent for the first time
+
+            // roomler (FR-148 P3-3, D95): what was in flight ahead of it at
+            // the instant `since` was stamped, before its own bytes join the
+            // inflight queue: its acknowledgement sample's other half,
+            // measured where the delay starts. The pacer's tokens and the cap
+            // may have held it in the pending queue since its write, so a
+            // reading at the write is not this.
+            c.inflight_ahead = self.inflight_queue.get_num_bytes() as u64;
 
             self.check_partial_reliability_status(&c);
 

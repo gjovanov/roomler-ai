@@ -293,7 +293,7 @@ and a fold would put it on a real device's row.
 ### A second organization is never ephemeral (#4352)
 
 A secondary org (`[[orgs]]`) has no `ephemeral` (`OrgEntry`,
-`crates/agent-core/src/config.rs:2031-2089`), and a stop removes only the row
+`crates/agent-core/src/config.rs:2034-2092`), and a stop removes only the row
 its run started as ([below](#a-stop-removes-only-the-row-its-run-started-as-4352)),
 so nothing would ever remove an ephemeral secondary's row. An enrollment whose
 answer is ephemeral, and which would add an `[[orgs]]` entry or refresh one, is

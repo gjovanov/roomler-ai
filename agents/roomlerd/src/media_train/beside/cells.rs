@@ -463,6 +463,27 @@ impl Session {
         most * 8
     }
 
+    /// The acknowledgement clock's newest figure as the in-flight budget
+    /// reads it (`media_inflight::Budget::newest`, D95's R1″): its bytes
+    /// from the newest count a second old or older to now, and that span.
+    fn newest(&self) -> (u64, Duration) {
+        let second = Duration::from_secs(1);
+        let Some(&(now, acked_now)) = self.acked.back() else {
+            return (0, second);
+        };
+        self.acked
+            .iter()
+            .rev()
+            .find(|&&(t, _)| t + second <= now)
+            .or(self.acked.front())
+            .map_or((0, second), |&(t, a)| {
+                (
+                    acked_now.saturating_sub(a),
+                    now.saturating_duration_since(t).max(second),
+                )
+            })
+    }
+
     /// The stream alone until `until` after the link's start.
     async fn alone_until(&mut self, until: Duration) {
         while self.t0.elapsed() < until {
@@ -969,6 +990,7 @@ async fn run(cell: Cell) -> Outcome {
             rate_bps: s.budget_rate(),
             least: s.least.unwrap_or_default(),
             top_bps: cell.top_bps,
+            delivered: s.newest(),
         };
         Some(s.probe(given, true).await)
     } else {
@@ -1655,6 +1677,7 @@ async fn o32(schedule: Schedule, limit: Duration) {
             rate_bps: s.budget_rate(),
             least: s.least.unwrap_or_default(),
             top_bps: cell.top_bps,
+            delivered: s.newest(),
         };
         let r = s.probe(given, false).await;
         least_after_probe = s.least;
