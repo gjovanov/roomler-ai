@@ -16,12 +16,16 @@
 //!
 //! The cells read the passes a pod has finished, the flow ends it sent and the
 //! flows it records through its counting seams (`SshAccessPasses`,
-//! `NetworkState::tunnel_flows`). The cell that needs two pods prints
-//! "skipping: no Redis available" and returns when the harness has no Redis.
+//! `NetworkState::tunnel_flows`). A step of a cell's setup that queues a pass
+//! (the origin's hand-over, a role given) is waited out before the cell goes
+//! on, so a pass the cell reads after its change started after it, and a
+//! count that grows at every pass is read against the passes that ran. The
+//! cell that needs two pods prints "skipping: no Redis available" and returns
+//! when the harness has no Redis.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use roomler_ai_mod_network::access::SshAccessPasses;
 use roomlerd::tunnel::client_mgr::TunnelClientHub;
@@ -66,6 +70,16 @@ const TRANSPORTS: [&str; 2] = ["webrtc-dc-v1", "quic-v1"];
 /// The passes `app` has finished, by kind, and the flow ends they sent.
 fn passes(app: &TestApp) -> &SshAccessPasses {
     &app.state.network().ssh_access.passes
+}
+
+/// How many passes of any kind `app` has finished: those a change queued (a
+/// removal's, an org's), those another pod asked for, and its re-checks.
+fn every_pass(app: &TestApp) -> u64 {
+    let p = passes(app);
+    [&p.member, &p.org, &p.asked, &p.recheck]
+        .into_iter()
+        .map(|n| n.load(Ordering::SeqCst))
+        .sum()
 }
 
 /// How many flows `app` records.
@@ -119,8 +133,19 @@ async fn forwards(app: &TestApp, tag: &str, origin_rpc: &[&str], exit_rpc: &[&st
     )
     .await;
     // The origin is the holder's device. Its owner is read when its socket
-    // connects, so the hand-over comes first.
+    // connects, so the hand-over comes first. A hand-over changes who the
+    // device admits, so with the switch on it queues the org's pass: that pass
+    // is waited out here, before any flow is recorded.
+    let handed = passes(app).org.load(Ordering::SeqCst);
     hand_device(app, &seeded, oid(&origin_id), &holder.id).await;
+    if app.settings.rc.device_access_ends {
+        reaches(
+            || passes(app).org.load(Ordering::SeqCst),
+            handed + 1,
+            "the hand-over's pass",
+        )
+        .await;
+    }
     let origin = connect_device(app, &origin_token, origin_rpc).await;
     wait_agent_online(app, &seeded, &origin_id).await;
     Forwards {
@@ -188,22 +213,33 @@ async fn forwarded(f: &mut Forwards, session: &str, proto: &str, flow: u32, port
     );
 }
 
-/// The flow ends `ws` is sent, as `(proto, session, flow)`, read until it
-/// has been quiet for half a second, within FR-163's bound.
-async fn ends(ws: &mut Ws) -> BTreeSet<(String, String, u64)> {
-    frames(ws, Duration::from_millis(500))
-        .await
-        .into_iter()
-        .filter_map(|f| {
-            let proto = match f["t"].as_str()? {
-                "rc:tunnel.tcp.end" => "tcp",
-                "rc:tunnel.udp.end" => "udp",
-                _ => return None,
-            };
-            let session = f["session_id"].as_str()?.to_string();
-            Some((proto.to_string(), session, f["flow_id"].as_u64()?))
-        })
-        .collect()
+/// The flow ends `ws` is sent, as `(proto, session, flow)`: read until every
+/// end in `want` has come, within FR-163's bound, and then until the socket
+/// has been quiet for half a second, for an end the cell does not expect.
+async fn ends(
+    ws: &mut Ws,
+    want: &BTreeSet<(String, String, u64)>,
+) -> BTreeSet<(String, String, u64)> {
+    let deadline = Instant::now() + ENDS_WITHIN;
+    let mut seen = BTreeSet::new();
+    loop {
+        let read = frames(ws, Duration::from_millis(500)).await;
+        seen.extend(read.iter().filter_map(end_of));
+        if want.is_subset(&seen) || Instant::now() >= deadline {
+            return seen;
+        }
+    }
+}
+
+/// The flow `frame` ends, as `(proto, session, flow)`, if it is an end.
+fn end_of(frame: &Value) -> Option<(String, String, u64)> {
+    let proto = match frame["t"].as_str()? {
+        "rc:tunnel.tcp.end" => "tcp",
+        "rc:tunnel.udp.end" => "udp",
+        _ => return None,
+    };
+    let session = frame["session_id"].as_str()?.to_string();
+    Some((proto.to_string(), session, frame["flow_id"].as_u64()?))
 }
 
 /// `flow` of each of `sessions`, over TCP and over UDP.
@@ -246,12 +282,12 @@ async fn a_removal_ends_the_flows_the_holders_grant_admitted_and_no_other() {
 
     let want = each(&sessions, 1);
     assert_eq!(
-        ends(&mut f.exit).await,
+        ends(&mut f.exit, &want).await,
         want,
         "the exit is sent the end of each flow only the holder's grant admitted"
     );
     assert_eq!(
-        ends(&mut f.origin).await,
+        ends(&mut f.origin, &want).await,
         want,
         "and so is the origin device"
     );
@@ -267,7 +303,16 @@ async fn a_role_taken_ends_the_flow_the_role_admitted() {
     let app = pod(true).await;
     let mut f = forwards(&app, "fr163p2fwdrole", WORD, WORD).await;
     let role = role_with(&app, &f.seeded, "ops", 0).await;
+    // A role given queues the org's pass as well: it is waited out, so the
+    // next pass is the one the role taken queues.
+    let given = passes(&app).org.load(Ordering::SeqCst);
     hold_role(&app, &f.seeded, &role, &f.holder, true).await;
+    reaches(
+        || passes(&app).org.load(Ordering::SeqCst),
+        given + 1,
+        "the role given's pass",
+    )
+    .await;
     let ops = json!([{ "kind": "role_id", "id": role }]);
     owner_creates(&app, &f.seeded, grant("ops", ops, HOLDER_PORT)).await;
     let sid = open(&mut f, "webrtc-dc-v1").await;
@@ -284,16 +329,17 @@ async fn a_role_taken_ends_the_flow_the_role_admitted() {
     .await;
 
     let want = BTreeSet::from([("tcp".to_string(), sid.clone(), 1)]);
-    assert_eq!(ends(&mut f.exit).await, want, "the exit");
-    assert_eq!(ends(&mut f.origin).await, want, "the origin device");
+    assert_eq!(ends(&mut f.exit, &want).await, want, "the exit");
+    assert_eq!(ends(&mut f.origin, &want).await, want, "the origin device");
 }
 
 /// A pod that never hears about a change ends the flow at its own re-check.
 /// Both pods drop the message a change sends (`access_bus_drop`), and pod 1,
 /// which holds the devices, re-checks every second. The holder is removed
-/// through pod 2, so pod 1 runs no pass that a change asks for: its count of
-/// passes asked stays 0, and the first of its re-checks to start after the
-/// removal sends the exit the end, within FR-163's bound.
+/// through pod 2, so pod 1 runs no pass that a change asks for after the
+/// hand-over's, which `forwards` waits out: its counts of passes asked and of
+/// passes of a change do not move, and the first of its re-checks to start
+/// after the removal sends the exit the end, within FR-163's bound.
 #[tokio::test]
 async fn a_pod_that_drops_the_message_ends_the_flow_at_its_recheck() {
     let (app1, app2) = TestApp::spawn_pair(|s| {
@@ -307,6 +353,8 @@ async fn a_pod_that_drops_the_message_ends_the_flow_at_its_recheck() {
         return;
     }
     let mut f = forwards(&app1, "fr163p2fwddrop", WORD, WORD).await;
+    // The hand-over's pass included.
+    let changes = passes(&app1).org.load(Ordering::SeqCst);
     owner_creates(&app1, &f.seeded, names_holder(&f.holder)).await;
     seen_from(&app2, oid(&f.exit_id)).await;
     let sid = open(&mut f, "quic-v1").await;
@@ -324,8 +372,12 @@ async fn a_pod_that_drops_the_message_ends_the_flow_at_its_recheck() {
     )
     .await;
     let want = BTreeSet::from([("udp".to_string(), sid.clone(), 1)]);
-    assert_eq!(ends(&mut f.exit).await, want, "pod 1's re-check");
-    assert_eq!(ends(&mut f.origin).await, want, "and the origin device");
+    assert_eq!(ends(&mut f.exit, &want).await, want, "pod 1's re-check");
+    assert_eq!(
+        ends(&mut f.origin, &want).await,
+        want,
+        "and the origin device"
+    );
     assert_eq!(
         held_for(
             &|| passes(&app1).asked.load(Ordering::SeqCst),
@@ -340,11 +392,18 @@ async fn a_pod_that_drops_the_message_ends_the_flow_at_its_recheck() {
         0,
         "pod 1 ran a pass of a change of its own"
     );
+    assert_eq!(
+        passes(&app1).org.load(Ordering::SeqCst),
+        changes,
+        "pod 1 ran a pass of a change after the hand-over's"
+    );
 }
 
 /// An exit that does not advertise `tunnel-flow-end` is sent nothing for a
-/// refused flow, and the pass counts it; the origin device, which advertises
-/// it, is sent the end in the same pass.
+/// refused flow, and every pass that refuses the flow counts it once; the
+/// origin device, which advertises it, is sent the end once. The cell counts
+/// the passes that ran after the removal through the seam, so it holds for
+/// any number of them.
 #[tokio::test]
 async fn an_exit_without_the_word_is_sent_nothing() {
     let app = pod(true).await;
@@ -353,6 +412,10 @@ async fn an_exit_without_the_word_is_sent_nothing() {
     let sid = open(&mut f, "webrtc-dc-v1").await;
     forwarded(&mut f, &sid, "tcp", 1, HOLDER_PORT).await;
     let removals = passes(&app).member.load(Ordering::SeqCst);
+    // No pass is running here: `forwards` waited out the hand-over's, and
+    // nothing since queues one. So every pass counted from here starts after
+    // the removal and refuses the flow.
+    let before = every_pass(&app);
 
     remove(&app, &f.seeded, &f.holder).await;
     reaches(
@@ -364,19 +427,25 @@ async fn an_exit_without_the_word_is_sent_nothing() {
 
     let want = BTreeSet::from([("tcp".to_string(), sid.clone(), 1)]);
     assert_eq!(
-        ends(&mut f.origin).await,
+        ends(&mut f.origin, &want).await,
         want,
-        "the control: the origin device, which says the word"
-    );
-    assert_eq!(passes(&app).flows_told.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        passes(&app).flows_unsent.load(Ordering::SeqCst),
-        1,
-        "the exit without the word is counted"
+        "the control: the origin device, which says the word, is sent the end"
     );
     assert!(
-        ends(&mut f.exit).await.is_empty(),
+        ends(&mut f.exit, &BTreeSet::new()).await.is_empty(),
         "the exit without the word is sent nothing"
+    );
+    let saw = every_pass(&app) - before;
+    assert!(saw >= 1, "the removal's pass is counted");
+    assert_eq!(
+        passes(&app).flows_unsent.load(Ordering::SeqCst),
+        saw,
+        "the exit without the word is counted once at each pass that refused the flow"
+    );
+    assert_eq!(
+        passes(&app).flows_told.load(Ordering::SeqCst),
+        1,
+        "the origin device is sent the end once, whatever the passes"
     );
 }
 
@@ -404,7 +473,7 @@ async fn with_the_switch_off_nothing_ends() {
     send(&mut f.origin, request).await;
     assert_acl_denied(&mut f.origin, 3, "the control: the removal took effect").await;
     assert!(
-        ends(&mut f.exit).await.is_empty(),
+        ends(&mut f.exit, &BTreeSet::new()).await.is_empty(),
         "the exit is sent no end"
     );
     assert_eq!(passes(&app).member.load(Ordering::SeqCst), 0);
