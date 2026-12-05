@@ -1142,6 +1142,8 @@ pub fn asked_end(
 /// forward request is refused as a request for a missing session, after the
 /// client's terminate. Never awaits.
 fn finish_entry(state: &NetworkState, session_id: ObjectId, mut k: Kept, tell_exit: bool) {
+    // FR-163 P2 — the session's flows end with it.
+    state.tunnel_flows.end_session(session_id);
     if k.exit.conn.is_some() {
         unindex_session_target(
             &state.tunnel_sessions_by_target_agent,

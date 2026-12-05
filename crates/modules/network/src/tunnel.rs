@@ -1473,13 +1473,7 @@ where
     Fut: std::future::Future<Output = Result<Vec<ObjectId>, E>>,
     E: std::fmt::Display,
 {
-    let names_a_role = policies.iter().any(|p| {
-        p.deleted_at.is_none()
-            && p.subjects
-                .iter()
-                .any(|s| matches!(s, PolicySubject::RoleId { .. }))
-    });
-    if !names_a_role {
+    if !names_a_role(policies) {
         return Vec::new();
     }
     match lookup().await {
@@ -1491,10 +1485,22 @@ where
     }
 }
 
+/// Does a live policy name a role in a `RoleId` subject? Only then can the
+/// owner's roles change what a forward is granted, so only then are they read
+/// ([`forward_role_ids`], and FR-163's access pass, [`crate::flows`]).
+pub(crate) fn names_a_role(policies: &[TunnelPolicy]) -> bool {
+    policies.iter().any(|p| {
+        p.deleted_at.is_none()
+            && p.subjects
+                .iter()
+                .any(|s| matches!(s, PolicySubject::RoleId { .. }))
+    })
+}
+
 /// FR-163 — does a live policy name `owner` in a `UserId` subject? Only then
 /// can the owner's membership change what a forward is granted, so only then
 /// is it read.
-fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
+pub(crate) fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
     policies.iter().filter(|p| p.deleted_at.is_none()).any(|p| {
         p.subjects
             .iter()
@@ -1754,6 +1760,9 @@ async fn handle_forward_request(
             );
             match relay {
                 Ok(()) => {
+                    // FR-163 P2 — the flow is this pod's to end while the
+                    // gate would admit it no more ([`crate::flows`]).
+                    record_flow(state, orig, s, flow_id, proto, dst_host, dst_port);
                     // Server side accepted-relayed; the actual
                     // accept (or agent-side reject) lands later
                     // via the agent's WS.
@@ -1802,6 +1811,40 @@ async fn handle_forward_request(
             .await;
         }
     }
+}
+
+/// FR-163 P2 — record a flow the gate admitted and relayed to its exit, with
+/// what the gate decided it on, while `rc.device_access_ends` is on. A flow
+/// past the table's bounds is admitted all the same and not recorded.
+#[allow(clippy::too_many_arguments)]
+fn record_flow(
+    state: &NetworkState,
+    orig: &Originator,
+    s: &TunnelSession,
+    flow_id: u32,
+    proto: ProtocolKind,
+    dst_host: &str,
+    dst_port: u16,
+) {
+    if !state.settings.rc.device_access_ends {
+        return;
+    }
+    let session = crate::flows::FlowSession {
+        principal: orig.principal,
+        origin_tenant: orig.tenant_id,
+        owner: orig.owner_user_id,
+        admitted_gen: orig.admitted_gen,
+        exit: s.agent_id,
+        policy_tenant: s.agent_tenant_id,
+    };
+    state.tunnel_flows.record(
+        s.tunnel_session_id,
+        session,
+        flow_id,
+        proto == ProtocolKind::Udp,
+        dst_host,
+        dst_port,
+    );
 }
 
 /// #4749 — the reason a forward the forward gate refuses for its ORIGIN
@@ -2140,6 +2183,7 @@ async fn end_session(
         s.agent_id,
         s.tunnel_session_id,
     );
+    state.tunnel_flows.end_session(s.tunnel_session_id);
     audit_peer_close(state, &s, orig).await;
 }
 
@@ -2223,6 +2267,9 @@ async fn relay_tcp_closed_to_agent(
     if s.tunnel_session_id != request_session_id {
         return;
     }
+    state
+        .tunnel_flows
+        .remove(request_session_id, flow_id, false);
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
         s.agent_id,
         ServerMsg::TcpClosed {
@@ -2253,6 +2300,7 @@ async fn relay_udp_closed_to_agent(
     if s.tunnel_session_id != request_session_id {
         return;
     }
+    state.tunnel_flows.remove(request_session_id, flow_id, true);
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
         s.agent_id,
         ServerMsg::UdpClosed {
@@ -3149,6 +3197,7 @@ pub async fn relay_tunnel_client_msg_from_agent(
                         s.tunnel_session_id,
                     );
                 }
+                state.tunnel_flows.end_session(s.tunnel_session_id);
                 audit_peer_close(state, &s, orig).await;
                 None
             } else {
@@ -3193,6 +3242,7 @@ pub async fn teardown_agent_originated_sessions(
                 s.tunnel_session_id,
             );
         }
+        state.tunnel_flows.end_session(s.tunnel_session_id);
         let _ = state.fleet.rc_hub.send_to_agent(
             s.agent_id,
             orig.exit_terminate(s.tunnel_session_id, CloseReason::ClientShutdown),
@@ -3285,6 +3335,8 @@ async fn terminate_agent_sessions_now(state: &NetworkState, agent_id: ObjectId) 
             .extend(kept);
     }
     for sid in session_ids {
+        // FR-163 P2 — the exit's flows died with its peers.
+        state.tunnel_flows.end_session(sid);
         // Clone the queue out of the map guard: the guard is held for the
         // clone alone.
         let queue = state

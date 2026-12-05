@@ -98,6 +98,16 @@ pub enum Ended<'a> {
     /// FR-163 P2 — a roomler SSH grant (`ssh_grant`), by its id: the device
     /// was told to end the sessions it admitted.
     SshGrant(&'a str),
+    /// FR-163 P2 — one flow of a tunnel forward: its session (`session`), its
+    /// id there (`flow`), its protocol (`proto`) and what it dialed (`dst`,
+    /// `host:port`). The flow's exit, or its device origin, was told to end
+    /// it.
+    Flow {
+        session: ObjectId,
+        flow: u32,
+        proto: &'a str,
+        dst: &'a str,
+    },
 }
 
 /// The INFO line of an end, `rc access ended`: the person (`user`), the
@@ -116,6 +126,15 @@ pub fn ended(user: ObjectId, agent: ObjectId, what: Ended<'_>, cause: Cause, why
         Ended::SshGrant(grant) => info!(
             %user, %agent, ssh_grant = %grant, cause = cause.as_str(), %why,
             "rc access ended"
+        ),
+        Ended::Flow {
+            session,
+            flow,
+            proto,
+            dst,
+        } => info!(
+            %user, %agent, session = %session.to_hex(), flow, proto, dst,
+            cause = cause.as_str(), %why, "rc access ended"
         ),
     }
 }

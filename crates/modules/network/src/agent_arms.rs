@@ -513,6 +513,7 @@ pub async fn relay_tunnel_msg_from_agent(
             if !from_the_exit(state, agent_id, session_id) {
                 return None;
             }
+            state.tunnel_flows.remove(session_id, flow_id, false);
             relay_to_client(
                 state,
                 session_id,
@@ -559,6 +560,7 @@ pub async fn relay_tunnel_msg_from_agent(
             if !from_the_exit(state, agent_id, session_id) {
                 return None;
             }
+            state.tunnel_flows.remove(session_id, flow_id, false);
             relay_to_client(
                 state,
                 session_id,
@@ -603,6 +605,7 @@ pub async fn relay_tunnel_msg_from_agent(
             if !from_the_exit(state, agent_id, session_id) {
                 return None;
             }
+            state.tunnel_flows.remove(session_id, flow_id, true);
             relay_to_client(
                 state,
                 session_id,
@@ -624,6 +627,7 @@ pub async fn relay_tunnel_msg_from_agent(
             if !from_the_exit(state, agent_id, session_id) {
                 return None;
             }
+            state.tunnel_flows.remove(session_id, flow_id, true);
             relay_to_client(
                 state,
                 session_id,
@@ -640,6 +644,8 @@ pub async fn relay_tunnel_msg_from_agent(
             if !from_the_exit(state, agent_id, session_id) {
                 return None;
             }
+            // FR-163 P2 — the exit ended the session, and its flows with it.
+            state.tunnel_flows.end_session(session_id);
             relay_to_client(
                 state,
                 session_id,

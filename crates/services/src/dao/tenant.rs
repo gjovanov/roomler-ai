@@ -637,8 +637,30 @@ impl TenantDao {
     }
 
     pub async fn is_member(&self, tenant_id: ObjectId, user_id: ObjectId) -> DaoResult<bool> {
+        self.member_count(MemberReads::Shared, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::is_member`], read on the primary whatever the connection
+    /// string prefers. FR-163: an access pass decides on it.
+    pub async fn is_member_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<bool> {
+        self.member_count(MemberReads::OnThePrimary, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::is_member`], read where `reads` says.
+    async fn member_count(
+        &self,
+        reads: MemberReads,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<bool> {
         let count = self
-            .members
+            .members_for(reads)
             .count(doc! { "tenant_id": tenant_id, "user_id": user_id })
             .await?;
         Ok(count > 0)
@@ -1044,6 +1066,31 @@ mod tests {
 
         // The control: a gate's read goes by it.
         assert!(tenants.member_live_role_ids(tenant, user).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — an access pass reads whether a person is a member on the
+    /// primary, whatever the connection string prefers, while every other
+    /// reader of it keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_membership_on_the_primary() {
+        let (db, count) = read_probe::database("tenant_reads");
+        let tenants = TenantDao::new(&db);
+        let (tenant, user) = (ObjectId::new(), ObjectId::new());
+
+        let read = tenants.is_member_on_the_primary(tenant, user).await;
+        assert!(
+            read.is_err(),
+            "no server answers, so the read ran: {read:?}"
+        );
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a gate's read goes by it.
+        assert!(tenants.is_member(tenant, user).await.is_err());
         assert!(read_probe::asked(&count) > 0, "the probe saw no read");
     }
 

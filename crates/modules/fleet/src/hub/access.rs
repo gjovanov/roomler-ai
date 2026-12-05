@@ -29,8 +29,15 @@
 //!   connection, the send and the connection's memory of it one step under
 //!   the entry's lock, and a grant its SYSTEM service holds at every pass
 //!   that refuses it.
+//! * **A forward's flows** (P2): whether a connection ends one flow of a
+//!   tunnel session on `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`
+//!   ([`Hub::agent_ends_flows`]), and the frame the network module's decision
+//!   sends it ([`Hub::tell_flow_end`]): a flow once per connection, the send
+//!   and the connection's memory of it one step under the entry's lock.
 
+use std::borrow::Borrow;
 use std::collections::{HashSet, VecDeque};
+use std::hash::Hash;
 
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::error::{Error, Result};
@@ -257,13 +264,70 @@ impl Hub {
         }
         Ok(told)
     }
+
+    /// FR-163 P2 — record whether this connection ends one flow of a tunnel
+    /// session on `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`
+    /// (`tunnel-flow-end`): at registration, and again at each caps
+    /// announcement, as [`Self::set_agent_ssh_revoke`] records its word.
+    /// Equality-matched by the caller.
+    pub fn set_agent_flow_end(&self, agent_id: ObjectId, ends: bool) {
+        if let Some(mut entry) = self.inner.agents.get_mut(&agent_id) {
+            entry.flow_end.ends = ends;
+        }
+    }
+
+    /// FR-163 P2 — whether `agent_id`'s connection to this hub advertises
+    /// `tunnel-flow-end`. `false` while it is not connected here.
+    pub fn agent_ends_flows(&self, agent_id: ObjectId) -> bool {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .is_some_and(|entry| entry.flow_end.ends)
+    }
+
+    /// FR-163 P2 — tell `agent_id`'s connection, a device of `tenant_id`, to
+    /// end one flow (`rc:tunnel.tcp.end` / `rc:tunnel.udp.end`), once per
+    /// connection (D8): the send and the connection's memory of it are one
+    /// step under the entry's lock, so two passes at once tell a flow once,
+    /// and one whose send failed is not remembered and is told at the next
+    /// pass. A device's next connection is told again. A device of another
+    /// org, or one without the word, is sent nothing ([`FlowTold::NoVerb`]).
+    /// `Err` when the device is not connected here or its queue is full.
+    pub fn tell_flow_end(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        flow: FlowKey,
+    ) -> Result<FlowTold> {
+        let mut entry = self
+            .inner
+            .agents
+            .get_mut(&agent_id)
+            .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+        if entry.tenant_id != tenant_id || !entry.flow_end.ends {
+            return Ok(FlowTold::NoVerb);
+        }
+        if entry.flow_end.told.contains(&flow) {
+            return Ok(FlowTold::AlreadyTold);
+        }
+        entry.tx.try_send(flow.end_msg()).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => Error::SendFailed,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                Error::AgentOffline(agent_id.to_hex())
+            }
+        })?;
+        entry.flow_end.told.remember(flow);
+        Ok(FlowTold::Sent)
+    }
 }
 
-/// FR-163 P2 — the most grants one connection's memory of what it was told
-/// holds ([`Hub::tell_ssh_revoke`]). When it is full the oldest is forgotten
-/// first, and a forgotten grant may be told again, which the device takes as
-/// it took the first (its revoke is idempotent). A grant id is 24 bytes, so
-/// this is at most about 100 KiB on a connection, and gone with it.
+/// FR-163 P2 — the most grants, and the most flows, one connection's memory
+/// of what it was told holds ([`Hub::tell_ssh_revoke`],
+/// [`Hub::tell_flow_end`]). When it is full the oldest is forgotten first,
+/// and a forgotten grant or flow may be told again, which the device takes as
+/// it took the first (its revoke and its flow end are idempotent). A grant id
+/// is 24 bytes and a flow 17, so this is at most about 100 KiB of each on a
+/// connection, and gone with it.
 pub const TOLD_PER_CONNECTION: usize = 4096;
 
 /// FR-163 P2 — a connection's half of the SSH access end: whether it ends a
@@ -279,22 +343,37 @@ pub struct SshRevokeConn {
     pub told: ToldGrants,
 }
 
-/// FR-163 P2 — grant ids, oldest first, at most [`TOLD_PER_CONNECTION`].
-#[derive(Debug, Default)]
-pub struct ToldGrants {
-    order: VecDeque<String>,
-    ids: HashSet<String>,
+/// FR-163 P2 — what one connection was told to end, oldest first, at most
+/// [`TOLD_PER_CONNECTION`]: grant ids ([`ToldGrants`]) or flows
+/// ([`ToldFlows`]).
+#[derive(Debug)]
+pub struct Told<K> {
+    order: VecDeque<K>,
+    ids: HashSet<K>,
 }
 
-impl ToldGrants {
-    /// Was the connection told `grant_id`, and does it still remember it?
-    pub fn contains(&self, grant_id: &str) -> bool {
-        self.ids.contains(grant_id)
+impl<K> Default for Told<K> {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            ids: HashSet::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> Told<K> {
+    /// Was the connection told `key`, and does it still remember it?
+    pub fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.ids.contains(key)
     }
 
-    /// Remember `grant_id`; a full memory forgets its oldest first.
-    fn remember(&mut self, grant_id: String) {
-        if self.ids.contains(&grant_id) {
+    /// Remember `key`; a full memory forgets its oldest first.
+    fn remember(&mut self, key: K) {
+        if self.ids.contains(&key) {
             return;
         }
         if self.order.len() >= TOLD_PER_CONNECTION
@@ -302,9 +381,72 @@ impl ToldGrants {
         {
             self.ids.remove(&oldest);
         }
-        self.ids.insert(grant_id.clone());
-        self.order.push_back(grant_id);
+        self.ids.insert(key.clone());
+        self.order.push_back(key);
     }
+}
+
+/// FR-163 P2 — the grant ids a connection was told to end on
+/// `rc:ssh.revoke`.
+pub type ToldGrants = Told<String>;
+
+/// FR-163 P2 — the flows a connection was told to end on
+/// `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`.
+pub type ToldFlows = Told<FlowKey>;
+
+/// FR-163 P2 — one flow of a tunnel session, as a flow end names it: the
+/// session, the flow id the session's origin chose, and the protocol (a TCP
+/// and a UDP flow may share an id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FlowKey {
+    pub session_id: ObjectId,
+    pub flow_id: u32,
+    pub udp: bool,
+}
+
+impl FlowKey {
+    /// The frame that tells a device to end this flow.
+    pub fn end_msg(self) -> ServerMsg {
+        let (session_id, flow_id) = (self.session_id, self.flow_id);
+        if self.udp {
+            ServerMsg::UdpFlowEnd {
+                session_id,
+                flow_id,
+            }
+        } else {
+            ServerMsg::TcpFlowEnd {
+                session_id,
+                flow_id,
+            }
+        }
+    }
+}
+
+/// FR-163 P2 — a connection's half of a forward's flow end: whether it ends
+/// one flow of a tunnel session on `rc:tunnel.tcp.end` /
+/// `rc:tunnel.udp.end`, and the flows it was told to end.
+#[derive(Debug, Default)]
+pub struct FlowEndConn {
+    /// The connection advertises `tunnel-flow-end`
+    /// ([`Hub::set_agent_flow_end`]).
+    pub ends: bool,
+    /// The flows this connection was told to end ([`Hub::tell_flow_end`]).
+    /// It lives in the hub entry, which is built for each connection, so a
+    /// device's next connection starts with none and is told again (FR-163
+    /// D8).
+    pub told: ToldFlows,
+}
+
+/// FR-163 P2 — what [`Hub::tell_flow_end`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowTold {
+    /// The frame was queued on the connection.
+    Sent,
+    /// This connection was told already: nothing was sent.
+    AlreadyTold,
+    /// The connection does not advertise `tunnel-flow-end`, or names another
+    /// org: nothing was sent.
+    NoVerb,
 }
 
 /// FR-163 P2 — a device connected to this hub that advertises `ssh-revoke`
@@ -511,6 +653,145 @@ mod tests {
         assert!(
             !entry.ssh_revoke.told.contains(&service),
             "the service's grant is not remembered"
+        );
+    }
+
+    /// The next flow end on a connection's queue, past anything else the
+    /// registration put there; `None` when there is none.
+    fn next_flow_end(rx: &mut mpsc::Receiver<ServerMsg>) -> Option<FlowKey> {
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerMsg::TcpFlowEnd {
+                    session_id,
+                    flow_id,
+                } => {
+                    return Some(FlowKey {
+                        session_id,
+                        flow_id,
+                        udp: false,
+                    });
+                }
+                ServerMsg::UdpFlowEnd {
+                    session_id,
+                    flow_id,
+                } => {
+                    return Some(FlowKey {
+                        session_id,
+                        flow_id,
+                        udp: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// FR-163 P2 — each flow is told once per connection, a TCP and a UDP
+    /// flow of one id each in its own frame, and a new connection of the
+    /// device is told again. A device without the word, or named with another
+    /// org, is sent nothing; one not connected here is an error.
+    #[tokio::test]
+    async fn a_flow_is_told_once_per_connection() {
+        let hub = hub().await;
+        let (agent, tenant, owner) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+        let session_id = ObjectId::new();
+        let tcp = FlowKey {
+            session_id,
+            flow_id: 7,
+            udp: false,
+        };
+        let udp = FlowKey { udp: true, ..tcp };
+
+        assert!(matches!(
+            hub.tell_flow_end(agent, tenant, tcp),
+            Err(Error::AgentOffline(_))
+        ));
+        let (_tx, _cancel, mut rx) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 1, false, false);
+        assert!(!hub.agent_ends_flows(agent));
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, tcp).unwrap(),
+            FlowTold::NoVerb
+        );
+        assert_eq!(next_flow_end(&mut rx), None, "a device without the word");
+
+        hub.set_agent_flow_end(agent, true);
+        assert!(hub.agent_ends_flows(agent));
+        assert_eq!(
+            hub.tell_flow_end(agent, ObjectId::new(), tcp).unwrap(),
+            FlowTold::NoVerb
+        );
+        assert_eq!(next_flow_end(&mut rx), None, "named with another org");
+
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, tcp).unwrap(),
+            FlowTold::Sent
+        );
+        assert_eq!(next_flow_end(&mut rx), Some(tcp));
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, tcp).unwrap(),
+            FlowTold::AlreadyTold
+        );
+        assert_eq!(next_flow_end(&mut rx), None, "told once on this connection");
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, udp).unwrap(),
+            FlowTold::Sent
+        );
+        assert_eq!(next_flow_end(&mut rx), Some(udp), "the UDP flow of that id");
+
+        let (_tx2, _cancel2, mut rx2) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 1, false, false);
+        assert!(
+            !hub.agent_ends_flows(agent),
+            "a new connection's word is its own"
+        );
+        hub.set_agent_flow_end(agent, true);
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, tcp).unwrap(),
+            FlowTold::Sent
+        );
+        assert_eq!(next_flow_end(&mut rx2), Some(tcp), "told again");
+
+        hub.set_agent_flow_end(agent, false);
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, udp).unwrap(),
+            FlowTold::NoVerb,
+            "the word withdrawn"
+        );
+        assert_eq!(next_flow_end(&mut rx2), None);
+    }
+
+    /// FR-163 P2 — a flow end whose send failed is not remembered, so the
+    /// flow is told once the connection's queue has room.
+    #[tokio::test]
+    async fn a_flow_whose_send_failed_is_told_at_the_next_pass() {
+        let hub = hub().await;
+        let (agent, tenant) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut rx) = hub.register_agent(
+            agent,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            1,
+            false,
+            false,
+        );
+        hub.set_agent_flow_end(agent, true);
+        let flow = FlowKey {
+            session_id: ObjectId::new(),
+            flow_id: 1,
+            udp: false,
+        };
+        while hub.send_to_agent(agent, ServerMsg::Pong { id: 0 }).is_ok() {}
+        assert!(matches!(
+            hub.tell_flow_end(agent, tenant, flow),
+            Err(Error::SendFailed)
+        ));
+        let _ = rx.try_recv();
+        assert_eq!(
+            hub.tell_flow_end(agent, tenant, flow).unwrap(),
+            FlowTold::Sent
         );
     }
 
