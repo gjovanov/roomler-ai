@@ -445,7 +445,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4293`, `crates/agent-core/src/config.rs:4885`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4293`, `crates/agent-core/src/config.rs:4931`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1016`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -738,7 +738,7 @@ file is a *normal* answer for that caller.
 |---|---|---|
 | `config::load` (`crates/agent-core/src/config.rs:3776`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3866`, `:3874`), and the load fails. Each line is worded for what happened to the live file (below) |
 | `config::read_if_present` (`crates/agent-core/src/config.rs:3905`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
-| `config::load_without_restore` (`crates/agent-core/src/config.rs:5894`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
+| `config::load_without_restore` (`crates/agent-core/src/config.rs:6000`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
 
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
@@ -756,8 +756,8 @@ So removing `config.toml` alone does not make a device forget its enrollment: re
 restores its missing machine config the same way (#4176), with one rule more: only from a copy that passes every check the config itself
 would. That is the machine tree's check, and the rule that `%PROGRAMDATA%\roomler`, the machine folder and the copy were the machine's
 as found (#3609, #3666, [below](#windows)), read through one function
-(`crates/agent-core/src/machine_tree.rs:1557`). While only the copy is there, the repair leaves the tree as it found it unless the
-copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:927`). The service host
+(`crates/agent-core/src/machine_tree.rs:1564`). While only the copy is there, the repair leaves the tree as it found it unless the
+copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:934`). The service host
 asks that function after the machine config and the SYSTEM profile's own config, the order of the worker's ladder
 (`agents/roomlerd/src/win_service/supervisor.rs:990`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
 that passes, it starts the SYSTEM worker, whose start restores the file as above: written from the bytes the check judged, and put in
@@ -831,7 +831,7 @@ question; two moved to `read_if_present`.
 start, clean stop and end of its own choosing (`mark_run_starting`, `mark_clean_shutdown`,
 `crates/agent-core/src/config.rs:2729`, `:2751`), at the clean-run promotion
 (`record_clean_run_at`, `:2738`), at every `ConfigSet`, and at enrollment. The daemon, the
-desktop app and the setup wizard all write it through `config::save` (`:4837`). Each save
+desktop app and the setup wizard all write it through `config::save` (`:4883`). Each save
 serialises the `AgentConfig` struct, and before #2078 that erased every key the running build
 does not model:
 
@@ -1055,10 +1055,10 @@ Details worth knowing:
   the tree as it found it, a replace right on `%PROGRAMDATA%\roomler` included,
   unless that file, the folder and its keys were the machine's as found,
   inherited entries counted, and a `.prev` beside a config inherited no right for
-  another account to change it (`machine_tree.rs:927`). With neither file, it
+  another account to change it (`machine_tree.rs:934`). With neither file, it
   leaves the tree as it is (above, #4485). It repairs the attempt
   record in every case, and what was not closed stays refused at every start and
-  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4038`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:4002`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
+  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4038`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:4009`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
   machine's is never run, never folded into (below), and `roomlerd re-enroll` and `roomlerd
   org` refuse it with nothing sent (they load only the config file they judged, read through
   the same open file). Such a device stays without SYSTEM mode until the entry is removed and
@@ -1085,7 +1085,7 @@ Details worth knowing:
   not an administrator of this computer, each stops before it changes
   anything; a save fails with `…\config.toml is not written, and nothing on
   its way is changed: …`, naming the folder and its owner
-  (`crates/agent-core/src/config.rs:5176`). The repair, the adoption and
+  (`crates/agent-core/src/config.rs:5222`). The repair, the adoption and
   Setup's seal of `%PROGRAMDATA%\roomler` open what they change below the same
   kind of walk. The daemon's own key
   files in `peer-auth\` (a new enrollment's device key, a browser key the
@@ -1110,15 +1110,15 @@ Details worth knowing:
   step that ran the installer for one started without elevation) and
   `roomlerd enroll --machine-global` take the machine folder and
   `%PROGRAMDATA%\roomler` for Administrators before they save
-  (`crates/agent-core/src/config.rs:5542`): the repair takes over nothing
+  (`crates/agent-core/src/config.rs:5592`): the repair takes over nothing
   another account owns, and a person's daemon may have made both to stage
   received files before the service ever ran. The folder's owner and nothing
   else; for `%PROGRAMDATA%\roomler` its owner, and what it inherits derived
   again for that owner, so the entry `%PROGRAMDATA%` hands whoever made it
-  names Administrators (`machine_tree.rs:1259`). A link is refused, never taken
+  names Administrators (`machine_tree.rs:1266`). A link is refused, never taken
   over. What that person made below them stays theirs. Setup also seals
   `%PROGRAMDATA%\roomler` (rc.52), through one handle to it, the one on which
-  it was judged a plain folder (#4488, `machine_tree.rs:1324`): no step after
+  it was judged a plain folder (#4488, `machine_tree.rs:1331`): no step after
   that check names it by path. Its new DACL is planned before anything is
   written; then Administrators are made its owner, and that DACL, protected,
   with full control for SYSTEM and Administrators, is written in one call. The
@@ -1128,7 +1128,7 @@ Details worth knowing:
   warns. And with
   `roomlerd adopt-enrollment` they carry an
   existing machine config over only when it is private to the computer's
-  administrators once the repair has run (`machine_tree.rs:1737`), and was the
+  administrators once the repair has run (`machine_tree.rs:1744`), and was the
   machine's as found before it (#3666; Setup reads it before it seals
   `%PROGRAMDATA%\roomler`): one that is not is set aside, and a fresh one is
   written in its place, keeping no `.prev` and no key this build does not know
@@ -2175,62 +2175,63 @@ folder they name from the system, never from the environment they were started w
 
 | What | Where it comes from | Code |
 |---|---|---|
-| The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:536`, `agents/roomlerd/src/app.rs:1418` |
-| The machine's data and program folders | `machine_program_data`, `machine_program_files`: the machine's registry, on the kernel's system drive. The machine tree, the SystemContext attempt record, the per-Machine install folder, the peer-presence marker and the cleanup step's service-log sweep are rooted there. | `crates/agent-core/src/appdirs.rs:516`, `crates/agent-core/src/appdirs.rs:527` |
-| The service account's profile | `system_profile`: the machine's profile list entry for `S-1-5-18` (`profile_of_account`), else `config\systemprofile` in the system directory. | `crates/agent-core/src/appdirs.rs:578`, `crates/agent-core/src/appdirs.rs:537` |
+| The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:537`, `agents/roomlerd/src/app.rs:1418` |
+| The machine's data and program folders | `machine_program_data`, `machine_program_files`: the machine's registry, on the kernel's system drive. The machine tree, the SystemContext attempt record, the per-Machine install folder, the peer-presence marker and the cleanup step's service-log sweep are rooted there. | `crates/agent-core/src/appdirs.rs:517`, `crates/agent-core/src/appdirs.rs:528` |
+| The service account's profile | `system_profile`: the machine's profile list entry for `S-1-5-18` (`profile_of_account`), else `config\systemprofile` in the system directory. | `crates/agent-core/src/appdirs.rs:579`, `crates/agent-core/src/appdirs.rs:538` |
 | The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1148`, `agents/roomlerd/src/win_service/supervisor.rs:977` |
-| The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. | `crates/agent-core/src/appdirs.rs:1014`, `crates/agent-core/src/appdirs.rs:1023`, `crates/agent-core/src/appdirs.rs:873`, `crates/agent-core/src/appdirs.rs:1261`, `crates/agent-core/src/appdirs.rs:979` |
+| The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. The Windows machine folder is never moved (FR-145 P3b): a device installed before rc.194 may keep its machine folder at `%ProgramData%\roomler\roomler-agent`, and the agent uses whichever one is present, the newer `%ProgramData%\roomler\roomler` when it is there (`resolve_machine_global`). | `crates/agent-core/src/appdirs.rs:1150`, `crates/agent-core/src/appdirs.rs:1159`, `crates/agent-core/src/appdirs.rs:1052`, `crates/agent-core/src/appdirs.rs:1345`, `crates/agent-core/src/appdirs.rs:963`, `crates/agent-core/src/appdirs.rs:833` |
 | The one-time sweep of the vacated install folder | Reached by handle from the folder it lives below (FR-145): the machine's `Program Files` for a per-Machine install; for a per-User one, the profile the system records for the step's own account, found by its SID, then `AppData\Local\Programs`. Each folder on the way is opened below the one above it, never through a link. The product files are deleted below the held folder, and the folder itself, when empty, through the held folder above it. A folder that is a link, or sits below one, is left as it is, with a line that names it. | `agents/roomlerd/src/install_cleanup.rs:308`, `agents/roomlerd/src/install_cleanup.rs:349` |
 | The service logs of the cleanup step (`cleanup-legacy-install --target-flavour perUser`, run by hand) | Both segments' `service-logs` (the `roomler` app segment's and the retired one's, below `ProgramData\roomler`), FR-145: `ProgramData` held by handle, `roomler\<segment>` walked below it, never through a link, and `service-logs` removed bottom-up by handle through that walk (`HeldPath::remove_tree`). A link on the way or in the tree is never followed and never deleted: that tree stays, with a line that names the link, and the other segment's is still handled. | `agents/roomlerd/src/install_cleanup.rs:1112`, `agents/roomlerd/src/install_cleanup.rs:1160` |
-| The per-user data trees of the cleanup step (`cleanup-legacy-install --target-flavour perMachine`, run by hand; the package's own custom action stops at the same-flavour check) | The step deletes the Scheduled Tasks of the account signed in to its session, and no other account's ([#3801](#what-the-per-user-arm-of-the-clean-up-removes-3801)): that account's `Roomler-<SID>`, and `Roomler` or the one under the retired name when their principal is that account, each ended before it is deleted, and then it stops that account's daemon still running ([#3885](#the-accounts-running-daemon-3885)). Then it removes the four data trees (the `roomler` app segment and the retired one, each under `AppData\Local` and `AppData\Roaming`) below the profile the system records for the account signed in to the step's session (`plan_per_user_removal`). FR-145: that account is told by its SID, from the session's user and domain names (`session_account_sid`: `WTSQuerySessionInformationW`, then `LookupAccountNameW`, a user account only), and its profile is `ProfileList\<SID>` (`profile_of_account`), never a folder named after the user. Each tree is reached by handle from that profile, each folder on the way opened below the one above it and never through a link, and removed bottom-up by handle through the walk that checked it (`remove_per_user_trees`). A link on the way or in a tree is never followed and never deleted: that tree is left in place with a line that names the link, and the other trees are still handled. When the step cannot read the SID of the account it runs as, or runs on the service account, which `is_service_account` names as the pin does, it looks up no profile and removes no tree, the Scheduled Task clean-up still runs, and its line says both. With nobody signed in to its session, or an account it cannot tell, it removes no tree and no task; when the system records no profile for that account, it removes no tree. Its lines say which. | `agents/roomlerd/src/install_cleanup.rs:233`, `agents/roomlerd/src/install_cleanup.rs:446`, `agents/roomlerd/src/service/user_task.rs:399`, `agents/roomlerd/src/install_cleanup.rs:550`, `agents/roomlerd/src/install_cleanup.rs:990`, `agents/roomlerd/src/install_cleanup.rs:1042`, `agents/roomlerd/src/system_context/user_profile.rs:62`, `crates/agent-core/src/appdirs.rs:451`, `crates/agent-core/src/appdirs.rs:513` |
+| The per-user data trees of the cleanup step (`cleanup-legacy-install --target-flavour perMachine`, run by hand; the package's own custom action stops at the same-flavour check) | The step deletes the Scheduled Tasks of the account signed in to its session, and no other account's ([#3801](#what-the-per-user-arm-of-the-clean-up-removes-3801)): that account's `Roomler-<SID>`, and `Roomler` or the one under the retired name when their principal is that account, each ended before it is deleted, and then it stops that account's daemon still running ([#3885](#the-accounts-running-daemon-3885)). Then it removes the four data trees (the `roomler` app segment and the retired one, each under `AppData\Local` and `AppData\Roaming`) below the profile the system records for the account signed in to the step's session (`plan_per_user_removal`). FR-145: that account is told by its SID, from the session's user and domain names (`session_account_sid`: `WTSQuerySessionInformationW`, then `LookupAccountNameW`, a user account only), and its profile is `ProfileList\<SID>` (`profile_of_account`), never a folder named after the user. Each tree is reached by handle from that profile, each folder on the way opened below the one above it and never through a link, and removed bottom-up by handle through the walk that checked it (`remove_per_user_trees`). A link on the way or in a tree is never followed and never deleted: that tree is left in place with a line that names the link, and the other trees are still handled. When the step cannot read the SID of the account it runs as, or runs on the service account, which `is_service_account` names as the pin does, it looks up no profile and removes no tree, the Scheduled Task clean-up still runs, and its line says both. With nobody signed in to its session, or an account it cannot tell, it removes no tree and no task; when the system records no profile for that account, it removes no tree. Its lines say which. | `agents/roomlerd/src/install_cleanup.rs:233`, `agents/roomlerd/src/install_cleanup.rs:446`, `agents/roomlerd/src/service/user_task.rs:399`, `agents/roomlerd/src/install_cleanup.rs:550`, `agents/roomlerd/src/install_cleanup.rs:990`, `agents/roomlerd/src/install_cleanup.rs:1042`, `agents/roomlerd/src/system_context/user_profile.rs:62`, `crates/agent-core/src/appdirs.rs:452`, `crates/agent-core/src/appdirs.rs:514` |
 
 **Which tree an account's folders are in (#3747).** An account's tree is the one that holds its
 config folder: the NEW one when it holds one, else the OLD one when it holds one. Only when
 neither tree holds a config folder do the local data folders decide, the NEW one first; with none
 of the four, the NEW tree, as on a fresh install (`segment_of`,
-`crates/agent-core/src/appdirs.rs:60`). A process takes this choice once, at its first folder
+`crates/agent-core/src/appdirs.rs:61`). A process takes this choice once, at its first folder
 lookup, and uses it for every per-user folder (`use_old_segment`,
-`crates/agent-core/src/appdirs.rs:366`). A path into another account's profile follows that
+`crates/agent-core/src/appdirs.rs:367`). A path into another account's profile follows that
 account's tree by the same rule, through one helper (`segment_in_profile`,
-`crates/agent-core/src/appdirs.rs:895`): the SystemContext worker's keep-busy store in the
+`crates/agent-core/src/appdirs.rs:896`): the SystemContext worker's keep-busy store in the
 signed-in person's local data (`data_local_dir_in_profile`,
-`crates/agent-core/src/appdirs.rs:850`, called from `agents/roomlerd/src/keep_busy/state.rs:215`)
+`crates/agent-core/src/appdirs.rs:851`, called from `agents/roomlerd/src/keep_busy/state.rs:215`)
 and the service host's read of the console user's config (`config_dir_in_profile`,
-`crates/agent-core/src/appdirs.rs:877`, called from
+`crates/agent-core/src/appdirs.rs:878`, called from
 `agents/roomlerd/src/companion/launch_once.rs:566`). On macOS the config and data folders are one
 folder, so the two cannot disagree (`macos_config_dir_in_home`,
-`crates/agent-core/src/appdirs.rs:401`). The machine folder has a rule of its own: the NEW folder
-if it exists, else the OLD one (`machine_global_dir`, `crates/agent-core/src/appdirs.rs:811`).
+`crates/agent-core/src/appdirs.rs:402`). The machine folder has a rule of its own: the NEW folder
+if it exists, else the OLD one (`machine_global_dir`, `crates/agent-core/src/appdirs.rs:812`).
 
 **How the folder move runs.** It runs when `roomlerd` starts, before logging starts and before
 anything asks for one of its folders (`agents/roomlerd/src/app.rs:1623`), and not while the
-desktop companion runs (`crates/agent-core/src/appdirs.rs:965`). The per-user pairs are the
+desktop companion runs (`crates/agent-core/src/appdirs.rs:970`). The per-user pairs are the
 config folder, then the Roaming data, then the Local data (on Linux the config, then the data; on
-macOS one folder); the machine folder is a pair of its own (`crates/agent-core/src/appdirs.rs:971`,
-`crates/agent-core/src/appdirs.rs:1036`). Whether the pairs move is decided for all of them before
-any moves: none moves when a folder of a pair with a legacy folder lies outside its root (the
-profile, or the machine's data folder) or is reached through a link below it (`kept_in_place`,
-`crates/agent-core/src/appdirs.rs:1169`). They then move in that order (`migrate_dirs_within`,
-`crates/agent-core/src/appdirs.rs:1202`):
+macOS one folder). The Windows machine folder is not moved (FR-145 P3b): the agent uses
+`%ProgramData%\roomler\roomler-agent` for as long as it is there and `%ProgramData%\roomler\roomler`
+is not (`resolve_machine_global`, `crates/agent-core/src/appdirs.rs:833`). Whether the pairs move is
+decided for all of them before any moves: none moves when a folder of a pair with a legacy folder
+lies outside its root (the profile) or is reached through a link below it (`kept_in_place`,
+`crates/agent-core/src/appdirs.rs:1159`). They then move in that order (`migrate_dirs_within`,
+`crates/agent-core/src/appdirs.rs:1192`):
 
-- The first pair, which holds `config.toml`, moves by one rename or not at all, and so does the
-  machine folder. One whose NEW folder is already there is left in place, and the move goes on
-  (`crates/agent-core/src/appdirs.rs:1267`). When the config pair's move fails, there is no NEW
+- The first pair, which holds `config.toml`, moves by one rename or not at all. One whose NEW
+  folder is already there is left in place, and the move goes on
+  (`crates/agent-core/src/appdirs.rs:1257`). When the config pair's move fails, there is no NEW
   config folder, nothing after it moves, the daemon reads its config from the OLD tree, and the
   next start tries again. The empty `%APPDATA%\roomler\roomler` made for the rename can stay:
   which tree is used is decided by the config folders, and by the local data folders only where
-  neither tree holds a config folder (`crates/agent-core/src/appdirs.rs:60`).
+  neither tree holds a config folder (`crates/agent-core/src/appdirs.rs:61`).
 - A data pair converges (#3746; macOS has none). Its folder moves by one rename when the NEW
   folder is not there. When the NEW folder is there (an earlier start's logging makes one after
   a failed move), or the system refuses the rename, the OLD folder is merged into the NEW one
   entry by entry and removed once it is empty (`migrate_children`,
-  `crates/agent-core/src/appdirs.rs:1475`). A data pair whose merge leaves an entry behind stops
-  nothing: the next pair still moves (`crates/agent-core/src/appdirs.rs:1218`).
+  `crates/agent-core/src/appdirs.rs:1465`). A data pair whose merge leaves an entry behind stops
+  nothing: the next pair still moves (`crates/agent-core/src/appdirs.rs:1208`).
 - A name both folders hold is settled by one rule (`settle`,
-  `crates/agent-core/src/appdirs.rs:1811`). A folder both hold is merged by the same rule, entry
+  `crates/agent-core/src/appdirs.rs:1801`). A folder both hold is merged by the same rule, entry
   by entry. Anything else (two files, a link, a file and a folder) keeps the copy modified last
   under the name, and the other copy beside it as `<name>.older`, or `.older-2`, `.older-3` and
-  on when that name is taken (`put_beside`, `crates/agent-core/src/appdirs.rs:1896`). With equal
+  on when that name is taken (`put_beside`, `crates/agent-core/src/appdirs.rs:1886`). With equal
   times, or a time that cannot be read, the NEW folder's copy keeps the name. The newer copy
   wins because the tree a copy sits in does not say which one is live: a device whose config
   stayed in the OLD tree writes its state there (#3747). The update marker's age is what it says
@@ -2240,9 +2241,9 @@ profile, or the machine's data folder) or is reached through a link below it (`k
   file's modification time. Of two fragments of one day's log both are kept: a kept-beside log
   ages out with the logs (`prune_old_logs_at`, `crates/agent-core/src/logging.rs:1201`), and the
   log fetch never takes one for the current log (`agents/roomlerd/src/logs_fetch.rs:67`,
-  `crates/agent-core/src/appdirs.rs:1592`).
+  `crates/agent-core/src/appdirs.rs:1582`).
 - Nothing is overwritten or deleted. A file or a link moves only onto a free name
-  (`rename_no_replace`: `crates/agent-core/src/appdirs.rs:1926` on Windows, `:1956` on Linux),
+  (`rename_no_replace`: `crates/agent-core/src/appdirs.rs:1916` on Windows, `:1946` on Linux),
   a link moves as itself and is never followed, and a folder is removed only when it is empty.
 - The move ends in one of two states: everything in the NEW folder and the OLD folder gone, or an
   entry the system would not move (on Windows, a file another process holds open without delete
@@ -2256,11 +2257,11 @@ profile, or the machine's data folder) or is reached through a link below it (`k
 - A process that runs elevated from a split token does not run the merge: the account's own
   daemon, which runs unelevated, merges at its next start, so the merge never runs above the
   integrity level of the folder owner's own processes. When the token cannot be read, the merge
-  is left too (`DataMerge`, `crates/agent-core/src/appdirs.rs:1543`;
+  is left too (`DataMerge`, `crates/agent-core/src/appdirs.rs:1533`;
   `agents/roomlerd/src/app.rs:8008`). A data folder whose NEW folder is not there still moves by
   one rename.
 - Every run writes a note that names what it moved, what it kept beside, and what it left for
-  the next start (`crates/agent-core/src/appdirs.rs:1656`).
+  the next start (`crates/agent-core/src/appdirs.rs:1646`).
 
 **The rule for a service's `Environment` entry.** A variable that this pin sets, named in a
 service's `Environment` value, is replaced for the service account by the folder the system
@@ -2498,7 +2499,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3242-3253`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3251-3262`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -3591,7 +3592,7 @@ console user are skipped and every root row runs as on any install
 | Remove the agent's login item on a Mac whose root daemon runs the GUI worker | **the console user** | the person's home | `agents/roomlerd/packaging/macos/postinstall:391` |
 | Load the login items into `gui/<uid>` | root, through `launchctl` (no file written) | launchd | `agents/roomlerd/packaging/macos/postinstall:157` |
 | Write, load or remove the root daemon's and the update helper's plists | root | `/Library/LaunchDaemons`, `/etc/roomler`, `/var/log/roomler` | `agents/roomlerd/packaging/macos/postinstall:627-630`, `:635`, `:735-738`, `:756`, `:764`, `:777`, `:656`, `:791` |
-| The enrollment `install.sh --one-row` runs under `sudo`, and any other root `roomlerd` command: its log | root | root's own tree, `/var/root/Library/Application Support/live.roomler.roomler/logs`, never the person's home | `crates/agent-core/src/appdirs.rs:346` |
+| The enrollment `install.sh --one-row` runs under `sudo`, and any other root `roomlerd` command: its log | root | root's own tree, `/var/root/Library/Application Support/live.roomler.roomler/logs`, never the person's home | `crates/agent-core/src/appdirs.rs:347` |
 | `sudo roomlerd one-row`, its undo and `--revert`: the person's config and `com.roomler.agent.plist` | **that person** (`roomlerd one-row-home <verb>`, started by root with the person's uid and gid alone, FR-147) | the person's home | `agents/roomlerd/src/one_row.rs:5136`, `agents/roomlerd/src/one_row_home.rs:3-70` |
 | `sudo roomlerd one-row`: root's copy of its config, its records, its lock and its log | root | `/etc/roomler/config.toml.pre-one-row`, `/etc/roomler/one-row/`, `/etc/roomler/one-row.lock`, `/var/log/roomler/one-row.log` | `agents/roomlerd/src/one_row.rs:284`, `:164` |
 
@@ -3603,7 +3604,7 @@ console user are skipped and every root row runs as on any install
 - **No root command writes in the person's folder (#3802).** macOS `sudo` keeps
   the caller's `HOME`, so on macOS the agent's folders hang off the home that the
   account database names for the account a process runs as, never `HOME`
-  (`crates/agent-core/src/appdirs.rs:346`). The person's `live.roomler.roomler`
+  (`crates/agent-core/src/appdirs.rs:347`). The person's `live.roomler.roomler`
   is made by the person's own processes. On a Mac where an earlier root step made
   it, the screen worker's config write fails with an error that names the folder,
   its owner and its mode (`agents/roomlerd/src/app.rs:4071`, `:4272`). The
@@ -4955,7 +4956,7 @@ SIGPIPE, and the failed pipe read as "idle", as did a print that failed.
 container: a case for each reading, one where launchctl writes its answer in
 pieces, and a daemon that hangs on shutdown. CI's "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3240-3241`), and "macOS overlay
+macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3249-3250`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1585-1590`).
 

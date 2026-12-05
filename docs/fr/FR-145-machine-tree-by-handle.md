@@ -1,6 +1,6 @@
 # FR-145: The Windows machine folder by handle — SYSTEM never writes, creates, renames or removes through a link, seals what it makes, and finds a person's profile by their SID
 
-**Issue:** [#3752](https://github.com/gjovanov/roomler-ai/issues/3752) · **Status:** P1 merged, [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) (2026-11-12); P2 merged, [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27); P3 is two PRs: P3a in progress, [#4872](https://github.com/gjovanov/roomler-ai/pull/4872), and P3b (the segment move and the gate) not started. D1–D10 take their defaults (2026-11-12), and the operator may overturn any of them; D4 is decided in P3a
+**Issue:** [#3752](https://github.com/gjovanov/roomler-ai/issues/3752) · **Status:** P1 merged, [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) (2026-11-12); P2 merged, [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27); P3a merged, [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) (2026-12-05); P3b is two PRs: P3b-1 (the last writers, and D7's retirement of the segment move) in review, and P3b-2 (the gate) not started. D1–D10 take their defaults (2026-11-12), and the operator may overturn any of them; D4 is decided in P3a, D7 in P3b-1
 **Builds on:** #3743 (`machine_tree`'s handle code: a folder held by its own handle, a file opened below it, a delete by handle), FR-94 ([#2035](https://github.com/gjovanov/roomler-ai/issues/2035): `machine_tree`'s repair, check and kill switches), #3702 (`appdirs::machine_program_data` and `appdirs::profile_of_account`: the machine's folders and a profile as the system records them)
 **Related:** #3737
 
@@ -84,8 +84,8 @@ Sealing closes the write side only. Every reader below keeps working.
 > folder it makes is sealed when it is made. A file it writes is made fresh and published by a rename relative to
 > the held folder. A removal deletes, by handle, what the same walk opened.
 
-The bases in use: `appdirs::machine_program_data()` (`crates/agent-core/src/appdirs.rs:516-522`),
-`appdirs::machine_program_files()` (`:527-529`) and `appdirs::profile_of_account(sid)` (`:537-549`).
+The bases in use: `appdirs::machine_program_data()` (`crates/agent-core/src/appdirs.rs:517-523`),
+`appdirs::machine_program_files()` (`:528-530`) and `appdirs::profile_of_account(sid)` (`:538-550`).
 
 The writer's walk (`walk_sealed`); the clean-up's `walk` makes nothing and ends in `remove_tree`:
 
@@ -106,20 +106,20 @@ flowchart TD
 
 Home: `crates/agent-core/src/machine_tree/held.rs`, a child module of `machine_tree.rs` (already 4,000 lines),
 re-exported as `machine_tree::{HeldPath, Seal, Refusal, Why, TreeRemoval}`. It reuses `win::open`,
-`win::open_below`, `win::delete_by_handle`, `win::set_sd` (`machine_tree.rs:2782`) and `sealed_aces`
-(`:733-750`). Windows only.
+`win::open_below`, `win::delete_by_handle`, `win::set_sd` (`machine_tree.rs:2789`) and `sealed_aces`
+(`:740-757`). Windows only.
 
 **As built in P1 (#3758, accepted 2026-11-12):** the module is public, `machine_tree::held`, and the re-export is
 `machine_tree::{HeldEntry, HeldPath, Seal, TreeRemoval, Why}`. The refusal stays
 `machine_tree::held::Refusal`: `machine_tree::Refusal` is already FR-94's, the machine config's refusal
-(`crates/agent-core/src/machine_tree.rs:630`), so the helper's cannot take that name.
+(`crates/agent-core/src/machine_tree.rs:637`), so the helper's cannot take that name.
 
 | Call | What it does |
 |---|---|
 | `HeldPath::base(base)` | opens the base itself (a reparse point refused); `GetFinalPathNameByHandleW` must equal `GetLongPathNameW(base)`, both without `\\?\` and compared case-insensitively; a `\\?\UNC\` path is refused |
 | `open_dir(name)`, `walk(names)` | each name opened below the previous handle (`NtCreateFile` with `RootDirectory`, `FILE_OPEN`, `FILE_DIRECTORY_FILE` and `FILE_OPEN_REPARSE_POINT`), a reparse point refused, its final path checked. `Ok(None)` when a name is not there. Makes nothing |
 | `sealed_dir(name, seal)`, `walk_sealed(names, seal)` | as `walk`, and a folder that is not there is made with the seal's security descriptor in `OBJECT_ATTRIBUTES` (`FILE_OPEN_IF`): sealed from its creation, with no moment in between. The last name gets the leaf policy below |
-| `HeldPath::machine(target, seal)` | `base(machine_program_data())`, then `walk_sealed` down the names below it (`appdirs::names_below`, `appdirs.rs:709-735`), so every site names its folder as it does today and the segment rule (`resolve_machine_global`, `appdirs.rs:832-840`) stays in one place. The machine folder and its parent, whether passed through or the `target` itself, are only opened (made sealed when they are not there): the leaf policy never moves or re-seals an existing one of those two, which hold the machine config and are FR-94's to repair, and the seal then goes on the files written in them |
+| `HeldPath::machine(target, seal)` | `base(machine_program_data())`, then `walk_sealed` down the names below it (`appdirs::names_below`, `appdirs.rs:710-736`), so every site names its folder as it does today and the segment rule (`resolve_machine_global`, `appdirs.rs:833-841`) stays in one place. The machine folder and its parent, whether passed through or the `target` itself, are only opened (made sealed when they are not there): the leaf policy never moves or re-seals an existing one of those two, which hold the machine config and are FR-94's to repair, and the seal then goes on the files written in them |
 | `write_file(name, bytes, seal)` | a fresh temp below the held folder (`FILE_CREATE`, so an entry already there is never written into), written and flushed (#2955), then renamed onto `name` with `FileRenameInformation` whose `RootDirectory` is the held folder. A folder at `name` fails the rename, and the temp is deleted by handle |
 | `write_file_new(name, bytes, seal)` | `FILE_CREATE` straight into `name`: the first writer wins (`Ok(false)` when it was there) |
 | `append_file(name, seal)` | for logs: `FILE_OPEN_IF` and append. A file already there must be a plain file with one link, owned by SYSTEM or Administrators; otherwise it is deleted by handle and made again |
@@ -138,8 +138,8 @@ short name, and that is the name a test's lines show.
 
 | `Seal` | Owner and DACL | Used for |
 |---|---|---|
-| `Private` | owner Administrators; protected; SYSTEM and Administrators full control, inherited by what is made below (`sealed_aces`, `machine_tree.rs:733-750`) | the companion's launch marker |
-| `Readable` | `Private`, plus Users read, list and traverse (`0x1200a9`, as `record_aces` gives the attempt record, `machine_tree.rs:752-766`) | `service-logs` and its files, `crashes` (D10), the attempt record, the machine attention file, the presence lock |
+| `Private` | owner Administrators; protected; SYSTEM and Administrators full control, inherited by what is made below (`sealed_aces`, `machine_tree.rs:740-757`) | the companion's launch marker |
+| `Readable` | `Private`, plus Users read, list and traverse (`0x1200a9`, as `record_aces` gives the attempt record, `machine_tree.rs:759-773`) | `service-logs` and its files, `crashes` (D10), the attempt record, the machine attention file, the presence lock |
 
 Notes on the calls:
 
@@ -153,7 +153,7 @@ Notes on the calls:
   the flag did.
 - A held folder is opened with list, traverse, read-attributes, `READ_CONTROL` and `SYNCHRONIZE`; with
   `WRITE_DAC` and `WRITE_OWNER` too when it is a leaf the policy may seal, and `DELETE` when it may be moved aside
-  or removed. #3743's `win::open` asks for `READ_CONTROL` alone (`machine_tree.rs:2275`), so `held.rs` opens its
+  or removed. #3743's `win::open` asks for `READ_CONTROL` alone (`machine_tree.rs:2282`), so `held.rs` opens its
   own handles and wraps them in a `HeldFolder` rather than widening the anchor reader's.
 - **As built in P1 (accepted 2026-11-12), a reader's way through a folder it may not list:** a name that a read walk
   (`walk`, `open_dir`, `below`) passes through, and that the caller may not open with that set, is held with
@@ -172,7 +172,7 @@ Notes on the calls:
   crash record walks three or four components; a log rotation opens one file below a folder already held.
 - A token that may not name Administrators as an owner (an unelevated test) gets `STATUS_INVALID_OWNER`; the helper
   then makes the entry with the protected DACL and the caller as its owner, as `seal_new_file`'s doc already
-  allows (`machine_tree.rs:1979-1989`). SYSTEM and an elevated administrator always get Administrators.
+  allows (`machine_tree.rs:1986-1996`). SYSTEM and an elevated administrator always get Administrators.
   **As built after review, never on a thread that acts as another account:** a thread that holds an
   impersonation token (read from its effective token; a query that fails counts as one) is refused instead, and
   the site logs its one line. A crash recorded on such a thread (a panic inside `as_session_user`, a transfer
@@ -232,7 +232,7 @@ meets a link or is refused, naming the path. `remove_tree` takes `dry_run`: its 
    domain-qualified name names exactly one account. It needs no privilege beyond the elevated operator's, so it
    works where this arm runs, a command run by hand; the session's token (`WTSQueryUserToken`, then
    `token_user_sid`, `agents/roomlerd/src/win_identity.rs:358`) would need SYSTEM's.
-2. The profile is `appdirs::profile_of_account(&sid)` (`appdirs.rs:537-549`): `ProfileList\<sid>\ProfileImagePath`,
+2. The profile is `appdirs::profile_of_account(&sid)` (`appdirs.rs:538-550`): `ProfileList\<sid>\ProfileImagePath`,
    with only `%SystemRoot%` and `%SystemDrive%` filled in, from the kernel's answers.
 3. No profile recorded: nothing is removed, and the report says why, in words that tell the cases apart: "the
    system records no profile for the session's account", or "cannot tell the session's account". Today's "no
@@ -245,7 +245,7 @@ meets a link or is refused, naming the path. `remove_tree` takes `dry_run`: its 
 
 ### P1: #3743's readers (D6)
 
-`PrivateFolder::open` (`machine_tree.rs:2124-2138`) becomes `HeldPath::base(&machine_program_data())` and `walk`,
+`PrivateFolder::open` (`machine_tree.rs:2131-2145`) becomes `HeldPath::base(&machine_program_data())` and `walk`,
 plus its verdict, and the earlier anchor files' deletes (`exec_service.rs:1594-1607`) the same, so their way down
 is by handle too. #3743's elevated tests already cover both.
 
@@ -293,15 +293,37 @@ above).
   written. A folder on the way that is not there is made with the writer's seal. A removal walks with
   `machine_owned_if_there`, which makes nothing.
 - The machine config's save holds its folder once, before the save's close and the repair (`hold_for_a_save`,
-  `crates/agent-core/src/config.rs:5176`), and writes the temp file, the `.prev` and the config below that handle
+  `crates/agent-core/src/config.rs:5222`), and writes the temp file, the `.prev` and the config below that handle
   under the names a save by path uses. A refusal stops the save with the config as it was, and its error names the
   folder and why.
 - The repair, the adoption, Setup's seal of the parent and a save's close keep their own judgement, and open each
-  entry they change below a walk from the base (`open_by_walk`, `crates/agent-core/src/machine_tree.rs:528`): a link
+  entry they change below a walk from the base (`open_by_walk`, `crates/agent-core/src/machine_tree.rs:535`): a link
   on the way is refused.
 - The presence lock's folder is neither the machine folder nor its parent: it takes the leaf policy (`sealed_dir`,
   D4), and only a worker running as SYSTEM writes it. `peer-presence-status` reads it through the same walk and
   writes nothing.
+
+**As built in P3b-1:**
+
+- A save's close moves what it keeps aside below the machine folder it holds (`kept_by`,
+  `crates/agent-core/src/machine_tree.rs:4739`; `rename_below`, `:4767`): each entry is opened as itself below its
+  own folder, reached by a walk, and renamed through its handle relative to the machine folder's handle, never over
+  an entry already there (`HeldPath::rename_entry_where_none_is`, `crates/agent-core/src/machine_tree/held.rs:833`).
+  Where the machine folder or its parent is owned by an account that is not an administrator, nothing is kept
+  aside and nothing else changes: the closes are written back as found, and the check refuses the tree. A copy that
+  is kept as found is opened by the walk too (`keep_as_found`, `crates/agent-core/src/machine_tree.rs:4699`).
+- Setup's probe holds the folder a save holds and makes the save's temp file below it (`probe_held`,
+  `crates/agent-core/src/config.rs:4249`). A parent or machine folder another account owns is left as found and
+  answers as a probe by path did: on the background-service role Setup's take takes it for Administrators, and the
+  save's own hold refuses it otherwise. A link on the way now stops Setup before the enrollment token is spent.
+- Setup's take takes the parent first and then makes the machine folder below it by handle (`make_machine_folder`,
+  `crates/agent-core/src/config.rs:5620`), never in a parent another account owns. Setup's seal makes the parent by
+  handle, never through a link (`make_machine_parent`, `:5647`).
+- The service's restart record is written below the held machine folder (`write_record_in`,
+  `agents/roomlerd/src/supervision.rs:612`), and the unattended `recordings` folder is made and sealed by the walk's
+  leaf policy (`prepare_unattended_in`, `agents/roomlerd/src/recording/folder.rs:102`). The recorder's own writes
+  inside that folder are not P3b-1's.
+- D7: nothing renames the machine folder onto the `roomler` segment any more (below).
 
 | Site | Today | After |
 |---|---|---|
@@ -309,16 +331,20 @@ above).
 | the machine attention file (`crates/agent-core/src/notify.rs:123-166`, `:218-229`, `:315-319`, `:339-349`) | `create_dir_all`, `fs::write`, `remove_file` | `write_file` and `remove_file`, `Seal::Readable`; a person's own attention file in their profile is unchanged |
 | the companion's launch marker (`agents/roomlerd/src/companion/launch_once.rs:153-222`, `:248-277`, `:572`) | `create_dir_all`, `create_new`, `remove_file` | `write_file_new` (the first one wins, as `create_new` does today), `remove_file`, `Seal::Private` |
 | the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:7962`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
-| the machine config's saves (`crates/agent-core/src/config.rs:4260`, `:5080`, `:5617`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
-| the repair's and the adoption's opens (`machine_tree.rs:823-835`, `:1210-1222`) | `win::open` of the whole path | `HeldPath::walk` |
-| the one-time segment move (`appdirs.rs:873`, `:1133`, `:1156`, `:1261`, `:1379`) | renames and removes by path | per D7 |
+| the machine config's saves (`crates/agent-core/src/config.rs:4306`, `:5126`, `:5723`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
+| the repair's and the adoption's opens (`machine_tree.rs:830-842`, `:1217-1229`) | `win::open` of the whole path | `HeldPath::walk` |
+| a save's close, keeping aside what was not the machine's (`crates/agent-core/src/machine_tree.rs:4581`) | `MoveFileExW` of two paths | P3b-1: `rename_entry_where_none_is` below the held machine folder; a tree another account owns left as found |
+| the restart record (`agents/roomlerd/src/supervision.rs:612`) | `File::create` and `fs::rename` beside the config | P3b-1: `HeldPath::machine_owned` on the machine folder, then `write_file(.., Seal::Private)` |
+| the unattended `recordings` folder (`agents/roomlerd/src/recording/folder.rs:102`) | `create_dir_all`, then a DACL set by path | P3b-1: `HeldPath::machine_owned(.., Seal::Private)`, the leaf policy |
+| Setup's probe, take and seal (`crates/agent-core/src/config.rs:4249`, `:5620`, `:5647`) | `create_dir_all`, `File::create`, `remove_file` | P3b-1: `machine_owned` and `write_temp`; `open_or_make_dir` below the held parent, or below `%ProgramData%` opened as itself |
+| the machine folder's one-time segment move (`migrate_legacy_trees`, `crates/agent-core/src/appdirs.rs:963`) | one rename by path | retired in P3b-1 (D7) |
 | the gate (D8) | none | a test in `crates/agent-core` that fails on a new `std::fs` create, write, rename or remove of a path built from `machine_global_dir()` or `machine_program_data()` outside `machine_tree::held` |
 
 ### The kill switch
 
 `ROOMLERD_MACHINE_TREE_HELD=0` (or `false`, `no`, `off`; `ROOMLER_NODE_MACHINE_TREE_HELD` is read too): a third
 field of `Switches`, beside FR-94's `ROOMLERD_MACHINE_TREE_REPAIR` and `ROOMLERD_MACHINE_TREE_CHECK`
-(`machine_tree.rs:467-500`), read through `switched_off("MACHINE_TREE_HELD")` (`:585-590`), from the process
+(`machine_tree.rs:474-507`), read through `switched_off("MACHINE_TREE_HELD")` (`:592-597`), from the process
 environment only (the service's `Environment` block), never from the config.
 
 - Off: the crash recorder (P1), the log writer and the other `service-logs` writers (P2), and the P3 writers write
@@ -338,10 +364,10 @@ them.
 
 - Junctions (`mklink /J`) need no privilege, so most cases run on every Windows lane. A case that needs an owner
   other than the test's own account, Administrators as an owner at creation, or a symbolic link starts with #3743's
-  `test_support::elevated_or_skip` (`machine_tree.rs:3442-3468`): a loud skip locally, a failure in the lane that
+  `test_support::elevated_or_skip` (`machine_tree.rs:3449-3475`): a loud skip locally, a failure in the lane that
   sets `ROOMLERD_TEST_REQUIRE_ELEVATED`.
-- The swap case uses #3743's `test_support::between_check_and_use` (`machine_tree.rs:3772-3774`), run from
-  `HeldPath`'s step loop as `HeldFolder::file` runs it (`:2047-2048`). **As built in P1 (accepted 2026-11-12):**
+- The swap case uses #3743's `test_support::between_check_and_use` (`machine_tree.rs:3779-3781`), run from
+  `HeldPath`'s step loop as `HeldFolder::file` runs it (`:2054-2055`). **As built in P1 (accepted 2026-11-12):**
   the hook runs once, when a walk holds its last name, before the first act below it, and not at every step:
   D6 puts #3743's readers on the walk, and #3743's swap cases (`exec_service`'s
   `the_copy_reads_the_file_of_the_folder_it_checked` and
@@ -350,7 +376,7 @@ them.
 - GitHub's Windows runners set `TEMP` to an 8.3 short path, so T4's control pins the `GetLongPathNameW` compare;
   without it every tempdir-based case would fail in CI.
 - ⚠️ `roomler-node-core`'s Windows cases run elevated in one step only, filtered to `machine_tree::tests` and three
-  others (`.github/workflows/ci.yml:2349-2351`; `ROOMLERD_TEST_REQUIRE_ELEVATED` job-wide at `:2304`). P1 adds
+  others (`.github/workflows/ci.yml:2358-2360`; `ROOMLERD_TEST_REQUIRE_ELEVATED` job-wide at `:2304`). P1 adds
   `machine_tree::held::tests` and `crash_recorder::tests` to that filter, or the new cases never run on Windows.
   The `install_cleanup` cases run in the daemon's whole `--lib` step (`ci.yml:2202-2206`).
 
@@ -384,6 +410,24 @@ P2 and P3 add their own with their phase: the log writer's rotation below the he
 failing at its seam, since today's appender opens each day's file by path), the prune by handle, the presence lock,
 the attempt record, the attention file and the launch marker.
 
+P3b-1's, each failing at its PR's seam commit except T29, the control. They are unit tests with P3a's stand-ins: a
+folder another account owns, made in a temporary tree. T22–T26 run in the elevated node-core step of the Windows
+recorder job, T27–T28 in the daemon's whole `--lib` step, and T29–T31 in that job's step for the recording folder;
+each of those requires elevation.
+
+| # | Test | Where | What it holds |
+|---|---|---|---|
+| T22 | `a_saves_close_leaves_a_folder_or_parent_another_account_owns_as_found` | `machine_tree.rs` tests, `on_ntfs` | a machine folder, then a parent, owned by another account, holding a config, its copy and a key file that were not the machine's: nothing is kept aside, every entry keeps its name, owner, DACL and contents, and the check still refuses the tree |
+| T23 | `the_probe_makes_a_missing_machine_folder_sealed_and_leaves_nothing_in_it` | `config.rs` tests, `machine_merge_base` | Setup's probe below a parent Administrators own: the machine folder made, Administrators its owner, sealed, and nothing left in it |
+| T24 | `the_probe_leaves_a_parent_another_account_owns_as_found` | same | a parent another account owns: the probe answers as before, nothing is made in it, and its owner and DACL are as found |
+| T25 | `the_take_makes_a_missing_machine_folder_sealed_below_the_parent_it_took` | same | a parent another account owns, with an entry of its own for Guests, and no machine folder: the take takes the parent, then makes the machine folder sealed, inheriting nothing from it |
+| T26 | `the_parents_seal_makes_nothing_through_a_link` | same | `%ProgramData%` reached through a junction: the seal is refused, and nothing is made where the junction leads |
+| T27 | `the_restart_record_is_written_below_the_machine_folder_it_holds` | `agents/roomlerd/src/supervision.rs` tests | the machine folder a junction: an error, and nothing written where it leads. Control: in a machine folder Administrators own, the record lands alone, sealed, Administrators its owner |
+| T28 | `the_restart_record_leaves_a_folder_or_parent_another_account_owns_as_found` | same | a machine folder, then a parent, another account owns: refused, nothing written, owners and DACLs as found |
+| T29 | `the_unattended_folder_is_made_sealed_below_the_machine_folder_it_holds` | `agents/roomlerd/src/recording/folder.rs` tests, `in_the_machine_folder` | the control: `recordings` made sealed; loosened, then sealed again; a junction above it refused, and nothing made |
+| T30 | `the_unattended_folder_leaves_a_folder_or_parent_another_account_owns_as_found` | same | a machine folder, then a parent, another account owns: refused, nothing made, as found |
+| T31 | `an_unattended_folder_another_account_owns_is_moved_aside_whole` | same | `recordings` owned by another account, holding a file: moved aside whole as `recordings.moved-<unix>`, file and all, and a sealed, empty `recordings` made in its place |
+
 ### Lab cells (the release candidate, Windows 11 guests)
 
 Each cell shows that what worked still works on the candidate. Nothing in them makes a link.
@@ -411,11 +455,12 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
 
 | phase | what | kill switch | status |
 |---|---|---|---|
-| P1 | the seam commit with T11–T15 failing; `machine_tree::held` with T1–T10; the crash records (create, write, rename, quarantine, reads, the uploader's deletes); the clean-up's per-Machine arm, per-user arm and vacated-folder sweep on `HeldPath`; the per-user arm's profile by SID; #3743's readers (D6); the CI filter (`ci.yml:2351`) | `ROOMLERD_MACHINE_TREE_HELD=0`: the crash recorder writes as today, with a WARN. None for the clean-up | merged: [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) |
+| P1 | the seam commit with T11–T15 failing; `machine_tree::held` with T1–T10; the crash records (create, write, rename, quarantine, reads, the uploader's deletes); the clean-up's per-Machine arm, per-user arm and vacated-folder sweep on `HeldPath`; the per-user arm's profile by SID; #3743's readers (D6); the CI filter (`ci.yml:2360`) | `ROOMLERD_MACHINE_TREE_HELD=0`: the crash recorder writes as today, with a WARN. None for the clean-up | merged: [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) |
 | P2 | service logs: `HeldRollingWriter` and every other `service-logs` writer (the prune, the panic and stderr files, the caps cache, the install outcome, the wedged MSI log, the update marker) | the same switch: `RollingFileAppender` and today's writers | merged: [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27). The crash recorder's SYSTEM-worker arm and the verdicts ledger keep P1's own walk |
-| P3a | the writers: the attempt record, the machine attention file, the launch marker, the presence lock and its reader (D4), the machine config's saves (the config, its `.prev`, the copy of a config that does not load); the opens of the repair, the adoption, Setup's seal of the parent and a save's close, onto a walk from the base. Each writer of the machine folder or its parent holds it with `HeldPath::machine_owned`, which refuses a parent or machine folder an account other than an administrator owns before anything changes | the same switch: each site's write by path, with one WARN per site | in progress: [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) |
-| P3b | the rest: every `std::fs` create, write, rename or remove of the machine folder that P3a leaves (its PR lists them); the segment move (D7); the gate (D8); `docs/security-baseline.md`'s rule | the same switch | not started |
-| Docs | the docs below, each in the PR of the phase it describes, the rest by P3b | none | in progress: P1's in [#3758](https://github.com/gjovanov/roomler-ai/pull/3758), P2's in [#4493](https://github.com/gjovanov/roomler-ai/pull/4493), P3a's in [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) |
+| P3a | the writers: the attempt record, the machine attention file, the launch marker, the presence lock and its reader (D4), the machine config's saves (the config, its `.prev`, the copy of a config that does not load); the opens of the repair, the adoption, Setup's seal of the parent and a save's close, onto a walk from the base. Each writer of the machine folder or its parent holds it with `HeldPath::machine_owned`, which refuses a parent or machine folder an account other than an administrator owns before anything changes | the same switch: each site's write by path, with one WARN per site | merged: [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) (2026-12-05) |
+| P3b-1 | the last writers: a save's close and its rename, the restart record, the unattended `recordings` folder, Setup's probe, the take's and the seal's makes; D7's retirement of the segment move; their tests, red at a seam commit; its PR lists every write left by path, with why | the same switch: each site's write by path, with one WARN per site. None for D7's retirement | in review |
+| P3b-2 | the gate (D8), shown failing on a deliberate write by path; `docs/security-baseline.md`'s rule and the rest of the docs | none: a test | not started |
+| Docs | the docs below, each in the PR of the phase it describes, the rest by P3b-2 | none | in progress: P1's in [#3758](https://github.com/gjovanov/roomler-ai/pull/3758), P2's in [#4493](https://github.com/gjovanov/roomler-ai/pull/4493), P3a's in [#4872](https://github.com/gjovanov/roomler-ai/pull/4872); P3b-1's (this spec's P3b-1 notes, D7, `docs/installation.md`'s note on the older machine folder, the module docs) in review |
 | Field | the read on a released build (AC6) | read only | not started |
 
 The docs:
@@ -430,7 +475,7 @@ The docs:
 - `.claude/rules/security.md`: the one-line rule for new code.
 - `docs/operator-systemcontext-smoke.md` (`:373-376`, `:483-484`): the folders are sealed (SYSTEM and
   Administrators write, Users read), and what a `<name>.moved-<unix>` entry means.
-- The module docs: `machine_tree.rs:3-96`, `install_cleanup.rs:19-47`, `crash_recorder.rs:17-62`,
+- The module docs: `machine_tree.rs:3-103`, `install_cleanup.rs:19-47`, `crash_recorder.rs:17-62`,
   `win_identity.rs:16-20`.
 - `docs/README.md`: the `security-baseline.md` row names the rule.
 - FR specs that mention these folders are dated history and stay as they are.
@@ -485,18 +530,27 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
 - **D5. File-transfer staging** (`agents/roomlerd/src/files.rs:1694-1696`). Options: in this FR; a design pass of
   its own. **Default: a design pass of its own**, outside this FR: staging has a pipeline of its own, and its
   layout is that pass's to decide.
-- **D6. #3743's readers onto `HeldPath`** (`PrivateFolder::open`, `machine_tree.rs:2124-2138`; the earlier anchor
+- **D6. #3743's readers onto `HeldPath`** (`PrivateFolder::open`, `machine_tree.rs:2131-2145`; the earlier anchor
   files' deletes, `exec_service.rs:1594-1607`). Options: the helper's PR; the next one. **Default: the helper's
   PR.** A few lines, and #3743's elevated tests already cover both.
-- **D7. The one-time segment move** (`appdirs.rs:873`, `:1133`, `:1156`, `:1261`, `:1379`). Options: onto a rename by
-  handle in P3; retire it. **Default: read first** how many Windows devices still keep only the older segment;
-  retire the move if none does, else P3 moves it onto a rename by handle.
+- **D7. The one-time segment move** (the machine folder's pair in `migrate_legacy_trees`,
+  `crates/agent-core/src/appdirs.rs:963`). Options: onto a rename by handle in P3; retire it. **Default: read first**
+  how many Windows devices still keep only the older segment; retire the move if none does, else P3 moves it onto a
+  rename by handle. **Decided in P3b-1: retired, with no read and no switch.** The read would not change what any
+  device keeps. The resolution (`resolve_machine_global`, `crates/agent-core/src/appdirs.rs:833`) names the older
+  folder, `%ProgramData%\roomler\roomler-agent`, exactly when the newer one is absent and the older one present, and
+  every writer of the machine folder takes its folder from that answer (`machine_global_dir`, `:812`): a device that
+  still has only the older folder keeps using it, as it did while the rename failed.
+  `appdirs::tests::machine_global_keeps_a_pre_rename_tree` holds that case. Fresh installs have made the newer
+  folder since rc.194, released on 2026-07-17, and every device in the fleet was past the rename on 2026-08-29
+  (`appdirs.rs:829-830`). The per-user folders' moves, and macOS's and Linux's, are unchanged.
 - **D8. A gate against a new path-based SYSTEM write.** Options: none; a grep test; clippy's
   `disallowed-methods`. **Default: a grep test in `crates/agent-core`.** Clippy's list would also stop the person's
   own daemon, which writes its profile with the same calls.
 - **D9. Phasing.** Options: one PR; phases. **Default: P1, P2 and P3 as above**, each its own PR (P1 may take more
   than one). P3 took two PRs: P3a, the writers and the opens of the repair and the adoption
-  ([#4872](https://github.com/gjovanov/roomler-ai/pull/4872)); P3b, the segment move and the gate.
+  ([#4872](https://github.com/gjovanov/roomler-ai/pull/4872)); P3b, the rest. P3b took two as well: P3b-1, the
+  last writers and D7's retirement; P3b-2, the gate.
 - **D10. Who may read `crashes`.** Options: SYSTEM and Administrators alone (`Seal::Private`); Users read and list
   as well (`Seal::Readable`). **Default: Users read and list.** A worker that runs as the signed-in person
   drains the supervisor's records from that folder (`app.rs:2398-2408`, `crash_recorder.rs:568`); without read

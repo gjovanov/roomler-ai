@@ -97,7 +97,7 @@ the rest, and P2 for the folder a root step made before.
 
 Notation: `<H>` is a person's home (`pw_dir`); `<F>` their roomler folder,
 `<H>/Library/Application Support/live.roomler.roomler` (the pre-rename segment on a Mac that has only that one,
-`appdirs.rs:401`); `<L>` is `<H>/Library/LaunchAgents`; `<P>` is `<L>/com.roomler.agent.plist`.
+`appdirs.rs:402`); `<L>` is `<H>/Library/LaunchAgents`; `<P>` is `<L>/com.roomler.agent.plist`.
 
 ### The rule
 
@@ -116,7 +116,7 @@ working two-row.
 
 | Step | Root (`sudo roomlerd one-row`, `migrate`, `one_row.rs:2443`; `revert_main`, `:4717`) | The person's child (`roomlerd one-row-home <verb>`, one per uid) |
 |---|---|---|
-| Read | lists `/Users` and `stat`s each entry for owner, device and inode (`scan_users`, `:4222`, with no `canonicalize`); reads the account, `appdirs::account_entry(uid)` (new beside `account_home`, `appdirs.rs:1072`: `pw_name`, `pw_gid`, `pw_dir`), and its UUID; reads its own file and status as today | `read`: its home's identity; the owner, mode and kind of `<H>`, `<H>/Library`, `<L>` and `<F>`; its config and plist bytes; the names of any copies an older release kept, and since FR-155 P2 the bytes of `config.toml.pre-one-row`, read as the config's are |
+| Read | lists `/Users` and `stat`s each entry for owner, device and inode (`scan_users`, `:4222`, with no `canonicalize`); reads the account, `appdirs::account_entry(uid)` (new beside `account_home`, `appdirs.rs:1062`: `pw_name`, `pw_gid`, `pw_dir`), and its UUID; reads its own file and status as today | `read`: its home's identity; the owner, mode and kind of `<H>`, `<H>/Library`, `<L>` and `<F>`; its config and plist bytes; the names of any copies an older release kept, and since FR-155 P2 the bytes of `config.toml.pre-one-row`, read as the config's are |
 | Plan, `--dry-run` | `plan` stays pure (`one_row.rs:1050`), over configs parsed from the child's bytes. `Person` (`:509`) keeps the uid, the gid, the name and the home as display text, with no `dir` and no path method | nothing |
 | Keep | writes root's records, in root's tree only | nothing: no `.pre-one-row` in a home |
 | LaunchAgent | `launchctl bootout gui/<uid>/com.roomler.agent`, by label, as before (`bootout_agent`, `:4779`) | the plist is removed by `convert` |
@@ -160,7 +160,7 @@ sequenceDiagram
 | Arguments | `one-row-home <verb> --uid <uid> --gid <pw_gid> --version <its version> [the verb's]` | the child checks itself against them |
 | Dispatch | read from the raw argv as the first statement of the binary's `main` (`agents/roomlerd/src/bin/roomlerd.rs:20`), before it calls `app::main` (`agents/roomlerd/src/app.rs:1320`, `:1405`) and so before `answer_stall_watch_cost` (`:1321`, `:1419`), any runtime and AppKit (`:1336-1374`). Synchronous: no tokio, no `logging::init` (`:1662`), no legacy-tree migration (`:1623`) | the Mac build's `main` is the AppKit one (`release-agent.yml:2915` builds `viewer-indicator-macos`), and the child starts no daemon, no log file and no window. Its stderr is its log |
 | Credentials | set by our own `pre_exec` hook, not by `Command::uid` and `Command::gid` | std empties the group list, and macOS turns an empty list into `[0]`: the child would keep group 0 |
-| Environment | `env_clear()` | the child reads no `HOME` and no knob. Its home is `appdirs::own_home()` (`appdirs.rs:1062`), the account database's home for its own uid |
+| Environment | `env_clear()` | the child reads no `HOME` and no knob. Its home is `appdirs::own_home()` (`appdirs.rs:1052`), the account database's home for its own uid |
 | Working directory | `/` | a folder of root's, whatever the caller's was |
 | Descriptors | the three pipes only (`tunnel_core::child::inherit_only_stdio`, `crates/tunnel-core/src/child.rs:450-462`) | the child holds none of root's open files |
 | Session, umask | `setsid()`, `umask(0o077)` | no controlling terminal; files born private |
@@ -333,7 +333,7 @@ result holds no enrollment root's file holds.
 **The supervisor's enrolled worker** (`run --supervised` without `--unenrolled`: a two-row Mac with
 `macos_supervise_gui_worker` on, or one row turned off by hand) never restores a config that is there and does not
 load (`config_at_start::load`, `agents/roomlerd/src/app/config_at_start.rs:121`, through
-`config::load_without_restore`, `crates/agent-core/src/config.rs:5894`), as it never restored a missing one
+`config::load_without_restore`, `crates/agent-core/src/config.rs:6000`), as it never restored a missing one
 (#4157). It ends with 78 and the line `the config at <path> does not load (<why>), and this worker does not restore
 its last good copy: …` (`ConfigDoesNotLoad`, `agents/roomlerd/src/daemon_error.rs:113`), both files as they
 were. The supervisor records no crash for it, and its give-up after exit 78 names both ends (`gave_up_reason`,
@@ -428,8 +428,8 @@ verb's own name (`"read": {…}`). It is parsed with unknown fields refused.
   group or others can write, and the package sets 644 (`postinstall:360-361`). It writes the config with its
   recorded owner bits, 0600 when none was recorded: the file holds a token and a key.
 - **Root's side.** Config bytes go through `config::parse_text(raw, origin)`, split out of `try_load`
-  (`crates/agent-core/src/config.rs:4367-4383`): the same rules, no path, unknown keys noted from the text
-  (`note_unknown_keys` reads by path, `:4787-4790`), and no `.prev` repair, which belongs to the person's own agent
+  (`crates/agent-core/src/config.rs:4413-4429`): the same rules, no path, unknown keys noted from the text
+  (`note_unknown_keys` reads by path, `:4833-4836`), and no `.prev` repair, which belongs to the person's own agent
   (`:3807-3854`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2066`). Root never parses the
   plist's bytes.
 - **Failure.** A non-zero exit, a death by signal, a reply that does not parse, exceeds its bound or carries another
@@ -643,7 +643,7 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 
 | Where | What | Kind |
 |---|---|---|
-| `crates/agent-core/src/logging.rs:239-258`, through appdirs | a root command made `<F>/logs` under its caller's `HOME` (#3802) | write; fixed by #3825 (`appdirs.rs:326-360`) |
+| `crates/agent-core/src/logging.rs:239-258`, through appdirs | a root command made `<F>/logs` under its caller's `HOME` (#3802) | write; fixed by #3825 (`appdirs.rs:327-361`) |
 | `agents/roomlerd/src/instance_lock.rs:393-409` | the lock's path from `BaseDirs`, which reads `$HOME` (`:402-403`); reached by `run`. Typed by hand as `sudo roomlerd run`, the daemon takes its lock under the CALLER's `~/Library/Caches`. That is not the file the launchd daemon holds for the same config (`/var/root/Library/Caches`; the name is a hash of the config path, `lock_id`, `:108-112`, held by `flock`, `unix_acquire`, `:317-385`), so the second daemon is not refused as a second instance | write |
 | `agents/roomlerd/src/service.rs:2805-2837` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2835-2837`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
 | `scripts/install.sh:2061-2082` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist` as root (`remove_paths`, `:1616-1624`) | remove |
@@ -654,7 +654,7 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 | `macos_supervisor.rs:1319-1326` | root's `lstat` of the console person's folder | read; P2 moves it into the child |
 | `agents/roomlerd/src/files.rs:220-235` (`process_home`) | `BaseDirs`, from `$HOME`: typed as `sudo roomlerd run`, the daemon's active home is the caller's, not root's `/var/root` | read |
 | `agents/roomlerd/src/files.rs:5492-5502` (`default_download_dir`) | `UserDirs`, from `$HOME`: typed as `sudo roomlerd run`, it names the caller's `~/Downloads` as the folder a received file goes to | write |
-| `agents/roomlerd/src/recording/folder.rs:160-179` (`default_choice`) | `BaseDirs` and `UserDirs`, from `$HOME`: typed as `sudo roomlerd record` (a hidden command, `app.rs:555-556`), it names the caller's Movies folder and makes it when missing (`create_dir_all`, `:267`) | write |
+| `agents/roomlerd/src/recording/folder.rs:215-234` (`default_choice`) | `BaseDirs` and `UserDirs`, from `$HOME`: typed as `sudo roomlerd record` (a hidden command, `app.rs:555-556`), it names the caller's Movies folder and makes it when missing (`create_dir_all`, `:267`) | write |
 | `agents/roomler-cli/src/config.rs:102-116` (`default_config_path`, its `ProjectDirs` from `tunnel_dirs`, `:120-125`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:102-116`; `enroll`: `cli.rs:1480`; `forward` and `socks5` renew a token that is due, `cli.rs:1148-1150`, `:1166-1168`, through `save_renewed_token`, `credential.rs:166`, `config.rs:609`). Not established: whether that save leaves the person's file owned by root | write |
 
 The source gate (`crates/agent-core/src/folder_gate.rs:279-345`) holds six of these reads as tracked by this FR on
