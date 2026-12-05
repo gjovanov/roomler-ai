@@ -9926,11 +9926,11 @@ fn withdraw_exec(
 /// FR-164 P2a — consent's notice to the controller (FR-34), on a task of its
 /// own: the signalling loop goes on at once while `read`, the console's lock
 /// as consent reads it (`lock_state::console_lock_soon`), waits its bound
-/// there. Locked: `rc:consent.pending` with `host_locked`. Past the bound, or a
-/// read whose probe panicked: no notice, as when nothing could answer, since
-/// it is advisory. A notice that comes late is harmless: the viewer takes it
-/// only while it awaits consent, and the server relays it to a live session
-/// only.
+/// there. Locked: `rc:consent.pending` with `host_locked`. Past the bound, a
+/// read whose probe panicked, or none started (its kind at its cap): no
+/// notice, as when nothing could answer, since it is advisory. A late notice
+/// is harmless: the viewer takes it only while it awaits consent, and the
+/// server relays it to a live session only.
 fn tell_if_locked<R>(
     read: R,
     outbound_tx: mpsc::Sender<ClientMsg>,
@@ -9967,8 +9967,8 @@ mod tests {
     /// FR-164 P2a — consent's notice waits off the signalling loop's thread:
     /// on a one-thread runtime the call returns at once while its read waits
     /// at a gate that only a task on that runtime opens, and the notice
-    /// follows. A read past its bound, a read whose probe panicked and a
-    /// reading of unlocked send none.
+    /// follows. A read past its bound, a read whose probe panicked, a kind at
+    /// its cap and a reading of unlocked send none.
     #[tokio::test(flavor = "current_thread")]
     async fn consent_s_notice_waits_off_the_signalling_loop_s_thread() {
         use crate::lock_state::stand_in::{self, Gate, Stuck, WITHIN};
@@ -10018,15 +10018,18 @@ mod tests {
             .await
             .unwrap();
         drop(let_go);
-        // A probe that panicked, or a reading of unlocked: no notice.
-        tell_if_locked(
-            async { Came::Panicked },
-            tx.clone(),
-            session_id,
-            session_id.to_hex(),
-        )
-        .await
-        .unwrap();
+        // A probe that panicked, a kind at its cap that started no read, or a
+        // reading of unlocked: no notice.
+        for came in [Came::Panicked, Came::Capped] {
+            tell_if_locked(
+                async move { came },
+                tx.clone(),
+                session_id,
+                session_id.to_hex(),
+            )
+            .await
+            .unwrap();
+        }
         let unlocked = stand_in::wts(LockState::Unlocked).lock;
         tell_if_locked(
             async move { Came::Answer(unlocked) },

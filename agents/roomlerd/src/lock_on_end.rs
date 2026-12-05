@@ -223,7 +223,9 @@ async fn read_auto(policy: LockOnEnd) -> (Found, &'static str, &'static str) {
 /// under `never` or `always`: `read` is never polled. A reading past its
 /// bound, or whose probe panicked, is nothing answered (D3): read as locked,
 /// so `auto` locks at the end, and each start says so, as
-/// [`read_off_runtime`] does.
+/// [`read_off_runtime`] does. So is a start whose kind is at its cap of
+/// readings past their ceiling, which starts none: the cap says so, once per
+/// run, and the start adds no line of its own.
 #[cfg(any(target_os = "windows", test))]
 async fn read_in_flight<R>(
     policy: LockOnEnd,
@@ -254,6 +256,7 @@ where
             );
             nothing_answered()
         }
+        Came::Capped => nothing_answered(),
     }
 }
 
@@ -915,7 +918,8 @@ mod tests {
     /// each start, within its bound, is nothing answered, read as locked,
     /// each saying so as before. Nothing is read under `never` or `always`;
     /// an answer is what was found from it, and a probe that panicked is
-    /// nothing answered too.
+    /// nothing answered too. A start whose kind is at its cap is nothing
+    /// answered, and says no bound was missed: the cap says so.
     #[tokio::test(flavor = "current_thread")]
     async fn many_auto_reads_leave_one_read_in_flight() {
         use crate::lock_state::stand_in::{self, Stuck};
@@ -986,6 +990,14 @@ mod tests {
                 "a start waited {took:?}"
             );
         }
+        // The kind's reader enters the probe, once for every start.
+        tokio::time::timeout(stand_in::WITHIN, async {
+            while entered.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the kind's reader enters the probe");
         assert_eq!(
             entered.load(Ordering::Relaxed),
             1,
@@ -1025,5 +1037,18 @@ mod tests {
         .await;
         assert!(found.locked, "{found:?}");
         assert_eq!((lock, source), ("unknown", "none"));
+        // At the cap no read started: nothing answered, and no line that
+        // says a bound was missed.
+        let (found, lock, source) = read_in_flight(
+            LockOnEnd::Auto,
+            BOUND,
+            async { Came::Capped },
+            nothing_found,
+        )
+        .await;
+        assert!(found.locked, "{found:?}");
+        assert_eq!((lock, source), ("unknown", "none"));
+        let text = heard.saw(SAID);
+        assert_eq!(text.matches(SAID).count(), N, "{text}");
     }
 }
