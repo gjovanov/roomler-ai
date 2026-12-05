@@ -588,9 +588,9 @@ const EXIT_GONE: &str = "device row vanished";
 /// origin's row by the rule its own socket applies (a tunnel client's with
 /// its owner's membership), the exit's row, the org's live policies, the
 /// subject the gate builds ([`crate::tunnel::forward_subject`]) and
-/// [`check_forward_request`]. The server's end of the origin's connection,
-/// which the gate reads first, is not durable and is not read. A read that
-/// fails is [`FlowDecision::Unknown`]; the owner's roles, which the gate
+/// [`check_forward_request`]. The server's end of the origin's connection is
+/// not durable and is not read. A read that fails is
+/// [`FlowDecision::Unknown`]; the owner's roles, which the gate
 /// reads as none when they fail, decide nothing then unless the flow is
 /// admitted without them.
 async fn decide<R: FlowReader>(
