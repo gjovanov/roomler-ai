@@ -918,6 +918,7 @@ mod tests {
             &format!("{LET_GO} {BACKOFF} capturer = {OPEN}"),
         );
         want(pump, &code, 2, "capture::open_async(");
+        want(pump, &code, 2, "capture::pace::dc_open(");
         want(pump, &code, 1, "frames_empty += 1;");
         want(
             pump,
@@ -933,11 +934,17 @@ mod tests {
         want(pump, &arm, 1, "tokio::time::sleep(");
         want(pump, &arm, 1, &format!("{REST_FFMPEG} {SLEEP_FFMPEG}"));
         want(pump, &code, 1, &format!("let mut capturer = {OPEN}"));
+        // FR-135 R4b — the flip's reopen is the stage's on a staged session,
+        // and this pump's own on every other (`capture::stage`).
         want(
             pump,
             &code,
             1,
-            &format!("let t = watch.start(); {LET_GO} capturer = {OPEN}"),
+            &format!(
+                "let t = watch.start(); \
+                 if let Some(s) = stage.as_ref() {{ s.reopen_at(target_fps); }} else {{ \
+                 {LET_GO} capturer = {OPEN}"
+            ),
         );
         want(
             pump,
@@ -945,12 +952,16 @@ mod tests {
             1,
             &format!("let t = watch.start(); {LET_GO} {BACKOFF} capturer = {OPEN}"),
         );
-        want(pump, &code, 3, "capture::open_async(");
+        // The fourth is the capture stage's reopen, the same paced open, which
+        // carries the session's `copy_readback` as the other three do.
+        want(pump, &code, 4, "capture::open_async(");
+        want(pump, &code, 4, "capture::pace::dc_open(");
         want(
             pump,
             &code,
             1,
-            "capture_wait = pace_capture, \"FFmpeg DC pump heartbeat (≈2s window)\"",
+            "capture_wait = pace_capture, capture_stage = stage.is_some(), \
+             \"FFmpeg DC pump heartbeat (≈2s window)\"",
         );
 
         for (pump, code) in [
