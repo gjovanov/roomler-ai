@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use roomler_node_core::http::Bound;
+
 use super::{ONE_ROW_LOCK, WritePermit};
 
 /// The start's writes (W1-W9) and their settle.
@@ -44,8 +46,11 @@ pub const INTERACTIVE_EVERY: Duration = Duration::from_millis(100);
 pub const JOIN_WITHIN: Duration = Duration::from_secs(300);
 /// Between two tries of a join's wait.
 pub const JOIN_EVERY: Duration = Duration::from_secs(1);
-/// The bound on a pushed join's exchange while it holds the lock.
-pub const JOIN_EXCHANGE_WITHIN: Duration = Duration::from_secs(30);
+/// The bound on a pushed join's exchange while it holds the lock: 30 s for
+/// the request, and 15 s for its connect phase. The request's own bound
+/// (#4865), so the join's words can tell a request that was sent, whose token
+/// the server may have used, from one that never was.
+pub const JOIN_EXCHANGE: Bound = Bound::new(Duration::from_secs(30), Duration::from_secs(15));
 
 /// What one try of the lock found.
 pub enum Tried {

@@ -31,7 +31,7 @@ use tracing::{info, warn};
 
 use crate::config::{AgentConfig, OrgEntry, OrgOverlayMode};
 use crate::enrollment::{
-    EnrollInputs, EnrollOutcome, EnrollingProgram, EnrollingProgramName, apply_enrollment,
+    Asked, EnrollInputs, EnrollOutcome, EnrollingProgram, EnrollingProgramName, apply_enrollment,
 };
 
 /// What `run_cmd` hands over so a join arriving hours later can write the
@@ -124,7 +124,7 @@ pub async fn join_org(
     label: Option<&str>,
     overlay_mode: Option<&str>,
 ) -> Result<JoinOutcome> {
-    use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE_WITHIN, JOIN_WITHIN};
+    use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE, JOIN_WITHIN};
     // FR-155 P3b (W16) — the one-row lock before the exchange. The pushed
     // token is single-use: one spent and then not saved would leave a server
     // row this device does not keep, so the join waits for the lock first,
@@ -143,31 +143,35 @@ pub async fn join_org(
             JOIN_WITHIN.as_secs()
         );
     };
-    let exchange = crate::enrollment::enroll(EnrollInputs {
-        server_url: &cfg.server_url,
-        enrollment_token,
-        machine_id: &cfg.machine_id,
-        machine_name: &cfg.machine_name,
-        // FR-102 P3 — a pushed join is a second org for a device that is
-        // already installed; the binary's own install trace is not known
-        // here, and the new row records `unknown` honestly.
-        install: None,
-        // #3565 — the daemon joins the org itself, so it names itself.
-        program: EnrollingProgram::new(EnrollingProgramName::Roomlerd, env!("CARGO_PKG_VERSION")),
-    });
     // The exchange runs inside the hold of the one-row lock, so a slow server
-    // must not stretch that hold: it is bounded while the lock is on.
-    let fresh = if gate.is_on() {
-        match tokio::time::timeout(JOIN_EXCHANGE_WITHIN, exchange).await {
-            Ok(fresh) => fresh,
-            Err(_) => Err(anyhow::anyhow!(
-                "the server did not answer within {} s",
-                JOIN_EXCHANGE_WITHIN.as_secs()
-            )),
-        }
+    // must not stretch that hold: while the lock is on, its bound is the
+    // shorter JOIN_EXCHANGE. #4865 — either way the bound is the request's
+    // own, so its words can tell a request that was sent from one that was not.
+    let bound = if gate.is_on() {
+        JOIN_EXCHANGE
     } else {
-        exchange.await
-    }
+        crate::enrollment::ENROLL
+    };
+    let fresh = crate::enrollment::enroll_within(
+        EnrollInputs {
+            server_url: &cfg.server_url,
+            enrollment_token,
+            machine_id: &cfg.machine_id,
+            machine_name: &cfg.machine_name,
+            // FR-102 P3 — a pushed join is a second org for a device that is
+            // already installed; the binary's own install trace is not known
+            // here, and the new row records `unknown` honestly.
+            install: None,
+            // #3565 — the daemon joins the org itself, so it names itself.
+            program: EnrollingProgram::new(
+                EnrollingProgramName::Roomlerd,
+                env!("CARGO_PKG_VERSION"),
+            ),
+        },
+        bound,
+    )
+    .await
+    .map_err(|e| crate::enrollment::explained(e, Asked::PushedJoin))
     .context("exchanging the pushed enrollment token")?;
 
     // Serialize with every other config writer (CLI re-enroll, updater,
