@@ -1393,28 +1393,68 @@ mod sealed {
     /// goes to the config's folder as `peer-auth.<name>.not-sealed-<UTC
     /// time>`. Nothing is deleted. Nothing changes, and nothing is said, when
     /// everything already has the seal.
+    ///
+    /// FR-145 P3b-2 — when the config's folder is the machine folder, it is
+    /// held at the end of a walk from the machine's `%ProgramData%`
+    /// ([`seal_in`]).
     pub(super) fn seal(base_path: &Path) -> Result<HeldPath, Failure> {
-        seal_in(None, base_path)
+        seal_in(machine_base_of(base_path).as_deref(), base_path)
+    }
+
+    /// The machine's `%ProgramData%` when `base_path` is the machine folder
+    /// (`appdirs::machine_global_dir`, named in any case, `\` and `/` alike);
+    /// `None` for any other folder. A folder outside `%ProgramData%` is
+    /// answered before the machine folder is named.
+    fn machine_base_of(base_path: &Path) -> Option<PathBuf> {
+        use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};
+        let program_data = machine_program_data();
+        if !in_folder(base_path, &program_data) {
+            return None;
+        }
+        let folder = machine_global_dir();
+        (in_folder(base_path, &folder) && in_folder(&folder, base_path)).then_some(program_data)
     }
 
     /// [`seal`], where `machine` is the machine's `%ProgramData%` (or a test's
-    /// stand-in) when `base_path` is the machine folder.
+    /// stand-in) when `base_path` is the machine folder, and `None` for any
+    /// other folder.
+    ///
+    /// FR-145 P3b-2 — with `machine`, the folder is held with
+    /// `HeldPath::machine_owned`: made sealed to SYSTEM and Administrators
+    /// when it is not there, never through a link, and never in a parent, or
+    /// a machine folder, that an account other than an administrator owns. A
+    /// refusal is a failure, so no key is written there by path. With
+    /// `ROOMLERD_MACHINE_TREE_HELD=0`, and for any other folder (a person's
+    /// own config folder), the folder is made by path when it is not there,
+    /// as before.
     pub(super) fn seal_in(machine: Option<&Path>, base_path: &Path) -> Result<HeldPath, Failure> {
-        let _ = machine;
-        // The config's folder, made as before when it is not there yet: the
-        // plain writer made it the same way.
-        if !base_path.exists() {
-            std::fs::create_dir_all(base_path)
-                .map_err(|e| Failure::Failed(format!("making {}: {e}", base_path.display())))?;
-        }
-        let base = HeldPath::base(base_path).map_err(|r| match r.why {
-            // Reached through a link, on a share, or not a folder: no seal
-            // made here could hold.
-            Why::Elsewhere { .. } | Why::Link | Why::NotFolder => {
-                Failure::Unsealable(r.to_string())
+        let held = match machine {
+            Some(program_data) if machine_tree::held_switch_on("key folder") => Some(
+                HeldPath::machine_owned(program_data, base_path, Seal::Private)
+                    .map_err(|r| Failure::Failed(r.to_string()))?,
+            ),
+            _ => None,
+        };
+        let base = match held {
+            Some(held) => held,
+            None => {
+                // The config's folder, made as before when it is not there
+                // yet: the plain writer made it the same way.
+                if !base_path.exists() {
+                    std::fs::create_dir_all(base_path).map_err(|e| {
+                        Failure::Failed(format!("making {}: {e}", base_path.display()))
+                    })?;
+                }
+                HeldPath::base(base_path).map_err(|r| match r.why {
+                    // Reached through a link, on a share, or not a folder: no
+                    // seal made here could hold.
+                    Why::Elsewhere { .. } | Why::Link | Why::NotFolder => {
+                        Failure::Unsealable(r.to_string())
+                    }
+                    _ => Failure::Failed(r.to_string()),
+                })?
             }
-            _ => Failure::Failed(r.to_string()),
-        })?;
+        };
         let dir = base_path.join(DIR_NAME);
         let found = match base.open_dir(DIR_NAME) {
             Ok(None) => AsFound::Absent,
