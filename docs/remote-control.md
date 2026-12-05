@@ -1372,11 +1372,11 @@ machine awake while a session is live, per OS:
 
 | | Windows | Linux | macOS |
 |---|---|---|---|
-| The lock signal | the lock state of the session the device shows, from WTS; the input desktop's name (`winsta0\Winlogon`) only when WTS cannot answer ([one lock state](#windows-one-lock-state-fr-164), FR-164) | logind's `LockedHint` for seat0's active session, polled every 2 s ([`lock_state.rs:1076`](../agents/roomlerd/src/lock_state.rs#L1076)); GNOME, KDE and light-locker set it | the session dictionary's `CGSSessionScreenIsLocked`, or another user on the console, polled every 2 s ([`lock_state.rs:1086`](../agents/roomlerd/src/lock_state.rs#L1086)); only the GUI session's half can ask, so the root half says nothing |
+| The lock signal | the lock state of the session the device shows, from WTS; the input desktop's name (`winsta0\Winlogon`) only when WTS cannot answer ([one lock state](#windows-one-lock-state-fr-164), FR-164) | logind's `LockedHint` for seat0's active session, polled every 2 s ([`lock_state.rs:1090`](../agents/roomlerd/src/lock_state.rs#L1090)); GNOME, KDE and light-locker set it | the session dictionary's `CGSSessionScreenIsLocked`, or another user on the console, polled every 2 s ([`lock_state.rs:1100`](../agents/roomlerd/src/lock_state.rs#L1100)); only the GUI session's half can ask, so the root half says nothing |
 | What the session does | paints the "Host locked" overlay and suppresses input: the worker can neither capture nor inject there | **nothing**: the lock screen is captured like any other screen, and input reaches it | **nothing**: no overlay, and input is not suppressed |
 | `rc:host_locked` | `{locked}` | `{locked, input: "passes"}` ([`peer.rs:10939`](../agents/roomlerd/src/peer.rs#L10939)), retried until the control DC carries it | `{locked, input: "unknown"}`, the same way: whether the lock screen's password field takes injected keys is not measured |
 | The viewer's chip | "input is suppressed" | "Your input reaches it, so you can type the password to unlock" | "The remote host is on its lock screen.", claiming neither way ([`useRemoteControl.ts:1634`](../ui/src/composables/useRemoteControl.ts#L1634) `hostLockedChipTitle`) |
-| A request that waits for consent | `rc:consent.pending{host_locked}` (FR-34, §11.2) | not yet: the read is a `loginctl` run, which does not belong on the signalling loop | `rc:consent.pending{host_locked}`, from the same session dictionary ([`lock_state.rs:1028-1049`](../agents/roomlerd/src/lock_state.rs#L1028-L1049)) |
+| A request that waits for consent | `rc:consent.pending{host_locked}` (FR-34, §11.2) | not yet: the read is a `loginctl` run, which does not belong on the signalling loop | `rc:consent.pending{host_locked}`, from the same session dictionary ([`lock_state.rs:1042-1063`](../agents/roomlerd/src/lock_state.rs#L1042-L1063)) |
 | Holding the machine awake while a session is live (FR-55) | `PowerCreateRequest` | a logind **block** inhibitor ([`power.rs:948`](../agents/roomlerd/src/power.rs#L948)): `sleep:idle` for a root daemon, `idle` only for a per-user one | `IOPMAssertion` |
 
 ⚠️ **The Linux and macOS hints are advisory and never the pump's `LockState`.**
@@ -1411,7 +1411,7 @@ run is live.
 #### Windows: one lock state (FR-164)
 
 "Is the console locked" has one answer on a device, for every part of the agent that asks it:
-`lock_state::console_lock` ([`lock_state.rs:485`](../agents/roomlerd/src/lock_state.rs#L485)).
+`lock_state::console_lock` ([`lock_state.rs:515`](../agents/roomlerd/src/lock_state.rs#L515)).
 It reads the lock state of the session the device shows from WTS first, whatever window station the caller runs on:
 the daemon's own session, or the console's for a daemon in session 0, by the daemon's one definition
 (`localapi::screen_session`). A per-user install used over Remote Desktop so reads the session it runs in, not the one
@@ -1442,15 +1442,15 @@ Who asks, what each asks, and what each does when nothing answers:
 
 | Caller | Its question | It reads | `source=none` |
 |---|---|---|---|
-| `lock_on_end`'s `auto` (FR-99) | locked, or a secure desktop; and nobody at the computer | `console_lock_or_secure_desktop` through presence ([`lock_on_end.rs:391`](../agents/roomlerd/src/lock_on_end.rs#L391)), and a person's idle time from presence's tracker, which leaves out the controller's input and keep busy's moves ([`lock_on_end.rs:356`](../agents/roomlerd/src/lock_on_end.rs#L356)) | locks when the session ends |
-| keep busy (FR-92) | the lock screen or a secure desktop | `console_lock_or_secure_desktop` ([`keep_busy/host_win.rs:86`](../agents/roomlerd/src/keep_busy/host_win.rs#L86)) | waits: `no_session` when no session is on the console, else `locked` |
+| `lock_on_end`'s `auto` (FR-99) | locked, or a secure desktop; and nobody at the computer | `console_lock_or_secure_desktop` through presence ([`lock_on_end.rs:413`](../agents/roomlerd/src/lock_on_end.rs#L413)), and a person's idle time from presence's tracker, which leaves out the controller's input and keep busy's moves ([`lock_on_end.rs:378`](../agents/roomlerd/src/lock_on_end.rs#L378)) | locks when the session ends |
+| keep busy (FR-92) | the lock screen or a secure desktop | `console_lock_or_secure_desktop` ([`keep_busy/host_win.rs:88`](../agents/roomlerd/src/keep_busy/host_win.rs#L88)) | waits as `locked` |
 | presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:345`](../agents/roomlerd/src/presence.rs#L345)) | `Locked`: display match refuses and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (§11.2) | the console is locked | `console_lock` ([`signaling.rs:5772`](../agents/roomlerd/src/signaling.rs#L5772)) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | the console is locked, then its own desktop question | `console_lock` ([`gpu_cross.rs:435`](../agents/roomlerd/src/system_context/gpu_cross.rs#L435)) | waits: `the console's lock cannot be read (source=none)` |
-| the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:671`](../agents/roomlerd/src/lock_state.rs#L671)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
+| the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:701`](../agents/roomlerd/src/lock_state.rs#L701)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
 
 The three callers that ask about a secure desktop too read `console_lock_or_secure_desktop`
-([`lock_state.rs:648`](../agents/roomlerd/src/lock_state.rs#L648)): the lock from
+([`lock_state.rs:678`](../agents/roomlerd/src/lock_state.rs#L678)): the lock from
 `console_lock`, and the input desktop only while the console reads unlocked, once for both questions. That
 secure-desktop question reads this process's own input desktop on any window station, as before FR-164: off `WinSta0`
 a good probe never sees a secure desktop, and a failed probe reads as one. The code that
@@ -1468,17 +1468,26 @@ question needs:
 | display match's re-decision (`presence_released_since`) | the falling edge of what presence reads | the same |
 
 Each of the monitor's reads runs off the runtime's threads (`spawn_blocking`), the first one included, since WTS can
-answer slowly while sessions change; a read that does not return reads as a failed probe, with one WARN, and the
-monitor goes on. `lock_on_end`'s `auto` awaits its reading the same way before a session goes live. One lock or
-unlock can log two `lock_state: transition observed` lines and force two keyframes about one poll apart, when WTS and
-the input desktop flip on different polls. That is not a flap.
+answer slowly while sessions change; a read that does not return reads as a failed probe, with one WARN for a run of
+them, and the monitor goes on, its next read 30 s on when the probe panicked. `lock_on_end`'s `auto` awaits its
+reading the same way before a session goes live. The signalling loop waits for those two readings, the monitor's
+first and `auto`'s, 5 s at most (`READ_BOUND`,
+[`lock_state.rs:96`](../agents/roomlerd/src/lock_state.rs#L96)): past it the monitor starts on a failed
+probe's row and its next poll reads again, `auto` reads nothing answered and so locks at the end, each logs one WARN
+with the bound and the caller, and the read is left to finish on its own. A poll's read in flight past 5 s logs one
+WARN, and the poll waits on for it. Consent's notice still reads on the signalling loop's own thread, as before
+FR-164. One lock or unlock can log two `lock_state: transition observed` lines and force two keyframes about one poll
+apart, when WTS and the input desktop flip on different polls. That is not a flap.
 
 **Reading it in the field.** These lines name the reading's source: `lock_on_end: decided at the session's start`
 (`lock=` and `source=`), `keep-busy: state` (`lock=`, `source=`), `display-match: not switched`, `display-match:
 switched host display mode` and `display-match: the screen is handed back` (`lock=`, `source=`), `consent prompt on a
 LOCKED host` (`source=`), `lock_state: monitor starting` and `lock_state: transition observed` (`console=`,
 `source=`), and `input: lock_state=Locked — suppressing input` (`source=`). `lock=` reads `locked`,
-`secure_desktop`, `unlocked` or `unknown`, and `-` where the decision read no lock at all.
+`secure_desktop`, `unlocked` or `unknown`, and `-` where the decision read no lock at all. A WTS that answers slowly
+shows as `lock_state: the monitor's first lock reading did not return within its bound`, `lock_state: a poll's lock
+reading has been in flight longer than its bound` or `lock_on_end: the lock reading at a session's start did not
+return within its bound` (`bound_ms=`, `caller=`).
 
 **The kill switch** is the device's own key `lock_from_session` (live, never pushed, set as `lock_on_end` is):
 `roomler config set lock_from_session false` gives every part the reading it had before FR-164 (the input desktop's
@@ -1491,9 +1500,10 @@ the service's environment (#3814). A change is logged as `lock_state: the consol
 
 **The guard.** Every raw probe is private to `lock_state`, and so are the pure functions that read their answers;
 `no_code_outside_lock_state_reads_a_raw_probe`
-([`lock_state.rs:2342`](../agents/roomlerd/src/lock_state.rs#L2342)) fails when any other file of the
-crate, or a file a `#[path]` pulls in from outside `src`, names one, the WTS session query or its session flags
-outside a comment, so a new caller cannot pick the other reading by accident.
+([`lock_state.rs:2702`](../agents/roomlerd/src/lock_state.rs#L2702)) fails when any other file of the
+crate, or a file a `#[path]` or an `include!` pulls in from outside `src`, names one, the WTS session query or its
+session flags outside a comment, so a new caller cannot pick the other reading by accident. It stops at a line it
+cannot read that way, so no file escapes it unread.
 
 ### 5.1e Ctrl+Alt+Del that reaches the lock screen (FR-97 P4a)
 
@@ -3418,7 +3428,7 @@ A Mac says the same since FR-97 P2d-1: its prompt (the panel, or the
 companion's) is drawn in the console user's session, out of sight while that
 session's screen is locked or another user has the console, and the GUI
 session's half reads both from the session dictionary
-([`lock_state.rs:1028-1049`](../agents/roomlerd/src/lock_state.rs#L1028-L1049)).
+([`lock_state.rs:1042-1063`](../agents/roomlerd/src/lock_state.rs#L1042-L1063)).
 A Linux host does not say it yet (§5.1d).
 
 `prompt_then_email` is "and", not "then" — the mail goes out at once. What is

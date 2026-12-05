@@ -245,7 +245,7 @@ established; the next occurrence will say which.
 
 ⚠️ **A dead end, recorded so nobody re-walks it:** keep-busy is not blocking a
 runtime worker. Its Windows host does `std::thread::sleep` while it settles and
-waits (`keep_busy/host_win.rs:118`, `:156`), but the engine runs on its own OS
+waits (`keep_busy/host_win.rs:120`, `:158`), but the engine runs on its own OS
 thread (`keep_busy/mod.rs:214`), so those sleeps hold no tokio worker. The
 correlation stands, unexplained.
 
