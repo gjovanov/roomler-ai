@@ -1372,11 +1372,11 @@ machine awake while a session is live, per OS:
 
 | | Windows | Linux | macOS |
 |---|---|---|---|
-| The lock signal | the lock state of the session the device shows, from WTS; the input desktop's name (`winsta0\Winlogon`) only when WTS cannot answer ([one lock state](#windows-one-lock-state-fr-164), FR-164) | logind's `LockedHint` for seat0's active session, polled every 2 s ([`lock_state.rs:1262`](../agents/roomlerd/src/lock_state.rs#L1262)); GNOME, KDE and light-locker set it | the session dictionary's `CGSSessionScreenIsLocked`, or another user on the console, polled every 2 s ([`lock_state.rs:1272`](../agents/roomlerd/src/lock_state.rs#L1272)); only the GUI session's half can ask, so the root half says nothing |
+| The lock signal | the lock state of the session the device shows, from WTS; the input desktop's name (`winsta0\Winlogon`) only when WTS cannot answer ([one lock state](#windows-one-lock-state-fr-164), FR-164) | logind's `LockedHint` for seat0's active session, polled every 2 s ([`lock_state.rs:1275`](../agents/roomlerd/src/lock_state.rs#L1275)); GNOME, KDE and light-locker set it | the session dictionary's `CGSSessionScreenIsLocked`, or another user on the console, polled every 2 s ([`lock_state.rs:1285`](../agents/roomlerd/src/lock_state.rs#L1285)); only the GUI session's half can ask, so the root half says nothing |
 | What the session does | paints the "Host locked" overlay and suppresses input: the worker can neither capture nor inject there | **nothing**: the lock screen is captured like any other screen, and input reaches it | **nothing**: no overlay, and input is not suppressed |
 | `rc:host_locked` | `{locked}` | `{locked, input: "passes"}` ([`peer.rs:10939`](../agents/roomlerd/src/peer.rs#L10939)), retried until the control DC carries it | `{locked, input: "unknown"}`, the same way: whether the lock screen's password field takes injected keys is not measured |
 | The viewer's chip | "input is suppressed" | "Your input reaches it, so you can type the password to unlock" | "The remote host is on its lock screen.", claiming neither way ([`useRemoteControl.ts:1634`](../ui/src/composables/useRemoteControl.ts#L1634) `hostLockedChipTitle`) |
-| A request that waits for consent | `rc:consent.pending{host_locked}` (FR-34, §11.2) | not yet: the read is a `loginctl` run, which does not belong on the signalling loop | `rc:consent.pending{host_locked}`, from the same session dictionary ([`lock_state.rs:1214-1235`](../agents/roomlerd/src/lock_state.rs#L1214-L1235)) |
+| A request that waits for consent | `rc:consent.pending{host_locked}` (FR-34, §11.2) | not yet: the read is a `loginctl` run, which does not belong on the signalling loop | `rc:consent.pending{host_locked}`, from the same session dictionary ([`lock_state.rs:1227-1248`](../agents/roomlerd/src/lock_state.rs#L1227-L1248)) |
 | Holding the machine awake while a session is live (FR-55) | `PowerCreateRequest` | a logind **block** inhibitor ([`power.rs:948`](../agents/roomlerd/src/power.rs#L948)): `sleep:idle` for a root daemon, `idle` only for a per-user one | `IOPMAssertion` |
 
 ⚠️ **The Linux and macOS hints are advisory and never the pump's `LockState`.**
@@ -1411,7 +1411,7 @@ run is live.
 #### Windows: one lock state (FR-164)
 
 "Is the console locked" has one answer on a device, for every part of the agent that asks it:
-`lock_state::console_lock` ([`lock_state.rs:609`](../agents/roomlerd/src/lock_state.rs#L609)).
+`lock_state::console_lock` ([`lock_state.rs:622`](../agents/roomlerd/src/lock_state.rs#L622)).
 It reads the lock state of the session the device shows from WTS first, whatever window station the caller runs on:
 the daemon's own session, or the console's for a daemon in session 0, by the daemon's one definition
 (`localapi::screen_session`). A per-user install used over Remote Desktop so reads the session it runs in, not the one
@@ -1442,15 +1442,15 @@ Who asks, what each asks, and what each does when nothing answers:
 
 | Caller | Its question | It reads | `source=none` |
 |---|---|---|---|
-| `lock_on_end`'s `auto` (FR-99) | locked, or a secure desktop; and nobody at the computer | `console_lock_or_secure_desktop` through presence ([`lock_on_end.rs:476`](../agents/roomlerd/src/lock_on_end.rs#L476); at a session's start, from its kind's read in flight, [`lock_on_end.rs:493`](../agents/roomlerd/src/lock_on_end.rs#L493)), and a person's idle time from presence's tracker, which leaves out the controller's input and keep busy's moves ([`lock_on_end.rs:441`](../agents/roomlerd/src/lock_on_end.rs#L441)) | locks when the session ends |
+| `lock_on_end`'s `auto` (FR-99) | locked, or a secure desktop; and nobody at the computer | `console_lock_or_secure_desktop` through presence ([`lock_on_end.rs:479`](../agents/roomlerd/src/lock_on_end.rs#L479); at a session's start, from its kind's read in flight, [`lock_on_end.rs:496`](../agents/roomlerd/src/lock_on_end.rs#L496)), and a person's idle time from presence's tracker, which leaves out the controller's input and keep busy's moves ([`lock_on_end.rs:444`](../agents/roomlerd/src/lock_on_end.rs#L444)) | locks when the session ends |
 | keep busy (FR-92) | the lock screen or a secure desktop | `console_lock_or_secure_desktop` ([`keep_busy/host_win.rs:88`](../agents/roomlerd/src/keep_busy/host_win.rs#L88)) | waits as `locked` |
 | presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:345`](../agents/roomlerd/src/presence.rs#L345)) | `Locked`: display match refuses and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (§11.2) | the console is locked | `console_lock` ([`signaling.rs:5774`](../agents/roomlerd/src/signaling.rs#L5774)), on a task of its own (`tell_if_locked`, [`signaling.rs:9934`](../agents/roomlerd/src/signaling.rs#L9934)) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | the console is locked, then its own desktop question | `console_lock` ([`gpu_cross.rs:435`](../agents/roomlerd/src/system_context/gpu_cross.rs#L435)) | waits: `the console's lock cannot be read (source=none)` |
-| the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:873`](../agents/roomlerd/src/lock_state.rs#L873)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
+| the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:886`](../agents/roomlerd/src/lock_state.rs#L886)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
 
 The three callers that ask about a secure desktop too read `console_lock_or_secure_desktop`
-([`lock_state.rs:815`](../agents/roomlerd/src/lock_state.rs#L815)): the lock from
+([`lock_state.rs:828`](../agents/roomlerd/src/lock_state.rs#L828)): the lock from
 `console_lock`, and the input desktop only while the console reads unlocked, once for both questions. That
 secure-desktop question reads this process's own input desktop on any window station, as before FR-164: off `WinSta0`
 a good probe never sees a secure desktop, and a failed probe reads as one. The code that
@@ -1468,24 +1468,29 @@ question needs:
 | display match's re-decision (`presence_released_since`) | the falling edge of what presence reads | the same |
 
 **One read in flight per kind (P2a).** WTS can answer slowly while sessions change, and a call into it may not return
-at all. So every lock reading runs on a thread of its own, never on a runtime worker thread, and each kind of reading
-(one per caller: `auto`, keep busy, presence, the monitor, consent's notice, the cross-adapter trigger) has one read in
-flight in the process at most, across sessions
-([`lock_state.rs:1763`](../agents/roomlerd/src/lock_state.rs#L1763)). A read that finds a fresh one of its kind joins
-it and takes its answer. Each caller waits 5 s at most (`READ_BOUND`,
-[`lock_state.rs:110`](../agents/roomlerd/src/lock_state.rs#L110)), on its own thread or, on the runtime, with no thread
-held, and past that reads what it reads when nothing answered, with one WARN; the read finishes on its own thread.
+at all. So no lock reading runs on a runtime worker thread, and each kind of reading (one per caller: `auto`, keep
+busy, presence, the monitor, consent's notice, the cross-adapter trigger) has one read in flight in the process at
+most, across sessions ([`lock_state.rs:1928`](../agents/roomlerd/src/lock_state.rs#L1928)). A kind's reads run one at
+a time on its reader, one thread named `lock-read` that is reused from read to read
+([`lock_state.rs:1990`](../agents/roomlerd/src/lock_state.rs#L1990)). A reader with no read for 30 s (`IDLE`) ends,
+and the kind's next read starts a new one, so a kind that reads holds one thread and a kind that has stopped reading
+holds none. A reader decides to end, and a read is handed to it, under the same lock, so no read is lost to a reader
+that is ending. A read that finds a fresh one of its kind joins it and takes its answer. Each caller waits 5 s at most
+(`READ_BOUND`, [`lock_state.rs:116`](../agents/roomlerd/src/lock_state.rs#L116)), on its own thread or, on the
+runtime, with no thread held, and past that reads what it reads when nothing answered; the read finishes on its kind's
+reader. A read whose kind's reader cannot start, because the OS gives no thread, reads as before P2a, that read alone
+([`lock_state.rs:2145`](../agents/roomlerd/src/lock_state.rs#L2145)).
 
 ```mermaid
 flowchart TD
     R["a lock reading of one kind"] --> S{"lock_one_flight on?"}
-    S -- "off: the kill switch" --> O["as before P2a: on its caller's thread,<br/>or on a thread of its own for the monitor, auto and consent"]
+    S -- "off: the kill switch" --> O["as before P2a, with no reader: on its caller's thread,<br/>or on the blocking pool for the monitor, auto and consent"]
     S -- "on: the default" --> F{"a read of its kind in flight?"}
-    F -- "none" --> N["start one, on a thread of its own"]
+    F -- "none" --> N["start one, on the kind's reader,<br/>which starts if the kind has none"]
     F -- "yes, for less than STALE (30 s)" --> J["join it"]
     F -- "yes, for STALE or longer" --> C{"STALE_CAP (2) reads of its kind parked already?"}
-    C -- "no" --> P["park it, still in flight, and start another"]
-    C -- "yes" --> L["start nothing: answer at once as past the bound,<br/>until a parked read returns"]
+    C -- "no" --> P["park it, still in flight, with its reader,<br/>and start another on a new reader"]
+    C -- "yes" --> L["start none: nothing answered at once,<br/>until a parked read returns"]
     N --> W["wait READ_BOUND (5 s) at most"]
     J --> W
     P --> W
@@ -1495,21 +1500,24 @@ flowchart TD
 
 | Caller | It waits | Past its bound, or after a read whose probe panicked |
 |---|---|---|
-| the monitor's first read | 5 s, on the runtime ([`lock_state.rs:1383`](../agents/roomlerd/src/lock_state.rs#L1383)) | starts on a failed probe's row, with one WARN; its polls join the read still in flight |
-| the monitor's poll | 5 s, then on to the read's ceiling, on the runtime ([`lock_state.rs:1489`](../agents/roomlerd/src/lock_state.rs#L1489)) | one WARN per run of slow reads, and the row keeps its last value; at the ceiling the next poll starts or joins a fresh read; after a panicked read, a failed probe's row and a next read 30 s on |
-| `auto` at a session's start | 5 s, on the runtime ([`lock_on_end.rs:228`](../agents/roomlerd/src/lock_on_end.rs#L228)), which the signalling loop awaits before the session goes live | nothing answered: it locks when the session ends, with one WARN |
+| the monitor's first read | 5 s, on the runtime ([`lock_state.rs:1479`](../agents/roomlerd/src/lock_state.rs#L1479)) | starts on a failed probe's row, with one WARN; its polls join the read still in flight. At the cap, that row with no WARN of its own |
+| the monitor's poll | 5 s, then on to the read's ceiling, on the runtime ([`lock_state.rs:1533`](../agents/roomlerd/src/lock_state.rs#L1533)) | one WARN per run of slow reads, and the row keeps its last value; at the ceiling the next poll starts or joins a fresh read; after a panicked read, a failed probe's row and a next read 30 s on |
+| `auto` at a session's start | 5 s, on the runtime ([`lock_on_end.rs:230`](../agents/roomlerd/src/lock_on_end.rs#L230)), which the signalling loop awaits before the session goes live | nothing answered: it locks when the session ends, with one WARN; at the cap, with no WARN of its own |
 | consent's notice | 5 s, on a task of its own, while the signalling loop goes on ([`signaling.rs:9934`](../agents/roomlerd/src/signaling.rs#L9934)) | no notice: it is advisory |
-| presence (and display match through it), keep busy, the cross-adapter trigger | 5 s, on their own thread ([`lock_state.rs:1928`](../agents/roomlerd/src/lock_state.rs#L1928)) | nothing answered, `source=none`: each by its own rule in the caller table above |
+| presence (and display match through it), keep busy, the cross-adapter trigger | 5 s, on their own thread ([`lock_state.rs:2195`](../agents/roomlerd/src/lock_state.rs#L2195)) | nothing answered, `source=none`: each by its own rule in the caller table above |
 
-A read in flight for `STALE`, 30 s ([`lock_state.rs:1567`](../agents/roomlerd/src/lock_state.rs#L1567)), takes no
-more joiners: the next read of its kind starts another, and the stuck one stays parked until it returns, when it lands
-nothing for anyone and frees its place. At most `STALE_CAP`, 2
-([`lock_state.rs:1573`](../agents/roomlerd/src/lock_state.rs#L1573)), stay parked per kind. The thread bound stays
-1 + `STALE_CAP` per kind. A kind stops reading only while all of its 1 + `STALE_CAP` reads are stuck, and it reads
-again as soon as any of them returns. Monitors of either arm can join one read: it reads WTS and the input desktop's
-name the same way for both, and each monitor sets its own arm on the answer it takes. One lock or unlock can log two
-`lock_state: transition observed` lines and force two keyframes about one poll apart, when WTS and the input desktop
-flip on different polls. That is not a flap.
+A read in flight for `STALE`, 30 s ([`lock_state.rs:1641`](../agents/roomlerd/src/lock_state.rs#L1641)), takes no
+more joiners: it stays parked, with its reader, and the next read of its kind starts another on a new reader. When the
+parked read returns it frees its place and lands for the callers still waiting on it, and its reader ends. At most
+`STALE_CAP`, 2 ([`lock_state.rs:1648`](../agents/roomlerd/src/lock_state.rs#L1648)), stay parked per kind; with that
+many, and the kind's own read past its ceiling too, no read starts, and each caller reads nothing answered at once,
+until one of them returns. So a kind whose reads answer holds one thread, an idle kind none, and a WTS that never
+answers 1 + `STALE_CAP` busy threads per kind at most. A kind stops reading only while all of its 1 + `STALE_CAP` reads
+are stuck, and it reads again as soon as any of them returns. A session that starts while its kind's read is past its
+bound waits for that read, or for its ceiling. Monitors of either arm can join one read: it reads WTS and the input
+desktop's name the same way for both, and each monitor sets its own arm on the answer it takes. One lock or unlock can
+log two `lock_state: transition observed` lines and force two keyframes about one poll apart, when WTS and the input
+desktop flip on different polls. That is not a flap.
 
 **Reading it in the field.** These lines name the reading's source: `lock_on_end: decided at the session's start`
 (`lock=` and `source=`), `keep-busy: state` (`lock=`, `source=`), `display-match: not switched`, `display-match:
@@ -1520,10 +1528,15 @@ LOCKED host` (`source=`), `lock_state: monitor starting` and `lock_state: transi
 shows as `lock_state: the monitor's first lock reading did not return within its bound`, `lock_state: a poll's lock
 reading has been in flight longer than its bound` or `lock_on_end: the lock reading at a session's start did not
 return within its bound` (`bound_ms=`, `caller=`), and for every other caller as `lock_state: a lock reading has been
-in flight longer than its caller's bound` (`bound_ms=`, `caller=`). One that does not return shows as `lock_state: a
-lock reading has been in flight past its ceiling` (`after_ms=`, `parked=`), then, at the cap, `lock_state: this
-kind's lock readings past their ceiling are at their cap` (`parked=`, `stale_ms=`), and when a parked read returns,
-`lock_state: a lock reading past its ceiling returned` at INFO.
+in flight longer than its caller's bound` (`bound_ms=`, `caller=`), once per run of such reads, which a read that
+answers within its bound ends. One that does not return shows as `lock_state: a lock reading has been in flight past
+its ceiling` (`after_ms=`, `parked=`), and when a parked read returns, `lock_state: a lock reading past its ceiling
+returned` at INFO. At the cap the one line is `lock_state: this kind's lock readings past their ceiling are at their
+cap; no reading starts, and each reads as nothing answered, until one of them returns` (`caller=`, `parked=`,
+`stale_ms=`), once per run: each caller then does what the caller table's `source=none` column says, the monitor's
+poll keeps its row, and no caller adds a line that says a bound was missed. A reader that cannot start shows as
+`lock_state: a lock reading could not start its kind's reader` (`caller=`, `error=`), once per run, until a reader
+starts.
 
 **The kill switch** is the device's own key `lock_from_session` (live, never pushed, set as `lock_on_end` is):
 `roomler config set lock_from_session false` gives every part the reading it had before FR-164 (the input desktop's
@@ -1535,17 +1548,18 @@ wins when set, but only in a process whose own environment carries it: on Window
 the service's environment (#3814). A change is logged as `lock_state: the console's lock is read …`.
 
 P2a's reads have a switch of their own, the device's key `lock_one_flight`
-([`lock_state.rs:520`](../agents/roomlerd/src/lock_state.rs#L520)), set and gated as `lock_from_session` is:
-`roomler config set lock_one_flight false` gives back the reads as they were before P2a (a read asked on a thread runs
-on that thread, as long as it takes; the monitor's, `auto`'s and consent's each run on a thread of their own, waited
-for their bound, never joined), and `roomler config clear lock_one_flight` gives P2a's back.
+([`lock_state.rs:532`](../agents/roomlerd/src/lock_state.rs#L532)), set and gated as `lock_from_session` is:
+`roomler config set lock_one_flight false` gives back the reads as they were before P2a, with no reader (a read asked
+on a thread runs on that thread, as long as it takes; the monitor's, `auto`'s and consent's run on the blocking pool,
+waited for their bound, never joined, and the monitor's poll waits on for its read as long as it takes), and
+`roomler config clear lock_one_flight` gives P2a's back.
 `ROOMLERD_LOCK_ONE_FLIGHT=0` wins when set, read directly as `ROOMLERD_LOCK_FROM_SESSION` is. A change is logged as
 `lock_state: each kind of lock reading shares one reading in flight` or `lock_state: every lock reading is a reading
 of its own, as before P2a (the kill switch)`, so a daemon that starts with it off says so once.
 
 **The guard.** Every raw probe is private to `lock_state`, and so are the pure functions that read their answers;
 `no_code_outside_lock_state_reads_a_raw_probe`
-([`lock_state.rs:4189`](../agents/roomlerd/src/lock_state.rs#L4189)) fails when any other file of the
+([`lock_state.rs:5187`](../agents/roomlerd/src/lock_state.rs#L5187)) fails when any other file of the
 crate, or a file a `#[path]` or an `include!` pulls in from outside `src`, names one, the WTS session query or its
 session flags outside a comment, so a new caller cannot pick the other reading by accident. It stops at a line it
 cannot read that way, so no file escapes it unread.
@@ -3473,7 +3487,7 @@ A Mac says the same since FR-97 P2d-1: its prompt (the panel, or the
 companion's) is drawn in the console user's session, out of sight while that
 session's screen is locked or another user has the console, and the GUI
 session's half reads both from the session dictionary
-([`lock_state.rs:1214-1235`](../agents/roomlerd/src/lock_state.rs#L1214-L1235)).
+([`lock_state.rs:1227-1248`](../agents/roomlerd/src/lock_state.rs#L1227-L1248)).
 A Linux host does not say it yet (§5.1d).
 
 `prompt_then_email` is "and", not "then" — the mail goes out at once. What is
@@ -3835,12 +3849,12 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 
 | Test | Shows |
 |---|---|
-| `an_rc_verdict_leaves_at_the_windows_end_whatever_the_surfaces_take` ([`signaling.rs:11866`](../agents/roomlerd/src/signaling.rs#L11866)) | with the surfaces held to each OS's worst case above, the `rc:consent` reaches the stood-in hub at the window's end, before `window + CONSENT_VERDICT_GRACE`, saying `no_prompt_surface` |
-| `surfaces_still_going_up_at_the_windows_end_count_as_shown` ([`:11937`](../agents/roomlerd/src/signaling.rs#L11937)) | surfaces slower than the window do not hold the verdict; it says `timeout` |
-| `an_answer_given_while_the_surfaces_go_up_decides_at_once` ([`:11979`](../agents/roomlerd/src/signaling.rs#L11979)) | an Approve or a Deny at 1 s, with the surfaces held 11 s, decides at once |
-| `an_auto_grant_logs_no_surfaces_going_up_and_is_granted_as_before` ([`:12027`](../agents/roomlerd/src/signaling.rs#L12027)) | #4016: a question that asked no surface logs no "still going up" line, and is granted as before |
-| `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:12077`](../agents/roomlerd/src/signaling.rs#L12077)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
-| `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12151`](../agents/roomlerd/src/signaling.rs#L12151)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
+| `an_rc_verdict_leaves_at_the_windows_end_whatever_the_surfaces_take` ([`signaling.rs:11869`](../agents/roomlerd/src/signaling.rs#L11869)) | with the surfaces held to each OS's worst case above, the `rc:consent` reaches the stood-in hub at the window's end, before `window + CONSENT_VERDICT_GRACE`, saying `no_prompt_surface` |
+| `surfaces_still_going_up_at_the_windows_end_count_as_shown` ([`:11940`](../agents/roomlerd/src/signaling.rs#L11940)) | surfaces slower than the window do not hold the verdict; it says `timeout` |
+| `an_answer_given_while_the_surfaces_go_up_decides_at_once` ([`:11982`](../agents/roomlerd/src/signaling.rs#L11982)) | an Approve or a Deny at 1 s, with the surfaces held 11 s, decides at once |
+| `an_auto_grant_logs_no_surfaces_going_up_and_is_granted_as_before` ([`:12030`](../agents/roomlerd/src/signaling.rs#L12030)) | #4016: a question that asked no surface logs no "still going up" line, and is granted as before |
+| `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:12080`](../agents/roomlerd/src/signaling.rs#L12080)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
+| `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12154`](../agents/roomlerd/src/signaling.rs#L12154)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50
@@ -6182,7 +6196,7 @@ session not yet live, and an external one, end as before FR-138.
 | `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2429`); `arm_key_rotated_closes_every_peer` (`:2430`) |
 | a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2977`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
 | each row above | each arm is the loop's one call into the table, and nothing else closes the connection's peers | `every_arm_of_the_connection_ends_through_the_table` (`agents/roomlerd/src/session_table.rs:2474`) |
-| a session not yet live: a consent prompt or an offer in flight | ends at the socket loss, as before (#2416): the server ends it, and the device withdraws its prompt | `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1049`); `a_prompt_whose_socket_closes_is_withdrawn` (`agents/roomlerd/src/signaling.rs:11737`) |
+| a session not yet live: a consent prompt or an offer in flight | ends at the socket loss, as before (#2416): the server ends it, and the device withdraws its prompt | `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1049`); `a_prompt_whose_socket_closes_is_withdrawn` (`agents/roomlerd/src/signaling.rs:11740`) |
 | an external session (FR-52, D3) | built with no link, so it closes at every exit. The server ends it at the drop and refuses a claim of it | `an_external_session_is_built_without_a_link` (`agents/roomlerd/src/session_table.rs:3428`); `a_delegated_or_external_session_closes_at_a_transient_exit` (`:2590`); `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1049`); `a_claim_of_an_external_session_is_refused` (`crates/tests/src/rc_resume_pd_tests.rs:379`) |
 
 ⚠️ **The rollback floor.** Production has written `session_detached` and `session_resumed` since P3 turned the window
@@ -6844,9 +6858,9 @@ viewer reads `error` as a reason to ask again with a fresh request (`isRetryable
 Each property has a cell, written first: in process, against the real signalling loop and a stand-in control plane
 that takes each dial as a connection of its own (`agents/roomlerd/src/session_setup_cells.rs`), at the store with an
 explicit clock (`session_setup::tests`, and `a_setup_from_the_daemons_params_waits_out_the_longest_consent_window`,
-`agents/roomlerd/src/signaling.rs:10293`), and over the exits' arms
+`agents/roomlerd/src/signaling.rs:10296`), and over the exits' arms
 (`only_a_removed_device_or_a_sleep_clears_the_setups_and_every_other_exit_sweeps`,
-`agents/roomlerd/src/signaling.rs:10198`: the five clears, each beside its exit's teardown and none elsewhere, a
+`agents/roomlerd/src/signaling.rs:10201`: the five clears, each beside its exit's teardown and none elsewhere, a
 refused token that sweeps, a key rotation that does not clear, the sweep after every connection, and a replaced
 connection that keeps them).
 
@@ -9218,13 +9232,13 @@ otherwise keep (§11.16). The reconnect is the same either way.
   it, so a loop held by one wedged send keeps none. The exits read
   the larger of it and the keepalive's overdue time, and the floor
   still applies to the result. The tests are
-  `a_session_reset_during_a_freeze_names_the_pause` (`agents/roomlerd/src/signaling.rs:12490`),
-  `a_reset_after_the_thaw_tick_names_the_remembered_pause` (`:12578`),
-  `a_reset_with_no_remembered_pause_keeps_its_error` (`:12614`),
-  `an_on_time_tick_forgets_the_pause` (`:12627`),
-  `a_session_starts_with_no_remembered_pause` (`:12648`),
-  `a_session_reset_while_running_keeps_its_error` (`:12659`) and
-  `the_pause_floor_matches_the_rx_deadline_line` (`:12686`).
+  `a_session_reset_during_a_freeze_names_the_pause` (`agents/roomlerd/src/signaling.rs:12493`),
+  `a_reset_after_the_thaw_tick_names_the_remembered_pause` (`:12581`),
+  `a_reset_with_no_remembered_pause_keeps_its_error` (`:12617`),
+  `an_on_time_tick_forgets_the_pause` (`:12630`),
+  `a_session_starts_with_no_remembered_pause` (`:12651`),
+  `a_session_reset_while_running_keeps_its_error` (`:12662`) and
+  `the_pause_floor_matches_the_rx_deadline_line` (`:12689`).
 - **In the field** (the same lab guest). In the 40 rounds of 70 s,
   `/derp` tripped 3 times and read "did not run" each time, while the
   control WS's 80 s and the relay's 90 s deadlines never tripped. In
