@@ -1679,6 +1679,11 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-164 — only a set OF `lock_from_session` (equality, never a
+        // prefix) re-seeds how the console's lock is read, as `files_dir`'s
+        // rule below (#2886): a hand edit of the file is picked up at the next
+        // start, as every other key's.
+        let reseed_lock = key == "lock_from_session";
         let key = key.to_string();
         let value = value.map(str::to_string);
         let reseed_files = files.is_some();
@@ -1740,6 +1745,12 @@ impl LocalApiState for DaemonState {
                 // FR-99 P3 — and the lock-on-end policy: the next session's
                 // start reads it. The console gate on the key has already run.
                 crate::lock_on_end::set_device_policy(cfg.lock_on_end);
+                // FR-164 — and how the console's lock is read, at a set of
+                // that key only (`reseed_lock`): every lock reading from here
+                // on. The console gate on the key has already run.
+                if reseed_lock {
+                    crate::lock_state::adopt_from_session(cfg.lock_from_session);
+                }
                 // FR-108 — and display match's: the next request reads it.
                 // The console gate on the key has already run.
                 crate::display_match::set_device_policy(cfg.display_match);
@@ -4721,6 +4732,92 @@ pub(crate) mod tests {
         let after = st.status().files_dir;
         assert!(after.is_some(), "the default ladder names a folder");
         assert_ne!(after.as_deref(), Some(spelled.as_str()));
+    }
+
+    /// FR-164 — `lock_from_session` is live, and only a set OF it moves the
+    /// switch (as `files_dir`'s, #2886). A local `ConfigSet` of the key
+    /// changes how every part reads the console's lock from the next reading
+    /// on, with no restart, and a cleared key reads the session's own state
+    /// first again. A set of another key leaves the switch where it is, even
+    /// on a daemon whose file leaves the key unset. With
+    /// `ROOMLERD_LOCK_FROM_SESSION` unset (CI) each set of the key moves the
+    /// reading; a process that carries the variable reads the variable's
+    /// value through every set, because it wins.
+    #[tokio::test]
+    async fn config_set_lock_from_session_is_live_and_no_other_set_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = |path: std::path::PathBuf, rx, tag: &str| {
+            crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+            DaemonState::new(
+                "aid".into(),
+                "host".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                rx,
+                consent_broker(tag),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_config_persist(path, Arc::new(tokio::sync::Mutex::new(())))
+        };
+        let path = dir.path().join("config.toml");
+        let (_tx, rx) = watch::channel(view());
+        let st = daemon(path.clone(), rx, "lock-from-session");
+        let (_other_tx, other_rx) = watch::channel(view());
+        let other = daemon(
+            dir.path().join("other.toml"),
+            other_rx,
+            "lock-from-session-other",
+        );
+        let env = tunnel_core::env::node_env("LOCK_FROM_SESSION");
+        let reads = |device: Option<bool>| match env.as_deref() {
+            None => device.unwrap_or(true),
+            Some(v) => tunnel_core::env::flag_value(Some(v), true),
+        };
+        for (value, device) in [
+            (Some("false"), Some(false)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+        ] {
+            match st.config_set("lock_from_session", value).await {
+                Response::ConfigUpdated { entry } => {
+                    assert!(!entry.restart_required, "lock_from_session is live");
+                }
+                other => panic!("expected ConfigUpdated, got {other:?}"),
+            }
+            assert_eq!(
+                crate::config::load(&path).unwrap().lock_from_session,
+                device
+            );
+            assert_eq!(
+                crate::lock_state::from_session(),
+                reads(device),
+                "set {value:?}"
+            );
+        }
+        // A set of another key, on a daemon whose file leaves the key unset,
+        // does not move the switch.
+        match other
+            .config_set("local_restart_enabled", Some("true"))
+            .await
+        {
+            Response::ConfigUpdated { .. } => {}
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(
+            crate::lock_state::from_session(),
+            reads(Some(false)),
+            "a set of another key moved the switch"
+        );
+        // Cleared: the session's own state first again.
+        match st.config_set("lock_from_session", None).await {
+            Response::ConfigUpdated { entry } => assert_eq!(entry.value, None),
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(crate::config::load(&path).unwrap().lock_from_session, None);
+        assert_eq!(crate::lock_state::from_session(), reads(None));
     }
 
     #[test]

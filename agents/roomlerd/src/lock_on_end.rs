@@ -134,28 +134,142 @@ pub fn effective_policy(device: LockOnEnd, ask: Option<LockOnEnd>) -> LockOnEnd 
     ask.map_or(device, |a| device.stricter(a))
 }
 
-/// Each session's ask, from its request until it goes live.
-fn asks() -> &'static Mutex<HashMap<ObjectId, LockOnEnd>> {
-    static ASKS: OnceLock<Mutex<HashMap<ObjectId, LockOnEnd>>> = OnceLock::new();
-    ASKS.get_or_init(Default::default)
+// ── The session's start (FR-164) ────────────────────────────────────────────
+
+/// What a session's start decides with, read before it goes live: the policy
+/// it runs under, its ask (P3b) and, under `auto`, what was found then, with
+/// the lock reading's words: what was read (`locked`, `secure_desktop`,
+/// `unlocked`, `unknown`) and which reading answered (`wts`, `desktop`,
+/// `hint`, `none`); `-` when nothing was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Start {
+    policy: LockOnEnd,
+    ask: Option<LockOnEnd>,
+    found: Found,
+    lock: &'static str,
+    source: &'static str,
 }
 
-/// Record a session's ask before it goes live. `None` asks nothing, and
-/// forgets an earlier ask for the same session.
-pub fn set_session_ask(session: ObjectId, ask: Option<LockOnEnd>) {
-    let mut a = asks().lock().unwrap_or_else(|p| p.into_inner());
-    match ask {
-        Some(l) => {
-            a.insert(session, l);
+/// Nothing read: only `auto` reads anything at a session's start.
+const NOT_READ: (Found, &str, &str) = (
+    Found {
+        locked: false,
+        unattended: false,
+    },
+    "-",
+    "-",
+);
+
+impl Start {
+    /// Read on this thread, for a session that went live with nothing read
+    /// before it (the curtain's field check and the tests show a session
+    /// directly); it carries no ask.
+    fn read_here() -> Start {
+        let policy = device_policy();
+        let (found, lock, source) = if policy == LockOnEnd::Auto {
+            probe_found()
+        } else {
+            NOT_READ
+        };
+        Start {
+            policy,
+            ask: None,
+            found,
+            lock,
+            source,
         }
-        None => {
-            a.remove(&session);
+    }
+
+    /// Read for an async caller, off the runtime's threads
+    /// ([`read_off_runtime`]).
+    async fn read(ask: Option<LockOnEnd>) -> Start {
+        let policy = effective_policy(device_policy(), ask);
+        let (found, lock, source) =
+            read_off_runtime(policy, crate::lock_state::READ_BOUND, probe_found).await;
+        Start {
+            policy,
+            ask,
+            found,
+            lock,
+            source,
         }
     }
 }
 
-fn take_session_ask(session: &ObjectId) -> Option<LockOnEnd> {
-    asks()
+/// What `auto` needs at a session's start, read under `policy` through
+/// `probe`: nothing under `never` or `always`, and under `auto` through
+/// `spawn_blocking`, waited for `bound` at most. The reading asks WTS
+/// (loginctl on Linux), which can answer slowly while sessions change: a
+/// runtime worker thread must not wait on it, and the signalling loop that
+/// awaits this waits no longer than `bound`. A reading that did not return in
+/// time, or at all (its probe panicked), is nothing answered (D3): read as
+/// locked, so `auto` locks at the end. One past the bound is left to finish
+/// on its own: its handle drops with the timeout.
+async fn read_off_runtime<F>(
+    policy: LockOnEnd,
+    bound: Duration,
+    probe: F,
+) -> (Found, &'static str, &'static str)
+where
+    F: FnOnce() -> (Found, &'static str, &'static str) + Send + 'static,
+{
+    if policy != LockOnEnd::Auto {
+        return NOT_READ;
+    }
+    match tokio::time::timeout(bound, tokio::task::spawn_blocking(probe)).await {
+        Ok(Ok(read)) => read,
+        Ok(Err(e)) => {
+            warn!(error = %e, "lock_on_end: the lock reading at a session's start did not return; read as nothing answered");
+            nothing_answered()
+        }
+        Err(_) => {
+            warn!(
+                bound_ms = bound.as_millis() as u64,
+                caller = ?crate::lock_state::Caller::LockOnEnd,
+                "lock_on_end: the lock reading at a session's start did not return within its bound; read as nothing answered"
+            );
+            nothing_answered()
+        }
+    }
+}
+
+/// Nothing answered at a session's start (D3), as `auto` reads it: locked, so
+/// the end locks.
+fn nothing_answered() -> (Found, &'static str, &'static str) {
+    let lock = crate::lock_state::LockedOrSecure::UNREAD;
+    (
+        found_from(lock, None),
+        lock.state_word(),
+        lock.source_word(),
+    )
+}
+
+/// Each session's start, from its request until it goes live.
+fn starts() -> &'static Mutex<HashMap<ObjectId, Start>> {
+    static STARTS: OnceLock<Mutex<HashMap<ObjectId, Start>>> = OnceLock::new();
+    STARTS.get_or_init(Default::default)
+}
+
+/// Read a session's start before it goes live, with its ask (`None` asks
+/// nothing). The async caller awaits the reading here, and the session's
+/// start ([`session_started`]) takes what it found, synchronously with the
+/// session going live, so no end can come between the two. A second read for
+/// the same session replaces the first; an end before the session went live
+/// drops it.
+pub async fn read_start(session: ObjectId, ask: Option<LockOnEnd>) {
+    let start = Start::read(ask).await;
+    stash(session, start);
+}
+
+fn stash(session: ObjectId, start: Start) {
+    starts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(session, start);
+}
+
+fn take_start(session: &ObjectId) -> Option<Start> {
+    starts()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(session)
@@ -223,29 +337,54 @@ fn tracker() -> &'static Tracker {
 
 // ── The production hooks (the indicator's show and hide) ────────────────────
 
-/// The session went live: read the policy (the owner's, made stricter by the
-/// session's ask, if any), and what `auto` needs, now.
+/// The session went live: its policy (the owner's, made stricter by the
+/// session's ask, if any) and what `auto` needs, as read before it went live
+/// ([`read_start`]), or read now when nothing was. The decision is recorded
+/// here, synchronously with the session going live.
 pub fn session_started(session: ObjectId) {
-    let ask = take_session_ask(&session);
-    let policy = effective_policy(device_policy(), ask);
-    let found = if policy == LockOnEnd::Auto {
-        probe_found()
-    } else {
-        Found::default()
-    };
+    let Start {
+        policy,
+        ask,
+        found,
+        lock,
+        source,
+    } = take_start(&session).unwrap_or_else(Start::read_here);
+    // FR-164 — with the lock reading's words (`lock=`, `source=`; [`Start`]).
     if policy != LockOnEnd::Never {
         info!(%session, ?policy, ?ask, locked = found.locked, unattended = found.unattended,
+            lock = %lock, source = %source,
             locks_at_end = wants_lock(policy, found), "lock_on_end: decided at the session's start");
     }
     tracker().started(session, policy, found);
+}
+
+/// FR-164 — what `auto` found, from one lock reading and presence's tracker.
+/// The lock as every caller reads it: locked, or input on a secure desktop
+/// (`lock_state::console_lock_or_secure_desktop`); when nothing could answer
+/// (D3), as locked, so the end locks. Nobody at the computer: no PERSON's
+/// input for [`UNATTENDED_AFTER`] ([`unattended`]).
+fn found_from(lock: crate::lock_state::LockedOrSecure, person_ms_ago: Option<u64>) -> Found {
+    Found {
+        locked: lock.held().unwrap_or(true),
+        unattended: unattended(person_ms_ago),
+    }
+}
+
+/// FR-164 AC3 — nobody at the computer: presence's tracker last saw a
+/// person's input at least [`UNATTENDED_AFTER`] ago. The session's idle clock
+/// moves for the controller's injections and for keep busy's own moves too;
+/// the tracker explains those, so neither is a person here. No person's input
+/// known (the idle clock could not be read) is never an empty chair.
+fn unattended(person_ms_ago: Option<u64>) -> bool {
+    person_ms_ago.is_some_and(|ago| ago >= UNATTENDED_AFTER.as_millis() as u64)
 }
 
 /// The session ended, by whatever path. Locks when this was the last live
 /// session and the decisions say so, on a thread of its own: the OS call may
 /// take a moment, and the session's teardown must not wait on it.
 pub fn session_ended(session: ObjectId) {
-    // An ask for a session that ended before it went live goes with it.
-    let _ = take_session_ask(&session);
+    // A start read for a session that ended before it went live goes with it.
+    let _ = take_start(&session);
     if tracker().ended(&session) {
         std::thread::spawn(move || match lock_now() {
             Ok(()) => {
@@ -260,31 +399,31 @@ pub fn session_ended(session: ObjectId) {
 
 /// A session that never went live (its answer never left).
 pub fn session_aborted(session: ObjectId) {
-    let _ = take_session_ask(&session);
+    let _ = take_start(&session);
     tracker().forget(&session);
 }
 
 // ── The platform ────────────────────────────────────────────────────────────
 
+/// What `auto` found at the start, with the lock reading's words. FR-164 —
+/// one reading through presence: the lock as every caller reads it, and the
+/// idle from presence's tracker, which tells a person's input from the
+/// machine's (AC3).
 #[cfg(target_os = "windows")]
-fn probe_found() -> Found {
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    let locked = crate::lock_state::probe_lock_state() == crate::lock_state::LockState::Locked;
-    let mut lii = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    // SAFETY: a stack LASTINPUTINFO with cbSize set, as the API requires.
-    // Both ticks are the same 32-bit millisecond counter, so the wrapping
-    // difference is the idle time even across a wrap.
-    let unattended = unsafe { GetLastInputInfo(&mut lii) } != 0
-        && u64::from(unsafe { GetTickCount() }.wrapping_sub(lii.dwTime))
-            >= UNATTENDED_AFTER.as_millis() as u64;
-    Found { locked, unattended }
+fn probe_found() -> (Found, &'static str, &'static str) {
+    match crate::presence::read_as(crate::lock_state::Caller::LockOnEnd) {
+        Some(r) => (
+            found_from(r.lock, r.person_ms_ago),
+            r.lock.state_word(),
+            r.lock.source_word(),
+        ),
+        // Presence samples on every Windows host; nothing read is nothing
+        // found.
+        None => (Found::default(), "-", "-"),
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(test)))]
 fn lock_now() -> Result<(), String> {
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     // SAFETY: no arguments; fails (FALSE) where there is no interactive
@@ -325,8 +464,8 @@ pub(crate) fn linux_session_hint(id: &str, property: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_found() -> Found {
-    match linux_active_session() {
+fn probe_found() -> (Found, &'static str, &'static str) {
+    let found = match linux_active_session() {
         Some(id) => Found {
             locked: linux_session_hint(&id, "LockedHint"),
             unattended: linux_session_hint(&id, "IdleHint"),
@@ -336,10 +475,13 @@ fn probe_found() -> Found {
             locked: false,
             unattended: true,
         },
-    }
+    };
+    // FR-164 — logind's hint answered.
+    let lock = crate::lock_state::LockedOrSecure::hint(found.locked);
+    (found, lock.state_word(), lock.source_word())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn lock_now() -> Result<(), String> {
     let id = linux_active_session().ok_or("seat0 has no active session to lock")?;
     let out = std::process::Command::new("loginctl")
@@ -357,13 +499,21 @@ fn lock_now() -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn probe_found() -> Found {
-    Found::default()
+fn probe_found() -> (Found, &'static str, &'static str) {
+    (Found::default(), "-", "-")
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", test)))]
 fn lock_now() -> Result<(), String> {
     Err("locking the screen is not supported on this platform yet".into())
+}
+
+/// A cell never locks the machine it runs on: a session's end in a cell (the
+/// indicator's cells end theirs) takes this stand-in, which locks nothing,
+/// whatever the owner's policy reads while it runs (another cell sets it).
+#[cfg(test)]
+fn lock_now() -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -394,6 +544,67 @@ mod tests {
         assert!(wants_lock(Auto, LOCKED));
         assert!(wants_lock(Auto, AWAY));
         assert!(!wants_lock(Auto, HERE));
+    }
+
+    /// FR-164 (D5) — `auto` finds the screen locked when the session this device
+    /// shows reports a lock, and when input is on a secure desktop while it reads
+    /// unlocked; when nothing could answer (D3), as locked, so the end locks.
+    #[test]
+    fn auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read() {
+        use crate::lock_state::{LockState, stand_in};
+        let recent = Some(1_000);
+        for (read, locked) in [
+            (stand_in::wts(LockState::Locked), true),
+            (stand_in::secure_desktop(), true),
+            (stand_in::nothing(false), true),
+            (stand_in::nothing(true), true),
+            (stand_in::wts(LockState::Unlocked), false),
+        ] {
+            let found = found_from(read, recent);
+            assert_eq!(found.locked, locked, "{read:?}");
+            assert_eq!(wants_lock(LockOnEnd::Auto, found), locked, "{read:?}");
+        }
+    }
+
+    /// FR-164 AC3 — `auto`'s idle is presence's: keep busy's own moves keep
+    /// the session's idle clock moving, and still leave the console
+    /// unattended; a person's input inside the window does not.
+    #[test]
+    fn keep_busy_s_moves_alone_leave_the_console_unattended() {
+        use crate::lock_state::{LockState, stand_in};
+        use crate::presence::Tracker;
+        let minute = 60_000u32;
+        let mut t = Tracker::default();
+        // The first reading is a person's.
+        t.observe(1_000, &[]);
+        // Keep busy moves the pointer once a minute for six minutes.
+        let mut tick = 1_000;
+        for _ in 0..6 {
+            tick += minute;
+            t.observe(tick, &[None, Some(tick)]);
+        }
+        let now = tick + 10;
+        let unlocked = stand_in::wts(LockState::Unlocked);
+        let found = found_from(unlocked, t.person_ms_ago(now));
+        assert!(found.unattended && !found.locked, "{found:?}");
+        assert!(wants_lock(LockOnEnd::Auto, found));
+        // Half a minute later a person touches the input: no machine input
+        // explains it. A minute after that, someone is at the computer.
+        t.observe(tick + minute / 2, &[None, Some(tick)]);
+        let found = found_from(unlocked, t.person_ms_ago(tick + minute / 2 + minute));
+        assert!(!found.unattended, "{found:?}");
+        assert!(!wants_lock(LockOnEnd::Auto, found));
+    }
+
+    /// FR-164 AC3 — the window's edge, and no person's input known: never an
+    /// empty chair.
+    #[test]
+    fn unattended_is_a_persons_input_older_than_the_window() {
+        let window = UNATTENDED_AFTER.as_millis() as u64;
+        assert!(unattended(Some(window)));
+        assert!(unattended(Some(window + 1)));
+        assert!(!unattended(Some(window - 1)));
+        assert!(!unattended(None));
     }
 
     #[test]
@@ -483,21 +694,142 @@ mod tests {
         }
     }
 
-    /// P3b — a session's ask waits for its start and is taken there once; a
-    /// `None` forgets an earlier one.
+    /// P3b — a session's start, with its ask, waits for the session to go
+    /// live and is taken there once; a later one replaces an earlier one, and
+    /// an end before the session went live drops it. Each start is stashed as
+    /// built here, so the cell never reads the owner's policy, which another
+    /// cell sets while this one runs.
     #[test]
-    fn a_sessions_ask_is_taken_once() {
+    fn a_sessions_start_is_taken_once() {
+        let asked = |ask: Option<LockOnEnd>| Start {
+            policy: effective_policy(LockOnEnd::Never, ask),
+            ask,
+            found: NOT_READ.0,
+            lock: NOT_READ.1,
+            source: NOT_READ.2,
+        };
+        let always = Some(LockOnEnd::Always);
         let s = ObjectId::new();
-        set_session_ask(s, Some(LockOnEnd::Always));
-        assert_eq!(take_session_ask(&s), Some(LockOnEnd::Always));
-        assert_eq!(take_session_ask(&s), None, "taken once");
-        set_session_ask(s, Some(LockOnEnd::Auto));
-        set_session_ask(s, None);
-        assert_eq!(take_session_ask(&s), None, "a None forgets it");
-        // Another session's ask is its own.
+        stash(s, asked(always));
+        let start = take_start(&s).expect("stashed before the session went live");
+        assert_eq!((start.policy, start.ask), (LockOnEnd::Always, always));
+        assert_eq!((start.found, start.lock, start.source), NOT_READ);
+        assert_eq!(take_start(&s), None, "taken once");
+        stash(s, asked(always));
+        stash(s, asked(None));
+        assert_eq!(take_start(&s).map(|st| st.ask), Some(None), "replaced");
+        stash(s, asked(always));
+        session_aborted(s);
+        assert_eq!(take_start(&s), None, "an aborted session's start goes");
+        // Never started here, so this end has nothing to lock.
+        stash(s, asked(always));
+        session_ended(s);
+        assert_eq!(take_start(&s), None, "an end before it went live drops it");
+        // Another session's start is its own.
         let t = ObjectId::new();
-        set_session_ask(t, Some(LockOnEnd::Auto));
-        assert_eq!(take_session_ask(&s), None);
-        assert_eq!(take_session_ask(&t), Some(LockOnEnd::Auto));
+        stash(t, asked(always));
+        assert_eq!(take_start(&s), None);
+        assert!(take_start(&t).is_some());
+        // The session's start takes it (`never`: it wants no lock).
+        let never = Start {
+            policy: LockOnEnd::Never,
+            ask: Some(LockOnEnd::Never),
+            found: HERE,
+            lock: "-",
+            source: "-",
+        };
+        stash(s, never);
+        session_started(s);
+        assert_eq!(take_start(&s), None, "the session's start took it");
+        session_aborted(s);
+    }
+
+    /// FR-164 — `auto`'s start reads the lock off the runtime's threads: the
+    /// reading asks WTS, and a slow answer must park no runtime worker
+    /// thread. A stand-in probe waits at a gate only a task on this
+    /// one-thread runtime opens, so a reading on the runtime's thread is
+    /// never let through. Nothing is read under `never` or `always`, and a
+    /// reading that panicked is nothing answered: `auto` locks (D3).
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_s_start_reads_the_lock_off_the_runtime_s_threads() {
+        use crate::lock_state::stand_in::{Gate, WITHIN};
+        for policy in [LockOnEnd::Never, LockOnEnd::Always] {
+            let read = read_off_runtime(
+                policy,
+                WITHIN,
+                move || -> (Found, &'static str, &'static str) { panic!("read under {policy:?}") },
+            )
+            .await;
+            assert_eq!(read, NOT_READ, "{policy:?}");
+        }
+        let (gate, keeper) = Gate::kept_by_a_task();
+        let (found, _, _) = read_off_runtime(LockOnEnd::Auto, WITHIN * 2, move || {
+            let through = gate.wait();
+            (
+                Found {
+                    locked: through,
+                    unattended: false,
+                },
+                "locked",
+                "wts",
+            )
+        })
+        .await;
+        keeper.abort();
+        assert!(
+            found.locked,
+            "auto's reading ran on a runtime thread: no other task could run while it waited"
+        );
+        let (found, lock, source) = read_off_runtime(LockOnEnd::Auto, WITHIN, || {
+            panic!("a stand-in probe that panics")
+        })
+        .await;
+        assert!(
+            found.locked && wants_lock(LockOnEnd::Auto, found),
+            "{found:?}"
+        );
+        assert_eq!((lock, source), ("unknown", "none"));
+    }
+
+    /// FR-164 — the signalling loop awaits `auto`'s reading at a session's
+    /// start, so that wait is bounded: a reading that does not return within
+    /// its bound is nothing answered, read as locked so `auto` locks at the
+    /// end, with one WARN that names the bound and the caller, and the reading
+    /// is left to finish on its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_s_start_reading_past_its_bound_is_nothing_answered() {
+        use crate::lock_state::stand_in::{Stuck, WITHIN};
+        const BOUND: Duration = Duration::from_millis(100);
+        let heard = roomler_log_capture::Captured::default();
+        let _log = roomler_log_capture::set_default(
+            roomler_log_capture::fmt(heard.clone())
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        let (stuck, let_go) = Stuck::new();
+        let reading = read_off_runtime(LockOnEnd::Auto, BOUND, move || {
+            stuck.wait();
+            (Found::default(), "unlocked", "wts")
+        });
+        let (found, lock, source) = tokio::time::timeout(WITHIN, reading)
+            .await
+            .expect("auto's reading came back within its bound though the probe did not");
+        assert!(
+            found.locked && wants_lock(LockOnEnd::Auto, found),
+            "{found:?}"
+        );
+        assert_eq!((lock, source), ("unknown", "none"));
+        let text = heard.text();
+        assert_eq!(
+            text.matches("did not return within its bound").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("bound_ms=100") && text.contains("caller=LockOnEnd"),
+            "{text}"
+        );
+        drop(let_go);
     }
 }
