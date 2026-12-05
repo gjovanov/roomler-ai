@@ -140,8 +140,8 @@ A session's start so awaits two readings inside the signalling loop, the monitor
 (`lock_state.rs:96`). Past it the monitor starts on a failed probe's row and its next poll reads again, and
 `auto` reads nothing answered, so it locks at the end. Each logs one WARN that names the bound and the caller, and
 the read is left to finish on its own: nothing waits on it. A poll's read in flight past the bound logs a WARN, once
-per run of slow reads (a read that returns within the bound ends the run), and the poll waits on for it; it starts no
-second read. Consent's notice still reads on the signalling loop's own thread,
+per run of slow reads (a read that ends within its bound ends the run, a panicked one too), and the poll waits on for
+it; it starts no second read. Consent's notice still reads on the signalling loop's own thread,
 as it did before FR-164 (`signaling.rs:5772`).
 
 ### A person's idle time (AC3)
@@ -170,15 +170,15 @@ person's, comes before any move of keep busy's. No person's input known is never
 Every raw probe is private to `lock_state`, in its module `win` (`lock_state.rs:904`,
 `:978`), and so are the pure functions that read their answers (`classify`, `classify_session_flags`,
 `lock_state.rs:141`, `:176`), so the compiler holds every path to them. A test,
-`no_code_outside_lock_state_reads_a_raw_probe` (`:2898`), reads every source file of the crate but `lock_state.rs`,
+`no_code_outside_lock_state_reads_a_raw_probe` (`:2940`), reads every source file of the crate but `lock_state.rs`,
 and each file a `#[path]` or an `include!` pulls in from outside `src`, with comments left out, and fails on the name
 of a raw probe, of the WTS session query or of its session flags anywhere in them. A `//` or a `/*` inside a string
-or a character literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:2857`).
+or a character literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:2899`).
 It stops at a line it cannot read that way: an attribute that names a `path =` other than `#[path = "…"]`, read
-whole on every line `cargo fmt` wraps it on (`logical_lines`, `lock_state.rs:2666`), or an `include!`, with any
-of its brackets, of anything but a literal path or a generated one
-(`the_guard_reads_each_file_a_line_pulls_in_or_stops`, `lock_state.rs:2802`). The crate's sources hold no
-`include!` today. It has no allowlist.
+whole on every line `cargo fmt` wraps it on (`logical_lines`, `lock_state.rs:2669`), whatever whitespace stands
+between its `#`, `!` and `[`, or an `include!`, with any of its brackets, of anything but a literal path or a
+generated one (`the_guard_reads_each_file_a_line_pulls_in_or_stops`, `lock_state.rs:2826`). An attribute still open
+at the end of a file stops it too. The crate's sources hold no `include!` today. It has no allowlist.
 
 ### The kill switch: `lock_from_session` (D4)
 
@@ -217,7 +217,7 @@ of its brackets, of anything but a literal path or a generated one
 | `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:2228`, `:2237` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
 | `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:2247`, `:2283` | D1 for a reading whose probe panicked |
 | `a_first_read_past_its_bound_starts_the_monitor_on_a_failed_probe`, `a_poll_s_read_past_its_bound_warns_once_and_the_poll_waits_for_it` | `lock_state.rs:2306`, `:2361` | the bound: a first read past it starts the monitor on a failed probe's row with one WARN, and the next poll reads again; a poll's read past it WARNs once and the poll waits on, with no second read |
-| `slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run` | `lock_state.rs:2421` | the slow-read WARN, once per run of slow reads: a second poll in a row whose read is past the bound says nothing, and a read that returns within the bound ends the run |
+| `slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run` | `lock_state.rs:2421` | the slow-read WARN, once per run of slow reads: a second poll in a row whose read is past the bound says nothing, and a read that ends within the bound ends the run |
 | `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:2477` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
 | `lock_edge_fires_on_either_reading` | `encode/kf_policy.rs:451` | D1 row 7c in the FFmpeg pump's gate |
 | `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:553` | D3, D5 for `auto` |
@@ -226,9 +226,9 @@ of its brackets, of anything but a literal path or a generated one
 | `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:800` | the bound: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:193`, `:210` | D3, D5 for keep busy |
 | `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:648` | D3, D5 for presence |
-| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:2898` | AC2: the guard |
-| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2857` | AC2: the guard's reader of comments, strings and `#[path]` |
-| `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:2802` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, and a stop at a line the guard cannot read that way |
+| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:2940` | AC2: the guard |
+| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2899` | AC2: the guard's reader of comments, strings and `#[path]` |
+| `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:2826` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:2154` | AC6: off Windows the monitor reads nothing |
 | `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4747` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3982` | D4: the key on the surface |
@@ -242,7 +242,7 @@ live probe.
 | Phase | What | Kill switch |
 |---|---|---|
 | P1 | One PR: the function, the callers, the guard, the idle source, the source on every decision line, the kill switch, and the docs (`docs/remote-control.md` §5.1d) | `lock_from_session` (the device's own key; `ROOMLERD_LOCK_FROM_SESSION` wins) |
-| P2 | The field reads, AC4 and AC5, on an agent release that carries P1 | the same |
+| P2 | The field reads, AC4 and AC5, on an agent release that carries P1; and a ceiling on the reads a WTS that does not answer leaves parked (the known limit in the field log, AC8) | the same |
 
 ## Acceptance criteria
 
@@ -259,6 +259,9 @@ live probe.
 - [ ] **AC6:** macOS and Linux: today's tests hold, unchanged.
 - [ ] **AC7:** Docs: the lock-state section with the caller table (mermaid, `file:line` anchors) and a
   `docs/README.md` row.
+- [ ] **AC8:** A WTS that does not answer leaves at most one read of each kind parked, across sessions: the monitor's,
+  `auto`'s and display match's presence reads. A read that finds one of its kind in flight answers failed at once.
+  Unit cells on a stand-in that never answers.
 
 ## Decisions
 
@@ -322,9 +325,11 @@ unknown each read as the caller table says, and P2 reads which one Windows gives
 Known limit, for P2: nothing caps the reads that a WTS which does not answer leaves parked across session starts.
 While it does not answer, each session's start can leave up to three threads of the blocking pool parked: the
 monitor's first read past its bound, the poll's read after it, which the session's end leaves in flight, and
-`auto`'s read past its bound. The daemon keeps tokio's default blocking pool, which other blocking work shares. The
-planned fix is a process-wide in-flight flag per kind of read, so a read that finds one in flight answers failed at
-once.
+`auto`'s read past its bound. Display match's presence reads (`display_match.rs:1701`) park threads the same way,
+each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1604`) and a viewer's request's (`peer.rs:11556`,
+`:11571`). The daemon keeps tokio's default blocking pool, which other blocking work shares. The planned fix is a
+process-wide in-flight flag per kind of read, so a read that finds one in flight answers failed at once; it covers
+display match's presence reads too. It is P2's (the phase row above), and AC8 keeps the FR open until it holds.
 
 | Date | Version | Read | Result |
 |---|---|---|---|

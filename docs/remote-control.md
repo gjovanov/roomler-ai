@@ -1500,7 +1500,7 @@ the service's environment (#3814). A change is logged as `lock_state: the consol
 
 **The guard.** Every raw probe is private to `lock_state`, and so are the pure functions that read their answers;
 `no_code_outside_lock_state_reads_a_raw_probe`
-([`lock_state.rs:2898`](../agents/roomlerd/src/lock_state.rs#L2898)) fails when any other file of the
+([`lock_state.rs:2940`](../agents/roomlerd/src/lock_state.rs#L2940)) fails when any other file of the
 crate, or a file a `#[path]` or an `include!` pulls in from outside `src`, names one, the WTS session query or its
 session flags outside a comment, so a new caller cannot pick the other reading by accident. It stops at a line it
 cannot read that way, so no file escapes it unread.

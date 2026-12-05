@@ -90,9 +90,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// FR-164 — how long a lock reading may take where something waits on it: the
 /// monitor's first read and `lock_on_end`'s `auto` reading, which a session's
-/// start awaits inside the signalling loop, and each of the monitor's polls. A
-/// start past it goes on as if the probe had failed, and a poll past it WARNs
-/// once and waits on. A read past it is left to finish on its own.
+/// start awaits in the signalling loop, and each poll. A start past it goes on
+/// as if the probe had failed; a poll past it WARNs, once per run of slow
+/// reads, and waits on; a start's read past it is left to finish on its own.
 pub(crate) const READ_BOUND: Duration = Duration::from_secs(5);
 
 /// FR-164 — after a read whose probe panicked, the monitor's next read waits
@@ -1288,9 +1288,9 @@ where
 /// FR-164 — one of the monitor's polls, through `spawn_blocking`, so a slow
 /// answer from WTS parks a thread of the blocking pool, never a runtime
 /// worker thread. A read in flight longer than `bound` WARNs, once per run
-/// of slow reads (`slow`; a read that returns within its bound ends the
-/// run), and the poll waits on for it: it starts no second read. What it
-/// comes to is [`came_to`]'s.
+/// of slow reads (`slow`; a read that ends within its bound ends the run, a
+/// panicked one too), and the poll waits on for it: it starts no second read.
+/// What it comes to is [`came_to`]'s.
 async fn read_off_runtime<P>(
     probe: &std::sync::Arc<P>,
     system: bool,
@@ -1336,9 +1336,9 @@ where
     tokio::task::spawn_blocking(move || probe(system))
 }
 
-/// What a read came to: its answer, or [`failed_read`] when it did not return
-/// (its probe panicked). `failing` keeps that to one WARN for a run of such
-/// reads, and the next read that returns ends the run.
+/// What a read came to: its answer, or [`failed_read`] when its probe panicked.
+/// `failing` keeps that to one WARN for a run of panics, and a read whose probe
+/// answers ends it; a panicked read within its bound still ends a slow run.
 fn came_to(
     joined: Result<(Observed, String), tokio::task::JoinError>,
     system: bool,
@@ -2660,10 +2660,13 @@ mod tests {
     /// The lines of code as the guard reads what they pull in, each with the
     /// index of the line it starts on: an attribute a line leaves open
     /// (`cargo fmt` wraps a long one) is read on to the line that closes it,
-    /// as one text. An attribute's brackets count from its `#[` or `#![` to
+    /// as one text. An attribute's brackets count from its `#[` or `#![`
+    /// (with any whitespace between `#`, `!` and `[`, as rustc reads them) to
     /// the `]` that closes it, outside a string, a raw string or a character
-    /// literal, which span lines as [`code_lines`] keeps them.
-    fn logical_lines(lines: &[String]) -> Vec<(usize, String)> {
+    /// literal, which span lines as [`code_lines`] keeps them. With the lines
+    /// comes the depth still open at the end: not 0 is an attribute the text
+    /// never closes, which stops the guard.
+    fn logical_lines(lines: &[String]) -> (Vec<(usize, String)>, usize) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum In {
             Code,
@@ -2688,6 +2691,19 @@ mod tests {
                 None => true,
                 Some('b' | 'c') => before(k - 1).is_none_or(|p| !ident(p)),
                 Some(p) => !ident(p),
+            };
+            let after_ws = |k: usize| (k..c.len()).find(|&j| !c[j].is_whitespace());
+            // The `[` of an attribute whose `#` is at `k`: `#[`, or `#![` for
+            // an inner one, with any whitespace between them.
+            let bracket = |k: usize, inner: bool| -> Option<usize> {
+                let mut j = after_ws(k + 1)?;
+                if inner {
+                    if c[j] != '!' {
+                        return None;
+                    }
+                    j = after_ws(j + 1)?;
+                }
+                (c[j] == '[').then_some(j)
             };
             let mut i = 0;
             while i < c.len() {
@@ -2729,13 +2745,11 @@ mod tests {
                                 i += len - 1;
                             }
                         }
-                        '#' if depth == 0 && c.get(i + 1) == Some(&'[') => {
-                            depth = 1;
-                            i += 1;
-                        }
-                        '#' if depth == 0 && c.get(i + 1..i + 3) == Some(&['!', '['][..]) => {
-                            depth = 1;
-                            i += 2;
+                        '#' if depth == 0 => {
+                            if let Some(j) = bracket(i, false).or_else(|| bracket(i, true)) {
+                                depth = 1;
+                                i = j;
+                            }
                         }
                         '[' if depth > 0 => depth += 1,
                         ']' if depth > 0 => depth -= 1,
@@ -2745,8 +2759,12 @@ mod tests {
                 i += 1;
             }
         }
-        out
+        (out, depth)
     }
+
+    /// The guard's stop for an attribute still open at the end of a file
+    /// ([`logical_lines`]'s depth).
+    const OPEN_AT_THE_END: &str = "an attribute still open at the end of the file";
 
     /// What a line of code pulls into the crate, for the guard to read too.
     #[derive(Debug, PartialEq, Eq)]
@@ -2765,7 +2783,8 @@ mod tests {
     /// error, so no file escapes it unread: an attribute that names a
     /// `path =` other than `#[path = "…"]`, or an `include!` of anything but
     /// a literal path or a generated one. An attribute comes whole
-    /// ([`logical_lines`]), and an `include!` with any of its brackets.
+    /// ([`logical_lines`]), whatever whitespace stands between its `#`, `!`
+    /// and `[`, and an `include!` with any of its brackets.
     fn pulls(code: &str) -> Result<Pulls<'_>, &'static str> {
         if let Some((_, after)) = code.split_once("include!") {
             let rest = after
@@ -2784,7 +2803,12 @@ mod tests {
             }
             return Err("an include! whose path the guard cannot read");
         }
-        let attribute = code.contains("#[") || code.contains("#![");
+        let attribute = code.match_indices('#').any(|(k, _)| {
+            let rest = code[k + 1..].trim_start();
+            rest.strip_prefix('!')
+                .map_or(rest, str::trim_start)
+                .starts_with('[')
+        });
         if attribute && (code.contains("path =") || code.contains("path=")) {
             return path_attribute(code)
                 .map(Pulls::File)
@@ -2834,15 +2858,33 @@ mod tests {
             ),
             (r#"include! ["y.rs"];"#, Some(Pulls::File("y.rs"))),
             ("include!{y!()}", None),
+            // Whitespace between `#`, `!` and `[` leaves an attribute one:
+            // `# [path = …]` is not `#[path = "…"]`, so it stops the guard, and
+            // a wrapped one is read whole.
+            (r#"# [path = "../../x/src/y.rs"]"#, None),
+            (
+                "# [cfg_attr(\n    windows,\n    path = \"../../x/src/y.rs\"\n)]\nmod y;",
+                None,
+            ),
+            (
+                "# ! [cfg_attr(\n    windows,\n    path = \"../../x/src/y.rs\"\n)]",
+                None,
+            ),
+            // An attribute still open at the end of the text stops the guard.
+            ("#[cfg(test)\nmod y;", None),
         ] {
             // What the text pulls in as the guard reads it: the first of its
             // lines that pulls a file in or stops the guard.
-            let lines = logical_lines(&code_lines(code));
-            let got = lines
-                .iter()
-                .map(|(_, line)| pulls(line))
-                .find(|p| *p != Ok(Pulls::Nothing))
-                .unwrap_or(Ok(Pulls::Nothing));
+            let (lines, open) = logical_lines(&code_lines(code));
+            let got = if open > 0 {
+                Err(OPEN_AT_THE_END)
+            } else {
+                lines
+                    .iter()
+                    .map(|(_, line)| pulls(line))
+                    .find(|p| *p != Ok(Pulls::Nothing))
+                    .unwrap_or(Ok(Pulls::Nothing))
+            };
             if got.as_ref().ok() != read.as_ref() {
                 wrong.push(format!("{code:?}: {got:?}, not {read:?}"));
             }
@@ -2946,8 +2988,14 @@ still */ g();"##;
             // is compiled into this crate too (FR-150's launcher ends, in the
             // tests), so it is read as one of its own. An attribute is read
             // whole, on every line it is wrapped on ([`logical_lines`]), and a
-            // line the guard cannot read that way stops it ([`pulls`]).
-            for (n, code) in logical_lines(&lines) {
+            // line the guard cannot read that way stops it ([`pulls`]), as an
+            // attribute still open at the end of the file does.
+            let (logical, open) = logical_lines(&lines);
+            if open > 0 {
+                let n = logical.last().map_or(0, |(n, _)| n + 1);
+                panic!("{}:{n}: {OPEN_AT_THE_END}", path.display());
+            }
+            for (n, code) in logical {
                 match pulls(&code) {
                     Ok(Pulls::File(to)) => {
                         let target = path.parent().expect("a source's folder").join(to);
