@@ -1394,6 +1394,13 @@ mod sealed {
     /// time>`. Nothing is deleted. Nothing changes, and nothing is said, when
     /// everything already has the seal.
     pub(super) fn seal(base_path: &Path) -> Result<HeldPath, Failure> {
+        seal_in(None, base_path)
+    }
+
+    /// [`seal`], where `machine` is the machine's `%ProgramData%` (or a test's
+    /// stand-in) when `base_path` is the machine folder.
+    pub(super) fn seal_in(machine: Option<&Path>, base_path: &Path) -> Result<HeldPath, Failure> {
+        let _ = machine;
         // The config's folder, made as before when it is not there yet: the
         // plain writer made it the same way.
         if !base_path.exists() {
@@ -3000,6 +3007,68 @@ mod tests {
                 std::fs::read_dir(&elsewhere).unwrap().count(),
                 0,
                 "nothing written where it leads"
+            );
+        }
+
+        /// FR-145 P3b-2 — when the seal finds no config folder and that folder
+        /// is the machine folder, it is made at the end of a walk from the
+        /// machine's `%ProgramData%` (a stand-in here): sealed from its making,
+        /// never through a link, never in a parent another account owns. Below
+        /// a parent Administrators own, the folder is made sealed,
+        /// Administrators its owner; below a parent another account owns,
+        /// the seal is refused, nothing is made, and the parent keeps its
+        /// owner and DACL; below a parent that is a junction, the seal is
+        /// refused and nothing is made where the junction leads.
+        #[test]
+        fn the_machine_folder_the_seal_makes_is_made_by_handle() {
+            if !ts::elevated_or_skip("the_machine_folder_the_seal_makes_is_made_by_handle") {
+                return;
+            }
+            let refused = |sealed: Result<machine_tree::HeldPath, sealed::Failure>| match sealed {
+                Ok(_) => None,
+                Err(sealed::Failure::Unsealable(why) | sealed::Failure::Failed(why)) => Some(why),
+            };
+
+            // A parent Administrators own, handing down what the stand-in
+            // hands down.
+            let root = tempfile::tempdir().unwrap();
+            let program_data = root.path().join("ProgramData");
+            let parent = program_data.join("roomler");
+            std::fs::create_dir_all(&parent).unwrap();
+            assert!(ts::icacls(&parent, &["/setowner", "*S-1-5-32-544"]));
+            let folder = parent.join("roomler");
+            let why = refused(sealed::seal_in(Some(&program_data), &folder));
+            assert_eq!(why, None, "below a parent Administrators own");
+            assert_sealed(&folder, true);
+
+            // A parent another account owns.
+            let root = tempfile::tempdir().unwrap();
+            let program_data = root.path().join("ProgramData");
+            let parent = program_data.join("roomler");
+            std::fs::create_dir_all(&parent).unwrap();
+            let other = ts::another_account();
+            assert!(ts::icacls(&parent, &["/setowner", &format!("*{other}")]));
+            let found = ts::sddl(&parent);
+            let folder = parent.join("roomler");
+            let why = refused(sealed::seal_in(Some(&program_data), &folder));
+            assert!(why.is_some(), "below a parent another account owns");
+            assert!(!folder.exists(), "nothing made in that parent");
+            assert_eq!(ts::sddl(&parent), found, "its owner and DACL as found");
+
+            // A parent that is a junction.
+            let root = tempfile::tempdir().unwrap();
+            let program_data = root.path().join("ProgramData");
+            std::fs::create_dir_all(&program_data).unwrap();
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            ts::junction(&program_data.join("roomler"), &elsewhere);
+            let folder = program_data.join("roomler").join("roomler");
+            let why = refused(sealed::seal_in(Some(&program_data), &folder));
+            assert!(why.is_some(), "below a parent that is a junction");
+            assert_eq!(
+                std::fs::read_dir(&elsewhere).unwrap().count(),
+                0,
+                "nothing made where it leads"
             );
         }
     }
