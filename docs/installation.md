@@ -3248,6 +3248,31 @@ row is on, the screen worker ignores the enrollments in it; `--revert` writes th
 it, and converting again clears it. One line per person goes to `/var/log/roomler/one-row.log`; a child that fails is
 its line, and the daemon's next start asks again. A Mac with no records looks for those three and starts nothing.
 
+**What a conversion does to credentials (FR-155).** Each enrollment the conversion moves gets new credentials from its
+own server, once the conversion has committed: an agent token of the row's next generation and a new WireGuard key, for
+the same row, which keeps its overlay node and its address. The token the person's file held stops working
+([device-credentials.md §5](device-credentials.md#5-a-one-row-conversion-gives-each-moved-enrollment-new-credentials-fr-155)).
+A retired enrollment gets nothing, and root's own enrollments keep theirs. Before it writes root's file, the conversion
+records one `pending` entry for each moved enrollment in `/etc/roomler/one-row/rekey.json`
+(`agents/roomlerd/src/one_row.rs:2732`). Root's daemon asks the server for them once the conversion has let go of the
+one-row lock after its report, and once no live work holds the Mac: a remote-control session, an SSH connection, a
+tunnel flow, an exec run or a transfer. The conversion waits for that 90 s at most (`REKEY_WITHIN`,
+`agents/roomlerd/src/one_row.rs:171`), reading each moved label's `credentials` in `roomler status` (`settle`,
+`agents/roomlerd/src/one_row.rs:3462`), then ends with one line per label (`standing`,
+`agents/roomlerd/src/one_row.rs:3524-3549`):
+
+| The label's last line, after `` `<label>`: `` | What is true |
+|---|---|
+| `new credentials, in place` | root's file holds the token of the next generation; `rekey.json` reads `done` |
+| ``new credentials pending: root's daemon finishes them once the server gives them, and where live work on this Mac holds them, once that work ends; the row keeps working meanwhile`` | **pending**: the server did not answer within the wait (unreachable, or answering 404, 429 or 400), or live work holds the re-key. The row keeps working with the credentials it has, root's daemon looks again after its retry period (1 h; 12 h after a 404) and asks a request that got no answer again before each connection, and `roomler status` reads `rekey_pending` for the label until the new ones are in place, then `current` |
+| ``new credentials pending: root's daemon has not reported on them, so `roomler status` shows where they stand; the row keeps working meanwhile`` | pending, and root's daemon gave no word for the label within the wait |
+| ``the server refused new credentials (`roomler status` reads `rekey_refused`); the remedy is an administrator's: remove the row and enroll root's half again`` | the server answered 401; the enrollment goes on with its current token |
+| ``/etc/roomler/one-row/rekey.json does not show new credentials for it; `roomler status` shows where they stand`` | no entry for the label, or the record is gone |
+
+Whatever the lines say, the conversion stands and exits with success: a pending re-key never undoes it. With
+`ROOMLERD_CREDENTIAL_ROTATION=0` in its environment the conversion writes no `rekey.json` and converts as before
+FR-155, and root's daemon records the moved enrollments itself at a later start with its own switch on, as below.
+
 **New credentials for what an earlier release moved (FR-155 P4).** At the same start, once it has run five minutes
 and before that sweep, root's daemon records new credentials for each enrollment an earlier release's conversion
 moved: where root's tree holds a conversion's records and no `/etc/roomler/one-row/rekey.json`, it writes one, once
@@ -3258,7 +3283,8 @@ server for them as it does after a conversion, once no live work holds them. A `
 state, is left as it is. With neither kept file, a `--revert` begun, a file it cannot read, a lock file it cannot use
 or `ROOMLERD_CREDENTIAL_ROTATION=0`, nothing is recorded and the next start looks again;
 `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` turns it off. One line per entry, or one that says why nothing was recorded,
-goes to `/var/log/roomler/one-row.log`.
+goes to `/var/log/roomler/one-row.log`. `roomler status` shows an entry at its label's next look, up to a minute after
+the record: until then the label still reads `current` (#4876).
 
 ```mermaid
 sequenceDiagram
@@ -3306,6 +3332,22 @@ the person's folder. A person who fails is named and keeps their record, the oth
 on, and the command exits 1; the next `--revert` finishes them. When nobody's `read`
 answers and nothing else is left, it exits 1 before it asks and restarts nothing. The
 one-token install is P3d.
+
+**What `--revert` gives back (FR-155 P2, P2b, P3).** Each person's half comes back with root's current credentials, not
+the ones kept at the conversion: before root's file goes back, each kept config takes the token, the WireGuard key and
+its epoch that root's file holds for the same enrollment, the same server, tenant and agent id (`splice_current`,
+`agents/roomlerd/src/one_row.rs:851`). A half whose enrollment was re-keyed so comes back on the same row at its new
+generation, and the revert changes no generation; the undo gives the same. Before its first effect, under the one-row
+lock, the revert turns every `pending` entry of `rekey.json` `moot`, so root's daemon asks for nothing once a revert
+has begun, and it removes `rekey.json` last, after root's other records. A revert stopped in its step 2 leaves each
+person's spliced config whole in `/etc/roomler/one-row/<uid>/next.json`, which a run again puts in place first. It is
+refused before anything changes:
+
+| When | The line says |
+|---|---|
+| a `rekey.json` entry is `requested` and root's file still holds its enrollment: the re-key is in flight (`rekey_in_flight`, `agents/roomlerd/src/one_row.rs:4839`) | run it again once `roomler status` reads `current` for the label, or update roomlerd to its latest release, which finishes the re-key |
+| `rekey.json` is a file this release cannot read: it does not parse, or is of another format (`rekey_of`, `agents/roomlerd/src/one_row.rs:3730`) | a later release wrote it? It stays with root's other records |
+| `ROOMLERD_ONE_ROW_SPLICE=0` is in its environment and a half would take other credentials than the ones kept (`splice_off_refusal`, `agents/roomlerd/src/one_row.rs:4870`) | run it again without the switch: it gives each half root's current credentials |
 
 Root's daemon and root's own verbs take the same lock (FR-155 P3b). Every write root's
 daemon makes to its config takes it first, so a change that arrives while a run applies
