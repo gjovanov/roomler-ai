@@ -4995,7 +4995,7 @@ fn rpc_caps() -> Vec<String> {
         // a grant still pending, on `rc:ssh.revoke`, which the server sends
         // only to a device that says this. The device's switch
         // (`ROOMLERD_ACCESS_ENDS=0`) withdraws it at each announcement
-        // (`ssh::apply_revoke_word`).
+        // (`signaling::apply_revoke_word`).
         caps.push(RpcCap::SshRevoke);
     }
     // FR-52 P4 — this build can ADMIT an external session: bind it to a

@@ -520,25 +520,6 @@ pub fn stored_host_key_is_usable(_cfg: &crate::config::AgentConfig) -> bool {
     true
 }
 
-/// FR-163 P2 — the device's switch for ending a granted session at the
-/// server's word (`ROOMLERD_ACCESS_ENDS`, default on). Read at each
-/// announcement: off withdraws `ssh-revoke` ([`apply_revoke_word`]), so the
-/// server sends this device no `rc:ssh.revoke`, and a frame that still
-/// arrives ends nothing.
-pub(crate) fn access_ends() -> bool {
-    tunnel_core::env::flag("ACCESS_ENDS", true)
-}
-
-/// FR-163 P2 — take `ssh-revoke` out of `rpc` while [`access_ends`] is off,
-/// by equality: `ssh` is its prefix and stays. Never adds it: a build says it
-/// only with the `ssh-server` feature (`encode::caps`).
-pub(crate) fn apply_revoke_word(rpc: &mut Vec<String>, on: bool) {
-    if !on {
-        let word = roomler_ai_remote_control::models::RpcCap::SshRevoke.wire();
-        rpc.retain(|w| w != word);
-    }
-}
-
 /// FR-105 — how a worker answers the question its SYSTEM service relays.
 /// #4140 — and, on every OS, how a test asks a question under the tray's
 /// stand-in (`companion::tray_start_tests`).

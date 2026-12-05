@@ -7533,7 +7533,7 @@ async fn handle_server_msg(
         // a frame that still arrives ends nothing.
         ServerMsg::SshRevoke { grant_ids } => {
             #[cfg(feature = "ssh-server")]
-            if !crate::ssh::access_ends() {
+            if !access_ends() {
                 warn!(
                     grants = grant_ids.len(),
                     "rc:ssh.revoke ignored — ROOMLERD_ACCESS_ENDS is off on this device"
@@ -8756,6 +8756,26 @@ fn stub_displays() -> Vec<DisplayInfo> {
     crate::displays::enumerate()
 }
 
+/// FR-163 P2 — the device's switch for ending a granted session at the
+/// server's word (`ROOMLERD_ACCESS_ENDS`, default on). Read at each
+/// announcement ([`Announcer::now`]): off withdraws `ssh-revoke`
+/// ([`apply_revoke_word`]), so the server sends this device no
+/// `rc:ssh.revoke`, and a frame that still arrives ends nothing. Every build
+/// reads it; only a build with the `ssh-server` feature says the word.
+pub(crate) fn access_ends() -> bool {
+    tunnel_core::env::flag("ACCESS_ENDS", true)
+}
+
+/// FR-163 P2 — take `ssh-revoke` out of `rpc` while [`access_ends`] is off,
+/// by equality: `ssh` is its prefix and stays. Never adds it: a build says it
+/// only with the `ssh-server` feature (`encode::caps`).
+pub(crate) fn apply_revoke_word(rpc: &mut Vec<String>, on: bool) {
+    if !on {
+        let word = roomler_ai_remote_control::models::RpcCap::SshRevoke.wire();
+        rpc.retain(|w| w != word);
+    }
+}
+
 /// #3992 — every word a connection announces that can change while it is up,
 /// read in one place ([`Announcer::now`]). The hello carries the first read,
 /// and that is what the connection has announced until a beat reads one that
@@ -8813,8 +8833,8 @@ struct Announced {
     /// port.
     ssh_system: bool,
     /// FR-163 P2 — the device's switch for `ssh-revoke`
-    /// (`ROOMLERD_ACCESS_ENDS`, [`crate::ssh::access_ends`]): off withdraws
-    /// the word at the next announcement.
+    /// (`ROOMLERD_ACCESS_ENDS`, [`access_ends`]): off withdraws the word at
+    /// the next announcement.
     access_ends: bool,
     /// FR-99 P1b — the `privacy-*` words, in order: an OFF of the owner's
     /// switch stops the hub granting PRIVACY within a beat.
@@ -8916,7 +8936,7 @@ impl Announcer<'_> {
             desktop: crate::desktop_brief::current(),
             exec_system: crate::exec_service::advertised_for(self.agent_id),
             ssh_system: crate::ssh_service::advertised_for(self.agent_id, self.ssh_enabled),
-            access_ends: crate::ssh::access_ends(),
+            access_ends: access_ends(),
             privacy: crate::privacy::current_words()
                 .into_iter()
                 .map(|w| w.wire().to_string())
@@ -8961,7 +8981,7 @@ impl Announcer<'_> {
         crate::handover::apply_word(&mut caps.rpc, words.handover);
         crate::exec_service::apply_word(&mut caps.rpc, words.exec_system);
         crate::ssh_service::apply_word(&mut caps.rpc, words.ssh_system);
-        crate::ssh::apply_revoke_word(&mut caps.rpc, words.access_ends);
+        apply_revoke_word(&mut caps.rpc, words.access_ends);
         if let Some(apps) = &words.apps {
             caps.apps = apps.clone();
         }
@@ -15003,7 +15023,7 @@ mod announce_tests {
         assert!(!tunnel_core::env::flag_value(Some("0"), true));
         // And the switch never adds the word to a build without it.
         let mut rpc = vec![RpcCap::Ssh.wire().to_string()];
-        crate::ssh::apply_revoke_word(&mut rpc, true);
+        super::apply_revoke_word(&mut rpc, true);
         assert_eq!(rpc, vec![RpcCap::Ssh.wire().to_string()]);
     }
 }
