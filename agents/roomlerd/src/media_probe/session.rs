@@ -622,74 +622,57 @@ pub const NOISE_SPANS_MIN: usize = 16;
 /// over the last [`NOISE_SPANS`]. At rest a span holds the stream's frames
 /// alone, and its least sample is a frame's first pair or a lone packet,
 /// which waited in no queue of the probe's: what it stands over the least
-/// is the path's own noise. A step's sample is the least of the gauges' two
-/// delays that changed since the step before, the in-flight budget's rule
-/// (`media_inflight::Budget`), read with a peek: the delivery sampler's
-/// take stays the one take at rest (FR-148 P0). A probe cuts the span it
-/// finds open, and the first step after it only reads where the gauges
-/// stand, so no sample of a probe or of its drain is in a span; a carrier
-/// move forgets every span. Plain values in, so the cells drive it.
+/// is the path's own noise.
+///
+/// FR-148 D96 (R9): a span's least is one take of the gauges' span word
+/// (`GaugeReader::take_span`), the least sample of every SACK since the take
+/// before. The task takes it at each span's end, and that take opens the
+/// next span, so it wakes once a span at rest. The word is its own: the
+/// delivery sampler's take stays the one take of the gauges' least (FR-148
+/// P0), and the probe's takes are of that least, not this word. A probe cuts
+/// the span it finds open, and the first take after it opens a span and
+/// counts nothing: the word then holds the probe's samples and its drain's.
+/// A carrier move forgets every span. Plain values in, so the cells drive
+/// it.
 #[derive(Debug, Default, Clone)]
 pub struct RestNoise {
-    /// The span being read: its start, its length, and its least sample so
-    /// far.
-    open: Option<(Instant, Duration, Option<Duration>)>,
+    /// The span being read: its start and its length; `None` before the
+    /// first take, and after a probe or a carrier move.
+    open: Option<(Instant, Duration)>,
     /// The least sample of each closed span, oldest first.
     spans: VecDeque<Duration>,
-    /// The gauges' two delays at the last step, `ack_delay` and
-    /// `ack_delay_min`; `None` before the first step, and after a probe or
-    /// a carrier move.
-    seen: Option<(Option<Duration>, Option<Duration>)>,
     carrier_gen: u64,
 }
 
 impl RestNoise {
-    /// One step at rest at `now`, on the gauges as a peek reads them, and
-    /// the session's least, which sets a span's length (none before it).
-    pub fn step(
-        &mut self,
-        now: Instant,
-        g: &webrtc::sctp::association::gauges::Gauges,
-        least: Option<Duration>,
-    ) {
-        let sample = self.seen.and_then(|(delay, min)| {
-            let fresh = |v: Option<Duration>, was| v.filter(|&v| Some(v) != was);
-            fresh(g.ack_delay, delay)
-                .into_iter()
-                .chain(fresh(g.ack_delay_min, min))
-                .min()
-        });
-        self.seen = Some((g.ack_delay, g.ack_delay_min));
-        self.note(now, sample, least);
+    /// When the task takes the span's word next: the open span's end; `None`
+    /// with none open, where the next take opens one.
+    pub fn due(&self) -> Option<Instant> {
+        self.open.map(|(start, length)| start + length)
     }
 
-    /// A step's least sample at `now`, `None` where no SACK gave one since
-    /// the step before. It counts in the span it closes.
-    pub fn note(&mut self, now: Instant, sample: Option<Duration>, least: Option<Duration>) {
-        if let (Some((_, _, l)), Some(s)) = (self.open.as_mut(), sample) {
-            *l = Some(l.map_or(s, |l| l.min(s)));
-        }
-        if let Some((start, length, l)) = self.open
-            && now.saturating_duration_since(start) >= length
+    /// A take of the span's word at `now`: `sample`, its least sample since
+    /// the take before, `None` where no SACK gave one; and the session's
+    /// least, which sets the next span's length (no span before it). At the
+    /// open span's end the take is that span's least, and a span with no
+    /// sample, a still screen's, is no span; a take with none open, or
+    /// before its end, counts nothing. The next span opens at `now`.
+    pub fn took(&mut self, now: Instant, sample: Option<Duration>, least: Option<Duration>) {
+        if let (Some(due), Some(sample)) = (self.due(), sample)
+            && now >= due
         {
-            self.open = None;
-            if let Some(l) = l {
-                if self.spans.len() == NOISE_SPANS {
-                    self.spans.pop_front();
-                }
-                self.spans.push_back(l);
+            if self.spans.len() == NOISE_SPANS {
+                self.spans.pop_front();
             }
+            self.spans.push_back(sample);
         }
-        if let (None, Some(least)) = (self.open, least) {
-            self.open = Some((now, judged_span(least), None));
-        }
+        self.open = least.map(|least| (now, judged_span(least)));
     }
 
-    /// A probe starts: the span open is cut, and the first step after the
-    /// probe reads where the gauges stand before it counts a sample.
+    /// A probe starts: the span open is cut, and the first take after the
+    /// probe only opens one.
     pub fn cut(&mut self) {
         self.open = None;
-        self.seen = None;
     }
 
     /// The carrier as the terms count its moves: a move forgets every span.
@@ -1098,38 +1081,41 @@ async fn control_idle<L: Link>(link: &L) -> bool {
     }
 }
 
-/// FR-148 F1 (R8) — the task's wait between two reads of the terms,
-/// [`IDLE_TICK`]: while the association's handles are ready, a step of the
-/// path's noise ([`RestNoise`]) each [`TICK`], on the gauges as a peek reads
-/// them. `Err` once the session ended.
+/// FR-148 F1 (R8), D96 (R9) — the task's wait between two reads of the
+/// terms, [`IDLE_TICK`]: while the association's handles are ready and the
+/// session's least is known, a take of the span's word ([`RestNoise`]) at
+/// each span's end, and one at once where no span is open, which opens one.
+/// It wakes at a span's end and at the tick, nowhere else. `Err` once the
+/// session ended.
 async fn rest<L: Link>(
     link: &L,
     life: &Lifetime,
     noise: &mut RestNoise,
     least: Option<Duration>,
 ) -> Result<(), End> {
-    let meters = match link.handles() {
-        Reach::Ready(handles) => Some(handles.meters),
-        Reach::Gone | Reach::NotYet => None,
+    let meters = match (link.handles(), least) {
+        (Reach::Ready(handles), Some(_)) => Some(handles.meters),
+        _ => None,
     };
     let until = Instant::now() + IDLE_TICK;
     loop {
         let now = Instant::now();
+        if let Some(meters) = &meters
+            && noise.due().is_none_or(|due| now >= due)
+        {
+            noise.took(now, meters.take_span().map(|s| s.delay), least);
+        }
         if now >= until {
             return Ok(());
         }
-        let wait = if meters.is_some() {
-            TICK.min(until - now)
-        } else {
-            until - now
+        let wake = match (&meters, noise.due()) {
+            (Some(_), Some(due)) => due.min(until),
+            _ => until,
         };
         tokio::select! {
             biased;
             end = life.cancelled() => return Err(end),
-            () = tokio::time::sleep(wait) => {}
-        }
-        if let Some(meters) = &meters {
-            noise.step(Instant::now(), &meters.peek(), least);
+            () = tokio::time::sleep_until(wake) => {}
         }
     }
 }
