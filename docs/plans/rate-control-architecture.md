@@ -86,8 +86,8 @@ sized it `maxrate × hrd_pct/100` (:297) — store `hrd_pct` on the struct. (Shi
 targets when `|Δ| ≥ 3 %` (a QSV Reset flushes the pipeline). Kill switch `encoder_inplace_rate`
 (env `ROOMLERD_ENCODER_INPLACE_RATE`), **default OFF in the PR, ON after A0 passes on CORPLAP-1**
 (six places: `config_surface.rs` KEYS near :1547 / get :2177 / set :2769; `config.rs` field :1298,
-default :1996, `env_bridge_bools` :2122 array 72→73; `enrollment.rs:280`; parity test :1935).
-Counters `rate_moves, rebuilds, idr_count` on `FfmpegEncoder` → heartbeat (`peer.rs:10409–10612`) with
+default :1996, `env_bridge_bools` :2122 array 72→73; `enrollment.rs:325`; parity test :1935).
+Counters `rate_moves, rebuilds, idr_count` on `FfmpegEncoder` → heartbeat (`peer.rs:10392–10595`) with
 `rate_mode`; read `idr_count` against `keyframe_requests` (`session_telemetry.rs:30`). A startup
 `probe_and_cache_rate_reconfig` (like `VP9_QSV_IDR_VERDICT`, encoder.rs:73): open 640×480, change
 rate once, count key flags — per host, per codec, OnceLock; a driver table is not evidence.
@@ -104,7 +104,7 @@ Windows by injecting `PATCHES` into the copied portfile's `vcpkg_from_github(` (
 technique :84–146). Drift gate: each builder writes `ROOMLER-PATCHES.txt` (sha256 per patch) into
 the asset and `release-agent.yml`'s three fetch steps (:415–436, :1567–1569, :2821–2829) assert it
 matches `.github/ffmpeg-patches/*`. `const NVENC_RECONFIG_FORCES_IDR: bool` flips to false in the
-asset-bump PR; the pump's `held_increase` arm (`peer.rs:9752–9755`) keys on it.
+asset-bump PR; the pump's `held_increase` arm (`peer.rs:9735–9738`) keys on it.
 
 **A3 — VideoToolbox / AMF.** From A0 on a Mac: patch 0002 + `InPlace`, or keep `Rebuild` on a
 simple "rebuild at settle, ≥ 15 s apart" rule; AMF stays `Rebuild` on the same rule.
@@ -113,12 +113,12 @@ simple "rebuild at settle, ≥ 15 s apart" rule; AMF stays `Rebuild` on the same
 
 | PR | delete | anchors | precondition |
 |---|---|---|---|
-| A2 | motion-defer: `deferred_bps`, `DEFER_QUIET`, `last_motion_at`, `last_deferred_apply_at`, `held_increase`; `rebuild_apply_allowed` + `relay_deferred_apply_allowed` (+tests); `relay_idr_thrift` narrows to settle-KF suppression | `peer.rs:5293, 5236–5243, 6669–6716, 6727–6763, 6834–6839`; `encode/mod.rs:432–489` | A0 pass on QSV, switch ON one release |
-| A3 | background swap (`bg_rebuild`, `pending_swap`, `swap_wanted`, `SWAP_MIN_INTERVAL`, `last_swap_at`; `rebuild_spec`/`open_rebuilt`/`adopt_rebuilt`); **`coarsen_bitrate` + `BITRATE_LADDER_BPS`**; `bg_rebuild` key | `peer.rs:7510–7528, 7901–8001`; `encoder.rs:2561–2771`; `aimd.rs:495–544`; `encode/mod.rs:518–529` | VT measured or kept on the settle rule |
+| A2 | motion-defer: `deferred_bps`, `DEFER_QUIET`, `last_motion_at`, `last_deferred_apply_at`, `held_increase`; `rebuild_apply_allowed` + `relay_deferred_apply_allowed` (+tests); `relay_idr_thrift` narrows to settle-KF suppression | `peer.rs:5277, 5220–5227, 6653–6700, 6711–6747, 6818–6822`; `encode/mod.rs:432–489` | A0 pass on QSV, switch ON one release |
+| A3 | background swap (`bg_rebuild`, `pending_swap`, `swap_wanted`, `SWAP_MIN_INTERVAL`, `last_swap_at`; `rebuild_spec`/`open_rebuilt`/`adopt_rebuilt`); **`coarsen_bitrate` + `BITRATE_LADDER_BPS`**; `bg_rebuild` key | `peer.rs:7492–7510, 7883–7983`; `encoder.rs:2561–2771`; `aimd.rs:495–544`; `encode/mod.rs:518–529` | VT measured or kept on the settle rule |
 | A4 | unify `on_encoder_rebuilt_mirror_only` into `on_encoder_rebuilt` (VP9 divergence): **done in #4061** (2026-11-19), the mirror-only hook deleted | `governor.rs:1386–1390`; `peer.rs:4826` | — (#3472 measured the divergence as a defect) |
 
 Stays: dims/chroma/backend rebuilds (now the inline open that `encode::plan::frame_step` decides,
-`agents/roomlerd/src/peer.rs:9108–9119`, opened at `:9199`), FlipTracker rebuild (`:7968–8021`), error ladder,
+`agents/roomlerd/src/peer.rs:9090–9101`, opened at `:9181`), FlipTracker rebuild (`:7950–8003`), error ladder,
 `kf_gate` (kf_policy.rs), `send_epoch` for those rebuilds.
 
 **Acceptance:** encoder tracks the target within one frame of an apply (bytes-per-frame ratio ≈ 1.0
@@ -141,7 +141,7 @@ Inputs: per frame `SendSample { capacity, depth, bytes_inflight, queue_budget, n
 `pre_encode_tick`'s position; per 1 s `Window { fps, struggling, age (avg,min,rtt), rx_bps,
 queue_ms, goodput, sent_bps, frames_lost, delay_slope_ms_s }` at `tick_viewer_window`; events
 (full channel, overflow, blocked-send stall). **Viewer adds** (all optional; older viewers omit;
-`decodeStatWireMessage` `useRemoteControl.ts:2547–2660`, parser `peer.rs:11478–11551`): `frames_lost`
+`decodeStatWireMessage` `useRemoteControl.ts:2547–2660`, parser `peer.rs:11463–11536`): `frames_lost`
 (chunk gaps, already in `rc-dc-worker.ts:478`), `frames_rx`, `delay_slope_ms_s` (least-squares
 slope of the window's per-frame `arrival − wire` — `QueueDrift` in `rc-hop-stats.ts:106–145` already
 holds the pairs), `age_p95_ms`. **Bounds:** `RateDomain { floor, ceiling }` — the single source of
@@ -197,7 +197,7 @@ observe-only), fed at the live positions (`pre_encode_tick` entry :1090 → `obs
 floor/ceiling resolve :1359 → `set_domain`; `on_backpressure_skip` :1036, `on_send_overflow` :1383,
 `note_send_stall` :1412 → events; `tick_viewer_window` after the unpacks :1507/:1518/:1525 →
 `fold_window`); `pre_encode_tick` grows `bytes_inflight, queue_budget` at both pumps
-(`peer.rs:9723`, `:5189`). Heartbeat adds `shadow_target_bps, shadow_state, shadow_measured_bps,
+(`peer.rs:9706`, `:5173`). Heartbeat adds `shadow_target_bps, shadow_state, shadow_measured_bps,
 shadow_disagree_pct, shadow_pauses, shadow_reason`. `scripts/rc-shadow-report.py` reads a week of
 `agent_logs` by session and reports per `PathClass`: disagreement p50/p90 and its sign in
 elevated-age vs clean windows. **Flip criterion:** ≥ 20 constrained + 20 direct sessions, shadow
@@ -238,13 +238,13 @@ before B2: done in #4061).
 2. **srflx**: the mapped address bypasses every filter (`agent_gather.rs:826–860`) — a 3-line
    addition to the already-forked webrtc-ice (`webrtc-ice.patch`, `--regen`) applying `ip_filter`
    to `xoraddr.ip` at :744, plus a belt at the signaling hop `peer.rs:746–762`.
-3. **Remote candidates** in `add_remote_candidate` (`peer.rs:2007–2077`), after mDNS resolution:
+3. **Remote candidates** in `add_remote_candidate` (`peer.rs:2013–2083`), after mDNS resolution:
    drop non-relay candidates whose address equals a LocalAPI `peers()` overlay IP or our own (same
    query as :2247–2254, 400 ms timeout, fail-open); relay-typed exempt (keeps the loopback TURN,
    `rc_local_turn.rs`, `relay_addr_is_fast_local` `encode/mod.rs:1013–1022`).
 
 Plus **PathClass-lite**: the class in the `per-session ICE path detected` line (`carrier_rank.rs:282`)
-and in the FR-35 memory key (`peer.rs:4963` → `"{ip}|{class}"`, which fixes "a fast day carried
+and in the FR-35 memory key (`peer.rs:4947` → `"{ip}|{class}"`, which fixes "a fast day carried
 onto a slow one"); an additive `carrier` field on the LocalAPI peer entry (`localapi/src/lib.rs:28–42`
 has only `Relay`) so DERP / TURN / org relay are distinguishable. Mitigation for the one path lost
 (proxy-only egress, 443 only): a `turns:` listener on 443 on coturn, or the loopback-TURN opt-in.

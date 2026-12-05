@@ -499,9 +499,9 @@ The bullets below describe the design *once #888 lands*:
 **Rate limiting.** ⚠️ `handle_overlay_relay_request` has **none** —
 `crates/modules/network/src/overlay.rs` contains zero `RateLimiter` references. Both
 precedents this FR claims equivalence with do enforce one, deliberately after the identity
-gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:383` (30/min)
+gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:386` (30/min)
 and `crates/modules/network/src/routes/agent_ssh.rs:422` (20/min). `CLAUDE.md` recorded why
-when this was written (the text is now `docs/security-baseline.md:581-583`):
+when this was written (the text is now `docs/security-baseline.md:595-597`):
 *"The HTTP `tower_governor` is per-IP and never saw the device-originated
 `rc:rpc.request` / `rc:ssh.request` WS legs, so those had no ceiling at all."* A mint is
 another device-originated WS leg and is **more** expensive, because it writes state onto a
@@ -771,7 +771,7 @@ Verified against `origin/master`, 2026-08-28.
 
 **Config keys** — four wiring points each, per the contract at
 `crates/agent-core/src/config_surface.rs:294-299`: field on `AgentConfig`; `const KEYS` entry
-(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3390`),
+(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3403`),
 whose return type is `[(&'static str, Option<bool>); 98]` (`54` when this was written) —
 **a fixed-size array whose length must be bumped** — with
 `env_bridge_pairs_have_surface_parity` enforcing the pairing.
@@ -1046,7 +1046,7 @@ Then take mars's relay down and assert re-selection to zeus without a DERP round
 a service restart"* — false: the relay keys are read at daemon startup.
 `relay_server_enabled` and `relay_server_port` are `live: false`
 (`crates/agent-core/src/config_surface.rs:618`, `:629`), so both report `restart_required`
-(`:2000`); only the keys the registry marks `live` apply without a restart (`:22-23`). When
+(`:2009`); only the keys the registry marks `live` apply without a restart (`:22-23`). When
 this was written the whole surface was hardcoded `restart_required = true` and the CLI kept
 its own live-apply allowlist; FR-84 D2 moved that per-key truth into the registry (`:34`). A bound UDP socket
 does not close on a TOML write, and restarting `roomlerd` on **mars** would kill the host

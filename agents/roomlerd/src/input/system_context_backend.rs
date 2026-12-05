@@ -6,12 +6,12 @@
 //! OS thread + `std::mpsc` command channel + enigo `SendInput`), but
 //! the worker thread:
 //!
-//! 1. Calls [`super::super::system_context::desktop_rebind::attach_to_winsta0`]
-//!    once at startup. The SCM service container's window-station is
-//!    `Service-0x0-3e7$` by default — `OpenDesktopW("Default" |
-//!    "Winlogon")` fails with `ERROR_NOACCESS` from there. Attaching
-//!    to `WinSta0` is the bootstrap that unblocks every subsequent
-//!    desktop call.
+//! 1. Starts as every desktop thread of the worker does (#4858,
+//!    [`super::super::system_context::desktop_rebind::DesktopThread`]).
+//!    The SCM service container's window-station is `Service-0x0-3e7$` by
+//!    default — `OpenDesktopW("Default" | "Winlogon")` fails with
+//!    `ERROR_NOACCESS` from there — so its first step, `WinSta0` once a
+//!    process, is the bootstrap that unblocks every later desktop call.
 //! 2. Runs an initial [`super::super::system_context::desktop_rebind::try_change_desktop`]
 //!    so the thread starts bound to whichever desktop currently
 //!    receives input (`Default` if a user is logged in, `Winlogon` if
@@ -110,7 +110,12 @@ impl SystemContextInjector {
         thread::Builder::new()
             .name("roomlerd-system-input".into())
             .spawn(move || {
-                if let Err(e) = desktop_rebind::attach_to_winsta0() {
+                // #4858 — the desktop thread's start, as every desktop thread
+                // of this worker's starts. DECLARED FIRST, so it drops last,
+                // after `Enigo`: one thread a process, but one that ends early
+                // (`Enigo` failing after the bind below) then leaves no handle.
+                let desktop = desktop_rebind::DesktopThread::start();
+                if let Err(e) = desktop.on_winsta0() {
                     let _ = ready_tx.send(Err(anyhow!("attach_to_winsta0: {e}")));
                     return;
                 }

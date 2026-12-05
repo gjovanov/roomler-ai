@@ -1687,6 +1687,18 @@ pub struct AgentConfig {
     /// ask for stricter on a session (P3b), never lower this floor.
     #[serde(default)]
     pub lock_on_end: roomler_ai_remote_control::models::LockOnEnd,
+    /// FR-164 — how this device reads its console's lock. Unset or `true`
+    /// (the built-in): every caller reads the console session's own lock
+    /// state first, and the input desktop's name only where that cannot
+    /// answer. `false`, the kill switch: each caller reads what it read
+    /// before FR-164. `ROOMLERD_LOCK_FROM_SESSION` wins when set. Read LIVE:
+    /// re-seeded after every local `ConfigSet`.
+    ///
+    /// ⚠️ Device-owned: set at the device, as `lock_on_end` is, never pushed.
+    /// Absent from `DesiredConfig`, and set over the LocalAPI only by the
+    /// person at the console or the daemon's own account.
+    #[serde(default)]
+    pub lock_from_session: Option<bool>,
     /// FR-108 — whether a controller's display match may switch this host's
     /// display mode: `auto` (the default: only while nobody is using this
     /// screen), `always` (whenever asked, rc.191's behaviour) or `never`. Read
@@ -3273,6 +3285,7 @@ pub fn test_fixture() -> AgentConfig {
         keep_busy_enabled: true,
         privacy_mode_allowed: false,
         lock_on_end: Default::default(),
+        lock_from_session: None,
         display_match: Default::default(),
         peer_auth: Default::default(),
         rc_clipboard: Default::default(),

@@ -149,7 +149,7 @@ what is missing.
   stay up (which process the verb restarts on a one-row Mac is to verify in P1). "Live" counts everything the
   restarted process serves: a remote-control session, an SSH session, a tunnel forward. The step's text before the
   switch: "macOS will offer Quit & Reopen: choose Later. Roomler restarts roomlerd for you." For a person who chooses
-  Quit & Reopen anyway, the process LaunchServices starts (`app.rs:4035`) takes LaunchServices' open event before it
+  Quit & Reopen anyway, the process LaunchServices starts (`app.rs:4039`) takes LaunchServices' open event before it
   leaves, so Finder has nothing to report (#3240 row 9 was triaged "Discard" as owned by the OS; the operator's
   decision takes it back; that the open event is what Finder waits for is to verify in the field).
 - **Where it lives.** The companion's banner (`index.html:102-130`) becomes this section; its "or choose Quit &
@@ -169,7 +169,7 @@ what is missing.
   controller: a reset only removes, and the grant needs a person. The root half's reset takes one thing from its
   caller, which row: the bundle id and the service names are fixed in the root half, so the verb reaches no other
   app's grants.
-- **When it is checked:** at every start of the person's half (where the preflight runs, `app.rs:4323`), so after
+- **When it is checked:** at every start of the person's half (where the preflight runs, `app.rs:4327`), so after
   our own update and after a macOS update without a separate trigger; and when a session's capture fails with
   `permission`.
 
@@ -191,7 +191,7 @@ then shows today's two rows.
 |---|---|---|
 | Screen Recording off | "This Mac has not allowed roomlerd to record its screen, so there is no picture. Someone at the Mac must turn it on: Roomler menu-bar app → Permissions." | `rc:media-unavailable` `permission`, which exists (`capture/mod.rs:863-867`) |
 | Screen Recording stale | "macOS no longer accepts this Mac's screen permission for roomlerd. This can happen after an update. Someone at the Mac must repair it: Roomler menu-bar app → Permissions → Repair." | the same code with a `stale` detail, additive |
-| Control off | "Your clicks and keys do not reach this Mac: roomlerd is not allowed to control it (Device Control and Data Access). Someone at the Mac must turn it on." | a new `rc:` notice from the input arbiter when it drops events for want of the grant (it already re-reads the grant once a second, `docs/remote-control.md:2564-2573`) |
+| Control off | "Your clicks and keys do not reach this Mac: roomlerd is not allowed to control it (Device Control and Data Access). Someone at the Mac must turn it on." | a new `rc:` notice from the input arbiter when it drops events for want of the grant (it already re-reads the grant once a second, `docs/remote-control.md:2662-2671`) |
 | macOS is asking now, the picture is live | "The Mac is showing a macOS question for roomlerd. Click Allow in the picture." | the agent sees it: Local Network by its own sends failing with `EHOSTUNREACH`; the picker by a window above the captured display at the alert layer, owned by a system process from a per-version table, appearing as capture starts (the owners are to verify in the field per version) |
 | A question nobody can reach from here (no picture, a locked screen, the login window) | "macOS is waiting for an answer at the Mac, and it cannot be given from here. Someone at the Mac must answer it." | the same detection with no live picture |
 

@@ -1188,7 +1188,7 @@ impl AgentPeer {
         // every task that races the token. The guard makes that leak
         // impossible, not merely absent (found in review); disarmed at the end.
         let construction_guard = session_end.clone().drop_guard();
-        let (lock_state_rx, _lock_state_monitor) = lock_state::spawn_monitor(session_end.clone());
+        let (lock_state_rx, _lock_state_monitor) = lock_state::spawn_monitor(&session_end).await;
 
         // Route data channels by label. `input` goes to the OS injector;
         // `control` parses rc:* JSON (quality preference, etc.);
@@ -1477,17 +1477,23 @@ impl AgentPeer {
                     // on subsequent transitions, but the operator's UI
                     // needs to know if the host is *already* locked at
                     // session start.
+                    // FR-164 D1 — the chip is `Observed::chip`: what holds
+                    // a User worker; under SystemContext the console's lock
+                    // alone (a UAC prompt is no lock, and the viewer sees it).
                     let mut prev = *rx.borrow();
-                    emit_host_locked(&stash, prev == lock_state::LockState::Locked).await;
+                    emit_host_locked(&stash, prev.chip()).await;
                     while rx.changed().await.is_ok() {
                         let current = *rx.borrow();
                         if current != prev {
-                            emit_host_locked(&stash, current == lock_state::LockState::Locked)
-                                .await;
+                            if current.chip() != prev.chip() {
+                                emit_host_locked(&stash, current.chip()).await;
+                            }
                             // FR-108 P1b — a display-match request answered
                             // `locked` is decided again at the unlock (the
                             // worker could not switch the secure desktop).
-                            if prev == lock_state::LockState::Locked
+                            // FR-164 D1 — at the falling edge of what
+                            // presence refused it on, in both arms.
+                            if current.presence_released_since(prev)
                                 && let Ok(Some(answer)) = tokio::task::spawn_blocking(move || {
                                     crate::display_match::on_unlock(sid)
                                 })
@@ -2386,7 +2392,7 @@ async fn media_pump(
     // FR-17 — the controller can parse the framed DataChannel wire format.
     chunk_framing: bool,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     // Adaptive bitrate — the peer connection, so the DC pumps can detect
     // THIS session's actual ICE path (relay vs direct) at runtime instead
@@ -2440,13 +2446,11 @@ async fn media_pump(
     // the DC pumps own; the webrtc-track path has no chunks to frame.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
     let _ = chunk_framing;
-    // Tracks the lock-state value seen on the previous loop iteration
-    // so we can request an encoder keyframe on each transition. The
-    // browser decoder otherwise has to wait for the next periodic
-    // intra-refresh to actually render the overlay (or the resumed
-    // desktop on unlock), which on a live session can be 1-2 seconds
-    // of stale-then-suddenly-correct frames.
-    let mut was_locked_last_iter = matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked);
+    // The monitor's reading on the previous loop iteration, so each
+    // transition requests a keyframe: the browser decoder otherwise waits
+    // for the next intra-refresh to render the overlay (or the resumed
+    // desktop), 1-2 s of stale-then-suddenly-correct frames.
+    let mut last_seen = *lock_state_rx.borrow();
     // Phase A — pump-local resampler (cached taps + pooled intermediate).
     let mut resampler = crate::encode::resample::Resampler::new();
     // Phase B — the backend cap last handed to the capturer (change-gated).
@@ -3124,31 +3128,20 @@ async fn media_pump(
         // browser decoder doesn't need to wait for the next intra-
         // refresh to render the overlay.
         //
-        // rc.26 — `sys_ctx_worker` short-circuits the overlay: under
-        // SystemContext the capture has already rebound to Winlogon
-        // and the real lock-screen pixels are in `frame`. Still pulse
-        // a keyframe on each transition so the new captured surface
-        // snaps into view.
-        let frame = if *lock_state_rx.borrow() == lock_state::LockState::Locked {
-            if !was_locked_last_iter {
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = true;
-            }
-            if sys_ctx_worker {
-                frame
-            } else {
-                lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-            }
+        // rc.26 — no overlay under SystemContext: the capture has already
+        // rebound to Winlogon and the real lock-screen pixels are in
+        // `frame`. FR-164 D1 — `holds` is the User worker's question (the
+        // console locked, or input not on its desktop); a keyframe pulses
+        // at an edge of either reading, in both arms, so the new captured
+        // surface (or the resumed desktop) snaps into view.
+        let seen = *lock_state_rx.borrow();
+        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+        let frame = if seen.holds() {
+            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
         } else {
-            if was_locked_last_iter {
-                // Force a keyframe on the unlock transition too so
-                // the resumed real desktop snaps into view at full
-                // quality immediately.
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = false;
-            }
             frame
         };
 
@@ -3831,7 +3824,7 @@ async fn run_ffmpeg_dc_session(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     pc: Arc<RTCPeerConnection>,
@@ -3948,7 +3941,7 @@ async fn run_vp9_444_dc_session(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     chroma_pref: Option<String>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
@@ -4057,7 +4050,7 @@ async fn media_pump_vp9_444_dc(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     chroma_pref: Option<String>,
     // Badge-truth — the control DC, so this pump finally sends
@@ -4089,9 +4082,9 @@ async fn media_pump_vp9_444_dc(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
-    // See `media_pump`: tracks lock-state transitions so we can
-    // request a keyframe on the lock/unlock boundary.
-    let mut was_locked_last_iter = matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked);
+    // See `media_pump`: the monitor's last reading, so each transition
+    // requests a keyframe.
+    let mut last_seen = *lock_state_rx.borrow();
     // rc.26 — same gate as the legacy pump. Under SystemContext the
     // captured frame IS the real Winlogon screen; substituting an
     // overlay over it would hide the password prompt and block remote
@@ -4925,24 +4918,15 @@ async fn media_pump_vp9_444_dc(
         // the legacy track pump — when the user-context worker
         // can't see the real desktop (input desktop on Winlogon),
         // substitute a static "Host is locked" overlay frame.
-        // rc.26 — short-circuit when sys_ctx_worker; see media_pump.
-        let frame = if *lock_state_rx.borrow() == lock_state::LockState::Locked {
-            if !was_locked_last_iter {
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = true;
-            }
-            if sys_ctx_worker {
-                frame
-            } else {
-                lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-            }
+        // rc.26, FR-164 D1 — none under SystemContext; see media_pump.
+        let seen = *lock_state_rx.borrow();
+        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+        let frame = if seen.holds() {
+            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
         } else {
-            if was_locked_last_iter {
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = false;
-            }
             frame
         };
 
@@ -6734,7 +6718,7 @@ async fn media_pump_ffmpeg_dc(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     _quality_state: Arc<std::sync::atomic::AtomicU8>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     // Phase B — the peer connection, so the pump can detect THIS session's
@@ -6834,10 +6818,8 @@ async fn media_pump_ffmpeg_dc(
     // retry, force-ignored rebuild fallback + rc.217 cooldown, the FR-148
     // P4b-6 6f chain rule after a shed). See `encode::kf_policy` module docs; this pump
     // stays the executor (it holds the encoder and writes the logs).
-    let mut kf_gate = crate::encode::kf_policy::KeyframeGate::new(matches!(
-        *lock_state_rx.borrow(),
-        lock_state::LockState::Locked
-    ));
+    let mut kf_gate =
+        crate::encode::kf_policy::KeyframeGate::new(lock_state_rx.borrow().readings());
 
     // Phase B — detect THIS session's ICE path (relay vs direct) up front so
     // the target fps + maxrate ceiling + send-queue depth all match the actual
@@ -9416,10 +9398,11 @@ async fn media_pump_ffmpeg_dc(
         // a clean refresh when the operator's lock overlay paints or
         // clears. (Gate semantics: the edge is consumed even when no
         // encoder exists this iteration — pre-extraction behaviour.)
-        let is_locked_now = matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked);
+        // FR-164 D1 — an edge of either of the monitor's readings.
+        let readings = lock_state_rx.borrow().readings();
         // FR-65 — each keyframe request below is a round trip to the encoder
         // thread (FR-70 M1): `enc_cmd`.
-        if kf_gate.lock_edge(is_locked_now)
+        if kf_gate.lock_edge(readings)
             && let Some(enc) = encoder.as_mut()
         {
             let t = watch.start();
@@ -10830,7 +10813,7 @@ fn ffmpeg_target_fps(constrained: bool) -> u32 {
 /// flood of warnings if the controller sends an unknown event type.
 fn attach_input_handler(
     dc: Arc<RTCDataChannel>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     // P6 — events route through the process-global InputArbiter keyed by
     // session (single fenced injection worker replaces the pre-P6
     // injector-per-session).
@@ -10907,10 +10890,11 @@ fn attach_input_handler(
             // remotely" path documented in
             // `docs/remote-control.md (§19 appendix)`
             // Change C ("refine the suppression policy under
-            // SystemContext").
-            if !sys_ctx_worker
-                && matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked)
-            {
+            // SystemContext"). FR-164 D1 — `holds`: a User worker's
+            // question (the console locked, or input not on its
+            // desktop), never true under SystemContext.
+            let seen = *lock_state_rx.borrow();
+            if seen.holds() {
                 let n = suppressed_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .wrapping_add(1);
@@ -10923,6 +10907,7 @@ fn attach_input_handler(
                 // reports hard to confirm from the log.
                 if n == 1 {
                     info!(
+                        source = %seen.hold_source(),
                         "input: lock_state=Locked — suppressing input (first event); see `lock_state: transition observed` for the observed desktop name"
                     );
                 } else if n.is_multiple_of(60) {

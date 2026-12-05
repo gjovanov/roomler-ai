@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4098`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4102`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,7 +86,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4162`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4166`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
@@ -181,9 +181,9 @@ it could not keep one.
 ⚠️ **An ephemeral primary is never swapped out** (#4370). While the primary
 enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
-(`crates/agent-core/src/config.rs:2419-2432`), and the file stays as it was,
+(`crates/agent-core/src/config.rs:2431-2444`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
-(`agents/roomlerd/src/app.rs:3724-3731`). The swap would put the ephemeral row
+(`agents/roomlerd/src/app.rs:3728-3735`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
 `ephemeral`, so the swap would leave:
 - **the moved row** in `[[orgs]]`, where the device no longer knows it is
@@ -991,7 +991,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   netstack`. FR-49 had made netstack the default for `enroll --overlay`, which
   made this the common case, and #2493 measured it on 0.4.143: no listener on
   the port, no peers, no log line. Now `for_org` turns a netstack secondary on
-  when it has its own port and key (`crates/agent-core/src/config.rs:2212-2214`),
+  when it has its own port and key (`crates/agent-core/src/config.rs:2224-2226`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
   (`agents/roomlerd/src/overlay.rs:328`). A port that is unset is **picked**:

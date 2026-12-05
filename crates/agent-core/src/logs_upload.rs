@@ -416,12 +416,19 @@ async fn run_uploader_paced(mut rx: mpsc::Receiver<LogLine>, config: UploadConfi
     }
 }
 
-/// The uploader's HTTP client, with `pool_idle` as its pool's idle timeout:
-/// [`POOL_IDLE_TIMEOUT`] in production, a short one in a test.
+/// #4865 — the bound of one batch's request: 30 seconds for the whole of
+/// it, as before, and its connect phase as long as the whole. A batch that
+/// runs out is kept, and sent again after the backoff.
+const UPLOAD_BOUND: crate::http::Bound = crate::http::Bound::new(
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(30),
+);
+
+/// The uploader's HTTP client, with [`UPLOAD_BOUND`], and with `pool_idle` as
+/// its pool's idle timeout: [`POOL_IDLE_TIMEOUT`] in production, a short one
+/// in a test.
 fn client_builder(pool_idle: std::time::Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .pool_idle_timeout(pool_idle)
+    crate::http::builder(UPLOAD_BOUND).pool_idle_timeout(pool_idle)
 }
 
 /// POSTs one batch of `lines` to `url`, with the enrollment's live token. What

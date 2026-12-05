@@ -60,6 +60,7 @@ use tracing::{info, warn};
 use roomler_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
 use crate::FleetState;
+use crate::access::ExecDecision;
 
 /// How long the server waits for a device's answer beyond the command's own
 /// budget. Generous on purpose: the agent answers its OWN timeout, and
@@ -212,8 +213,8 @@ pub struct ExecAuditRow {
     pub output_sha256: String,
     pub output_bytes: u64,
     pub truncated: bool,
-    /// FR-94 — `system` / `console_user` / `worker`; absent on a refusal and
-    /// on rows written before FR-94.
+    /// FR-94 — `system` / `console_user` / `worker`; absent on a refusal at
+    /// the gates and on rows written before FR-94 (`ExecAuditEvent::ran_as`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ran_as: Option<String>,
 }
@@ -290,14 +291,16 @@ pub async fn authorize(
         return Err(ExecDenyReason::OrgDisabled);
     }
 
-    // Gate 2 — the caller's role.
-    let perms = state
+    // Gate 2 — the caller's role. FR-163 P2: the rule an access end decides a
+    // call in flight by (`crate::access::the_right`); a read that fails
+    // admits nothing here.
+    let member = state
         .tenants
         .get_member_permissions(tenant_id, caller.user_id)
-        .await
-        .unwrap_or(0);
-    if !permissions::has(perms, permissions::EXEC_DEVICE) {
-        return Err(ExecDenyReason::NoPermission);
+        .await;
+    match crate::access::the_right(&member) {
+        ExecDecision::Keep => {}
+        ExecDecision::End(reason, _) | ExecDecision::Unknown(reason, _) => return Err(reason),
     }
 
     // Gate 3 — the target device's own policy.
@@ -305,27 +308,27 @@ pub async fn authorize(
     if policy.mode != ExecMode::On {
         return Err(ExecDenyReason::DeviceDisabled);
     }
-    if !policy.allowed_user_ids.is_empty() && !policy.allowed_user_ids.contains(&caller.user_id) {
-        return Err(ExecDenyReason::CallerNotAllowed);
-    }
-    if !policy.allowed_role_ids.is_empty() {
-        // Live: the roles the caller holds in this org now, as this org has
-        // them. A role deleted since, or one of another org, matches no entry,
-        // and a failed read matches none.
-        let role_ids = match state
-            .tenants
-            .member_live_role_ids(tenant_id, caller.user_id)
-            .await
-        {
-            Ok(roles) => roles,
-            Err(e) => {
-                warn!(tenant = %tenant_id, user = %caller.user_id, %e,
-                    "fleet-rpc: the caller's roles could not be read; role entries of the allow-list will not match");
-                Vec::new()
-            }
-        };
-        if !role_ids.iter().any(|r| policy.allowed_role_ids.contains(r)) {
-            return Err(ExecDenyReason::CallerNotAllowed);
+    // The allow-list, by the rule an access end decides a call in flight by
+    // (`crate::access::the_allow_list`). Live: the roles the caller holds in
+    // this org now, as this org has them. A role deleted since, or one of
+    // another org, matches no entry, and a failed read matches none.
+    let roles = if crate::access::wants_roles(policy, caller.user_id) {
+        Some(
+            state
+                .tenants
+                .member_live_role_ids(tenant_id, caller.user_id)
+                .await,
+        )
+    } else {
+        None
+    };
+    match crate::access::the_allow_list(policy, caller.user_id, roles.as_ref()) {
+        ExecDecision::Keep => {}
+        ExecDecision::End(reason, _) => return Err(reason),
+        ExecDecision::Unknown(reason, why) => {
+            warn!(tenant = %tenant_id, user = %caller.user_id, %why,
+                "fleet-rpc: the caller's roles could not be read; role entries of the allow-list will not match");
+            return Err(reason);
         }
     }
     if !policy.allows_shell(shell) {
@@ -490,6 +493,18 @@ pub async fn dispatch(
             if consent_mode != roomler_ai_remote_control::models::ConsentMode::Auto {
                 deadline += CONSENT_GRACE;
             }
+            // FR-94 — the server's own routing decision: the identity the
+            // row names for a command sent to the device. The device's claim
+            // about its identity rides in `outcome.ran_as`. FR-97 P5a — a
+            // daemon told to drop to the person at its screen runs it as
+            // `console_user`.
+            let sent_as = if via_service || as_person {
+                run_as.wire()
+            } else {
+                "worker"
+            };
+            // FR-163 P2 — how long an ended call was out, for its row.
+            let pushed_at = std::time::Instant::now();
             let result = if via_service {
                 run_via_service(
                     state,
@@ -508,23 +523,19 @@ pub async fn dispatch(
             } else {
                 state
                     .rc_hub
-                    .exec_on_agent(agent_id, tenant_id, request_id.clone(), msg, deadline)
+                    .exec_on_agent(
+                        agent_id,
+                        tenant_id,
+                        caller.user_id,
+                        request_id.clone(),
+                        msg,
+                        deadline,
+                    )
                     .await
             };
             match result {
                 Ok(outcome) => {
-                    // FR-94 — the server's own routing decision. The device's
-                    // claim about its identity rides in `outcome.ran_as`.
-                    // FR-97 P5a — and a daemon told to drop to the person at
-                    // its screen ran it as `console_user`.
-                    audit.ran_as = Some(
-                        if via_service || as_person {
-                            run_as.wire()
-                        } else {
-                            "worker"
-                        }
-                        .to_string(),
-                    );
+                    audit.ran_as = Some(sent_as.to_string());
                     audit.exit_code = outcome.exit_code;
                     audit.duration_ms = Some(outcome.duration_ms);
                     audit.truncated = outcome.truncated;
@@ -570,6 +581,18 @@ pub async fn dispatch(
                     ExecDenyReason::Offline,
                     "device is offline".to_string(),
                 ),
+                // FR-163 P2 — the caller's access to the device ended while it
+                // waited (`crate::access`): refused with the reason a new call
+                // would be, and the command ended on the device. The row also
+                // names the identity it was sent to and how long it was out,
+                // so it reads as a call that was sent to the device
+                // (`ExecAuditEvent::ran_as`), never as a refusal at the gates.
+                Err(HubError::AccessEnded(reason)) => {
+                    audit.ran_as = Some(sent_as.to_string());
+                    audit.duration_ms =
+                        Some(u64::try_from(pushed_at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    deny(audit, reason, HubError::AccessEnded(reason).to_string())
+                }
                 Err(e) => deny(audit, ExecDenyReason::Offline, e.to_string()),
             }
         }
@@ -657,10 +680,13 @@ async fn run_via_service(
         );
         return Err(HubError::SendFailed);
     }
-    let started = match state
-        .rc_hub
-        .start_exec(agent_id, tenant_id, request_id.to_string(), msg)
-    {
+    let started = match state.rc_hub.start_exec(
+        agent_id,
+        tenant_id,
+        caller.user_id,
+        request_id.to_string(),
+        msg,
+    ) {
         Ok(started) => started,
         Err(e) => {
             // The frame never left, so no doorbell can ring; withdraw the row
@@ -672,7 +698,13 @@ async fn run_via_service(
         }
     };
     crate::exec_service::await_service_result(
-        state, started, tenant_id, agent_id, request_id, deadline,
+        state,
+        started,
+        tenant_id,
+        agent_id,
+        caller.user_id,
+        request_id,
+        deadline,
     )
     .await
 }
@@ -1006,10 +1038,22 @@ pub async fn set_policy(
         &agent.exec_policy.allowed_role_ids,
     )
     .await?;
-    state
+    let written = state
         .agents
         .update_exec_policy(tid, agent.id.unwrap_or_default(), &policy)
-        .await?;
+        .await;
+    // FR-163 P2 — an allow-list write changes who may run commands on the
+    // device, so fleet's own pass over the org's Fleet RPC calls is queued
+    // right after the write is tried, whatever it answers: a write that
+    // answers an error may still have landed. A pass that finds nothing
+    // changed ends nothing. None while `rc.device_access_ends` is off.
+    let was = &agent.exec_policy;
+    if policy.allowed_user_ids != was.allowed_user_ids
+        || policy.allowed_role_ids != was.allowed_role_ids
+    {
+        crate::access::roles_changed(&state, tid);
+    }
+    written?;
     info!(
         agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode, run_as = run_as.wire(),
         "fleet-rpc: exec policy updated"

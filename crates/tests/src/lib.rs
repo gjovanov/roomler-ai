@@ -2,6 +2,11 @@
 // Copyright (C) 2026 G ROX EOOD
 pub mod fixtures;
 
+/// FR-163 P2 — a person's Fleet RPC calls in flight end with their membership
+/// of the device's org, their right to run commands there, or their place on
+/// the device's exec allow-list, and the command ends on the device.
+#[cfg(test)]
+mod access_ends_on_devices_tests;
 /// FR-163 — a person's access ends with their membership of the org, or with
 /// their right: live remote sessions on every pod, ownership, consent, tunnel
 /// grants that name a person, overlay rules that name one, and tunnel clients.

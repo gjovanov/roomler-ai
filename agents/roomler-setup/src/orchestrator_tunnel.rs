@@ -342,6 +342,7 @@ async fn run_install_inner(
         ids.instance_id.as_deref(),
         env!("CARGO_PKG_VERSION"),
         crate::proxy::USER_AGENT,
+        crate::enroll_step::ENROLL,
     )
     .await
     .map_err(|e| steps.fail(enroll_error_code(&e), e))?;

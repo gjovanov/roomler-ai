@@ -2,7 +2,7 @@
 
 The instrument at the heart of [FR-65](fr/FR-65-blocking-work-on-async-runtimes.md):
 every pass of the FFmpeg DataChannel pump (`media_pump_ffmpeg_dc`,
-`agents/roomlerd/src/peer.rs:6731`) is timed, broken into named phases, and
+`agents/roomlerd/src/peer.rs:6715`) is timed, broken into named phases, and
 judged. A pass whose **work** reaches the bar (100 ms) is a **stall**: it is
 logged once with its breakdown, counted on the heartbeat, and handed to the rate
 governor, whose FR-79 validity gate refuses to learn from a window in which the
@@ -18,7 +18,7 @@ fleet, and what the watch itself costs (measured, FR-65 AC1).
 | | |
 |---|---|
 | Verdict + bookkeeping | `encode::stall` (`agents/roomlerd/src/encode/stall.rs`) — a pure module on the **default** feature set, so `cargo test -p roomlerd --lib` covers it although the pump is behind `ffmpeg-encoder` |
-| The pump's sites | `peer.rs:7202` (the watch), `:7214` (the one phase list), `:7686` (the pass boundary), `:10647` (the heartbeat's rebase) |
+| The pump's sites | `peer.rs:7184` (the watch), `:7196` (the one phase list), `:7668` (the pass boundary), `:10630` (the heartbeat's rebase) |
 | Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:568`), restart required |
 | The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:656`) |
 | Its own cost | `roomlerd stall-watch-cost` (`stall.rs:593`, §8) |
@@ -63,23 +63,23 @@ eleven exist only for the watch and cost nothing when it is off.
 
 | Phase | What it times | Work? | Timed when the watch is off? | Since |
 |---|---|---|---|---|
-| `capture` | `capturer.next_frame().await` (`peer.rs:8469`) — mostly **waiting for the screen to change** | no | yes (heartbeat average) | rc.88 |
-| `scale` | the downscale to the plan's box (`peer.rs:9131`) | yes | yes | P7 |
-| `encode` | the encode round trip (`peer.rs:9895`) | yes | yes | rc.88 |
-| `send` | framing and the hand-off to the send task (`peer.rs:10132`) | yes | yes | rc.88 |
+| `capture` | `capturer.next_frame().await` (`peer.rs:8451`) — mostly **waiting for the screen to change** | no | yes (heartbeat average) | rc.88 |
+| `scale` | the downscale to the plan's box (`peer.rs:9113`) | yes | yes | P7 |
+| `encode` | the encode round trip (`peer.rs:9878`) | yes | yes | rc.88 |
+| `send` | framing and the hand-off to the send task (`peer.rs:10115`) | yes | yes | rc.88 |
 | `apply` | a rate/dims change to an encoder that already exists (`timed_apply!`) | yes | yes | FR-65 P0 |
-| `open` | opening an encoder, first or rebuilt (`peer.rs:9269`) | yes | yes | #1279 |
-| `pace` | the cadence sleep when the encoder cannot hold the rate (`peer.rs:8455`) | **no** | no | #1327 |
+| `open` | opening an encoder, first or rebuilt (`peer.rs:9251`) | yes | yes | #1279 |
+| `pace` | the cadence sleep when the encoder cannot hold the rate (`peer.rs:8437`) | **no** | no | #1327 |
 | `stats` | the ICE pair and LAN-reason stats reads | yes | no | #1327 |
 | `ctrl` | the control DC's lock and `rc:video-info` send | yes | no | #1327 |
-| `swap` | adopting a finished background rebuild (`peer.rs:7845`) | yes | no | #1327 |
-| `gate` | the backpressure gate, including its skip-and-sleep (`peer.rs:8337`) | yes | no | #1327 |
-| `dc_lock` | waiting for the video DataChannel's mutex after an encode (`peer.rs:10081`) | yes | no | 2026-10-30 |
-| `enc_cmd` | encoder commands other than encode/apply/open: keyframe requests, the dims spec (`peer.rs:9012`, `:9425`, `:9443`, `:9462`) | yes | no | 2026-10-30 |
-| `close` | dropping an encoder — which **joins its thread** (`peer.rs:7727`, `:8013`, `:9363`, `:9495`) | yes | no | 2026-10-30 |
-| `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:7993`, `:8726`) | yes | no | 2026-10-30 |
-| `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:8561`, `:8706`) | yes | no | 2026-10-30 |
-| `heartbeat` | the heartbeat block itself (`peer.rs:10262`) | yes | no | 2026-10-30 |
+| `swap` | adopting a finished background rebuild (`peer.rs:7827`) | yes | no | #1327 |
+| `gate` | the backpressure gate, including its skip-and-sleep (`peer.rs:8319`) | yes | no | #1327 |
+| `dc_lock` | waiting for the video DataChannel's mutex after an encode (`peer.rs:10064`) | yes | no | 2026-10-30 |
+| `enc_cmd` | encoder commands other than encode/apply/open: keyframe requests, the dims spec (`peer.rs:8994`, `:9408`, `:9426`, `:9445`) | yes | no | 2026-10-30 |
+| `close` | dropping an encoder — which **joins its thread** (`peer.rs:7709`, `:7995`, `:9345`, `:9478`) | yes | no | 2026-10-30 |
+| `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:7975`, `:8708`) | yes | no | 2026-10-30 |
+| `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:8543`, `:8688`) | yes | no | 2026-10-30 |
+| `heartbeat` | the heartbeat block itself (`peer.rs:10245`) | yes | no | 2026-10-30 |
 
 ⚠️ **`apply` is timed inside `swap`, `gate` and `send` on three paths** (a
 background adoption, a backpressure decrease, an overflow decrease), so on those
@@ -146,7 +146,7 @@ counted as work, its encoder open as nothing, and the pass went to `other`.
 🔑 A pass longer than the heartbeat interval **always** holds a heartbeat — the
 long pass is what makes it due — so the rule was blind to exactly the stalls
 worth finding. `PassWatch::rebase` (`stall.rs:523`) carries what the open pass
-had accrued and moves its mark past the reset (`peer.rs:10647`). The census that
+had accrued and moves its mark past the reset (`peer.rs:10630`). The census that
 found it is §6.
 
 ### 3.2 The governor reads a total that never resets (fixed 2026-10-30)
@@ -157,7 +157,7 @@ FR-79's gate asks whether the agent's own loop was free in a window
 the mark: after a window that held a stall, the next verdict read `1 − N`,
 which saturates to 0. The first verdict after a reset is the heartbeat pass's
 own — the long one. It now reads `PassWatch::stalls_total` (`stall.rs:557`,
-`peer.rs:9534`), which only grows.
+`peer.rs:9517`), which only grows.
 
 **What the two fixes change for the controller**, since a stall verdict gates
 every rate estimator: a heartbeat pass whose overrun was only a capture wait is
@@ -245,7 +245,7 @@ established; the next occurrence will say which.
 
 ⚠️ **A dead end, recorded so nobody re-walks it:** keep-busy is not blocking a
 runtime worker. Its Windows host does `std::thread::sleep` while it settles and
-waits (`keep_busy/host_win.rs:96`, `:134`), but the engine runs on its own OS
+waits (`keep_busy/host_win.rs:120`, `:158`), but the engine runs on its own OS
 thread (`keep_busy/mod.rs:214`), so those sleeps hold no tokio worker. The
 correlation stands, unexplained.
 
@@ -254,7 +254,7 @@ correlation stands, unexplained.
 Forty of the 46 `untimed` lines (CORPLAP-1 2 of 4, CORPLAP-2 23 of 27,
 CORPLAP-3 all 15) have a normal capture and a normal encode and the rest in
 `other` — a pass that encoded a frame, then waited. The send task
-takes the video DC's mutex in an `if let` scrutinee (`peer.rs:7575`), and Rust
+takes the video DC's mutex in an `if let` scrutinee (`peer.rs:7557`), and Rust
 2024 keeps a scrutinee's temporaries alive through the whole body, so the guard
 is held across every chunk of a frame's flow-controlled send. The pump's own
 `video_bytes_dc.lock().await` after each encode then waits out the previous
@@ -349,7 +349,7 @@ What it cannot see, and what it prints about that:
 | Limit | Why | What the read does |
 |---|---|---|
 | **7 days**, where the host census read 14 | the TTL on `agent_logs` | A window is at most 8 days. A before and an after are compared at the same length, or by rate per 1 000 heartbeats. |
-| **The uploader can lose lines** | a full channel drops and counts (`note_dropped_lines`, `crates/agent-core/src/logs_upload.rs:166`); a shed batch (`:452`) and a refused one are counted nowhere | Each row prints `dropped`, `hb_gaps` (a session's heartbeats over 10 s apart, with the seconds missing) and `counted`, the sum of the heartbeats' `pump_stalls`. `counted` under `stalls` means heartbeats were lost. |
+| **The uploader can lose lines** | a full channel drops and counts (`note_dropped_lines`, `crates/agent-core/src/logs_upload.rs:166`); a shed batch (`:459`) and a refused one are counted nowhere | Each row prints `dropped`, `hb_gaps` (a session's heartbeats over 10 s apart, with the seconds missing) and `counted`, the sum of the heartbeats' `pump_stalls`. `counted` under `stalls` means heartbeats were lost. |
 | **`reset` needs the heartbeat before it** | a lost heartbeat would turn a `reset` line into `untimed` | Such a line is counted again as `reset_no_hb`. |
 | **A stamp is in milliseconds** where the file has microseconds | `DateTime::now()` in the upload layer (`logs_upload.rs:208`) | 4.7 ms can read 5, so the fleet read takes ≤ 5 ms: an edge line is called `reset`, the class AC7 wants at 0. |
 | **Silence is not health** | only the FFmpeg DC pump has the watch (§9) | `heartbeats` is the denominator: a row with none ran another pump, or no session. |

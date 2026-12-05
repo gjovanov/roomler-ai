@@ -743,7 +743,15 @@ pub async fn cmd_enroll(
         program: companion_program(),
     })
     .await
-    .map_err(|e| format!("Enrollment failed: {e:#}"))?;
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    // The page puts "Enrollment failed: " before what this returns
+    // (`front/onboarding.js`), so it is not said here a second time.
+    .map_err(|e| {
+        format!(
+            "{:#}",
+            enrollment::explained(e, enrollment::Asked::CompanionEnroll)
+        )
+    })?;
     config::save(&path, &cfg).map_err(|e| format!("Saving config: {e}"))?;
     Ok(status_report())
 }
@@ -808,7 +816,15 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
         program: companion_program(),
     })
     .await
-    .map_err(|e| format!("Re-enrollment failed: {e:#}"))?;
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    // The page puts "Re-enrollment failed: " before what this returns
+    // (`front/onboarding.js`), so it is not said here a second time.
+    .map_err(|e| {
+        format!(
+            "{:#}",
+            enrollment::explained(e, enrollment::Asked::CompanionReEnroll)
+        )
+    })?;
     // As `roomlerd re-enroll`: a token for another org is an ADD, which is
     // the Enroll flow's job, not a refresh of this one.
     if fresh.tenant_id != existing.tenant_id {
@@ -829,7 +845,7 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
         Ok(folded) => folded,
         Err(e) => {
             let e = enrollment::remove_refused_row(e).await;
-            return Err(format!("Re-enrollment failed: {e:#}"));
+            return Err(format!("{e:#}"));
         }
     };
     config::save(&path, &merged).map_err(|e| explain_save_error(e, &path, machine_global))?;
