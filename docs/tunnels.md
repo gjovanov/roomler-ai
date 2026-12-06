@@ -2317,6 +2317,15 @@ Locked by lib tests, each shown red with a one-line negative control:
    again, the device is taken out of every live policy's subjects and targets
    before its row comes back, because it comes back as a new device (#3627). A
    policy left naming nobody grants nothing and stays in the list to edit.
+   A destination host longer than 255 bytes is refused `acl_denied`, `destination host
+   longer than 255 bytes`, before any policy is matched, for TCP and UDP and from every
+   origin (`MAX_HOST_BYTES`, `crates/tunnel-core/src/policy.rs:207`, in
+   `check_forward_request`, `:272`), and a pass that decides a live flow
+   again applies the same rule: no name a resolver can resolve is that long, so each
+   flow the gate admits fits the flow table
+   ([below](#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)). Held by
+   `policy::tests::a_host_longer_than_the_bound_is_refused_and_one_of_the_bound_is_decided_as_before`
+   (`crates/tunnel-core/src/policy.rs:1525`).
 2. **Agent-local `forward_acl`** (config.toml): the exit machine's own last word —
    it survives a compromised server. Empty-but-enabled means "trust the server".
 
@@ -2456,10 +2465,11 @@ table holds at most 4096 flows of one session (`MAX_FLOWS_PER_SESSION`,
 `crates/tunnel-core/src/live_flows.rs:36`) and 262,144 in all (`MAX_FLOWS_PER_POD`,
 `flows.rs:80`). A flow past either bound is admitted as the gate decided and is not
 recorded, so no pass ends it: a session's bound is said once in a WARN (`flows.rs:246`),
-and the pod's at most once a minute (`:275`). A flow whose destination host is longer
-than 255 bytes, longer than any DNS name, is not recorded either and goes on as the gate
-decided (`MAX_HOST_BYTES`, `flows.rs:86`, looked at in `Flows::record`, `:223`), with a
-WARN at most once a minute (`:292`).
+and the pod's at most once a minute (`:275`). Every flow the gate admits fits the
+table's host bound, 255 bytes, since the gate refuses a longer destination host
+([above](#policy--two-independent-gates)); the table looks at the bound as well
+(`MAX_HOST_BYTES`, `flows.rs:86`, looked at in `Flows::record`, `:223`), with a WARN at
+most once a minute (`:292`).
 
 **The decision** (`decide`, `crates/modules/network/src/flows.rs:813`) reads durable
 state alone, each read on the primary whatever the connection string prefers, and
@@ -2470,7 +2480,7 @@ each once per pass (`Reads`, `flows.rs:606`):
 | a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:564`) |
 | a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:646`) |
 | the exit's row | the row is gone, deleted or quarantined | the devices' read above |
-| the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:220`) refuses the flow: no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
+| the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:230`) refuses the flow: its host is longer than 255 bytes, or no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
 | the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:879`) |
 | the owner's membership of that org, only when a live policy names the owner | as the row above: a `UserId` subject matches the owner only while a member ([above](#who-a-forward-is-matched-as-3635)) | `is_member_on_the_primary` |
 
@@ -2624,7 +2634,7 @@ does not depend on it.
 | `…::an_exit_without_the_word_is_sent_nothing` (`:408`) | an exit without `tunnel-flow-end` is sent nothing, and is counted once at each pass that refuses the flow, while the device origin, which has it, is sent its end once |
 | `…::with_the_switch_off_nothing_ends` (`:456`) | with `rc.device_access_ends` off, no flow is recorded and none ends, while the removal refuses the person's next forward |
 | `…::a_removal_closes_the_connection_the_holders_grant_admitted_and_no_other` (`:489`) | both devices' own signalling loops, over quic-v1: the connection a grant naming the owner admitted closes within 10 s of the removal, and one a grant to the device admits carries bytes on |
-| `flows::tests` (`crates/modules/network/src/flows/tests.rs:392`) | the table on each close path, its bounds and its host bound, a pass's scope and the sweep, which keeps a kept session's flows while its exit is away; the decision's outcomes, each read once per pass, a read that fails and its one WARN a pass; the subject the gate and a pass build alike, for each kind of subject; the end sent once per connection to the exit and a device origin, an exit without the verb, a device away; a report taken only from a kept session's exit, bounded, and decided by the gate |
+| `flows::tests` (`crates/modules/network/src/flows/tests.rs:392`) | the table on each close path, its bounds and its host bound, a pass's scope and the sweep, which keeps a kept session's flows while its exit is away; the decision's outcomes, each read once per pass, a read that fails and its one WARN a pass; the subject the gate and a pass build alike, for each kind of subject; a host longer than the bound refused by the gate and ended by a pass alike, TCP and UDP, and one of the bound admitted by both (`the_gate_and_a_pass_refuse_a_host_longer_than_the_bound_alike`, `:1401`); the end sent once per connection to the exit and a device origin, an exit without the verb, a device away; a report taken only from a kept session's exit, bounded, and decided by the gate |
 | `hub::access::tests::a_flow_is_told_once_per_connection` (`crates/modules/fleet/src/hub/access.rs:695`), `…::a_flow_whose_send_failed_is_told_at_the_next_pass` (`:768`) | the connection's memory of the flows it was told |
 | `dao::agent::tests::an_access_pass_reads_a_forwards_devices_on_the_primary`, `dao::tunnel_client::tests::an_access_pass_reads_a_forwards_tunnel_client_on_the_primary`, `dao::tenant::tests::an_access_pass_reads_a_membership_on_the_primary`, `dao::tunnel_policy::tests::an_access_pass_reads_an_orgs_policies_on_the_primary` | each of the pass's reads goes to the primary under a connection string that prefers otherwise |
 | `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2356`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4351`, `:4414`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
