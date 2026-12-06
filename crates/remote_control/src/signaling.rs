@@ -1971,6 +1971,31 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         charge_org: Option<String>,
     },
+
+    /// FR-163 P2 — device → server, from a session's exit once the server
+    /// accepted its claim (`rc:tunnel.resumed`): the flows it still carries
+    /// for that session, so the pod the session resumed on can decide them
+    /// again. The server reads it as a list of flows to decide, never as a
+    /// grant: a flow it names is ended when the forward gate would refuse it,
+    /// and nothing is admitted on its word. Sent only by a device that
+    /// advertises [`crate::models::RpcCap::TunnelFlowEnd`]; a server that
+    /// does not know the tag drops the frame.
+    #[serde(rename = "rc:tunnel.flows")]
+    TunnelFlows {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        flows: Vec<TunnelFlowReport>,
+    },
+}
+
+/// FR-163 P2 — one flow in [`ClientMsg::TunnelFlows`]: its id in the session,
+/// and what the exit dialed for it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TunnelFlowReport {
+    pub flow_id: u32,
+    pub proto: crate::models::ProtocolKind,
+    pub dst_host: String,
+    pub dst_port: u16,
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2083,6 +2108,7 @@ impl ClientMsg {
             ClientMsg::ExtauthKe2 { .. } => "rc:extauth.ke2",
             ClientMsg::ExtauthOutcome { .. } => "rc:extauth.outcome",
             ClientMsg::ExtauthSession { .. } => "rc:extauth.session",
+            ClientMsg::TunnelFlows { .. } => "rc:tunnel.flows",
         }
     }
 
@@ -2143,6 +2169,9 @@ impl ClientMsg {
             | ClientMsg::TunnelIce { .. }
             | ClientMsg::TunnelQuicReady { .. }
             | ClientMsg::TunnelQuicCandidate { .. }
+            // FR-163 P2 — an exit's flows after a resume: the network
+            // module decides them like any other forward.
+            | ClientMsg::TunnelFlows { .. }
             | ClientMsg::OverlayJoin { .. }
             | ClientMsg::OverlayEndpoints { .. }
             | ClientMsg::OverlaySrflx { .. }
@@ -2216,6 +2245,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:extauth.ke2", Owner::Remote),
     ("rc:extauth.outcome", Owner::Remote),
     ("rc:extauth.session", Owner::Remote),
+    ("rc:tunnel.flows", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -2337,6 +2367,10 @@ mod namespace_tests {
                 chunk_framing: None,
                 audio_enabled: false,
                 charge_org: Some("6a975e17971e2d55ddcdedb2".into()),
+            },
+            ClientMsg::TunnelFlows {
+                session_id: ObjectId::new(),
+                flows: vec![],
             },
         ];
         for m in &samples {
@@ -3632,6 +3666,30 @@ pub enum ServerMsg {
         /// session holds the slot. Absent on every other refusal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+
+    /// FR-163 P2 — server → device: end this TCP flow of a tunnel session:
+    /// the forward gate, deciding it again, does not admit it. Sent to the
+    /// session's exit, and to a device that originated the session, only on
+    /// a connection that advertises [`crate::models::RpcCap::TunnelFlowEnd`].
+    /// A device that says the verb ends the flow if it carries it, and the
+    /// exit then closes it as `rc:tunnel.tcp.closed` with
+    /// `server_terminated`; an end for a flow it does not carry changes
+    /// nothing.
+    #[serde(rename = "rc:tunnel.tcp.end")]
+    TcpFlowEnd {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        flow_id: u32,
+    },
+
+    /// FR-163 P2 — [`Self::TcpFlowEnd`] for a UDP flow; the exit closes it as
+    /// `rc:tunnel.udp.closed` with `server_terminated`.
+    #[serde(rename = "rc:tunnel.udp.end")]
+    UdpFlowEnd {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        flow_id: u32,
     },
 }
 
@@ -9807,6 +9865,95 @@ mod fr163_ssh_revoke_wire_tests {
         );
         match serde_json::from_value::<ServerMsg>(v).unwrap() {
             ServerMsg::SshRevoke { grant_ids } => assert_eq!(grant_ids, ids),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+}
+
+/// FR-163 P2 — the shapes of a forward's flow end and of an exit's report of
+/// its flows. At the end of the file so no anchor above moves.
+#[cfg(test)]
+mod fr163_flow_end_wire_tests {
+    use super::*;
+    use crate::models::ProtocolKind;
+
+    const SESSION: &str = "507f1f77bcf86cd799439011";
+
+    /// The tags and their two fields are a compatibility surface: a device
+    /// reads exactly these, and a TCP flow's end never reads as a UDP one's.
+    #[test]
+    fn a_flow_end_names_its_session_and_flow_under_its_tag() {
+        let session_id = ObjectId::parse_str(SESSION).unwrap();
+        for (msg, tag) in [
+            (
+                ServerMsg::TcpFlowEnd {
+                    session_id,
+                    flow_id: 7,
+                },
+                "rc:tunnel.tcp.end",
+            ),
+            (
+                ServerMsg::UdpFlowEnd {
+                    session_id,
+                    flow_id: 7,
+                },
+                "rc:tunnel.udp.end",
+            ),
+        ] {
+            let v = serde_json::to_value(&msg).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({ "t": tag, "session_id": SESSION, "flow_id": 7 })
+            );
+            let back = serde_json::from_value::<ServerMsg>(v).unwrap();
+            match (&msg, &back) {
+                (ServerMsg::TcpFlowEnd { .. }, ServerMsg::TcpFlowEnd { .. })
+                | (ServerMsg::UdpFlowEnd { .. }, ServerMsg::UdpFlowEnd { .. }) => {}
+                _ => panic!("{tag} read back as {back:?}"),
+            }
+        }
+    }
+
+    /// An exit's report of its flows: the session, then each flow's id,
+    /// protocol and destination.
+    #[test]
+    fn an_exits_report_names_each_flow_and_what_it_dialed() {
+        let session_id = ObjectId::parse_str(SESSION).unwrap();
+        let flows = vec![
+            TunnelFlowReport {
+                flow_id: 1,
+                proto: ProtocolKind::Tcp,
+                dst_host: "127.0.0.1".into(),
+                dst_port: 22,
+            },
+            TunnelFlowReport {
+                flow_id: 2,
+                proto: ProtocolKind::Udp,
+                dst_host: "db.internal".into(),
+                dst_port: 53,
+            },
+        ];
+        let v = serde_json::to_value(ClientMsg::TunnelFlows {
+            session_id,
+            flows: flows.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "t": "rc:tunnel.flows",
+                "session_id": SESSION,
+                "flows": [
+                    { "flow_id": 1, "proto": "tcp", "dst_host": "127.0.0.1", "dst_port": 22 },
+                    { "flow_id": 2, "proto": "udp", "dst_host": "db.internal", "dst_port": 53 },
+                ],
+            })
+        );
+        match serde_json::from_value::<ClientMsg>(v).unwrap() {
+            ClientMsg::TunnelFlows {
+                session_id: back,
+                flows: read,
+            } => assert_eq!((back, read), (session_id, flows)),
             other => panic!("wrong variant: {other:?}"),
         }
     }

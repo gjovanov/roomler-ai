@@ -1473,13 +1473,7 @@ where
     Fut: std::future::Future<Output = Result<Vec<ObjectId>, E>>,
     E: std::fmt::Display,
 {
-    let names_a_role = policies.iter().any(|p| {
-        p.deleted_at.is_none()
-            && p.subjects
-                .iter()
-                .any(|s| matches!(s, PolicySubject::RoleId { .. }))
-    });
-    if !names_a_role {
+    if !names_a_role(policies) {
         return Vec::new();
     }
     match lookup().await {
@@ -1491,10 +1485,22 @@ where
     }
 }
 
+/// Does a live policy name a role in a `RoleId` subject? Only then can the
+/// owner's roles change what a forward is granted, so only then are they read
+/// ([`forward_role_ids`], and FR-163's access pass, [`crate::flows`]).
+pub(crate) fn names_a_role(policies: &[TunnelPolicy]) -> bool {
+    policies.iter().any(|p| {
+        p.deleted_at.is_none()
+            && p.subjects
+                .iter()
+                .any(|s| matches!(s, PolicySubject::RoleId { .. }))
+    })
+}
+
 /// FR-163 — does a live policy name `owner` in a `UserId` subject? Only then
 /// can the owner's membership change what a forward is granted, so only then
 /// is it read.
-fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
+pub(crate) fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
     policies.iter().filter(|p| p.deleted_at.is_none()).any(|p| {
         p.subjects
             .iter()
@@ -1502,39 +1508,88 @@ fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
     })
 }
 
-/// The subject a forward's policies are matched against. FR-158 P2b: the
-/// claim that resumes a kept session builds the same one
+/// FR-163 — what a forward's subject is built from: the roles the
+/// originator's owner holds in the org whose policies decide, and whether the
+/// owner is a member of it. The gate and FR-158's claim read them through the
+/// shared handle ([`GateReads`]); FR-163's access pass reads them on the
+/// primary, once a pass ([`crate::flows`]).
+pub(crate) trait SubjectReader {
+    /// Why a read failed.
+    type Error: std::fmt::Display;
+
+    /// The live roles `user` holds in `tenant`.
+    fn roles(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = Result<Vec<ObjectId>, Self::Error>> + Send;
+
+    /// Whether `user` is a member of `tenant`.
+    fn is_member(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;
+}
+
+/// The reads of the forward gate and of FR-158's claim, made when the forward
+/// or the claim is decided, through the shared handle.
+pub(crate) struct GateReads<'a>(pub &'a NetworkState);
+
+impl SubjectReader for GateReads<'_> {
+    type Error = DaoError;
+
+    fn roles(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = DaoResult<Vec<ObjectId>>> + Send {
+        self.0.tenants.member_live_role_ids(tenant, user)
+    }
+
+    fn is_member(
+        &mut self,
+        tenant: ObjectId,
+        user: ObjectId,
+    ) -> impl std::future::Future<Output = DaoResult<bool>> + Send {
+        self.0.tenants.is_member(tenant, user)
+    }
+}
+
+/// The subject a forward's policies are matched against, built from what
+/// `reads` answers. The one builder: the gate on each forward request
+/// ([`GateReads`]); FR-158 P2b's claim that resumes a kept session
 /// ([`crate::tunnel_resume`]), so a claim is admitted by what admits a
-/// forward. `Err` when the owner's membership, which a `UserId` subject
-/// naming the owner needs, could not be read: the caller refuses that
-/// forward, or that claim, and nothing else.
-pub(crate) async fn forward_subject(
-    state: &NetworkState,
+/// forward; and FR-163's access pass, which decides a live flow again
+/// ([`crate::flows`]). `Err` when the owner's membership, which a `UserId`
+/// subject naming the owner needs, could not be read: the gate refuses that
+/// forward, the claim that claim, and a pass decides nothing for that flow.
+pub(crate) async fn forward_subject<R: SubjectReader>(
+    reads: &mut R,
     policies: &[TunnelPolicy],
     policy_tenant: ObjectId,
     owner: ObjectId,
     principal: Principal,
-) -> Result<ResolvedSubject, roomler_ai_services::dao::base::DaoError> {
+) -> Result<ResolvedSubject, R::Error> {
     let origin = match principal {
         Principal::TunnelClient(id) | Principal::Agent(id) => id,
     };
     // The roles a `RoleId` subject is matched against: those the originator's
-    // owner holds in `policy_tenant`, read now, on this forward (#3635).
-    let tenants = &state.tenants;
+    // owner holds in `policy_tenant`, read now (#3635).
+    let role_reads = &mut *reads;
     let role_ids = forward_role_ids(
         policies,
-        move || tenants.member_live_role_ids(policy_tenant, owner),
+        move || role_reads.roles(policy_tenant, owner),
         origin,
     )
     .await;
     // `UserId` subjects match the originator's owner: the person who enrolled
     // the tunnel client, or the device's owner, read when the device's socket
     // connected. FR-163 — only while that owner is a member of
-    // `policy_tenant`, read now, on this forward, when a live policy names
-    // the owner: one indexed read.
+    // `policy_tenant`, read now, when a live policy names the owner: one
+    // indexed read.
     let user_id = if names_person(policies, owner) {
-        state
-            .tenants
+        reads
             .is_member(policy_tenant, owner)
             .await?
             .then_some(owner)
@@ -1703,7 +1758,7 @@ async fn handle_forward_request(
     };
 
     let subject = match forward_subject(
-        state,
+        &mut GateReads(state),
         &policies,
         policy_tenant,
         orig.owner_user_id,
@@ -1754,6 +1809,9 @@ async fn handle_forward_request(
             );
             match relay {
                 Ok(()) => {
+                    // FR-163 P2 — the flow is this pod's to end while the
+                    // gate would admit it no more ([`crate::flows`]).
+                    record_flow(state, orig, s, flow_id, proto, dst_host, dst_port);
                     // Server side accepted-relayed; the actual
                     // accept (or agent-side reject) lands later
                     // via the agent's WS.
@@ -1802,6 +1860,40 @@ async fn handle_forward_request(
             .await;
         }
     }
+}
+
+/// FR-163 P2 — record a flow the gate admitted and relayed to its exit, with
+/// what the gate decided it on, while `rc.device_access_ends` is on. A flow
+/// past the table's bounds is admitted all the same and not recorded.
+#[allow(clippy::too_many_arguments)]
+fn record_flow(
+    state: &NetworkState,
+    orig: &Originator,
+    s: &TunnelSession,
+    flow_id: u32,
+    proto: ProtocolKind,
+    dst_host: &str,
+    dst_port: u16,
+) {
+    if !state.settings.rc.device_access_ends {
+        return;
+    }
+    let session = crate::flows::FlowSession {
+        principal: orig.principal,
+        origin_tenant: orig.tenant_id,
+        owner: orig.owner_user_id,
+        admitted_gen: orig.admitted_gen,
+        exit: s.agent_id,
+        policy_tenant: s.agent_tenant_id,
+    };
+    state.tunnel_flows.record(
+        s.tunnel_session_id,
+        session,
+        flow_id,
+        proto == ProtocolKind::Udp,
+        dst_host,
+        dst_port,
+    );
 }
 
 /// #4749 — the reason a forward the forward gate refuses for its ORIGIN
@@ -2140,6 +2232,7 @@ async fn end_session(
         s.agent_id,
         s.tunnel_session_id,
     );
+    state.tunnel_flows.end_session(s.tunnel_session_id);
     audit_peer_close(state, &s, orig).await;
 }
 
@@ -2223,6 +2316,9 @@ async fn relay_tcp_closed_to_agent(
     if s.tunnel_session_id != request_session_id {
         return;
     }
+    state
+        .tunnel_flows
+        .remove(request_session_id, flow_id, false);
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
         s.agent_id,
         ServerMsg::TcpClosed {
@@ -2253,6 +2349,7 @@ async fn relay_udp_closed_to_agent(
     if s.tunnel_session_id != request_session_id {
         return;
     }
+    state.tunnel_flows.remove(request_session_id, flow_id, true);
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
         s.agent_id,
         ServerMsg::UdpClosed {
@@ -3149,6 +3246,7 @@ pub async fn relay_tunnel_client_msg_from_agent(
                         s.tunnel_session_id,
                     );
                 }
+                state.tunnel_flows.end_session(s.tunnel_session_id);
                 audit_peer_close(state, &s, orig).await;
                 None
             } else {
@@ -3193,6 +3291,7 @@ pub async fn teardown_agent_originated_sessions(
                 s.tunnel_session_id,
             );
         }
+        state.tunnel_flows.end_session(s.tunnel_session_id);
         let _ = state.fleet.rc_hub.send_to_agent(
             s.agent_id,
             orig.exit_terminate(s.tunnel_session_id, CloseReason::ClientShutdown),
@@ -3285,6 +3384,8 @@ async fn terminate_agent_sessions_now(state: &NetworkState, agent_id: ObjectId) 
             .extend(kept);
     }
     for sid in session_ids {
+        // FR-163 P2 — the exit's flows died with its peers.
+        state.tunnel_flows.end_session(sid);
         // Clone the queue out of the map guard: the guard is held for the
         // clone alone.
         let queue = state

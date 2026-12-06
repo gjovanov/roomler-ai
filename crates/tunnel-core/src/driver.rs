@@ -45,7 +45,8 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 
 use crate::flow_listener::Carry;
 use crate::forward::{
-    FlowCancel, FlowCanceller, FlowDemux, HalfCloseSink, SessionThroughput, run_flow, run_flow_quic,
+    FlowCancel, FlowCanceller, FlowDemux, HalfCloseSink, SessionThroughput, run_flow,
+    run_flow_quic_stoppable,
 };
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
@@ -1335,6 +1336,16 @@ async fn handle_local_connection(
     // they can reach a channel here before its accept does: the flow's
     // mailboxes exist before the request leaves.
     let pending = PendingFlow::register(&demuxes, flow_id).await;
+    // FR-163 P2 — the flow's own end, held before the request leaves so an end
+    // that follows the server's answer finds it.
+    let live = crate::live_flows::live_flows().register(
+        session_id,
+        flow_id,
+        crate::live_flows::FlowSide::Origin,
+        crate::policy::ProtocolKind::Tcp,
+        dst_host,
+        dst_port,
+    );
 
     // Send the request.
     let sent = sink
@@ -1426,7 +1437,13 @@ async fn handle_local_connection(
     // endpoints ever see tunnel payload (it rides the data channel), so
     // if we don't send them the audit row records zero forever.
     let stats_for_audit = Arc::clone(&stats);
+    let cancel = cancel.with_end(live.end());
     let close_reason = run_flow(tcp, dc, flow_id, from_dc, on_local_eof, stats, cancel).await;
+    if live.end().is_ended() {
+        // FR-163 P2 — the flow ended alone: the exit hears it on the data path.
+        crate::forward::send_half_close(&demux.dc(), flow_id).await;
+    }
+    drop(live);
     info!(flow_id, ?close_reason, "flow ended");
 
     // Audit close. TCP-side counters, not `dc_send`/`dc_recv`: those carry
@@ -2336,8 +2353,9 @@ async fn request_forward(
 
 /// QUIC analogue of [`handle_local_connection`]: request the forward,
 /// await accept/reject, then open a QUIC bidirectional stream for the
-/// flow and pump it with [`run_flow_quic`]. No DC pool / round-robin —
-/// each flow is its own stream.
+/// flow and pump it with [`run_flow_quic_stoppable`], which the flow's own
+/// end stops (FR-163 P2). No DC pool / round-robin — each flow is its own
+/// stream.
 #[allow(clippy::too_many_arguments)]
 async fn handle_local_connection_quic(
     mut tcp: tokio::net::TcpStream,
@@ -2358,6 +2376,16 @@ async fn handle_local_connection_quic(
     flow_timeout_streak: Arc<std::sync::atomic::AtomicU32>,
     session_dead: Arc<Notify>,
 ) -> Result<()> {
+    // FR-163 P2 — the flow's own end, held before the request leaves so an end
+    // that follows the server's answer finds it.
+    let live = crate::live_flows::live_flows().register(
+        session_id,
+        flow_id,
+        crate::live_flows::FlowSide::Origin,
+        crate::policy::ProtocolKind::Tcp,
+        dst_host,
+        dst_port,
+    );
     // Request the forward, and await its accept/reject.
     let reply = request_forward(
         &*sink,
@@ -2407,7 +2435,7 @@ async fn handle_local_connection_quic(
     };
 
     // Stamp the per-forward throughput aggregate (P3b-3) onto the flow's
-    // stats so `run_flow_quic`'s pumps mirror bytes + hold the active-flows
+    // stats so `run_flow_quic_stoppable`'s pumps mirror bytes + hold the active-flows
     // gauge. (The `active_flows` map above is the QUIC path's own flow-id
     // bookkeeping — distinct from the SessionThroughput gauge.)
     let stats = Arc::new(crate::forward::FlowStats {
@@ -2416,7 +2444,9 @@ async fn handle_local_connection_quic(
     });
     debug!(flow_id, %peer_addr, "running quic flow");
     let stats_for_audit = Arc::clone(&stats);
-    let close_reason = run_flow_quic(tcp, send, recv, flow_id, stats).await;
+    let close_reason =
+        run_flow_quic_stoppable(tcp, send, recv, flow_id, stats, live.end().ended()).await;
+    drop(live);
     info!(flow_id, ?close_reason, "quic flow ended");
     // Same TCP-side counters as the WebRTC path, which is the point of
     // measuring there: the two transports stay directly comparable.
@@ -2437,6 +2467,7 @@ async fn handle_local_connection_quic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forward::run_flow_quic;
     use crate::signaling_link::TunnelSignalingSink;
     use crate::transport::quic::QuicSocket;
     use async_trait::async_trait;
@@ -4281,5 +4312,165 @@ mod tests {
                 "a request that ended without its accept leaves no registration"
             );
         }
+    }
+
+    // ── FR-163 P2: one of a client's flows ended alone ───────────────────────
+    //
+    // The server's end for a flow reaches this process as
+    // `live_flows().end(session, flow, proto)`; the cells fire it directly.
+
+    /// Whether the app's connection ends (EOF or a reset) within `wait`.
+    async fn app_sees_its_end(app: &mut tokio::net::TcpStream, wait: Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut b = [0u8; 16];
+        matches!(
+            tokio::time::timeout(wait, app.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    /// The close the carrier sends next for a flow, past half-close audits.
+    async fn next_close(ctl: &mut TestControl) -> (u32, CloseReason) {
+        loop {
+            match next_client_msg(&mut ctl.sink_rx, "TcpClosed").await {
+                ClientMsg::TcpClosed {
+                    flow_id, reason, ..
+                } => return (flow_id, reason),
+                ClientMsg::TcpHalfClose { .. } => {}
+                other => panic!("expected TcpClosed, got {other:?}"),
+            }
+        }
+    }
+
+    /// FR-163 P2 — a webrtc-dc-v1 client's flow ended alone: its app's
+    /// connection ends, the exit's mailbox for the flow closes on the flow's
+    /// end marker, the flow's close reads `ServerTerminated` and the flow
+    /// leaves the registry, while the session's other flow carries bytes both
+    /// ways.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on() {
+        use crate::live_flows::live_flows;
+        use crate::policy::ProtocolKind;
+        use tokio::io::AsyncReadExt;
+
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut flows = Vec::new();
+        for _ in 0..2 {
+            let mut app = carried_app(&carrier).await;
+            let flow_id = forward_request(&mut ctl).await;
+            let channel = exits_channel(&exit, flow_id);
+            let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+            accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+            the_clients_flow_runs(&mut app, &mut at_exit).await;
+            flows.push((app, flow_id, channel, at_exit));
+        }
+        let (mut app_b, flow_b, channel_b, mut at_exit_b) = flows.pop().unwrap();
+        let (mut app_a, flow_a, _, mut at_exit_a) = flows.pop().unwrap();
+
+        assert_eq!(
+            live_flows().end(session_id, flow_a, ProtocolKind::Tcp),
+            1,
+            "the client's flow is held under its session and flow id"
+        );
+
+        assert!(
+            app_sees_its_end(&mut app_a, Duration::from_secs(5)).await,
+            "the ended flow's connection ends within 5 s"
+        );
+        let at_exit = tokio::time::timeout(Duration::from_secs(5), at_exit_a.recv())
+            .await
+            .expect("the flow's end marker reaches the exit within 5 s");
+        assert!(
+            at_exit.is_none(),
+            "the exit's mailbox for the flow closes: {at_exit:?}"
+        );
+        let (closed, reason) = next_close(&mut ctl).await;
+        assert_eq!(closed, flow_a);
+        assert_eq!(reason, CloseReason::ServerTerminated);
+        assert!(
+            !live_flows().holds(session_id, flow_a),
+            "an ended flow leaves the registry"
+        );
+
+        // The session's other flow goes on, both ways.
+        the_clients_flow_runs(&mut app_b, &mut at_exit_b).await;
+        exit_sends(&exit, channel_b, flow_b, b"back").await;
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), app_b.read_exact(&mut got))
+            .await
+            .expect("the other flow's bytes reach its app within 5 s")
+            .unwrap();
+        assert_eq!(&got, b"back");
+        assert!(live_flows().holds(session_id, flow_b));
+    }
+
+    /// FR-163 P2 — a quic-v1 client's flow ended alone: its app's connection
+    /// ends, its close reads `ServerTerminated` and it leaves the registry,
+    /// while the session's other flow still round-trips through the exit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on() {
+        use crate::live_flows::live_flows;
+        use crate::policy::ProtocolKind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dst_port = spawn_echo_dst().await;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (fp, agent_addr) = spawn_quic_exit("flow-end-token", dst_port, stop_rx);
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
+        let conn = client.connect(agent_addr).await.unwrap();
+        quic::client_authenticate(&conn, "flow-end-token")
+            .await
+            .unwrap();
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl) = quic_carrier_for_test(conn, client, session_id, dst_port);
+
+        let mut flows = Vec::new();
+        for word in [&b"a"[..], &b"b"[..]] {
+            let mut app = carried_app(&carrier).await;
+            let flow_id = forward_request(&mut ctl).await;
+            ctl.src_tx
+                .send(ServerMsg::TcpForwardAccept {
+                    session_id,
+                    flow_id,
+                    dc_index: 0,
+                })
+                .await
+                .unwrap();
+            app.write_all(word).await.unwrap();
+            let mut echoed = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut echoed))
+                .await
+                .expect("the flow round-trips within 5 s")
+                .unwrap();
+            assert_eq!(&echoed[..], word);
+            flows.push((app, flow_id));
+        }
+        let (mut app_b, flow_b) = flows.pop().unwrap();
+        let (mut app_a, flow_a) = flows.pop().unwrap();
+
+        assert_eq!(live_flows().end(session_id, flow_a, ProtocolKind::Tcp), 1);
+        assert!(
+            app_sees_its_end(&mut app_a, Duration::from_secs(5)).await,
+            "the ended flow's connection ends within 5 s"
+        );
+        let (closed, reason) = next_close(&mut ctl).await;
+        assert_eq!(closed, flow_a);
+        assert_eq!(reason, CloseReason::ServerTerminated);
+        assert!(!live_flows().holds(session_id, flow_a));
+
+        app_b.write_all(b"still").await.unwrap();
+        let mut echoed = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), app_b.read_exact(&mut echoed))
+            .await
+            .expect("the other flow still round-trips within 5 s")
+            .unwrap();
+        assert_eq!(&echoed, b"still");
+        assert!(live_flows().holds(session_id, flow_b));
+        let _ = stop_tx.send(());
     }
 }

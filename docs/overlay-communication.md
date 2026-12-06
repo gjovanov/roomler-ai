@@ -796,7 +796,7 @@ takes no lock. A write that fails ends the task, and with it the loop, as before
 
 The clients, and why these numbers. Only one client dials `/derp`: the daemon, for the
 central relay and the regional ones alike. The tunnel CLI's `quic-derp-v1` rides the
-daemon's socket (`crates/tunnel-core/src/driver.rs:1844`) and dials none of its own.
+daemon's socket (`crates/tunnel-core/src/driver.rs:1861`) and dials none of its own.
 
 | Daemon | What it sends on an idle link | Where |
 |---|---|---|

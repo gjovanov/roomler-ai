@@ -61,6 +61,7 @@ pub mod derp_cluster;
 pub mod derp_rotation;
 pub mod derp_types;
 pub mod ephemeral;
+pub mod flows;
 pub mod hooks;
 pub mod membership;
 pub mod org_relay;
@@ -186,6 +187,9 @@ pub struct NetworkState {
     /// FR-163 P2 — the SSH access ends on this pod: the passes a change
     /// queues, and the grants this pod wrote its line for ([`access`]).
     pub ssh_access: Arc<access::SshAccess>,
+    /// FR-163 P2 — the tunnel flows this pod's forward gate admitted, so an
+    /// access pass can end the ones the gate would refuse ([`flows`]).
+    pub tunnel_flows: Arc<flows::Flows>,
     /// FR-19 — per-(requesting node, relay node) mint ceiling
     /// (`peer_relay_limits::MINT_RATE_LIMIT_PER_MINUTE`), checked by the mint
     /// in [`overlay`] AFTER the identity gates so a refusal is attributable.
@@ -341,6 +345,7 @@ impl Module for NetworkState {
             ssh_grant_acks: Arc::new(ssh_grant_acks::SshGrantAcks::new()),
             ssh_pending: Arc::new(SshPendingDao::new(db)),
             ssh_access: Arc::new(access::SshAccess::default()),
+            tunnel_flows: Arc::new(flows::Flows::default()),
             relay_rate_limiter: Arc::new(RateLimiter::new()),
             key_rotation_rate_limiter: Arc::new(RateLimiter::new()),
             fleet,
