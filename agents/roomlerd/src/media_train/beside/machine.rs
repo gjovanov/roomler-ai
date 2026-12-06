@@ -1521,10 +1521,13 @@ fn a_step_longer_than_a_message_of_the_target_still_tops_up_to_it() {
 /// deadline the probe reaches a plateau at the link (a high edge at 0.95 C
 /// or over) or ends on a floor at 0.95 C or over; never a plateau under
 /// 0.95 C. Here the rounds' offer swings from 0.90 to 1.19 C with the frames
-/// they hold; the delivery grows to the third round and stalls in the
-/// fourth and fifth, and the plateau comes in the sixth, 191 ms in, its low
-/// edge 0.99 C and its high 1.42 C. The fourth round's raw delivery read
-/// 1.017 C, and showed 0.947 C.
+/// they hold. The rule's first reading, the delivery over the second and
+/// third rounds, is 0.96 C; over the third and fourth it is 1.005 C, where
+/// the pipe the rounds answer grew 11 % (at 20 ms F is up to [`GROWTH`]),
+/// and over the fourth and fifth 1.01 C against 24 %: two stalls, and the
+/// plateau comes in the sixth round, 191 ms in, its low edge 0.99 C and its
+/// high 1.42 C. The fourth round's raw delivery read 1.017 C, and showed
+/// 0.947 C.
 #[test]
 fn a_least_shorter_than_the_frame_interval_still_reads_the_link() {
     let c = payload_bps(8_000_000);
@@ -2230,7 +2233,8 @@ fn a_round_read_over_the_link_shows_the_link_at_most() {
 /// 1,000,000 B/s the same samples make two full judgements. At 180 ms the
 /// round closes on 43,200 B over 180 ms and shows 226,666 B/s, a slack of
 /// 5.29 ms; rounds of 24,000 B in 20 ms then show 1,080,000 B/s, a slack of
-/// 1.11 ms, and stall from the third: the plateau at 340 ms.
+/// 1.11 ms, and stall from the fourth (the rule's first reading is over the
+/// second and third): the plateau at 340 ms.
 #[test]
 fn with_nothing_shown_no_sample_judges_full_until_a_round_shows_a_delivery() {
     let sample = || sampled(3_600, ms(60) + Duration::from_micros(2_500));
@@ -2302,11 +2306,14 @@ fn grown(k: u64, growing: u64) -> u64 {
 /// FR-148 D97: no plateau while the delivery grows. Every sample stands
 /// over the slack and the full judgements come every 80 ms, which made the
 /// plateau at 160 ms; each round delivers 5 % more than the one before, so
-/// the link was never shown full. And none where the delivery stops growing
-/// while the round before offered less than it by more than the grain:
-/// 72,000 B acknowledged a step and what is in flight falling 3,000 B a
-/// step, 3.45 MB/s offered and 3.6 MB/s delivered, a stream short of offer
-/// (BBR's app-limited round).
+/// the link was never shown full (the pipe here never grows, its samples'
+/// packets having left well within it, so E stays 1: each reading is 5 %
+/// over D, a growth past the grain, and past D·E·(1 + g), so D takes it).
+/// And none where the delivery stops growing while the two rounds it
+/// answers offered less than it by more than the grain: 72,000 B
+/// acknowledged a step and what is in flight falling 3,000 B a step,
+/// 3.45 MB/s offered and 3.6 MB/s delivered, a stream short of offer (BBR's
+/// app-limited round).
 #[test]
 fn a_plateau_waits_for_the_delivery_to_stop_growing() {
     let (b, stop) = rounds(|k| (grown(k, u64::MAX), 10_000), 400);
@@ -2320,11 +2327,13 @@ fn a_plateau_waits_for_the_delivery_to_stop_growing() {
 }
 
 /// FR-148 D97: a true plateau is still reached. Where the delivery never
-/// grows past its first round, rounds 2 and 3 stall by 60 ms and the plateau
-/// comes at the second full judgement, at 160 ms, as before D97. Where it
-/// grows 5 % a round for eight rounds and then holds, rounds 9 and 10 stall
-/// by 200 ms: the full judgements made at 80 and 160 ms wait, and the
-/// plateau comes at the third, at 240 ms, with its edges.
+/// grows past its first round, the rule's first reading is over rounds 2
+/// and 3, rounds 4 and 5 stall by 100 ms, and the plateau comes at the
+/// second full judgement, at 160 ms, as before D97. Where it grows 5 % a
+/// round for eight rounds and then holds, the delivery over rounds 8 and 9
+/// is 2.4 % over the one over rounds 7 and 8, under the grain: rounds 9 and
+/// 10 stall by 200 ms, the full judgements made at 80 and 160 ms wait, and
+/// the plateau comes at the third, at 240 ms, with its edges.
 #[test]
 fn a_plateau_comes_once_the_delivery_stops_growing() {
     let (_, stop) = rounds(|_| (24_000, 10_000), 400);
@@ -2435,7 +2444,8 @@ fn noisy_line(shape: &Shape, o: &Outcome) -> String {
 /// the rule read that growth as stalls wherever it ran under the grain, and
 /// showed the link full at 0.83 C (150 ms, N 3 ms, round 4), at 0.83, 0.89
 /// and 0.93 C (N 6 ms, rounds 4, 7 and 10) and at 0.89 C (250 ms, N 3 ms,
-/// round 8).
+/// round 8). Read against the pipe's own growth ([`Beside::note_round`]),
+/// no round under 0.95 C here stalls twice in a row.
 #[test]
 fn a_link_with_room_is_never_shown_full_while_its_pipe_grows() {
     let mut broken = Vec::new();
@@ -2472,7 +2482,13 @@ fn a_link_with_room_is_never_shown_full_while_its_pipe_grows() {
 /// and the stream at 0.9 of the link, the pipe stopped at round 4, and the
 /// rule, its delivery at the last growth left at round 2's 0.958 C, read
 /// round 6's 0.998 C as a growth: shown full from round 4, then not at
-/// rounds 6 and 7, and the plateau came at round 8.
+/// rounds 6 and 7, and the plateau came at round 8. Read against the pipe's
+/// own growth ([`Beside::note_round`]), the plateau comes there at round 6,
+/// and at 7 with N 3 ms (6 with the fixed grain); at 150 ms with N 3 ms at
+/// round 10 and 5 (8 and 4), the first reading being over the second and
+/// third rounds. With N at the cap the full pipe's queue stands at the slack,
+/// so at 0.9 of the link no full judgement comes and the probe ends on its
+/// deadline at the link, with no high edge, under either rule.
 #[test]
 fn a_full_link_is_shown_full_within_three_rounds_of_its_pipe_s_stop() {
     let mut broken = Vec::new();
