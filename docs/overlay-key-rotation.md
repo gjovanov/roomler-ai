@@ -175,7 +175,7 @@ order waits while the host holds live work, and runs when that work ends (steps 
 FR-156's counts (remote-control sessions, SSH connections, tunnel flows, exec runs, file transfers and recordings),
 read process-wide, with the remote-control sessions raised to what the loop's session table holds: on a one-row Mac
 the GUI worker serves those sessions, and root's registry holds none of them. P3-2's re-key reads the same count
-(`agents/roomlerd/src/credential_rotation.rs:1019`, `:1045`). There is no budget. The wait changes nothing on the
+(`agents/roomlerd/src/credential_rotation.rs:1131`, `:1157`). There is no budget. The wait changes nothing on the
 mesh: with the overlay off, the entry runs no overlay runtime and makes no join
 (`agents/roomlerd/src/overlay.rs:224`). With the overlay on, on the primary, on every other daemon and with
 `ROOMLERD_CREDENTIAL_ROTATION=0`, the order runs at once, as above. The gate is P3-2's `carries_rekey`,
@@ -502,8 +502,8 @@ The server cannot see the device switch, so a switched-off device is still order
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:917-925` |
 | device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7692-7735` → `key_order()` `:4671-4881`, `:4430-4472`, `:4474-4495`, `:1875-1902` |
 | the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:10121-10127`, `:10156-10170`, `:10135`; `control_close_tests` `:16626` |
-| FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3337-3375`, its interval `:2775-2777`, the bind `:1574-1576`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4886-4887`, `:4895-4901`, `:4915`, `:5797`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1019`, `:1045` |
-| FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:15677-16452`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2080` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:1795` (M16) |
+| FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3337-3375`, its interval `:2775-2777`, the bind `:1574-1576`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4886-4887`, `:4895-4901`, `:4915`, `:5797`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1131`, `:1157` |
+| FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:15677-16452`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2241` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:1795` (M16) |
 | mint · persist | `agents/roomlerd/src/key_rotation.rs`; `agents/roomlerd/src/remote_config.rs:791-824` |
 | kill switch · epoch | `crates/agent-core/src/config.rs:1119-1124`, `:1940-1945`, `:2070-2072`; `config_surface.rs:1291-1298` |
 | UI: action, dialog, chip, store | `ui/src/components/admin/AgentsSection.vue:197`, `:1465-1492`, `:2335-2404`; `ui/src/stores/agents.ts:1381-1395` |

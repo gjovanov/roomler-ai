@@ -834,8 +834,9 @@ fn a_rekeys_exit_keeps_the_setup_of_a_session_waiting_for_its_offer() {
     probe.block_on(async {
         let records = testing::Records::new(rekey_pending(), testing::Log::default());
         let lock = records.lock.take().expect("the one-row lock is free");
+        let reader = records.reader();
         let (device, mut plane) =
-            Device::start_rekeyed(Rekey::new(Settings::default(), Box::new(records))).await;
+            Device::start_rekeyed(Rekey::new(Settings::default(), Box::new(records), reader)).await;
         let session = ObjectId::new();
         let mut first = plane.next().await;
         asked(&mut first, session).await;

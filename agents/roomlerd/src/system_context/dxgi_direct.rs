@@ -98,6 +98,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 use super::copy_readback::{CopyReadback, Outcome};
+use super::cross_adapter::{self, Crossing, Shared};
 use super::dxgi_dup::{BackendBail, DxgiCapture, DxgiFrame};
 use crate::capture::gpu_frame::{self, TexturePool};
 use crate::capture::{Damage, DirtyRect, FrameData};
@@ -224,6 +225,13 @@ pub struct DxgiDirectBackend {
     /// made. Off, the default and all of it with the switch off, it reads
     /// nothing and makes nothing.
     copy: CopyReadback,
+    /// FR-135 R17 PR 3 — `cross_adapter`: the session's route, shared by every
+    /// backend its capture worker builds. `None` with the switch off, and then
+    /// nothing of it is read or made.
+    cross: Option<Shared>,
+    /// FR-135 R17 PR 3 — the route claimed the session at this open: no GPU
+    /// frame on the panel's adapter ([`cross_adapter::panel_gpu`]).
+    claimed: bool,
 }
 
 /// Retry cadence for a failed VideoProcessor path — long enough that a
@@ -269,8 +277,9 @@ impl Kept {
 /// Phase B — cached D3D11 VideoProcessor objects for one
 /// (input dims → output dims) pair. See the plan's D3D11 recipe; every
 /// interface here is compiled under the already-enabled
-/// `Win32_Graphics_Direct3D11` feature.
-struct VpState {
+/// `Win32_Graphics_Direct3D11` feature. FR-135 R17 PR 3: `cross_adapter`
+/// scales its landed frames with one on the landing device.
+pub(super) struct VpState {
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     venum: ID3D11VideoProcessorEnumerator,
@@ -286,10 +295,41 @@ struct VpState {
 }
 
 impl VpState {
+    /// `(in_dims, out_dims)`: what this processor scales.
+    pub(super) fn key(&self) -> ((u32, u32), (u32, u32)) {
+        self.key
+    }
+
+    /// FR-135 R17 PR 3 — one Blt of `src` into the output texture, through an
+    /// input view on `src` itself: a landed texture, which this route made
+    /// with the binds a view needs. The output texture is returned.
+    pub(super) fn blt(&self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D, String> {
+        let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+        // SAFETY: valid resource/enumerator/desc + out-param.
+        unsafe {
+            self.vdev
+                .CreateVideoProcessorInputView(src, &self.venum, &iv_desc, Some(&mut in_view))
+        }
+        .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
+        let in_view = in_view.ok_or("CreateVideoProcessorInputView returned None")?;
+        blt_into(&self.vctx, &self.vp, &self.out_view, in_view)?;
+        Ok(self.out_tex.clone())
+    }
+
     /// Build the whole processor chain for `(in_dims → out_dims)`.
     /// String errors — the caller latches + logs; nothing here may
     /// escape into the BackendBail taxonomy.
-    fn create(
+    pub(super) fn create(
         device: &ID3D11Device,
         in_dims: (u32, u32),
         out_dims: (u32, u32),
@@ -415,6 +455,38 @@ impl VpState {
     }
 }
 
+/// Phase B — one VideoProcessor Blt of the stream `in_view` names into
+/// `out_view`. FR-135 R17 PR 3 moved it here from `vp_blt`, unchanged, so the
+/// landed frames' box scale runs the same calls.
+fn blt_into(
+    vctx: &ID3D11VideoContext,
+    vp: &ID3D11VideoProcessor,
+    out_view: &ID3D11VideoProcessorOutputView,
+    in_view: ID3D11VideoProcessorInputView,
+) -> Result<(), String> {
+    // ⚠ windows-rs 0.58 footgun: `pInputSurface` is
+    // `ManuallyDrop<Option<…>>` — reclaim the COM ref after the call
+    // (win or lose) or leak one reference per frame.
+    let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+        Enable: true.into(),
+        OutputIndex: 0,
+        InputFrameOrField: 0,
+        PastFrames: 0,
+        FutureFrames: 0,
+        ppPastSurfaces: std::ptr::null_mut(),
+        pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+        ppFutureSurfaces: std::ptr::null_mut(),
+        ppPastSurfacesRight: std::ptr::null_mut(),
+        pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+        ppFutureSurfacesRight: std::ptr::null_mut(),
+    }];
+    // SAFETY: processor/view/streams all valid for the call.
+    let blt = unsafe { vctx.VideoProcessorBlt(vp, out_view, 0, &streams) };
+    // SAFETY: reclaiming the ref we placed above, exactly once.
+    unsafe { std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface) };
+    blt.map_err(|e| format!("VideoProcessorBlt: {e}"))
+}
+
 impl DxgiDirectBackend {
     /// Enumerate adapters, find the one owning the primary output, create
     /// a D3D11 device on it, and start Desktop Duplication on that output.
@@ -437,12 +509,25 @@ impl DxgiDirectBackend {
     /// `open.copy_readback` on, its native CPU frames go through the COPY queue
     /// where the `gpu-cross` child proved that for this adapter
     /// ([`CopyReadback`]). Its gate is read here, and nothing is made until a
-    /// frame needs it. Off, this is [`Self::primary`].
-    pub(crate) fn primary_with(open: crate::capture::pace::Open) -> Result<Self, BackendBail> {
+    /// frame needs it. FR-135 R17 PR 3: with the session's `cross_adapter`
+    /// route home (`cross`, made by the worker when the switch is on), the
+    /// route reads its class and gate here too. Off, this is [`Self::primary`].
+    pub(crate) fn primary_with(
+        open: crate::capture::pace::Open,
+        cross: Option<Shared>,
+    ) -> Result<Self, BackendBail> {
         let mut backend = Self::open(None)?;
         if open.copy_readback {
             backend.copy = CopyReadback::new(true, open.session);
             backend.copy.at_open(&backend.device);
+        }
+        if let Some(cross) = cross {
+            backend.claimed = cross.borrow_mut().at_open(
+                &backend.device,
+                backend.zero_copy,
+                backend.copy.cpu_form(),
+            );
+            backend.cross = Some(cross);
         }
         Ok(backend)
     }
@@ -562,6 +647,8 @@ impl DxgiDirectBackend {
                 gpu_pool,
                 gpu_failed_at: None,
                 copy: CopyReadback::default(),
+                cross: None,
+                claimed: false,
             })
         }
     }
@@ -1009,27 +1096,7 @@ impl DxgiDirectBackend {
             (Err(e), _) => return Err(format!("CreateVideoProcessorInputView: {e}")),
             (Ok(()), None) => return Err("CreateVideoProcessorInputView returned None".into()),
         };
-        // ⚠ windows-rs 0.58 footgun: `pInputSurface` is
-        // `ManuallyDrop<Option<…>>` — reclaim the COM ref after the call
-        // (win or lose) or leak one reference per frame.
-        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
-        }];
-        // SAFETY: processor/view/streams all valid for the call.
-        let blt = unsafe { vctx.VideoProcessorBlt(&vp, &out_view, 0, &streams) };
-        // SAFETY: reclaiming the ref we placed above, exactly once.
-        unsafe { std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface) };
-        blt.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
+        blt_into(&vctx, &vp, &out_view, in_view)?;
         Ok(out_tex)
     }
 
@@ -1091,6 +1158,40 @@ impl DxgiDirectBackend {
         // is read back here, so it reports no readback time.
         if gpu_frames && let Some(f) = self.try_gpu_frame(&src) {
             return Ok(Held::Read(f));
+        }
+
+        // FR-135 R17 PR 3 — `cross_adapter`, in a session it claims: a BGRA8
+        // frame on an output that is not rotated crosses to NVENC's adapter
+        // where the route is proven, and lands after the release. Not crossed,
+        // it is read on the CPU below. Off, nothing here runs.
+        if self.claimed
+            && let Some(cross) = self.cross.clone()
+        {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: valid texture + out-param.
+            unsafe { src.GetDesc(&mut desc) };
+            let plain = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && self.rects_trustworthy;
+            let crossing = cross.borrow_mut().cross(
+                &self.device,
+                &src,
+                (desc.Width, desc.Height),
+                plain,
+                self.copy.cpu_form(),
+            );
+            match crossing {
+                Crossing::Cpu => {}
+                Crossing::Crossed => {
+                    // The acquired texture's own dims are the truth after a
+                    // mode change, as on the other paths.
+                    self.width = desc.Width;
+                    self.height = desc.Height;
+                    return Ok(Held::Crossed {
+                        width: desc.Width,
+                        height: desc.Height,
+                    });
+                }
+                Crossing::Dropped => return Ok(Held::Dropped),
+            }
         }
 
         // Phase B — GPU scale-before-readback when the pump asked for a
@@ -1247,6 +1348,78 @@ impl DxgiDirectBackend {
             readback_us: Some(readback_us),
         })
     }
+
+    /// FR-135 R17 PR 3 — after the release: land the frame `cross_adapter`
+    /// crossed, scaled on the landing device when the pump asked a smaller box.
+    /// A refusal drops the frame, which went back at its release.
+    fn landed_frame(
+        &mut self,
+        (width, height): (u32, u32),
+        damage: Damage,
+    ) -> Result<DxgiFrame, BackendBail> {
+        let Some(cross) = self.cross.clone() else {
+            return Err(BackendBail::Transient);
+        };
+        let scaled = self.landed_box((width, height));
+        let landed = cross.borrow_mut().land(scaled, self.copy.cpu_form());
+        let Some(landed) = landed else {
+            return Err(BackendBail::Transient);
+        };
+        let (w, h) = landed.dims;
+        let damage = match landed.source {
+            Some((nw, nh)) => crate::capture::scale_damage(&damage, nw, nh, w, h),
+            None => damage,
+        };
+        self.delivered_any = true;
+        Ok(DxgiFrame {
+            data: FrameData::Gpu(landed.frame),
+            width: w,
+            height: h,
+            stride: w * 4,
+            damage,
+            source: landed.source,
+            readback_us: None,
+        })
+    }
+
+    /// FR-135 R17 PR 3 — the box a landed frame of `native` size is scaled to,
+    /// by [`Self::scale_box`]'s rules: the pump's cap when it is a shrink, and
+    /// GPU scaling on. A crossed frame is BGRA8 on an output that is not
+    /// rotated.
+    fn landed_box(&self, (width, height): (u32, u32)) -> Option<(u32, u32)> {
+        if !gpu_scale_enabled() {
+            return None;
+        }
+        let (tw, th) = self.output_cap?;
+        if tw == 0 || th == 0 || (tw >= width && th >= height) {
+            return None;
+        }
+        Some((tw, th))
+    }
+
+    /// FR-135 R17 PR 3 — whether the route dropped the last frame with its
+    /// damage. Off, `false`, and nothing is read.
+    fn cross_damage_lost(&self) -> bool {
+        self.cross
+            .as_ref()
+            .is_some_and(|cross| cross.borrow_mut().take_damage_lost())
+    }
+}
+
+/// FR-135 R17 PR 3 — the arm's name for the heartbeat and the stage's rung:
+/// `-fp16` on an FP16 desktop, `-cross` while frames land on NVENC's adapter,
+/// `-gpu` while they stay on the panel's GPU.
+fn arm_name(fp16: bool, panel_gpu: bool, landed: bool) -> &'static str {
+    if fp16 {
+        "dxgi-direct-fp16"
+    } else if landed {
+        "dxgi-direct-cross"
+    } else if panel_gpu {
+        // FR-118 P2 — the frames are on the GPU.
+        "dxgi-direct-gpu"
+    } else {
+        "dxgi-direct"
+    }
 }
 
 /// What [`DxgiDirectBackend::read_acquired`] did with the frame it holds.
@@ -1261,6 +1434,10 @@ enum Held {
         height: u32,
         before_us: u64,
     },
+    /// FR-135 R17 PR 3 — crossed to NVENC's adapter by `cross_adapter`, its
+    /// copy seen. Its damage is read while the frame is held, and it lands
+    /// after the release ([`DxgiDirectBackend::landed_frame`]).
+    Crossed { width: u32, height: u32 },
     /// FR-135 R17 PR 2 — the copy may still run: the frame is released and
     /// dropped, and the next one's damage reads `Unknown`.
     Dropped,
@@ -1308,7 +1485,10 @@ impl DxgiCapture for DxgiDirectBackend {
         // on a guest with no real GPU. The RTP pump waits, and its H.264 encoders
         // read every frame back anyway. A DataChannel pump waits only on a
         // session whose capture hands out no GPU frame to begin with (FR-135
-        // R4a, `capture::pace::dc_capture_wait`).
+        // R4a, `capture::pace::dc_capture_wait`). FR-135 R17 PR 3: a session
+        // `cross_adapter` claims hands out none on this device at all
+        // (`cross_adapter::panel_gpu`); the frames it lands are on NVENC's
+        // device, which this wait does not lock (`capture::pace::lands`).
         let gpu_frames = wait_ms == 0;
         // SAFETY: out-params are valid; duplication is live.
         unsafe {
@@ -1342,7 +1522,8 @@ impl DxgiCapture for DxgiDirectBackend {
         // next AcquireNextFrame, on every path. read_acquired never
         // touches self.duplication, so the borrows don't overlap; the
         // metadata read MUST happen while the frame is still held.
-        let mut result = self.read_acquired(resource, gpu_frames);
+        let mut result =
+            self.read_acquired(resource, cross_adapter::panel_gpu(gpu_frames, self.claimed));
         let mut copied = None;
         match result.as_mut() {
             Ok(Held::Read(f)) => {
@@ -1355,13 +1536,18 @@ impl DxgiCapture for DxgiDirectBackend {
                 if let Some((nw, nh)) = f.source {
                     f.damage = crate::capture::scale_damage(&f.damage, nw, nh, f.width, f.height);
                 }
-                if self.copy.take_damage_lost() {
+                // FR-135 R17 PR 3 — either form's dropped frame: both are
+                // taken, so neither carries over.
+                if self.copy.take_damage_lost() | self.cross_damage_lost() {
                     f.damage = Damage::Unknown;
                 }
                 self.delivered_any = true;
             }
             // FR-135 R17 PR 2 — a copied frame's damage, while it is held.
-            Ok(Held::Copied { .. }) => copied = Some(self.read_damage(&frame_info)),
+            // PR 3: a crossed frame's, likewise.
+            Ok(Held::Copied { .. } | Held::Crossed { .. }) => {
+                copied = Some(self.read_damage(&frame_info));
+            }
             Ok(Held::Dropped) | Err(_) => {}
         }
         // SAFETY: pairs with the AcquireNextFrame that just succeeded.
@@ -1378,12 +1564,22 @@ impl DxgiCapture for DxgiDirectBackend {
                 before_us,
             } => {
                 let damage = copied.unwrap_or(Damage::Unknown);
-                let damage = if self.copy.take_damage_lost() {
+                let damage = if self.copy.take_damage_lost() | self.cross_damage_lost() {
                     Damage::Unknown
                 } else {
                     damage
                 };
                 self.copied_frame((width, height, before_us), damage)
+            }
+            // FR-135 R17 PR 3 — a crossed frame lands now, after its release.
+            Held::Crossed { width, height } => {
+                let damage = copied.unwrap_or(Damage::Unknown);
+                let damage = if self.copy.take_damage_lost() | self.cross_damage_lost() {
+                    Damage::Unknown
+                } else {
+                    damage
+                };
+                self.landed_frame((width, height), damage)
             }
             // Released and dropped: no frame this tick, as on a still desktop.
             Held::Dropped => Err(BackendBail::Transient),
@@ -1416,6 +1612,17 @@ impl DxgiCapture for DxgiDirectBackend {
         let same_device = rebuilt.device.as_raw() == device;
         rebuilt.copy = std::mem::take(&mut self.copy).carried(same_device);
         rebuilt.copy.at_open(&rebuilt.device);
+        // FR-135 R17 PR 3 — the route's home goes on with the session: its
+        // halves stay made, the old duplication's surfaces go, and its class
+        // and gate are read again for the adapter the rebuild opened on.
+        if let Some(cross) = self.cross.take() {
+            rebuilt.claimed = cross.borrow_mut().at_open(
+                &rebuilt.device,
+                rebuilt.zero_copy,
+                rebuilt.copy.cpu_form(),
+            );
+            rebuilt.cross = Some(cross);
+        }
         *self = rebuilt;
         Ok(())
     }
@@ -1428,14 +1635,13 @@ impl DxgiCapture for DxgiDirectBackend {
         // Distinct name so the capture-timing heartbeat (`backend=` field in
         // agent_logs) shows fleet-wide which hosts are paying the FP16
         // convert — the observable half of the rc.207 ACM/HDR fix.
-        if self.staging_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            "dxgi-direct-fp16"
-        } else if self.gpu_pool.is_some() && self.gpu_failed_at.is_none() {
-            // FR-118 P2 — the frames are on the GPU.
-            "dxgi-direct-gpu"
-        } else {
-            "dxgi-direct"
-        }
+        arm_name(
+            self.staging_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT,
+            self.gpu_pool.is_some() && self.gpu_failed_at.is_none(),
+            self.cross
+                .as_ref()
+                .is_some_and(|cross| cross.borrow().lands()),
+        )
     }
 }
 
@@ -1634,6 +1840,19 @@ mod tests {
         // adapter; on headless CI it returns HardError at factory /
         // enumeration. Lock against panic, not a specific outcome.
         let _ = DxgiDirectBackend::primary();
+    }
+
+    /// FR-135 R17 PR 3 — the arm's name says where its frames are: the FP16
+    /// convert first (it reads on the CPU), then landed on NVENC's adapter,
+    /// then on the panel's GPU, then read on the CPU. B2's three names stand.
+    #[test]
+    fn the_arm_s_name_says_where_its_frames_are() {
+        assert_eq!(arm_name(false, false, false), "dxgi-direct");
+        assert_eq!(arm_name(false, true, false), "dxgi-direct-gpu");
+        assert_eq!(arm_name(true, false, false), "dxgi-direct-fp16");
+        assert_eq!(arm_name(true, true, true), "dxgi-direct-fp16");
+        assert_eq!(arm_name(false, false, true), "dxgi-direct-cross");
+        assert_eq!(arm_name(false, true, true), "dxgi-direct-cross");
     }
 
     /// One arm of [`a_waiting_acquire_and_a_readback_share_one_device`]: what a
@@ -1986,5 +2205,231 @@ mod tests {
         assert_eq!(f.source, Some((w, h)), "the VideoProcessor scaled it");
         assert!(matches!(f.data, FrameData::Cpu(_)));
         assert!(!backend.copy.has_path());
+    }
+
+    // FR-135 R17 PR 3 — `cross_adapter` on a real desktop, one duplication at
+    // a time:
+    //
+    // `cargo test -p roomlerd --lib --features full-hw,system-context,ffmpeg-encoder -- --ignored cross_adapter_on_a_desktop --test-threads=1`
+
+    /// T1 (FR-135 R17 PR 3), the hardware half, red first: `zero_copy` on, a
+    /// class host (a stand-in class, so any desktop is one) and no verdict
+    /// (a stand-in proof): twenty first frames through `frame()`, each with
+    /// the GPU-frame wait (`wait_ms` 0), each from a new backend sharing one
+    /// home, and not one is a GPU frame on the panel's adapter. The arm says
+    /// `dxgi-direct`, and nothing of the route is made. Red on B2: its first
+    /// frame is a GPU frame.
+    #[test]
+    #[ignore = "needs a desktop to duplicate: neo16, console unlocked"]
+    fn cross_adapter_on_a_desktop_a_claimed_session_hands_out_no_panel_gpu_frame() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use tunnel_core::env::test_env::{Saved, set};
+        quiet_faults();
+        let _knobs = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+        unsafe { set("ZERO_COPY", "1") };
+        let seams = cross_adapter::Seams {
+            proof: |_| Err("no_verdict".into()),
+            stored: || 0,
+            class: |panel| Ok(Some(panel.wrapping_add(1))),
+        };
+        let home: Shared = Rc::new(RefCell::new(cross_adapter::Home::new(
+            None,
+            seams,
+            cross_adapter::Live::default(),
+        )));
+        let open = crate::capture::pace::Open {
+            paced: true,
+            cross_adapter: true,
+            ..crate::capture::pace::Open::default()
+        };
+        for n in 0..20 {
+            let mut backend = DxgiDirectBackend::primary_with(open, Some(home.clone()))
+                .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"));
+            assert!(backend.zero_copy, "ZERO_COPY=1: GPU frames at the open");
+            assert!(backend.claimed, "the stand-in class: claimed");
+            let f = first_gpu_wait_frame(&mut backend);
+            assert!(
+                !matches!(f.data, FrameData::Gpu(_)),
+                "frame {n}: a GPU frame on the panel's adapter"
+            );
+            assert_eq!(backend.kind(), "dxgi-direct", "frame {n}");
+            assert!(backend.gpu_pool.is_none(), "frame {n}: no panel GPU pool");
+        }
+        let home = home.borrow();
+        assert!(home.claimed() && !home.lands());
+        println!(
+            "FR-135 R17 PR 3, T1 hw: 20 first frames, none on the panel's GPU, kind dxgi-direct"
+        );
+    }
+
+    /// The first NVIDIA adapter beside the panel's (`panel`), by LUID: a class
+    /// seam's stand-in that needs no proven cell.
+    fn nvidia_beside(panel: i64) -> Option<i64> {
+        let adapters = crate::system_context::gpu_cross::adapters().ok()?;
+        adapters
+            .seen
+            .iter()
+            .find(|s| {
+                s.vendor == crate::encode::gpu_cross::NVIDIA && !s.software && s.luid != panel
+            })
+            .map(|s| s.luid)
+    }
+
+    /// The route's key's digest in these tests: what the landing device is
+    /// marked with.
+    fn test_digest() -> String {
+        crate::encode::gpu_cross::key_digest(&crate::encode::gpu_cross::tests::key())
+    }
+
+    /// The live route on a real duplicated frame, on the real pair: one held
+    /// frame crossed to NVENC's adapter by the session's home and read by
+    /// `Map` while the same frame is held, byte for byte; then new backends'
+    /// first frames through `frame()`: landed, on NVENC's device, marked, the
+    /// arm named `dxgi-direct-cross`, natively and in a smaller box. Stand-in
+    /// seams: a proof, and a class that needs no proven cell.
+    #[test]
+    #[ignore = "needs a desktop to duplicate and an NVIDIA adapter beside the panel's: neo16, console unlocked"]
+    fn cross_adapter_on_a_desktop_lands_the_bytes_map_reads() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use tunnel_core::env::test_env::{Saved, set};
+        quiet_faults();
+        let _knobs = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+        unsafe { set("ZERO_COPY", "1") };
+        let seams = cross_adapter::Seams {
+            proof: |_| Ok(test_digest()),
+            stored: || 0,
+            class: |panel| Ok(nvidia_beside(panel)),
+        };
+        let home: Shared = Rc::new(RefCell::new(cross_adapter::Home::new(
+            None,
+            seams,
+            cross_adapter::Live::default(),
+        )));
+        let open = crate::capture::pace::Open {
+            paced: true,
+            cross_adapter: true,
+            ..crate::capture::pace::Open::default()
+        };
+        let mut backend = DxgiDirectBackend::primary_with(open, Some(home.clone()))
+            .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"));
+        assert!(backend.claimed, "an NVIDIA adapter beside the panel's");
+        let nvidia = nvidia_beside(super::super::copy_readback::luid_of(&backend.device).unwrap())
+            .expect("the NVIDIA adapter");
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: valid out-params on a live duplication; released below.
+        unsafe {
+            backend
+                .duplication
+                .AcquireNextFrame(1000, &mut info, &mut resource)
+        }
+        .expect("the first frame of a new duplication");
+        let resource = resource.expect("a frame's surface");
+        let src: ID3D11Texture2D = resource.cast().expect("a texture");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: valid texture + out-param.
+        unsafe { src.GetDesc(&mut desc) };
+        let (w, h) = (desc.Width, desc.Height);
+        let device = backend.device.clone();
+        let bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        let started = std::time::Instant::now();
+        let crossing = home.borrow_mut().cross(&device, &src, (w, h), bgra, "map");
+        let crossed_us = started.elapsed().as_micros();
+        // `Map` of the same held frame, through today's code: the claim off
+        // for this one read.
+        backend.claimed = false;
+        let mapped = backend.read_acquired(Some(resource.clone()), false);
+        backend.claimed = true;
+        // SAFETY: pairs with the acquire above.
+        unsafe { backend.duplication.ReleaseFrame() }.expect("ReleaseFrame");
+        assert!(
+            bgra,
+            "a BGRA8 desktop: an FP16 one (ACM, HDR) keeps the CPU"
+        );
+        assert_eq!(crossing, Crossing::Crossed);
+        let started = std::time::Instant::now();
+        let landed = home.borrow_mut().land(None, "map").expect("landed");
+        let landed_us = started.elapsed().as_micros();
+        let Ok(Held::Read(mapped)) = mapped else {
+            panic!("Map read nothing");
+        };
+        assert_eq!((landed.dims, landed.source), ((w, h), None));
+        let on = landed.frame.device();
+        assert_eq!(super::super::copy_readback::luid_of(on), Ok(nvidia));
+        assert_eq!(gpu_frame::landed_mark(on), Some(test_digest()));
+        let (a, b) = (landed.frame.cpu(), bytes(&mapped.data));
+        assert_eq!(a.len(), (w * h * 4) as usize);
+        assert_eq!(a.len(), b.len());
+        let first = a.iter().zip(b).position(|(x, y)| x != y);
+        assert_eq!(first, None, "{w}x{h}: the landed bytes differ from Map's");
+        drop(landed);
+        drop(backend);
+        // A new backend's first frame through `frame()`: landed.
+        let mut backend = DxgiDirectBackend::primary_with(open, Some(home.clone()))
+            .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"));
+        let f = first_gpu_wait_frame(&mut backend);
+        let FrameData::Gpu(gpu) = &f.data else {
+            panic!("a landed frame is a GPU frame");
+        };
+        assert_eq!(
+            super::super::copy_readback::luid_of(gpu.device()),
+            Ok(nvidia)
+        );
+        assert_eq!((f.width, f.height, f.source), (w, h, None));
+        assert!(f.readback_us.is_none());
+        assert_eq!(backend.kind(), "dxgi-direct-cross");
+        drop(f);
+        drop(backend);
+        // ... and in a smaller box, scaled on NVENC's adapter.
+        let mut backend = DxgiDirectBackend::primary_with(open, Some(home.clone()))
+            .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"));
+        let cap = ((w / 2) & !1, (h / 2) & !1);
+        let f = first_gpu_wait_frame_in(&mut backend, Some(cap));
+        let FrameData::Gpu(gpu) = &f.data else {
+            panic!("a landed frame in a box is a GPU frame");
+        };
+        assert_eq!(
+            super::super::copy_readback::luid_of(gpu.device()),
+            Ok(nvidia)
+        );
+        assert_eq!((f.width, f.height, f.source), (cap.0, cap.1, Some((w, h))));
+        assert!(home.borrow().lands());
+        println!(
+            "FR-135 R17 PR 3, a desktop: {w}x{h} landed equal to Map; crossed in {crossed_us} us (the halves made at it), landed in {landed_us} us; frame() landed natively and in a {}x{} box; kind dxgi-direct-cross",
+            cap.0, cap.1
+        );
+    }
+
+    /// The first frame of `backend`'s duplication through `frame()` with the
+    /// GPU-frame wait (`wait_ms` 0), as an unwaiting pump asks it.
+    fn first_gpu_wait_frame(backend: &mut DxgiDirectBackend) -> DxgiFrame {
+        first_gpu_wait_frame_in(backend, None)
+    }
+
+    /// [`first_gpu_wait_frame`], in the box `cap`.
+    fn first_gpu_wait_frame_in(
+        backend: &mut DxgiDirectBackend,
+        cap: Option<(u32, u32)>,
+    ) -> DxgiFrame {
+        for _ in 0..300 {
+            match backend.frame(cap, 0) {
+                Ok(f) => return f,
+                Err(BackendBail::Transient) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(e) => panic!("no frame: {e:?}"),
+            }
+        }
+        panic!("no frame in 3 s");
     }
 }

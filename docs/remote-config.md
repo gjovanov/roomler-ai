@@ -442,6 +442,10 @@ new code for, or whose requirement is on the old path, is refused and named in
 the plan's `refused`. The first name a build honours is `capture_wait`, from the
 release that carries FR-135 R4a: the two DataChannel pumps wait in the capture
 ([remote-control.md §5.1g](remote-control.md#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)).
+The second is `capture_stage`, from the release that carries FR-135 R4b, and it
+stands on the first, so a device names both (`capture_wait,capture_stage`): the
+FFmpeg DataChannel pump captures on a thread of its own
+([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)).
 
 ⚠️ **`rc_sessions_survive_reattach`, FR-138's switch that keeps a live remote
 session through the loss of the control socket, is not pushable either.** It
