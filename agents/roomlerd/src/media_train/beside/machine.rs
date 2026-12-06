@@ -1083,6 +1083,9 @@ struct Shape {
     /// The pacer's tokens: each padding message leaves this long after its
     /// write at the earliest ([`model::Link::held`]); zero is none.
     hold: Duration,
+    /// FR-148 D97 (R14) — the path's noise the probe is given, N
+    /// ([`Given::noise`]); `None` is none, as the line's `noise=none`.
+    noise: Option<Duration>,
 }
 
 impl Shape {
@@ -1100,6 +1103,7 @@ impl Shape {
             event_at: None,
             tick: 1,
             hold: Duration::ZERO,
+            noise: None,
         }
     }
 
@@ -1121,12 +1125,18 @@ fn payload_bps(bps: u64) -> u64 {
 }
 
 /// One closed round as the probe kept it: its target, what the association
-/// offered in it, and how long it ran.
+/// offered in it, and how long it ran; FR-148 D97 (R14): its delivery, the
+/// pipe at its close, and the full-pipe rule's stalls and full judgements
+/// then.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     target: u64,
     offered: u64,
     span: Duration,
+    delivered: u64,
+    pipe: u64,
+    stalled: u32,
+    fulls: u32,
 }
 
 #[derive(Debug)]
@@ -1180,7 +1190,7 @@ fn run(shape: &Shape) -> Outcome {
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
         delivered: (delivered, Duration::from_secs(1)),
-        noise: None,
+        noise: shape.noise,
     };
     let mut b = Beside::new(1_200, given);
     let budget = b.budget();
@@ -1219,6 +1229,10 @@ fn run(shape: &Shape) -> Outcome {
                     target: before.1,
                     offered: b.round_offered - before.2,
                     span: b.train.round.at - before.3,
+                    delivered: b.train.last_round,
+                    pipe: b.pipe,
+                    stalled: b.stalled,
+                    fulls: b.fulls,
                 });
             }
             match step {
@@ -1658,7 +1672,7 @@ fn explore(shape: &Shape, rate_bps: Option<u64>) -> Explored {
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
         delivered: (delivered, Duration::from_secs(1)),
-        noise: None,
+        noise: shape.noise,
     };
     let room = bytes_in(
         payload_bps(shape.bps) / 8,
@@ -2350,4 +2364,148 @@ fn a_sample_s_carried_rate_counts_the_path_s_noise() {
     assert_eq!(read(None), (Some(606_451), 43_651));
     assert_eq!(read(Some(ms(8))), (Some(561_194), 40_483));
     assert_eq!(Noise::of(None).to_string(), "none");
+}
+
+/// FR-148 D97 (R14) — the model's paths with noise, each on a 4 Mbit/s
+/// link: the round trip, ms, and the path's noise N the probe is given.
+/// Near the link the pipe grows F_max = (least + STANDING)/(least + N) a
+/// round at most, N up to NOISE_CAP, and a delivery the pipe holds grows no
+/// faster: 4.5 % at 150 ms with N 3 ms, 3.2 % with N 6 ms (the cap's 5 ms),
+/// 4.0 % at 250 ms with none and 2.7 % with N 3 ms.
+const NOISY_PATHS: [(u64, Option<u64>); 4] =
+    [(150, Some(3)), (150, Some(6)), (250, None), (250, Some(3))];
+
+/// A noisy path's cell, the stream at `share` % of the link.
+fn on_a_noisy_path(rtt: u64, noise: Option<u64>, share: u64) -> Shape {
+    Shape {
+        stream_bps: payload_bps(4_000_000) * share / 100,
+        noise: noise.map(ms),
+        ..Shape::grid(4_000_000, rtt)
+    }
+}
+
+/// The probe's line, and its closed rounds as it kept them: each one's
+/// delivery over the link's, the pipe's growth at its close, and the
+/// full-pipe rule's stalls and the full judgements in a row then.
+fn noisy_line(shape: &Shape, o: &Outcome) -> String {
+    let c = payload_bps(shape.bps) / 8;
+    let mut before: Option<u64> = None;
+    let rounds: Vec<String> = o
+        .rounds
+        .iter()
+        .enumerate()
+        .map(|(k, r)| {
+            let grew = before.map_or("-".to_owned(), |p| {
+                format!("{:+.1} %", (r.pipe as f64 / p as f64 - 1.0) * 100.0)
+            });
+            before = Some(r.pipe);
+            format!(
+                "{}: {:.3} C pipe {grew} stalled {} fulls {}",
+                k + 1,
+                r.delivered as f64 / c as f64,
+                r.stalled,
+                r.fulls
+            )
+        })
+        .collect();
+    format!(
+        "{} N {:?}: {} | {}",
+        describe(shape, o),
+        shape.noise,
+        o.probed
+            .high_bps
+            .map_or("no high edge".to_owned(), |h| format!(
+                "high {:.3} C",
+                h as f64 / 8.0 / c as f64
+            )),
+        rounds.join("; ")
+    )
+}
+
+/// FR-148 D97 (R14 item 3) — a link with room is never shown full while its
+/// pipe grows. Beside a stream at half the link and at 0.7 of it, on the
+/// noisy paths, the pipe holds the delivery and grows it at the pipe's F,
+/// F_max at most, round over round to the deadline: no closed round whose
+/// delivery is under 0.95 C shows the link full (the full-pipe rule's
+/// stalls at [`FULL_ROUNDS`]), and the probe never ends on a plateau under
+/// 0.95 C. The model's queue stands over the slack at no judgement with
+/// room, so no full judgement comes there and only the rule is read; on the
+/// harness the full judgements came with room, of frames queued behind
+/// themselves, and the rule alone refused them. With a fixed grain of 4 %
+/// the rule read that growth as stalls wherever it ran under the grain, and
+/// showed the link full at 0.83 C (150 ms, N 3 ms, round 4), at 0.83, 0.89
+/// and 0.93 C (N 6 ms, rounds 4, 7 and 10) and at 0.89 C (250 ms, N 3 ms,
+/// round 8).
+#[test]
+fn a_link_with_room_is_never_shown_full_while_its_pipe_grows() {
+    let mut broken = Vec::new();
+    for (rtt, noise) in NOISY_PATHS {
+        for share in [50, 70] {
+            let shape = on_a_noisy_path(rtt, noise, share);
+            let o = run(&shape);
+            let line = noisy_line(&shape, &o);
+            println!("{line}");
+            let c = payload_bps(shape.bps) / 8;
+            let shown_full = o
+                .rounds
+                .iter()
+                .any(|r| r.delivered < c * 95 / 100 && r.stalled >= FULL_ROUNDS);
+            let p = &o.probed;
+            let under = p.ended == Ended::Stop(Stop::Plateau)
+                && p.high_bps.is_none_or(|h| h < 8 * c * 95 / 100);
+            if shown_full || under {
+                broken.push(line);
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// FR-148 D97 (R14 item 3) — a full link is shown full within three rounds
+/// of its pipe's stop, and the probe reads it. Beside a stream at 0.8 and
+/// 0.9 of the link, on the noisy paths: the pipe's stop is the round after
+/// the last that grew the pipe 2 % or more (under F_max − 1 on every path,
+/// 2.7 % at the least); from the third round after it every closed round
+/// shows the link full, so the plateau waits for its full judgements alone;
+/// and the probe ends at the link, on a plateau whose edges are 0.95 C or
+/// over, or on a floor there. With a fixed grain of 4 %, at 250 ms with no N
+/// and the stream at 0.9 of the link, the pipe stopped at round 4, and the
+/// rule, its delivery at the last growth left at round 2's 0.958 C, read
+/// round 6's 0.998 C as a growth: shown full from round 4, then not at
+/// rounds 6 and 7, and the plateau came at round 8.
+#[test]
+fn a_full_link_is_shown_full_within_three_rounds_of_its_pipe_s_stop() {
+    let mut broken = Vec::new();
+    for (rtt, noise) in NOISY_PATHS {
+        for share in [80, 90] {
+            let shape = on_a_noisy_path(rtt, noise, share);
+            let o = run(&shape);
+            let line = noisy_line(&shape, &o);
+            println!("{line}");
+            let c = payload_bps(shape.bps) / 8;
+            // The index of the stop's round: the one after the last that
+            // grew the pipe 2 % or more since the round before it.
+            let stop = o
+                .rounds
+                .windows(2)
+                .rposition(|w| w[1].pipe * 50 >= w[0].pipe * 51)
+                .map_or(1, |i| i + 2);
+            let late = o
+                .rounds
+                .iter()
+                .skip(stop + 3)
+                .any(|r| r.stalled < FULL_ROUNDS);
+            let p = &o.probed;
+            let reads_the_link = p.low_bps >= 8 * c * 95 / 100
+                && match p.ended {
+                    Ended::Stop(Stop::Plateau) => p.high_bps.is_some_and(|h| h >= 8 * c * 95 / 100),
+                    Ended::Stop(Stop::Deadline | Stop::Budget) => p.floor_only,
+                    _ => false,
+                };
+            if late || !reads_the_link {
+                broken.push(format!("stop at round {}: {line}", stop + 1));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
 }
