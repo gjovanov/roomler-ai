@@ -26,11 +26,12 @@
 //! never split across two trees.
 //!
 //! S1b adds the follow-up: [`migrate_legacy_trees`] performs a one-shot
-//! startup RENAME of the legacy trees onto the `roomler` segment (per-user
-//! config/data roots + the Windows machine-global root). It runs before any
-//! consumer caches a segment decision, never deletes, and on any failure
-//! simply leaves the read-both resolution in charge (retry next start) — so
-//! enrollment still cannot be lost.
+//! startup RENAME of the legacy trees onto the `roomler` segment (the per-user
+//! config/data roots). It runs before any consumer caches a segment decision,
+//! never deletes, and on any failure simply leaves the read-both resolution in
+//! charge (retry next start) — so enrollment still cannot be lost. FR-145 P3b
+//! — the Windows machine folder is never renamed: [`machine_global_dir`] names
+//! the older segment for as long as it is the only one there.
 
 use directories::ProjectDirs;
 use std::path::{Path, PathBuf};
@@ -931,14 +932,18 @@ pub fn migration_notes() -> &'static [String] {
 /// appdirs consumer (the segment decision is `OnceLock`-cached per process,
 /// and log files open inside the tree).
 ///
-/// Rules, per directory (per-user config/data roots + the Windows
-/// machine-global root, each independent):
+/// Rules, per directory (the per-user config/data roots, each independent):
 ///   * legacy exists, new doesn't → atomic same-volume `fs::rename`
 ///   * both exist → a data pair merges ([`migrate_children`], #3746); the
-///     config and machine pairs stay (the resolution keeps the tree that
-///     holds the config folder, the new one when both do, and with no config
-///     folder the new data folder's; `ConfigCleanupStale` cleans config up)
+///     config pair stays (the resolution keeps the tree that holds the config
+///     folder, the new one when both do, and with no config folder the new
+///     data folder's; `ConfigCleanupStale` cleans config up)
 ///   * legacy absent → nothing to do
+///
+/// FR-145 P3b — the Windows machine folder (`%ProgramData%\roomler\<segment>`)
+/// is not one of them: nothing renames it, and [`machine_global_dir`] names the
+/// older segment for as long as it is the only one there
+/// ([`resolve_machine_global`]), so a device that still has it keeps using it.
 ///
 /// Never deletes or overwrites; what cannot move (locked file, ACL) is noted,
 /// stays, and moves at a later start. [`DataMerge`]: who runs the merge.
@@ -954,7 +959,7 @@ pub fn migration_notes() -> &'static [String] {
 /// [`migrate_dirs_within`], which decides for all of them before any pair
 /// moves (none moves through a link below its root), moves the config pair
 /// first and by one rename, and leaves the rest in the OLD tree when that
-/// fails. The machine pair's root is [`machine_program_data`].
+/// fails.
 pub fn migrate_legacy_trees(
     companion_running: bool,
     installer_step: bool,
@@ -966,50 +971,49 @@ pub fn migrate_legacy_trees(
         notes.push(
             "migration skipped: desktop companion is running (will retry next start)".to_string(),
         );
-    } else {
-        if let (Some(old), Some(new)) = (dirs_for(OLD_APP), dirs_for(NEW_APP)) {
-            let mut pairs: Vec<(PathBuf, PathBuf)> = vec![
-                (
-                    old.config_dir().to_path_buf(),
-                    new.config_dir().to_path_buf(),
-                ),
-                (old.data_dir().to_path_buf(), new.data_dir().to_path_buf()),
-                (
-                    old.data_local_dir().to_path_buf(),
-                    new.data_local_dir().to_path_buf(),
-                ),
-            ];
-            // data_dir == data_local_dir on Linux; config may coincide too on
-            // some platforms. Adjacent duplicates only.
-            pairs.dedup();
-            let folders: Vec<PathBuf> = pairs
-                .iter()
-                .flat_map(|(o, n)| [o.clone(), n.clone()])
-                .collect();
-            match own_profile.filter(|_| may_migrate(installer_step, own_profile, &folders)) {
-                Some(profile) => {
-                    // The config pair is first in `pairs`: the order
-                    // `migrate_dirs_within` keeps.
-                    notes.extend(migrate_dirs_within(profile, &pairs, merge, rename_on_disk));
-                    // Best-effort: drop the now-empty legacy shells (e.g.
-                    // Windows `%APPDATA%\roomler\roomler-agent` after its
-                    // `config`/`data` children moved out). `remove_dir`
-                    // refuses non-empty dirs, so anything left behind
-                    // survives; a shell reached through a link stays.
-                    for parent in pairs
-                        .iter()
-                        .filter_map(|(o, _)| o.parent().map(Path::to_path_buf))
+    } else if let (Some(old), Some(new)) = (dirs_for(OLD_APP), dirs_for(NEW_APP)) {
+        let mut pairs: Vec<(PathBuf, PathBuf)> = vec![
+            (
+                old.config_dir().to_path_buf(),
+                new.config_dir().to_path_buf(),
+            ),
+            (old.data_dir().to_path_buf(), new.data_dir().to_path_buf()),
+            (
+                old.data_local_dir().to_path_buf(),
+                new.data_local_dir().to_path_buf(),
+            ),
+        ];
+        // data_dir == data_local_dir on Linux; config may coincide too on
+        // some platforms. Adjacent duplicates only.
+        pairs.dedup();
+        let folders: Vec<PathBuf> = pairs
+            .iter()
+            .flat_map(|(o, n)| [o.clone(), n.clone()])
+            .collect();
+        match own_profile.filter(|_| may_migrate(installer_step, own_profile, &folders)) {
+            Some(profile) => {
+                // The config pair is first in `pairs`: the order
+                // `migrate_dirs_within` keeps.
+                notes.extend(migrate_dirs_within(profile, &pairs, merge, rename_on_disk));
+                // Best-effort: drop the now-empty legacy shells (e.g.
+                // Windows `%APPDATA%\roomler\roomler-agent` after its
+                // `config`/`data` children moved out). `remove_dir`
+                // refuses non-empty dirs, so anything left behind
+                // survives; a shell reached through a link stays.
+                for parent in pairs
+                    .iter()
+                    .filter_map(|(o, _)| o.parent().map(Path::to_path_buf))
+                {
+                    if parent.file_name().is_some_and(|f| f == OLD_APP)
+                        && link_below(profile, &parent).is_none()
                     {
-                        if parent.file_name().is_some_and(|f| f == OLD_APP)
-                            && link_below(profile, &parent).is_none()
-                        {
-                            let _ = std::fs::remove_dir(&parent);
-                        }
+                        let _ = std::fs::remove_dir(&parent);
                     }
                 }
-                None => {
-                    if let Some((old, _)) = pairs.iter().find(|(o, _)| o.exists()) {
-                        notes.push(match own_profile {
+            }
+            None => {
+                if let Some((old, _)) = pairs.iter().find(|(o, _)| o.exists()) {
+                    notes.push(match own_profile {
                             _ if installer_step => in_an_installer_step(old),
                             Some(profile) => format!(
                                 "legacy tree left in place: {} is not in this account's own profile {}",
@@ -1025,21 +1029,7 @@ pub fn migrate_legacy_trees(
                                 old.display()
                             ),
                         });
-                    }
                 }
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let root = machine_program_data();
-            let base = root.join(ORG);
-            let pair = (base.join(OLD_APP), base.join(NEW_APP));
-            if installer_step {
-                if pair.0.exists() {
-                    notes.push(in_an_installer_step(&pair.0));
-                }
-            } else {
-                notes.extend(migrate_dirs_within(&root, &[pair], merge, rename_on_disk));
             }
         }
     }
@@ -1161,8 +1151,8 @@ pub fn may_migrate(installer_step: bool, own_profile: Option<&Path>, folders: &[
     !installer_step && own_profile.is_some_and(|own| folders.iter().all(|f| in_folder(f, own)))
 }
 
-/// #3702 — why every pair in `root` (a profile, or the machine's data
-/// folder) stays where it is, decided for all of them before any pair moves:
+/// #3702 — why every pair in `root` (a profile) stays where it is, decided
+/// for all of them before any pair moves:
 /// the first folder of a pair with a legacy folder to move that lies outside
 /// `root`, or is reached through a folder link below it ([`link_below`]),
 /// named in one note. `None` when every pair may move.
@@ -1250,7 +1240,7 @@ fn rename_on_disk(from: &Path, to: &Path) -> std::io::Result<()> {
 /// no-legacy case, `Err` with a note when the move failed and the legacy
 /// folder is still where it was. A data pair (`merge` is `Some`) merges into
 /// a NEW folder that is there, or when its folder's rename fails, entry by
-/// entry ([`migrate_children`]); the config and machine pairs never do.
+/// entry ([`migrate_children`]); the config pair never does.
 fn migrate_dir(
     old: &Path,
     new: &Path,

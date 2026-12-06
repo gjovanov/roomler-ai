@@ -2353,6 +2353,15 @@ jobs:
       - name: The installer's SystemContext record — unit tests (#1727)
         if: ${{ !cancelled() }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- win_service::system_context_attempt --nocapture
+      # FR-145 P3b — the unattended recording folder in the machine folder,
+      # made and sealed by handle (`recording::folder::tests::in_the_machine_folder`):
+      # an owner set to another account, a junction. The `recording` module is
+      # compiled in this lane alone on Windows; the same test binary as the
+      # steps above. (The restart record's cases run in the daemon's whole
+      # --lib step, which requires elevation too.)
+      - name: The unattended recording folder by handle (FR-145)
+        if: ${{ !cancelled() }}
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::folder::tests::in_the_machine_folder --nocapture
       # #3609 — the machine tree's repair and check (`machine_tree::`, which
       # replaced the config save's `icacls` hardening) on real NTFS trees: an
       # owner set to another account, a junction, a tree someone else owns
