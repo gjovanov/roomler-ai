@@ -316,7 +316,8 @@ fn a_refused_hold_falls_back_and_says_why() {
 /// Only a role process holds its log folder, and only with the switch on. No
 /// role: today's writer, and no note. The switch at `0`: today's writer, and
 /// today's writers for every other file (nothing held), with one WARN that
-/// names the switch. No elevated token is needed.
+/// names the variable that turned the switch off: here the alias. No elevated
+/// token is needed.
 #[test]
 fn only_a_role_process_with_the_switch_on_holds_its_log_folder() {
     let Some(Case { dir, .. }) = child(false) else {
@@ -325,7 +326,11 @@ fn only_a_role_process_with_the_switch_on_holds_its_log_folder() {
             module_path!(),
             "only_a_role_process_with_the_switch_on_holds_its_log_folder",
         );
-        return run_in_child(root.path(), &test, &[("ROOMLERD_MACHINE_TREE_HELD", "0")]);
+        return run_in_child(
+            root.path(),
+            &test,
+            &[("ROOMLER_NODE_MACHINE_TREE_HELD", "0")],
+        );
     };
     assert!(
         open_writer(&dir, "roomlerd.log").unwrap().is_none(),
@@ -337,7 +342,9 @@ fn only_a_role_process_with_the_switch_on_holds_its_log_folder() {
     assert!(writer.is_none(), "the switch at 0");
     assert!(held_dir(&dir).is_none(), "nothing held");
     assert!(
-        switch_note().is_some_and(|n| n.contains("ROOMLERD_MACHINE_TREE_HELD=0")),
+        switch_note()
+            .is_some_and(|n| n.contains("logging: ROOMLER_NODE_MACHINE_TREE_HELD=0")
+                && !n.contains("ROOMLERD_")),
         "{:?}",
         switch_note()
     );

@@ -37,7 +37,6 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,9 +50,10 @@ mod tests;
 /// day's log there.
 static HELD: OnceLock<HeldLogDir> = OnceLock::new();
 
-/// A role process in the machine tree found the switch at `0` (FR-145's
-/// `ROOMLERD_MACHINE_TREE_HELD`).
-static SWITCHED_OFF: AtomicBool = AtomicBool::new(false);
+/// The variable that turned FR-145's switch off, with its value, as a role
+/// process in the machine tree found it (`ROOMLERD_MACHINE_TREE_HELD` or its
+/// alias): its WARN names it ([`switch_note`]).
+static SWITCHED_OFF: OnceLock<String> = OnceLock::new();
 
 /// The names the writers of `service-logs` use besides the logs and the
 /// panic files ([`super::is_pruned`]): the daemon's, and the crash
@@ -314,8 +314,8 @@ pub(super) fn open_writer(
     if super::SERVICE_ROLE.get().is_none() || !in_machine_tree(dir) {
         return Ok(None);
     }
-    if !crate::machine_tree::Switches::from_env().held {
-        SWITCHED_OFF.store(true, Ordering::Relaxed);
+    if let Some(by) = crate::machine_tree::held_switch_turned_off_by() {
+        let _ = SWITCHED_OFF.set(by);
         return Ok(None);
     }
     let now = unix_secs(SystemTime::now());
@@ -339,12 +339,14 @@ pub(super) fn open_writer(
 }
 
 /// The WARN a role process logs once its subscriber is up, when it found the
-/// switch at `0`.
-pub(super) fn switch_note() -> Option<&'static str> {
-    SWITCHED_OFF.load(Ordering::Relaxed).then_some(
-        "logging: ROOMLERD_MACHINE_TREE_HELD=0: the service log and the other service-logs \
-         files are written by path, not by handle",
-    )
+/// switch at `0`: it names the variable that turned it off.
+pub(super) fn switch_note() -> Option<String> {
+    SWITCHED_OFF.get().map(|by| {
+        format!(
+            "logging: {by}: the service log and the other service-logs files are written by \
+             path, not by handle"
+        )
+    })
 }
 
 /// `<basename>.<YYYY-MM-DD>`: tracing-appender's daily name.
@@ -468,7 +470,8 @@ pub mod test_fixture {
     /// Below `root`, a stand-in `%ProgramData%` with an open machine folder
     /// and a folder `elsewhere`; then the test `test` (its path in this test
     /// binary) alone in a child with `env`, which must succeed and say it was
-    /// checked.
+    /// checked. The child reads FR-145's switch only from `env`: neither of
+    /// its variables is passed down from this process.
     pub fn run_in_child(root: &Path, test: &str, env: &[(&str, &str)]) {
         let pd = crate::machine_tree::test_support::program_data(root);
         std::fs::create_dir_all(pd.join("roomler").join("roomler")).unwrap();
@@ -477,6 +480,8 @@ pub mod test_fixture {
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(ROOT, root)
             .env(STAND_IN, &pd)
+            .env_remove("ROOMLERD_MACHINE_TREE_HELD")
+            .env_remove("ROOMLER_NODE_MACHINE_TREE_HELD")
             .envs(env.iter().copied())
             .output()
             .unwrap();

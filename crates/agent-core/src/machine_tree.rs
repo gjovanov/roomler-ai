@@ -518,7 +518,7 @@ impl Switches {
 #[cfg(windows)]
 pub fn held_switch_on(site: &'static str) -> bool {
     static WARNED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let Some(by) = turned_off_by("MACHINE_TREE_HELD") else {
+    let Some(by) = held_switch_turned_off_by() else {
         return true;
     };
     let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,6 +597,14 @@ fn open_by_walk(
 
 fn switched_off(suffix: &str) -> bool {
     turned_off_by(suffix).is_some()
+}
+
+/// FR-145 — the variable that turned [`Switches::held`] off, with its value,
+/// as `ROOMLERD_MACHINE_TREE_HELD=0` or `ROOMLER_NODE_MACHINE_TREE_HELD=0`
+/// ([`turned_off_by`]); `None` while the switch is on. Each writer that writes
+/// by path while it is off names it in its one WARN.
+pub fn held_switch_turned_off_by() -> Option<String> {
+    turned_off_by("MACHINE_TREE_HELD")
 }
 
 /// The variable that switched the knob `suffix` off, with its value, as

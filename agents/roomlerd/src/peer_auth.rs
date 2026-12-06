@@ -1184,7 +1184,7 @@ mod machine {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use roomler_node_core::machine_tree::{HeldPath, Seal, Switches};
+    use roomler_node_core::machine_tree::{HeldPath, Seal, held_switch_turned_off_by};
 
     use super::DIR_NAME;
 
@@ -1199,17 +1199,19 @@ mod machine {
 
     /// FR-145's switch, `ROOMLERD_MACHINE_TREE_HELD=0`: off, these files are
     /// written by path as before ([`super::write_private`]), with one WARN
-    /// naming it.
+    /// naming the variable that turned it off.
     pub(super) fn by_handle() -> bool {
         static WARNED: AtomicBool = AtomicBool::new(false);
-        let on = Switches::from_env().held;
-        if !on && !WARNED.swap(true, Ordering::Relaxed) {
+        let by = held_switch_turned_off_by();
+        if let Some(by) = &by
+            && !WARNED.swap(true, Ordering::Relaxed)
+        {
             tracing::warn!(
-                "peer-auth: ROOMLERD_MACHINE_TREE_HELD=0: the machine config's key files are \
-                 written by path, and the next start's repair seals each new one"
+                "peer-auth: {by}: the machine config's key files are written by path, and the \
+                 next start's repair seals each new one"
             );
         }
-        on
+        by.is_none()
     }
 }
 
@@ -2475,6 +2477,51 @@ mod tests {
         let out = roomler_log_capture::with_default(subscriber, f);
         let text = log.text();
         (out, text)
+    }
+
+    /// FR-145 — the switch's WARN names the variable that turned it off, as
+    /// `machine_tree::held_switch_on`'s does: here the alias
+    /// `ROOMLER_NODE_MACHINE_TREE_HELD=0`, with `ROOMLERD_MACHINE_TREE_HELD`
+    /// unset, in a child process (the WARN is said once a process).
+    #[cfg(windows)]
+    #[test]
+    fn the_switch_warn_names_the_variable_that_turned_it_off() {
+        const CHILD: &str = "ROOMLERD_TEST_PEER_AUTH_SWITCH_WARN";
+        const CHECKED: &str = "switch warn case: checked";
+        if std::env::var_os(CHILD).is_some() {
+            let (on, text) = logged(machine::by_handle);
+            assert!(!on, "the alias turned the switch off");
+            let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+            assert!(
+                matches!(
+                    warned[..],
+                    [line] if line.contains("peer-auth: ROOMLER_NODE_MACHINE_TREE_HELD=0")
+                        && !line.contains("ROOMLERD_")
+                ),
+                "{text}"
+            );
+            println!("{CHECKED}");
+            return;
+        }
+        let module = module_path!();
+        let test = format!(
+            "{}::the_switch_warn_names_the_variable_that_turned_it_off",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("ROOMLER_NODE_MACHINE_TREE_HELD", "0")
+            .env_remove("ROOMLERD_MACHINE_TREE_HELD")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the case: {said}");
     }
 
     /// The Windows cases. Each needs a token that may name Administrators as
