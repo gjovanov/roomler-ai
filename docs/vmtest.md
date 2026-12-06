@@ -73,8 +73,14 @@ Windows, macOS has no Intel asset, and a headless tart VM has no Aqua session.
 
 🔑 **Two product findings the matrix surfaced on day one**, both silent
 matrix-killers wearing an overlay bug's clothes: the test org was on the **Free
-plan's 3-device cap**, so every enroll past the anchor plus two orphans got
-`403 Device limit reached`; and **per-user overlay is not netstack-configured out
+plan's device cap**, then 3 devices, so every enroll past the anchor plus two
+orphans got `403 Device limit reached`. The Free plan's cap is 100 since
+[FR-115](fr/FR-115-pricing-reshape.md)
+([#2565](https://github.com/gjovanov/roomler-ai/pull/2565), 2026-10-20):
+`max_devices` in the plan table (`crates/db/src/models/tenant.rs:560`), held by
+its test (`:733-735`) and listed in
+[plans-and-limits.md](plans-and-limits.md#1-where-the-numbers-live), so a test
+org meets it only at 100 devices. And **per-user overlay is not netstack-configured out
 of the box on either OS** — an unprivileged daemon cannot create a WireGuard TUN,
 so `overlay_mode=tun` never gets an address until `ROOMLERD_OVERLAY_NETSTACK_SOCKS`
 is set (the per-user cells now exercise the "no OS privileges required"
