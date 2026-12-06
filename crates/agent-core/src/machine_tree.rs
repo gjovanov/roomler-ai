@@ -4723,12 +4723,25 @@ fn keep_the_copy_as_found(
 /// entries, as they were listed, none inherited, written through its handle
 /// (FR-145 P3b: opened by a walk from the base, [`open_by_walk`]). A link, a
 /// folder, a file this process may not change, one with no DACL, or one with
-/// an entry that is neither an allow nor a deny is an `Err`.
+/// an entry that is neither an allow nor a deny is an `Err`. So is a file of
+/// more than one link (FR-145 P3b-2): its entries are every link's, so it is
+/// kept only as a plain file of one link, as every other entry SYSTEM
+/// rewrites there (`held::plain_and_ours`).
 #[cfg(windows)]
 fn keep_as_found(tree: &MachineTree, path: &Path) -> Result<(), String> {
     let Some(entry) = open_by_walk(tree.program_data(), path, win::Kind::File, true)? else {
         return Err(format!("{} is not there", path.display()));
     };
+    match held::links_of(&entry.file) {
+        Ok(1) => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} has more than one name (a hard link)",
+                path.display()
+            ));
+        }
+        Err(e) => return Err(format!("{}: reading its links: {e}", path.display())),
+    }
     if !entry.writable {
         return Err(format!(
             "{}: this process may not change its entries",
@@ -7611,6 +7624,52 @@ pub(crate) mod tests {
             assert!(why.contains("elevated prompt"), "and what to do: {why}");
             assert_eq!(std::fs::read_to_string(tree.prev()).unwrap(), "the copy");
             assert_eq!(read(&tree.prev(), win::Kind::File).dacl, None);
+        }
+
+        /// FR-145 P3b-2 — a copy kept as found is a plain file of one link, as
+        /// every other entry SYSTEM rewrites in the machine folder: a `.prev`
+        /// that a start would not take and that is not moved, of two links,
+        /// is not kept. The save stops, naming it, and the file behind its
+        /// other link keeps its owner and DACL.
+        #[test]
+        fn a_copy_a_start_refuses_that_is_a_second_link_is_never_kept_as_found() {
+            if !elevated_or_skip("a copy a start refuses, a second link") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::CopyInheritsWrite);
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            // What a file there inherits lets Users write it: a copy a start
+            // refuses, with entries that a keep as found would make its own.
+            set_dacl(
+                &elsewhere,
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;0x120116;;;BU)",
+            );
+            let outside = elsewhere.join("outside.txt");
+            std::fs::write(&outside, "outside").unwrap();
+            let _ = std::fs::remove_file(tree.prev());
+            std::fs::hard_link(&outside, tree.prev()).unwrap();
+            for n in 0..10 {
+                let name = match n {
+                    0 => "config.toml.prev.set-aside".to_string(),
+                    n => format!("config.toml.prev.set-aside-{n}"),
+                };
+                std::fs::create_dir(tree.folder().join(name)).unwrap();
+            }
+            let target = sddl(&outside);
+            let kept = keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON);
+            assert_eq!(
+                sddl(&outside),
+                target,
+                "the file behind its other link keeps its owner and DACL"
+            );
+            let why = kept.expect_err("the save stops");
+            assert!(
+                why.contains(&tree.prev().display().to_string()),
+                "it names the file: {why}"
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
         }
 
         /// #4488 — the parents [`SEAL_SHAPES`] was measured on, as they were
