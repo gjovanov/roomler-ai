@@ -591,9 +591,39 @@ pub fn read_last_request(path: &Path) -> Result<Option<u64>, String> {
 /// Persist `rec` durably BEFORE the restart is answered: temp file, fsync,
 /// rename — the same discipline as `config::save`, so a crash mid-write
 /// leaves the old record or the new one, never half of either.
+///
+/// FR-145 P3b — in the machine folder (the service's record, beside the
+/// machine config), by handle ([`write_record_in`]).
 pub fn write_record(path: &Path, rec: &RestartRecord) -> Result<(), String> {
+    write_record_in(machine_base_of(path).as_deref(), path, rec)
+}
+
+/// [`write_record`] for a record in the machine folder below `machine` (the
+/// machine's `%PROGRAMDATA%`, or a test's stand-in), or, with `None`,
+/// anywhere else.
+///
+/// FR-145 P3b — with `machine` on Windows, the record is written below the
+/// machine folder held by a walk from `machine`
+/// (`machine_tree::HeldPath::machine_owned`): never through a link, a folder
+/// that is not there made sealed, and nothing written when the parent or the
+/// machine folder is owned by an account that is not an administrator. The
+/// record is a new file, sealed to SYSTEM and Administrators, that takes the
+/// name. With `ROOMLERD_MACHINE_TREE_HELD=0`, by path, as before.
+pub fn write_record_in(
+    machine: Option<&Path>,
+    path: &Path,
+    rec: &RestartRecord,
+) -> Result<(), String> {
     use std::io::Write as _;
     let body = serde_json::to_vec(rec).map_err(|e| format!("encoding the record: {e}"))?;
+    #[cfg(windows)]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("restart record")
+    {
+        return write_held(base, path, &body);
+    }
+    #[cfg(not(windows))]
+    let _ = machine;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
@@ -605,6 +635,43 @@ pub fn write_record(path: &Path, rec: &RestartRecord) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("writing {}: {e}", path.display())
     })
+}
+
+/// [`write_record_in`]'s write below the machine folder held from `base`.
+#[cfg(windows)]
+fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+    use roomler_node_core::machine_tree::{HeldPath, Seal};
+    let not_written = |e: &dyn std::fmt::Display| format!("writing {}: {e}", path.display());
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(not_written(&"it has no folder or no name"));
+    };
+    HeldPath::machine_owned(base, folder, Seal::Private)
+        .and_then(|held| held.write_file(name, body, Seal::Private))
+        .map_err(|r| not_written(&r))
+}
+
+/// The machine's `%PROGRAMDATA%` when `path` is directly in the machine folder
+/// (`appdirs::machine_global_dir`) on Windows: the service's record; `None`
+/// anywhere else.
+fn machine_base_of(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};
+        let base = machine_program_data();
+        if !in_folder(path, &base) {
+            return None;
+        }
+        let folder = machine_global_dir();
+        path.parent()
+            .is_some_and(|parent| in_folder(parent, &folder) && in_folder(&folder, parent))
+            .then_some(base)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// A caller-supplied reason made safe for a log line and the record: control
@@ -1049,6 +1116,117 @@ mod tests {
         std::fs::write(&path, b"{not json").unwrap();
         assert_eq!(read_last_request(&path), Ok(None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The names in `dir`, sorted; none when it is not there.
+    #[cfg(windows)]
+    fn entries_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// A record of a restart, for the machine folder's cases.
+    #[cfg(windows)]
+    fn a_record() -> RestartRecord {
+        RestartRecord {
+            at_ms: 1_700_000_000_000,
+            pid: 4242,
+            supervisor: "scm".into(),
+            reason: "settings: overlay_enabled".into(),
+        }
+    }
+
+    /// FR-145 P3b — a record in the machine folder is written below that
+    /// folder, held by its own handle at the end of a walk from
+    /// `%ProgramData%`: with a junction where the machine folder goes, nothing
+    /// is written where it leads, and the write is refused. Control: in the
+    /// folder itself the record is written, Administrators its owner and
+    /// SYSTEM and Administrators alone on it, no temporary file is left, and
+    /// it reads back.
+    #[cfg(windows)]
+    #[test]
+    fn the_restart_record_is_written_below_the_machine_folder_it_holds() {
+        use roomler_node_core::machine_tree::test_support::*;
+        if !elevated_or_skip("the restart record beside a junction") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let pd = program_data(root.path());
+        let parent = pd.join("roomler");
+        std::fs::create_dir(&parent).unwrap();
+        assert!(icacls(&parent, &["/setowner", "*S-1-5-32-544"]));
+        let folder = parent.join("roomler");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        junction(&folder, &elsewhere);
+        let path = restart_record_path(&folder.join("config.toml"));
+        let written = write_record_in(Some(&pd), &path, &a_record());
+        assert!(
+            entries_of(&elsewhere).is_empty(),
+            "nothing is written where the junction leads: {:?} ({written:?})",
+            entries_of(&elsewhere)
+        );
+        assert!(written.is_err(), "the write is refused");
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(icacls(&folder, &["/setowner", "*S-1-5-32-544"]));
+        write_record_in(Some(&pd), &path, &a_record()).expect("written");
+        assert_eq!(read_last_request(&path), Ok(Some(a_record().at_ms)));
+        assert_eq!(entries_of(&folder), [RESTART_RECORD_FILE]);
+        let got = sddl(&path);
+        let mut entries = aces(&got);
+        entries.sort();
+        assert!(
+            owner(&got) == "BA" && protected(&got) && entries == ["A;;FA;;;BA", "A;;FA;;;SY"],
+            "{got}"
+        );
+    }
+
+    /// FR-145 P3b — a machine folder, or its parent, that an account that is
+    /// not an administrator owns is left as found: no record is written in
+    /// it, and both keep their owner and DACL.
+    #[cfg(windows)]
+    #[test]
+    fn the_restart_record_leaves_a_folder_or_parent_another_account_owns_as_found() {
+        use roomler_node_core::machine_tree::test_support::*;
+        if !elevated_or_skip("the restart record in a folder another account owns") {
+            return;
+        }
+        let other = another_account();
+        for theirs in ["the machine folder", "the parent"] {
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let parent = pd.join("roomler");
+            let folder = parent.join("roomler");
+            std::fs::create_dir_all(&folder).unwrap();
+            for dir in [&parent, &folder] {
+                assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+            }
+            let dir = if theirs == "the parent" {
+                &parent
+            } else {
+                &folder
+            };
+            assert!(icacls(dir, &["/setowner", &format!("*{other}")]));
+            let found = [sddl(&parent), sddl(&folder)];
+            let path = restart_record_path(&folder.join("config.toml"));
+            let written = write_record_in(Some(&pd), &path, &a_record());
+            assert!(written.is_err(), "{theirs}: refused: {written:?}");
+            assert!(
+                entries_of(&folder).is_empty(),
+                "{theirs}: {:?}",
+                entries_of(&folder)
+            );
+            assert_eq!([sddl(&parent), sddl(&folder)], found, "{theirs}: as found");
+        }
     }
 
     #[test]
