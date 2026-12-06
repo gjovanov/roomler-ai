@@ -2525,3 +2525,133 @@ fn a_full_link_is_shown_full_within_three_rounds_of_its_pipe_s_stop() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 }
+
+/// FR-148 D97 (R16) — a probe on the link of
+/// [`a_probe_s_low_edge_is_the_best_proof_it_holds_at_every_end`],
+/// 1,000,000 B/s, whose stream delivered `shown` and two messages over the
+/// clock's last second. Every 20 ms a step acknowledges `round` bytes and
+/// leaves 10,000 B in flight, so each closes a round of 20 ms, and carries
+/// `sample` where there is one: the bytes in flight its packet left with,
+/// and its delay. It runs until it ends as `end`: on its budget, the padding
+/// written at each step; on its deadline or a stall, a pending byte holding
+/// the padding, and for the stall nothing acknowledged from the sixth step;
+/// on the viewer or a loss at the sixth step; on `delay` and `plateau` as
+/// its samples end it.
+fn ended_as(
+    shown: u64,
+    round: u64,
+    sample: Option<(u64, Duration)>,
+    end: Ended,
+) -> (Beside, Probed) {
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 8_000_000,
+            delivered: (shown + 2 * MSG, Duration::from_secs(1)),
+            ..given()
+        },
+    );
+    b.step(ms(0), &acked(0), &gauges(10_000, 0), quiet(4_000));
+    let held = u64::from(matches!(end, Ended::Stop(Stop::Deadline | Stop::Stall)));
+    let (mut t, mut a) = (0, 0);
+    loop {
+        t += 20;
+        let sixth = t >= 120;
+        if !(sixth && end == Ended::Stop(Stop::Stall)) {
+            a += round;
+        }
+        let mut g = Gauges {
+            ack_delay_min: sample.map(|(_, delay)| delay),
+            ack_sample_min: sample.map(|(inflight, delay)| AckSample { delay, inflight }),
+            ..gauges(10_000, held)
+        };
+        let mut seen = quiet(4_000);
+        if sixth && end == Ended::Event(Event::Viewer) {
+            seen.events.viewer = true;
+        }
+        if sixth && end == Ended::Stop(Stop::Loss) {
+            g.fast_retransmits = 1;
+        }
+        if let BesideStep::Stopped(p) = b.step(ms(t), &acked(a), &g, seen) {
+            return (b, p);
+        }
+        assert!(t < 3_000, "{end:?}: no end by {t} ms");
+    }
+}
+
+/// FR-148 D97 (R16, red first) — a probe's low edge is the best proof it
+/// holds, at every end: the most of J/(s + N)'s best sample
+/// ([`Beside::judge`]) and what the path was shown to deliver, the stream
+/// over the clock's newest window or the best closed round over its span,
+/// each less two messages ([`Beside::note_round`]). Never `Train::best`, the
+/// best round's raw delivery: its bytes hold the message the bottleneck
+/// began before the round's first SACK and the one the receiver held at its
+/// last, so it reads over the link, as a budget end's low edge read
+/// 1.003 C on the harness under D96, where the same probes' proofs read
+/// 0.961 to 0.970 C. Here the link is 1,000,000 B/s, C, and its rounds of
+/// 20 ms acknowledge 22,400 B, the link's 20,000 B and the two messages:
+/// 1,120,000 B/s raw (1.12 C), showing C. A probe that ends on its budget,
+/// its deadline, a stall, the viewer, a loss or the delay stop read 1.12 C
+/// as its low edge, over the link; one that plateaus read its samples' J/s
+/// alone, 121,600 B/s for packets that left with 10,000 B in flight, under
+/// what the rounds showed. With rounds of 21,000 B (1.05 C raw), a stream
+/// and rounds that showed 930,000 B/s, and clean samples of packets that
+/// left with 60,000 B in flight 61 ms before their SACK came, J/s
+/// 944,262 B/s, the floors' low edge is the samples'. J ≤ C·s, so neither
+/// proof passes C.
+#[test]
+fn a_probe_s_low_edge_is_the_best_proof_it_holds_at_every_end() {
+    const C: u64 = 1_000_000;
+    let over_the_slack = Duration::from_micros(62_500);
+    let mut cases = Vec::new();
+    for end in [
+        Ended::Stop(Stop::Budget),
+        Ended::Stop(Stop::Deadline),
+        Ended::Stop(Stop::Stall),
+        Ended::Event(Event::Viewer),
+        Ended::Stop(Stop::Loss),
+    ] {
+        cases.push((C, 22_400, None, end));
+        cases.push((930_000, 21_000, Some((60_000, ms(61))), end));
+    }
+    for (sample, end) in [
+        (Some((10_000, ms(85))), Ended::Stop(Stop::Delay)),
+        (Some((10_000, over_the_slack)), Ended::Stop(Stop::Plateau)),
+    ] {
+        cases.push((C, 22_400, sample, end));
+    }
+    for (sample, end) in [
+        (Some((60_000, ms(85))), Ended::Stop(Stop::Delay)),
+        (Some((62_000, over_the_slack)), Ended::Stop(Stop::Plateau)),
+    ] {
+        cases.push((930_000, 21_000, sample, end));
+    }
+    let mut broken = Vec::new();
+    for (shown, round, sample, end) in cases {
+        let (b, p) = ended_as(shown, round, sample, end);
+        let proof = b.judged.unwrap_or(0).max(b.shown);
+        let line = format!(
+            "{} after {} rounds: low {} B/s, the raw round (Train::best) {} B/s, judged {:?}, \
+             shown {} B/s, the proof {} B/s, high {:?}",
+            p.ended.as_str(),
+            p.rounds,
+            p.low_bps / 8,
+            b.train.best,
+            b.judged,
+            b.shown,
+            proof,
+            p.high_bps.map(|h| h / 8),
+        );
+        println!("{line}");
+        assert_eq!(p.ended, end, "{line}");
+        assert_eq!(
+            (b.shown, b.train.best),
+            (shown, rate(round, ms(20))),
+            "{line}"
+        );
+        if p.low_bps != 8 * proof || p.low_bps > 8 * C {
+            broken.push(line);
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
