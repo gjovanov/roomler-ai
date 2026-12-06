@@ -1232,4 +1232,343 @@ mod tests {
         drain.abort();
         offerer.close().await;
     }
+
+    /// [`open_pair`] with the client's answer held: the exit has answered the
+    /// client's offer, so its pool task waits for its pool, and the pool
+    /// cannot open before [`open_held`] gives the client the answer and
+    /// bridges ICE both ways.
+    struct Held {
+        session_id: ObjectId,
+        offerer: CoreTunnelPeer,
+        exit: Arc<AgentTunnelPeer>,
+        answer_sdp: String,
+        outbound_rx: mpsc::Receiver<ClientMsg>,
+        _reap_rx: mpsc::Receiver<TunnelReap>,
+    }
+
+    async fn held_pair() -> Held {
+        let session_id = ObjectId::new();
+        let offerer = CoreTunnelPeer::new_with(vec![], Gather::LoopbackOnly)
+            .await
+            .unwrap();
+        let offer = offerer.create_offer().await.unwrap();
+        let (outbound_tx, outbound_rx) = mpsc::channel::<ClientMsg>(64);
+        let (reap_tx, reap_rx) = mpsc::channel::<TunnelReap>(reap::TUNNEL_REAP_CAP);
+        let (exit, answer_sdp) = AgentTunnelPeer::accept_offer(
+            session_id,
+            &offer.sdp,
+            vec![],
+            outbound_tx,
+            reap_tx,
+            Gather::LoopbackOnly,
+        )
+        .await
+        .unwrap();
+        Held {
+            session_id,
+            offerer,
+            exit: Arc::new(exit),
+            answer_sdp,
+            outbound_rx,
+            _reap_rx: reap_rx,
+        }
+    }
+
+    /// The client takes the held answer and ICE is bridged both ways, as in
+    /// [`open_pair`], so the pool opens. Returns the ICE drain.
+    async fn open_held(
+        offerer: &CoreTunnelPeer,
+        exit: &AgentTunnelPeer,
+        answer_sdp: &str,
+        mut outbound_rx: mpsc::Receiver<ClientMsg>,
+    ) -> tokio::task::JoinHandle<()> {
+        offerer.accept_answer(answer_sdp).await.unwrap();
+        let exit_pc = exit.peer.peer_connection();
+        offerer.on_local_ice_candidate(move |c| {
+            let pc = Arc::clone(&exit_pc);
+            Box::pin(async move {
+                if let Some(c) = c
+                    && let Ok(init) = c.to_json()
+                {
+                    let _ = pc.add_ice_candidate(init).await;
+                }
+            })
+        });
+        let offerer_pc = offerer.peer_connection();
+        tokio::spawn(async move {
+            while let Some(msg) = outbound_rx.recv().await {
+                if let ClientMsg::TunnelIce { candidate, .. } = msg
+                    && let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(candidate)
+                {
+                    let _ = offerer_pc.add_ice_candidate(init).await;
+                }
+            }
+        })
+    }
+
+    /// Runs `start`, which spawns a handler, and returns its value once that
+    /// handler has dialed and waits for the exit's pool. While the pool is
+    /// shut, only `wait_pool_ready` takes the pool's lock: the test holds it,
+    /// so the handler waits once the lock the test lets go passes to it
+    /// instead of coming back free.
+    async fn waiting_for_the_pool<T>(exit: &AgentTunnelPeer, start: impl FnOnce() -> T) -> T {
+        let lock = Arc::clone(&exit.flow_demuxes);
+        let mut held = Arc::clone(&lock).lock_owned().await;
+        let started = start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            drop(held);
+            match Arc::clone(&lock).try_lock_owned() {
+                Ok(again) => held = again,
+                Err(_) => return started,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the handler waits for the pool once it has dialed"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 TCP handler looks at the flow's end
+    /// again once its dial is done and its pool is open: a flow whose end
+    /// comes while the handler waits for the pool is refused when the pool
+    /// opens and never accepted, and the connection it dialed closes, while a
+    /// flow of the same session that is not ended is accepted when the pool
+    /// opens and carries a byte.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed() {
+        use crate::tunnel::acceptor::handle_forward_request;
+        use crate::tunnel::acceptor::tests::{is_ended_reject, open_acl};
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let Held {
+            session_id,
+            offerer,
+            exit,
+            answer_sdp,
+            outbound_rx,
+            _reap_rx,
+        } = held_pair().await;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let start = |flow_id: u32| {
+            let live = live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Tcp,
+                "127.0.0.1",
+                port,
+            );
+            let (tx, rx) = mpsc::channel::<ClientMsg>(16);
+            let exit = Arc::clone(&exit);
+            let handler = tokio::spawn(async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_forward_request(
+                    session_id,
+                    flow_id,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            });
+            (handler, rx)
+        };
+
+        // Each flow dials while the pool is shut, then waits for it; flow 1's
+        // connection is the target's first.
+        let (ended, mut ended_rx) = waiting_for_the_pool(&exit, || start(1)).await;
+        let (mut dialed, _) = tokio::time::timeout(wait, target.accept())
+            .await
+            .expect("flow 1 has dialed the target")
+            .unwrap();
+        let (control, mut control_rx) = waiting_for_the_pool(&exit, || start(2)).await;
+        let (mut control_conn, _) = tokio::time::timeout(wait, target.accept())
+            .await
+            .expect("flow 2 has dialed the target")
+            .unwrap();
+
+        // Flow 1's end comes while both wait; then the pool opens, inside their
+        // wait for it.
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        assert!(
+            matches!(ended_rx.try_recv(), Err(TryRecvError::Empty)),
+            "nothing is answered before the pool opens"
+        );
+        let drain = open_held(&offerer, &exit, &answer_sdp, outbound_rx).await;
+
+        let answer = tokio::time::timeout(POOL_READY, ended_rx.recv())
+            .await
+            .expect("flow 1 is answered");
+        assert!(
+            is_ended_reject(&answer, 1),
+            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}"
+        );
+        assert!(
+            ended_rx.recv().await.is_none(),
+            "and nothing else: no accept"
+        );
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(wait, dialed.read(&mut byte))
+            .await
+            .expect("the target reads the end of flow 1's connection");
+        assert!(
+            matches!(closed, Ok(0) | Err(_)),
+            "flow 1's connection is closed: {closed:?}"
+        );
+        tokio::time::timeout(wait, ended)
+            .await
+            .expect("flow 1's handler returns")
+            .unwrap();
+
+        // The control: flow 2 is accepted once the pool opens and carries a
+        // byte to the target.
+        let Some(ClientMsg::TcpForwardAccept { dc_index, .. }) =
+            tokio::time::timeout(POOL_READY, control_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("the exit accepts the control once the pool opens");
+        };
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        offerer
+            .dc(dc_index)
+            .unwrap()
+            .send(&bytes::Bytes::from(tunnel_core::mux::encode(2, b"c")))
+            .await
+            .unwrap();
+        tokio::time::timeout(wait, control_conn.read_exact(&mut byte))
+            .await
+            .expect("the control carries the client's byte")
+            .unwrap();
+        assert_eq!(&byte, b"c");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, control).await;
+        drain.abort();
+        offerer.close().await;
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 UDP handler, as the TCP one: a flow
+    /// whose end comes while the handler waits for its pool is refused when
+    /// the pool opens and never accepted, while a flow of the same session
+    /// that is not ended is accepted when the pool opens and carries a
+    /// datagram. A UDP target reads no close, so the refusal and the absence
+    /// of an accept are what the cell reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted() {
+        use crate::tunnel::acceptor::handle_udp_forward_request;
+        use crate::tunnel::acceptor::tests::{is_ended_reject, open_acl};
+        use tunnel_core::forward::send_udp_datagram_dc;
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let Held {
+            session_id,
+            offerer,
+            exit,
+            answer_sdp,
+            outbound_rx,
+            _reap_rx,
+        } = held_pair().await;
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let start = |flow_id: u32| {
+            let live = live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Udp,
+                "127.0.0.1",
+                port,
+            );
+            let (tx, rx) = mpsc::channel::<ClientMsg>(16);
+            let exit = Arc::clone(&exit);
+            let handler = tokio::spawn(async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_udp_forward_request(
+                    session_id,
+                    flow_id,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            });
+            (handler, rx)
+        };
+
+        // Each flow dials while the pool is shut, then waits for it.
+        let (ended, mut ended_rx) = waiting_for_the_pool(&exit, || start(1)).await;
+        let (control, mut control_rx) = waiting_for_the_pool(&exit, || start(2)).await;
+
+        // Flow 1's end comes while both wait; then the pool opens, inside their
+        // wait for it.
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Udp), 1);
+        assert!(
+            matches!(ended_rx.try_recv(), Err(TryRecvError::Empty)),
+            "nothing is answered before the pool opens"
+        );
+        let drain = open_held(&offerer, &exit, &answer_sdp, outbound_rx).await;
+
+        let answer = tokio::time::timeout(POOL_READY, ended_rx.recv())
+            .await
+            .expect("flow 1 is answered");
+        assert!(
+            is_ended_reject(&answer, 1),
+            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}"
+        );
+        assert!(
+            ended_rx.recv().await.is_none(),
+            "and nothing else: no accept"
+        );
+        tokio::time::timeout(wait, ended)
+            .await
+            .expect("flow 1's handler returns")
+            .unwrap();
+
+        // The control: flow 2 is accepted once the pool opens and its datagram
+        // reaches the target.
+        let Some(ClientMsg::UdpForwardAccept { dc_index, .. }) =
+            tokio::time::timeout(POOL_READY, control_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("the exit accepts the control once the pool opens");
+        };
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        send_udp_datagram_dc(&offerer.dc(dc_index).unwrap(), 2, b"q")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(wait, target.recv_from(&mut buf))
+            .await
+            .expect("the control's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, control).await;
+        drain.abort();
+        offerer.close().await;
+    }
 }
