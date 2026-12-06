@@ -36,7 +36,8 @@ use super::{
     Unopened, WindowCalls,
 };
 use crate::media_train::beside::{
-    Beside, BesideStep, Ended, Event, Events, Exit, Exited, Given, Probed, Seen, padding_budget,
+    Beside, BesideStep, Ended, Event, Events, Exit, Exited, Given, Noise, Probed, Seen,
+    judged_span, padding_budget,
 };
 use crate::media_train::{Pacing, Stop};
 
@@ -564,6 +565,9 @@ impl Schedule {
             least,
             top_bps: top,
             delivered,
+            // FR-148 D96: the task's own read at rest ([`RestNoise`]),
+            // which it sets before the probe starts ([`run`]).
+            noise: None,
         };
         let exempt = set.has(Want::Open) && !self.open_spent;
         // R2 under D95: the plan the probe itself makes (`Beside::new`),
@@ -603,6 +607,98 @@ impl Schedule {
             Moved::Held => self.interval = (self.interval * 2).min(INTERVAL_MAX),
             Moved::Lowered | Moved::None => {}
         }
+    }
+}
+
+/// FR-148 D96 — the spans at rest the path's noise is the median of: the
+/// last this many.
+pub const NOISE_SPANS: usize = 64;
+/// FR-148 D96 — the fewest spans at rest the path's noise is read from:
+/// under this many a probe has none, and the slack of one message.
+pub const NOISE_SPANS_MIN: usize = 16;
+
+/// FR-148 D96 — the path's noise, N, as the task reads it at rest: the
+/// least sample of each span of [`judged_span`] over the least, the median
+/// over the last [`NOISE_SPANS`]. At rest a span holds the stream's frames
+/// alone, and its least sample is a frame's first pair or a lone packet,
+/// which waited in no queue of the probe's: what it stands over the least
+/// is the path's own noise.
+///
+/// FR-148 D96: a span's least is one take of the gauges' span word
+/// (`GaugeReader::take_span`), the least sample of every SACK since the take
+/// before. The task takes it at each span's end, and that take opens the
+/// next span, so it wakes once a span at rest. The word is its own: the
+/// delivery sampler's take stays the one take of the gauges' least (FR-148
+/// P0), and the probe's takes are of that least, not this word. A probe cuts
+/// the span it finds open, and the first take after it opens a span and
+/// counts nothing: the word then holds the probe's samples and its drain's.
+/// A carrier move forgets every span. Plain values in, so the cells drive
+/// it.
+#[derive(Debug, Default, Clone)]
+pub struct RestNoise {
+    /// The span being read: its start and its length; `None` before the
+    /// first take, and after a probe or a carrier move.
+    open: Option<(Instant, Duration)>,
+    /// The least sample of each closed span, oldest first.
+    spans: VecDeque<Duration>,
+    carrier_gen: u64,
+}
+
+impl RestNoise {
+    /// When the task takes the span's word next: the open span's end; `None`
+    /// with none open, where the next take opens one.
+    pub fn due(&self) -> Option<Instant> {
+        self.open.map(|(start, length)| start + length)
+    }
+
+    /// A take of the span's word at `now`: `sample`, its least sample since
+    /// the take before, `None` where no SACK gave one; and the session's
+    /// least, which sets the next span's length (no span before it). At the
+    /// open span's end the take is that span's least, and a span with no
+    /// sample, a still screen's, is no span; a take with none open, or
+    /// before its end, counts nothing. The next span opens at `now`.
+    pub fn took(&mut self, now: Instant, sample: Option<Duration>, least: Option<Duration>) {
+        if let (Some(due), Some(sample)) = (self.due(), sample)
+            && now >= due
+        {
+            if self.spans.len() == NOISE_SPANS {
+                self.spans.pop_front();
+            }
+            self.spans.push_back(sample);
+        }
+        self.open = least.map(|least| (now, judged_span(least)));
+    }
+
+    /// A probe starts: the span open is cut, and the first take after the
+    /// probe only opens one.
+    pub fn cut(&mut self) {
+        self.open = None;
+    }
+
+    /// The carrier as the terms count its moves: a move forgets every span.
+    pub fn carrier(&mut self, carrier_gen: u64) {
+        if carrier_gen != self.carrier_gen {
+            self.carrier_gen = carrier_gen;
+            self.spans.clear();
+            self.cut();
+        }
+    }
+
+    /// The spans read so far, at most [`NOISE_SPANS`].
+    pub fn spans(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// N: the median of the spans' least samples over `least`, the probe's,
+    /// the lower of the two middle ones; `None` under [`NOISE_SPANS_MIN`]
+    /// spans.
+    pub fn noise(&self, least: Duration) -> Option<Duration> {
+        if self.spans.len() < NOISE_SPANS_MIN {
+            return None;
+        }
+        let mut over: Vec<Duration> = self.spans.iter().map(|s| s.saturating_sub(least)).collect();
+        over.sort_unstable();
+        Some(over[(over.len() - 1) / 2])
     }
 }
 
@@ -909,6 +1005,8 @@ pub struct Ran {
     pub written: u64,
     pub wire_bytes: u64,
     pub rounds: u32,
+    /// FR-148 D96 — the path's noise the probe was given.
+    pub noise: Noise,
     pub duration_ms: u64,
 }
 
@@ -961,6 +1059,7 @@ pub fn emit(line: &ProbeLine) {
             written = r.written,
             wire_bytes = r.wire_bytes,
             rounds = r.rounds,
+            noise = %r.noise,
             duration_ms = r.duration_ms,
             interval_s,
             "{LINE}"
@@ -982,6 +1081,45 @@ async fn control_idle<L: Link>(link: &L) -> bool {
     }
 }
 
+/// FR-148 D96 — the task's wait between two reads of the
+/// terms, [`IDLE_TICK`]: while the association's handles are ready and the
+/// session's least is known, a take of the span's word ([`RestNoise`]) at
+/// each span's end, and one at once where no span is open, which opens one.
+/// It wakes at a span's end and at the tick, nowhere else. `Err` once the
+/// session ended.
+async fn rest<L: Link>(
+    link: &L,
+    life: &Lifetime,
+    noise: &mut RestNoise,
+    least: Option<Duration>,
+) -> Result<(), End> {
+    let meters = match (link.handles(), least) {
+        (Reach::Ready(handles), Some(_)) => Some(handles.meters),
+        _ => None,
+    };
+    let until = Instant::now() + IDLE_TICK;
+    loop {
+        let now = Instant::now();
+        if let Some(meters) = &meters
+            && noise.due().is_none_or(|due| now >= due)
+        {
+            noise.took(now, meters.take_span().map(|s| s.delay), least);
+        }
+        if now >= until {
+            return Ok(());
+        }
+        let wake = match (&meters, noise.due()) {
+            (Some(_), Some(due)) => due.min(until),
+            _ => until,
+        };
+        tokio::select! {
+            biased;
+            end = life.cancelled() => return Err(end),
+            () = tokio::time::sleep_until(wake) => {}
+        }
+    }
+}
+
 /// FR-148 P3-3 — the session's probe task after the open: at each
 /// [`IDLE_TICK`] it reads the terms the sampler published and asks the
 /// [`Schedule`]; a probe runs beside the stream ([`beside`]), and its reading
@@ -999,11 +1137,11 @@ pub(super) async fn run<L: Link>(
     let mut schedule = Schedule::new();
     let mut said: Option<Instant> = None;
     let mut owed: Option<ProbeLine> = None;
+    let mut noise = RestNoise::default();
+    let mut least = None;
     let end = loop {
-        tokio::select! {
-            biased;
-            end = life.cancelled() => break end,
-            () = tokio::time::sleep(IDLE_TICK) => {}
+        if let Err(end) = rest(link, life, &mut noise, least).await {
+            break end;
         }
         if !link.alive() {
             break End::Gone;
@@ -1020,6 +1158,8 @@ pub(super) async fn run<L: Link>(
         let Some(terms) = state.terms() else {
             continue;
         };
+        least = terms.least;
+        noise.carrier(terms.carrier_gen);
         let now = Instant::now();
         let control_idle = control_idle(link).await;
         let line = |wants, interval, form| ProbeLine {
@@ -1038,6 +1178,13 @@ pub(super) async fn run<L: Link>(
                 }
             }
             Decision::Probe(given, wants) => {
+                // FR-148 D96: N from the spans read at rest, fixed for
+                // the probe's life; the span open is cut.
+                let given = Given {
+                    noise: noise.noise(given.least),
+                    ..given
+                };
+                noise.cut();
                 match beside(link, state, life, &mut writer, given, &terms).await {
                     Err(end) => break end,
                     Ok(None) => {
@@ -1071,6 +1218,7 @@ pub(super) async fn run<L: Link>(
                                 written: probed.padding_bytes,
                                 wire_bytes: probed.wire_bytes,
                                 rounds: probed.rounds,
+                                noise: Noise::of(given.noise),
                                 duration_ms: super::whole_ms(took),
                             }),
                         ));

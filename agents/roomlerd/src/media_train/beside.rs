@@ -135,6 +135,56 @@ pub struct Given {
     /// ([`start_pipe`]), and the plan from the same pipe; a rate a hold or
     /// the opening keeps never enters the pipe.
     pub delivered: (u64, Duration),
+    /// FR-148 D96 — the path's noise, N: what a sample that waited in no
+    /// queue stands over the least on this path, the median over the
+    /// session's last spans at rest of each span's least sample over the
+    /// least (`media_probe::session::RestNoise`); `None` while too few were
+    /// read. Read before the probe and fixed for its life, so its own
+    /// samples never feed it. The slack takes it, up to [`NOISE_CAP`]
+    /// ([`Beside::slack`]).
+    pub noise: Option<Duration>,
+}
+
+/// The span a full judgement's samples stand over ([`Beside::judge`]): half
+/// the least, and [`EARLY_SPAN`] at least. FR-148 D96: the path's noise
+/// is read over spans of the same length (`media_probe::session::RestNoise`).
+pub fn judged_span(least: Duration) -> Duration {
+    (least / 2).max(EARLY_SPAN)
+}
+
+/// FR-148 D96 — the most of the path's noise the slack takes: half of
+/// [`STANDING`]. A slack near STANDING would count a sample that stood a
+/// queue as clean, and keep a plateau from ever being reached.
+pub const NOISE_CAP: Duration = Duration::from_millis(STANDING.as_millis() as u64 / 2);
+
+/// FR-148 D96 — the path's noise as a probe's line says it: `none` with
+/// no N, `capped` where N passed [`NOISE_CAP`], and N in ms otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Noise {
+    None,
+    Capped,
+    Within(Duration),
+}
+
+impl Noise {
+    /// The word for a probe given `noise`.
+    pub fn of(noise: Option<Duration>) -> Self {
+        match noise {
+            None => Noise::None,
+            Some(n) if n > NOISE_CAP => Noise::Capped,
+            Some(n) => Noise::Within(n),
+        }
+    }
+}
+
+impl std::fmt::Display for Noise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Noise::None => f.write_str("none"),
+            Noise::Capped => f.write_str("capped"),
+            Noise::Within(n) => write!(f, "{:.3}", n.as_secs_f64() * 1_000.0),
+        }
+    }
 }
 
 /// An event that stops a probe beside a stream at its next step: the writer
@@ -357,6 +407,8 @@ pub struct Beside {
     /// The J and the F of the pipe's last growth: the pipe is a message and
     /// F times J.
     grown: Option<(u64, (u64, u64))>,
+    /// FR-148 D96 — the path's noise it was given ([`Given::noise`]).
+    noise: Option<Duration>,
 }
 
 impl Beside {
@@ -402,6 +454,7 @@ impl Beside {
             fulls: 0,
             bracket: None,
             grown: None,
+            noise: given.noise,
         }
     }
 
@@ -495,8 +548,17 @@ impl Beside {
     /// at the most of that estimate and the rate the probe started from,
     /// that rate before any estimate. It judges nothing the pipe's growth
     /// needs ([`Beside::judge`]).
+    ///
+    /// FR-148 D96: or the path's noise, where that is more, up to
+    /// [`NOISE_CAP`]. A sample whose packet waited in no queue still stands
+    /// the path's own noise over the least: on the harness, its timers'
+    /// grain, a span's least at rest 1.6 to 2.2 ms over the least (p50) on
+    /// a plain path and 2.9 to 3.6 ms with 2 ms of spread each way. Over one
+    /// message's slack, two runs of such samples read as two full
+    /// judgements, and a probe with room ended on a plateau at half the link.
     fn slack(&self) -> Duration {
-        time_of(self.train.msg, self.start_rate.max(self.train.estimate()))
+        let message = time_of(self.train.msg, self.start_rate.max(self.train.estimate()));
+        message.max(self.noise.map_or(Duration::ZERO, |n| n.min(NOISE_CAP)))
     }
 
     /// D95 items 2 to 4 — `sample`, the sample of the least delay among the
@@ -580,7 +642,7 @@ impl Beside {
         }
         let (n, first) = self.full.get_or_insert((0, at));
         *n += 1;
-        if *n < ROUND_SAMPLES || at.saturating_sub(*first) < (least / 2).max(EARLY_SPAN) {
+        if *n < ROUND_SAMPLES || at.saturating_sub(*first) < judged_span(least) {
             return false;
         }
         self.full = None;
