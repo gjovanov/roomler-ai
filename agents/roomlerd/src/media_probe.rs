@@ -76,7 +76,7 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Acks, Delivery, DeliveryClock};
-use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
+use webrtc::sctp::association::gauges::{AckSample, GaugeReader, Gauges};
 use webrtc::sctp::association::pacer::PaceSwitch;
 use webrtc::sctp::association::windows::{Lowered, RestoreRefusal, WindowHandle, Windows};
 use webrtc::sctp_transport::RTCSctpTransport;
@@ -218,6 +218,11 @@ pub trait Meters: Send + Sync {
     fn take(&self) -> Gauges;
     /// The gauges, taking nothing: the seam's read of what is in flight.
     fn peek(&self) -> Gauges;
+    /// FR-148 D96 — the least acknowledgement sample since the previous
+    /// such take, taking it: the gauges' span word, which neither take nor
+    /// peek touches. Its one taker is the probe session at rest
+    /// (`session::RestNoise`).
+    fn take_span(&self) -> Option<AckSample>;
 }
 
 /// [`Meters`] on an association's own clock and gauges.
@@ -247,6 +252,10 @@ impl Meters for SctpMeters {
 
     fn peek(&self) -> Gauges {
         self.gauges.peek()
+    }
+
+    fn take_span(&self) -> Option<AckSample> {
+        self.gauges.take_span()
     }
 }
 
@@ -3971,6 +3980,11 @@ mod tests {
                 ..self.gauges(self.takes.load(Ordering::SeqCst))
             }
         }
+
+        /// No span word: the stand-in's SACKs give none (FR-148 D96).
+        fn take_span(&self) -> Option<AckSample> {
+            None
+        }
     }
 
     /// The stand-in's window handle: the vendored handle's rules
@@ -5694,6 +5708,10 @@ mod tests {
 
             fn peek(&self) -> Gauges {
                 self.meters.peek()
+            }
+
+            fn take_span(&self) -> Option<AckSample> {
+                self.meters.take_span()
             }
         }
 
@@ -7768,6 +7786,10 @@ mod tests {
                     *first = Some((self.watch.number(), gauges));
                 }
                 gauges
+            }
+
+            fn take_span(&self) -> Option<AckSample> {
+                self.meters.take_span()
             }
         }
 

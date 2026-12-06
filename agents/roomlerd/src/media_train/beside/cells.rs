@@ -991,6 +991,7 @@ async fn run(cell: Cell) -> Outcome {
             least: s.least.unwrap_or_default(),
             top_bps: cell.top_bps,
             delivered: s.newest(),
+            noise: None,
         };
         Some(s.probe(given, true).await)
     } else {
@@ -1678,6 +1679,7 @@ async fn o32(schedule: Schedule, limit: Duration) {
             least: s.least.unwrap_or_default(),
             top_bps: cell.top_bps,
             delivered: s.newest(),
+            noise: None,
         };
         let r = s.probe(given, false).await;
         least_after_probe = s.least;

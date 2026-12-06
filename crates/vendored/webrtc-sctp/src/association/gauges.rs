@@ -23,6 +23,11 @@
 //! had left, both of one chunk and both from its first transmission. The
 //! least of them since a reader's last take is one word, so a delay is never
 //! paired with another chunk's in flight.
+//!
+//! roomler (FR-148 D96): one more keeps the same least sample in a second
+//! word, which only its own take resets ([`GaugeReader::take_span`]): the
+//! probe session's, once a span at rest. The two takes take nothing from each
+//! other, so the delivery sampler's stays the one take of the first.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -54,6 +59,11 @@ pub(crate) struct GaugeCounters {
     /// since the reader's last take, packed ([`pack`]); [`NONE`] when none
     /// came since.
     ack_sample_min: AtomicU64,
+    /// roomler (FR-148 D96): the [`AckSample`] with the least delay since
+    /// the last [`GaugeReader::take_span`], packed as `ack_sample_min` is and
+    /// fed by the same SACKs; [`NONE`] when none came since. `take` and
+    /// `peek` never touch it.
+    span_sample_min: AtomicU64,
     /// Bytes of user data one DATA chunk carries; stored once.
     max_payload: AtomicU32,
 }
@@ -73,6 +83,7 @@ impl Default for GaugeCounters {
             ack_delay_us: AtomicU64::new(NONE),
             ack_delay_min_us: AtomicU64::new(NONE),
             ack_sample_min: AtomicU64::new(NONE), // roomler (FR-148 P3-3)
+            span_sample_min: AtomicU64::new(NONE), // roomler (FR-148 D96)
         }
     }
 }
@@ -131,10 +142,19 @@ impl GaugeCounters {
     /// roomler (FR-148 P3-3, D95): the same SACK's sample whole: that
     /// chunk's `delay`, and the bytes in flight once it had left, its own
     /// among them, `inflight`. One `fetch_min` of one word keeps the least
-    /// delay's pair.
+    /// delay's pair; roomler (FR-148 D96): one more keeps it in the span's
+    /// word.
     pub(crate) fn on_ack_sample(&self, delay: Duration, inflight: u64) {
-        self.ack_sample_min
-            .fetch_min(pack(delay, inflight), Ordering::Relaxed);
+        let word = pack(delay, inflight);
+        self.ack_sample_min.fetch_min(word, Ordering::Relaxed);
+        // roomler (FR-148 D96): the same sample, in the span's word.
+        self.span_sample_min.fetch_min(word, Ordering::Relaxed);
+    }
+
+    /// roomler (FR-148 D96): the least sample since this take last ran,
+    /// taken: the span's word alone ([`GaugeReader::take_span`]).
+    pub(crate) fn take_span(&self) -> Option<AckSample> {
+        unpack(self.span_sample_min.swap(NONE, Ordering::Relaxed))
     }
 
     /// The gauges now; `take` resets the least acknowledgement delay, and
@@ -278,8 +298,83 @@ impl GaugeReader {
         self.0.read(false)
     }
 
+    /// roomler (FR-148 D96): the [`AckSample`] with the least delay since the
+    /// previous `take_span`, taken: a word of its own, fed by the same SACKs
+    /// as `ack_sample_min` and packed as it is, which [`GaugeReader::take`]
+    /// and [`GaugeReader::peek`] never touch, and which touches neither. Its
+    /// one taker is the probe session, once a span at rest. `None` when no
+    /// SACK gave one since.
+    pub fn take_span(&self) -> Option<AckSample> {
+        self.0.take_span()
+    }
+
     /// Whether `self` and `other` read the same association.
     pub fn same(&self, other: &GaugeReader) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// roomler (FR-148 D96): the span's word and its take.
+#[cfg(test)]
+mod span_word_test {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn gauges() -> (Arc<GaugeCounters>, GaugeReader) {
+        let counters = Arc::new(GaugeCounters::default());
+        (Arc::clone(&counters), GaugeReader::new(counters))
+    }
+
+    /// The least sample across the SACKs since a take lands in each word,
+    /// whole: of two equal delays, the one with less in flight.
+    #[test]
+    fn the_least_across_sacks_lands_in_each_word() {
+        let (counters, reader) = gauges();
+        assert_eq!(reader.take_span(), None);
+        assert_eq!(reader.take().ack_sample_min, None);
+        for (delay, inflight) in [(30, 9_000), (12, 4_000), (25, 1_200), (12, 2_400)] {
+            counters.on_ack_sample(delay * MS, inflight);
+        }
+        let least = Some(AckSample {
+            delay: 12 * MS,
+            inflight: 2_400,
+        });
+        assert_eq!(reader.take().ack_sample_min, least);
+        assert_eq!(reader.take_span(), least);
+        assert_eq!(reader.take_span(), None, "the take reset it");
+    }
+
+    /// The two takes are independent: the delivery sampler's take, and a
+    /// peek, leave the span's word; the span's take leaves `ack_sample_min`.
+    #[test]
+    fn a_take_of_one_word_leaves_the_other() {
+        let (counters, reader) = gauges();
+        counters.on_ack_sample(20 * MS, 3_000);
+        counters.on_ack_sample(15 * MS, 6_000);
+        let delay = |g: Gauges| g.ack_sample_min.map(|s| s.delay);
+        assert_eq!(delay(reader.take()), Some(15 * MS));
+        assert_eq!(delay(reader.take()), None);
+        counters.on_ack_sample(18 * MS, 1_200);
+        assert_eq!(delay(reader.peek()), Some(18 * MS));
+        // The span's word holds its least since its own last take, over the
+        // delivery take between.
+        assert_eq!(
+            reader.take_span(),
+            Some(AckSample {
+                delay: 15 * MS,
+                inflight: 6_000
+            })
+        );
+        assert_eq!(reader.take_span(), None);
+        assert_eq!(
+            delay(reader.take()),
+            Some(18 * MS),
+            "the span's take left it"
+        );
+        counters.on_ack_sample(40 * MS, 100);
+        assert_eq!(delay(reader.peek()), Some(40 * MS));
+        assert_eq!(delay(reader.take()), Some(40 * MS));
+        assert_eq!(reader.take_span().map(|s| s.delay), Some(40 * MS));
     }
 }

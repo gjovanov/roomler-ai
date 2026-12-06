@@ -655,6 +655,7 @@ fn the_line_names_the_probe_and_stays_small() {
             written: 524_288,
             wire_bytes: 600_000,
             rounds: 64,
+            noise: Noise::Capped,
             duration_ms: 2_500,
         }),
     };
@@ -673,6 +674,7 @@ fn the_line_names_the_probe_and_stays_small() {
         "lent_bps=",
         "written=524288",
         "wire_bytes=600000",
+        "noise=capped",
         "interval_s=64",
     ] {
         let at = rest
@@ -714,6 +716,7 @@ fn no_room_is_a_frame_that_waits_under_the_cap() {
         least: 80 * MS,
         top_bps: 6_000_000,
         delivered: (375_000, Duration::from_secs(1)),
+        noise: None,
     };
     let machine = Beside::new(1_200, given);
     let (cap, msg) = (machine.cap(), machine.message_len() as u64);
@@ -759,6 +762,7 @@ fn a_span_ends_when_what_the_probe_wrote_is_acknowledged() {
                 least,
                 top_bps: 6_000_000,
                 delivered: (RATE, Duration::from_secs(1)),
+                noise: None,
             },
         );
         let floor = frame.max(machine.message_len() as u64);
@@ -822,5 +826,248 @@ fn a_span_ends_when_what_the_probe_wrote_is_acknowledged() {
             closed.is_some_and(|c| c <= least_ms + 3),
             "{closed:?} ms after the exit at {least_ms} ms"
         );
+    }
+}
+
+/// FR-148 D96: the least of the spans' cells, 60 ms: a span is 50 ms
+/// (half the least is under EARLY_SPAN).
+const LEAST: Duration = Duration::from_millis(60);
+
+/// FR-148 D96: one span at rest from `from` for each of `overs`, the
+/// take at its end reading its least sample that far over [`LEAST`]. Where
+/// no span is open, a take at `from` opens the first, and what it reads, 100
+/// ms over, counts nothing. A span is open at the end, from the returned
+/// instant.
+fn rest_spans(r: &mut RestNoise, from: Instant, overs: &[Duration]) -> Instant {
+    if r.due().is_none() {
+        r.took(from, Some(LEAST + 100 * MS), Some(LEAST));
+    }
+    let mut at = from;
+    for &over in overs {
+        at += judged_span(LEAST);
+        assert_eq!(r.due(), Some(at), "a take at each span's end");
+        r.took(at, Some(LEAST + over), Some(LEAST));
+    }
+    at
+}
+
+/// FR-148 D96: under 16 spans at rest a probe has no N, today's
+/// slack, and its line says `none`; the 16th gives one. No span opens before
+/// the session's least, and a carrier move forgets them all.
+#[test]
+fn under_sixteen_spans_at_rest_a_probe_has_no_noise() {
+    let mut r = RestNoise::default();
+    let t0 = Instant::now();
+    r.took(t0, Some(LEAST), None);
+    assert_eq!((r.due(), r.spans()), (None, 0), "no least, no span");
+    let at = rest_spans(&mut r, t0, &[2 * MS; NOISE_SPANS_MIN - 1]);
+    assert_eq!(r.spans(), NOISE_SPANS_MIN - 1);
+    assert_eq!(r.noise(LEAST), None);
+    assert_eq!(Noise::of(r.noise(LEAST)).to_string(), "none");
+    // A span with no sample, a still screen's, is no span.
+    r.took(at + judged_span(LEAST), None, Some(LEAST));
+    assert_eq!(r.spans(), NOISE_SPANS_MIN - 1);
+    rest_spans(&mut r, at + judged_span(LEAST), &[2 * MS]);
+    assert_eq!(r.spans(), NOISE_SPANS_MIN);
+    assert_eq!(r.noise(LEAST), Some(2 * MS));
+    r.carrier(1);
+    assert_eq!((r.spans(), r.noise(LEAST), r.due()), (0, None, None));
+}
+
+/// FR-148 D96: a probe's samples never feed N. The span
+/// open when it starts is cut, and no take comes while it and its drain run:
+/// the span's word then holds their least, which the first take after them
+/// reads, and that take only opens a span. The next span at rest counts.
+#[test]
+fn spans_during_a_probe_are_not_counted() {
+    let mut r = RestNoise::default();
+    let at = rest_spans(&mut r, Instant::now(), &[2 * MS; 20]);
+    r.cut();
+    assert_eq!(r.due(), None);
+    // Two seconds of probe and drain; their least, 0.1 ms over the least.
+    let after = at + 10 * MS + Duration::from_secs(2);
+    r.took(after, Some(LEAST + MS / 10), Some(LEAST));
+    assert_eq!(r.spans(), 20);
+    assert_eq!(r.noise(LEAST), Some(2 * MS));
+    assert_eq!(r.due(), Some(after + judged_span(LEAST)));
+    // A take before a span's end counts nothing either, and opens the next.
+    r.took(after + 20 * MS, Some(LEAST), Some(LEAST));
+    assert_eq!(r.spans(), 20);
+    rest_spans(&mut r, after + 20 * MS, &[3 * MS]);
+    assert_eq!(r.spans(), 21);
+    assert_eq!(r.noise(LEAST), Some(2 * MS));
+}
+
+/// FR-148 D96: N is the median of the last 64 spans at rest, the
+/// lower middle one, over the least the probe is given; the oldest span
+/// goes out first.
+#[test]
+fn the_noise_is_the_median_of_the_last_sixty_four_spans_the_oldest_out() {
+    let mut r = RestNoise::default();
+    let overs: Vec<Duration> = (1..=64).map(|k| k * MS).collect();
+    let at = rest_spans(&mut r, Instant::now(), &overs);
+    assert_eq!(r.spans(), NOISE_SPANS);
+    assert_eq!(r.noise(LEAST), Some(32 * MS));
+    rest_spans(&mut r, at, &[100 * MS]);
+    assert_eq!(r.spans(), NOISE_SPANS);
+    assert_eq!(r.noise(LEAST), Some(33 * MS));
+    assert_eq!(r.noise(LEAST - 5 * MS), Some(38 * MS));
+}
+
+/// FR-148 D96 — a session's link at rest: its gauges' span word answers a
+/// script, a value a take (none past its end), and each take's instant is
+/// kept; a take or a peek of the gauges' least is counted, as none comes at
+/// rest.
+#[derive(Default)]
+struct AtRest {
+    script: std::sync::Mutex<VecDeque<Option<Duration>>>,
+    takes: std::sync::Mutex<Vec<Instant>>,
+    reads: std::sync::atomic::AtomicU32,
+}
+
+impl AtRest {
+    fn takes(&self) -> Vec<Instant> {
+        self.takes.lock().unwrap().clone()
+    }
+
+    fn reads(&self) -> u32 {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// [`AtRest`]'s gauges, as the handles carry them.
+struct RestMeters(std::sync::Arc<AtRest>);
+
+impl crate::media_probe::Meters for RestMeters {
+    fn delivery(&self) -> webrtc::sctp::association::delivery::Delivery {
+        Default::default()
+    }
+
+    fn acks(&self) -> webrtc::sctp::association::delivery::Acks {
+        Default::default()
+    }
+
+    fn take(&self) -> webrtc::sctp::association::gauges::Gauges {
+        self.0
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Default::default()
+    }
+
+    fn peek(&self) -> webrtc::sctp::association::gauges::Gauges {
+        self.take()
+    }
+
+    fn take_span(&self) -> Option<webrtc::sctp::association::gauges::AckSample> {
+        self.0.takes.lock().unwrap().push(Instant::now());
+        let delay = self.0.script.lock().unwrap().pop_front().flatten()?;
+        Some(webrtc::sctp::association::gauges::AckSample { delay, inflight: 0 })
+    }
+}
+
+/// A writer that never writes: the link at rest opens no `rc-probe`.
+struct NoWrite;
+
+impl ProbeWriter for NoWrite {
+    async fn send_within(&self, _: &Bytes, _: Duration) -> Result<(), crate::media_probe::Unsent> {
+        Err(crate::media_probe::Unsent::Failed)
+    }
+
+    async fn buffered(&self) -> usize {
+        0
+    }
+}
+
+/// [`AtRest`] as the task's link.
+struct RestLink(std::sync::Arc<AtRest>);
+
+impl Link for RestLink {
+    type Writer = NoWrite;
+    type Windows = Lowers;
+    type Control = NoWrite;
+
+    fn handles(&self) -> Reach<Handles<Lowers>> {
+        Reach::Ready(Handles {
+            meters: std::sync::Arc::new(RestMeters(std::sync::Arc::clone(&self.0))),
+            pacer: webrtc::sctp::association::pacer::PaceSwitch::default(),
+            windows: Lowers {
+                answers: std::sync::Mutex::new(vec![Err(RestoreRefusal::Busy)]),
+                tries: Default::default(),
+            },
+        })
+    }
+
+    async fn open_probe(&self) -> Result<NoWrite, Unopened> {
+        Err(Unopened::Refused)
+    }
+
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+/// FR-148 D96: at rest the task takes the span's word once a span, at
+/// its end, and wakes for nothing else but its tick: with the least at 80
+/// ms a span is 50 ms, 20 takes a second; at 150 ms, 75 ms, 13.3 (an earlier
+/// read woke each 1 ms, 1,000 a second). It never takes the gauges' least,
+/// the delivery sampler's, and never peeks. No least, no take. After a
+/// probe, the first take opens a span and counts nothing: the probe's
+/// samples are in it.
+#[tokio::test(start_paused = true)]
+async fn at_rest_the_task_takes_the_span_word_once_a_span() {
+    for (least, span, in_two_seconds) in [
+        (Duration::from_millis(80), 50 * MS, 40),
+        (Duration::from_millis(150), 75 * MS, 26),
+    ] {
+        let at_rest = std::sync::Arc::new(AtRest::default());
+        let link = RestLink(std::sync::Arc::clone(&at_rest));
+        let token = tokio_util::sync::CancellationToken::new();
+        let (life, _guard) = Lifetime::new(&token);
+        let mut noise = RestNoise::default();
+        rest(&link, &life, &mut noise, None).await.unwrap();
+        assert!(at_rest.takes().is_empty(), "{least:?}: no least, no take");
+        // Two seconds at rest, eight ticks; each span's least 2 ms over.
+        let rest_over = Some(least + 2 * MS);
+        *at_rest.script.lock().unwrap() = std::iter::repeat_n(rest_over, 64).collect();
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            rest(&link, &life, &mut noise, Some(least)).await.unwrap();
+        }
+        let takes = at_rest.takes();
+        assert_eq!(
+            takes[0], t0,
+            "{least:?}: the first take opens a span at once"
+        );
+        assert!(
+            takes.windows(2).all(|w| w[1] - w[0] == span),
+            "{least:?}: one take a span: {takes:?}"
+        );
+        assert_eq!(takes.len(), 1 + in_two_seconds, "{least:?}");
+        assert_eq!(noise.spans(), in_two_seconds, "{least:?}");
+        assert_eq!(noise.noise(least), Some(2 * MS), "{least:?}");
+        assert_eq!(
+            at_rest.reads(),
+            0,
+            "{least:?}: no take or peek of the least"
+        );
+        // A probe: the span open is cut; two seconds of it and its drain,
+        // whose least, 0.1 ms over, the first take after it reads.
+        noise.cut();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let probe = Some(least + MS / 10);
+        *at_rest.script.lock().unwrap() = std::iter::once(probe)
+            .chain(std::iter::repeat_n(Some(least + 3 * MS), 64))
+            .collect();
+        let after = Instant::now();
+        rest(&link, &life, &mut noise, Some(least)).await.unwrap();
+        let since: Vec<Instant> = at_rest
+            .takes()
+            .into_iter()
+            .filter(|&t| t >= after)
+            .collect();
+        assert_eq!(since[0], after, "{least:?}");
+        assert_eq!(noise.spans(), in_two_seconds + since.len() - 1, "{least:?}");
+        assert_eq!(noise.noise(least), Some(2 * MS), "{least:?}");
+        assert_eq!(at_rest.reads(), 0, "{least:?}");
     }
 }
