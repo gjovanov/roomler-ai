@@ -4424,7 +4424,7 @@ seam does as it did before 4b-8.
 pair memory through the train (`media_probe::opener_measured`, `media_probe.rs:2787`, called at
 `peer.rs:9746`). Where the train met the first frame (`ProbeState::overlapped`, one read that
 never waits: "The fences", above), it writes nothing, and its line carries `opener_skipped=train`
-(`:9688`). Otherwise, and wherever no train ran, it writes as before, and the line carries no
+(`:9757`). Otherwise, and wherever no train ran, it writes as before, and the line carries no
 such field: the field is an `Option`, which records nothing when it is `None`.
 
 **The control channel.** The task reads the session's control slot at the train's start
