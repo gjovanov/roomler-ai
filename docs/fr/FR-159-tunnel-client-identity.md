@@ -579,7 +579,7 @@ Windows in those hours installs 0.4.215, the second row of the table:
 - [x] **AC3** (P1): the integration tests above, each shown RED on master first, and #3328's tests unchanged and green.
 - [x] **AC4** (P1): the decision function's table test covers every row of the outcome table, and the owner scope, the
   cap before the spend and the token's single use hold on every path.
-- [ ] **AC5** (old and new together; P1 for the server, P2 for the client unit test): a request without `instance_id` is answered exactly as today; a newer client
+- [x] **AC5** (old and new together; P1 for the server, P2 for the client unit test): a request without `instance_id` is answered exactly as today; a newer client
   reads an answer without `keyed_by` as keyed the old way (a client unit test).
 - [x] **AC6** (P1): the index is in network's `index_plan`; the composition baseline is re-recorded in P1's PR with a
   message that names the index; no route, method or wire name moves.
