@@ -1261,8 +1261,9 @@ pub struct RcSettings {
     #[serde(default = "default_true")]
     pub access_ends: bool,
     /// FR-163 — how often each pod re-checks its live remote sessions, its
-    /// Fleet RPC calls in flight and its devices' SSH grants against the
-    /// memberships and rights in the database, in seconds (D2). Default
+    /// Fleet RPC calls in flight, its devices' SSH grants and its tunnel
+    /// forwards' live flows against the memberships, rights and policies in
+    /// the database, in seconds (D2). Default
     /// **60**. Read while `access_ends` or `device_access_ends` is on.
     /// Env: `ROOMLER__RC__ACCESS_RECHECK_SECS`.
     #[serde(default = "default_access_recheck_secs")]
@@ -1279,9 +1280,12 @@ pub struct RcSettings {
     /// not admit them: at a removal, at a change of roles, rights or the
     /// allow-list, on the pod that holds the device, and at its re-check
     /// every `access_recheck_secs`. A call is answered and its command
-    /// cancelled; an SSH grant's device is told `rc:ssh.revoke`. Default
-    /// **true**. `false` is the kill switch: none of these ends anything. Who
-    /// a new call or session admits does not depend on it.
+    /// cancelled; an SSH grant's device is told `rc:ssh.revoke`. A tunnel
+    /// forward's live flow ends the same way once the forward gate does not
+    /// admit it: its exit, and a device that originated it, are sent
+    /// `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`. Default **true**. `false` is
+    /// the kill switch: none of these ends anything, and no flow is recorded.
+    /// Who a new call, session or forward admits does not depend on it.
     /// Env: `ROOMLER__RC__DEVICE_ACCESS_ENDS`.
     #[serde(default = "default_true")]
     pub device_access_ends: bool,

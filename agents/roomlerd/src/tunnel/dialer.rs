@@ -75,16 +75,22 @@ pub async fn dial_udp(
         Ok(Err(e)) => return Err(DialError::Io(e)),
         Err(_) => return Err(DialError::Timeout(timeout)),
     };
-    let bind: std::net::SocketAddr = if target.is_ipv6() {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    } else {
-        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-    };
-    let sock = tokio::net::UdpSocket::bind(bind)
+    let sock = tokio::net::UdpSocket::bind(udp_bind(target))
         .await
         .map_err(DialError::Io)?;
     sock.connect(target).await.map_err(DialError::Io)?;
     Ok(sock)
+}
+
+/// Where a UDP dial to `target` binds before it connects: any interface of
+/// the target's family, `0.0.0.0` or `::`, and loopback in this crate's own
+/// tests (#4500, [`crate::test_net`]).
+fn udp_bind(target: std::net::SocketAddr) -> std::net::SocketAddr {
+    if target.is_ipv6() {
+        (crate::test_net::any_v6(), 0).into()
+    } else {
+        (crate::test_net::any_v4(), 0).into()
+    }
 }
 
 #[cfg(test)]
@@ -123,5 +129,30 @@ mod tests {
             }
             Ok(_) => panic!("192.0.2.1 unexpectedly accepted connection"),
         }
+    }
+
+    /// #4500 — a UDP dial in this crate's tests binds loopback, of the
+    /// target's family, so the exit's UDP handlers bind nothing off loopback
+    /// in a test; and the socket it hands back reaches its target.
+    #[tokio::test]
+    async fn a_udp_dial_binds_loopback_in_this_crates_tests() {
+        let v4: std::net::SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::1]:5353".parse().unwrap();
+        assert_eq!(udp_bind(v4), "127.0.0.1:0".parse().unwrap());
+        assert_eq!(udp_bind(v6), "[::1]:0".parse().unwrap());
+
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let sock = dial_udp("127.0.0.1", port, Duration::from_secs(2))
+            .await
+            .expect("the dial");
+        assert!(sock.local_addr().unwrap().ip().is_loopback());
+        sock.send(b"u").await.unwrap();
+        let mut buf = [0u8; 4];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+            .await
+            .expect("the datagram reaches the target")
+            .unwrap();
+        assert_eq!((&buf[..n], from), (&b"u"[..], sock.local_addr().unwrap()));
     }
 }

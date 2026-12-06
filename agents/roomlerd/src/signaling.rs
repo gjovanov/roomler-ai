@@ -15,7 +15,7 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
-    models::{AgentCaps, DisplayInfo, EndReason, OsKind, RpcCap},
+    models::{AgentCaps, DisplayInfo, EndReason, OsKind, ProtocolKind, RpcCap},
     signaling::{
         AgentCloseReason, ClientMsg, CloseReason, LIMIT_NO_COMMON_CODEC, LIMIT_NO_REQUEST,
         ServerMsg,
@@ -6429,11 +6429,15 @@ async fn handle_server_msg(
         }
         // FR-158 P3a — the server accepted a tunnel claim: the session goes
         // on under its own id. One this device no longer holds is answered
-        // with `rc:tunnel.terminate`.
+        // with `rc:tunnel.terminate`. FR-163 P2 — one that goes on is answered,
+        // by a device that says `tunnel-flow-end`, with the flows it carries.
         ServerMsg::TunnelResumed { session_id } => {
-            if let Some(answer) =
-                answer_tunnel_resumed(kept_quic_peers, tunnel_quic_peers, session_id)
-            {
+            if let Some(answer) = answer_tunnel_resumed(
+                kept_quic_peers,
+                tunnel_quic_peers,
+                session_id,
+                access_ends(),
+            ) {
                 let _ = outbound_tx.send(answer).await;
             }
         }
@@ -6517,7 +6521,9 @@ async fn handle_server_msg(
         // outbound channel. The acceptor handles ACL + dial in an
         // async task so the WS read loop is never blocked. Owner is
         // recorded in the audit log but not consulted here (server
-        // is authoritative for policy).
+        // is authoritative for policy). FR-163 P2 — the flow is held in
+        // the process's live flows from this arm on ([`exit_flow`]), before
+        // its handler runs, so an end that follows the request finds it.
         ServerMsg::TcpForwardForward {
             session_id,
             flow_id,
@@ -6533,6 +6539,7 @@ async fn handle_server_msg(
             if let Some(quic_peer) = tunnel_quic_peers.get(&session_id).cloned() {
                 let outbound = outbound_tx.clone();
                 let acl = forward_acl.clone();
+                let live = exit_flow(session_id, flow_id, ProtocolKind::Tcp, &dst_host, dst_port);
                 tokio::spawn(async move {
                     crate::tunnel::acceptor::handle_forward_request_quic(
                         session_id,
@@ -6543,6 +6550,7 @@ async fn handle_server_msg(
                         TUNNEL_DIAL_TIMEOUT,
                         &quic_peer,
                         outbound,
+                        live,
                     )
                     .await;
                 });
@@ -6565,6 +6573,7 @@ async fn handle_server_msg(
             };
             let outbound = outbound_tx.clone();
             let acl = forward_acl.clone();
+            let live = exit_flow(session_id, flow_id, ProtocolKind::Tcp, &dst_host, dst_port);
             tokio::spawn(async move {
                 crate::tunnel::acceptor::handle_forward_request(
                     session_id,
@@ -6575,6 +6584,7 @@ async fn handle_server_msg(
                     TUNNEL_DIAL_TIMEOUT,
                     &tunnel_peer,
                     outbound,
+                    live,
                 )
                 .await;
             });
@@ -6584,7 +6594,7 @@ async fn handle_server_msg(
         // TcpForwardForward. Same dispatch: a QUIC session dials over
         // its quinn peer, a WebRTC-DC session over its DC pool. The
         // acceptor binds a target UDP socket, replies Accept/Reject,
-        // and pumps datagrams.
+        // and pumps datagrams. FR-163 P2 — held as a TCP flow is.
         ServerMsg::UdpForwardForward {
             session_id,
             flow_id,
@@ -6595,6 +6605,7 @@ async fn handle_server_msg(
             if let Some(quic_peer) = tunnel_quic_peers.get(&session_id).cloned() {
                 let outbound = outbound_tx.clone();
                 let acl = forward_acl.clone();
+                let live = exit_flow(session_id, flow_id, ProtocolKind::Udp, &dst_host, dst_port);
                 tokio::spawn(async move {
                     crate::tunnel::acceptor::handle_udp_forward_request_quic(
                         session_id,
@@ -6605,6 +6616,7 @@ async fn handle_server_msg(
                         TUNNEL_DIAL_TIMEOUT,
                         &quic_peer,
                         outbound,
+                        live,
                     )
                     .await;
                 });
@@ -6623,6 +6635,7 @@ async fn handle_server_msg(
             };
             let outbound = outbound_tx.clone();
             let acl = forward_acl.clone();
+            let live = exit_flow(session_id, flow_id, ProtocolKind::Udp, &dst_host, dst_port);
             tokio::spawn(async move {
                 crate::tunnel::acceptor::handle_udp_forward_request(
                     session_id,
@@ -6633,6 +6646,7 @@ async fn handle_server_msg(
                     TUNNEL_DIAL_TIMEOUT,
                     &tunnel_peer,
                     outbound,
+                    live,
                 )
                 .await;
             });
@@ -7792,6 +7806,25 @@ async fn handle_server_msg(
             });
         }
 
+        // FR-163 P2 — the forward gate, deciding a flow of a tunnel session
+        // again, does not admit it: the flow ends at every end this device is
+        // of it, with `server_terminated`, and the session goes on
+        // ([`end_tunnel_flow`]). The server sends these only to a device that
+        // says `tunnel-flow-end`; the agent origin's flows are the tunnel
+        // driver's, which `client_mgr` passes this frame by.
+        ServerMsg::TcpFlowEnd {
+            session_id,
+            flow_id,
+        } => {
+            end_tunnel_flow(session_id, flow_id, ProtocolKind::Tcp, access_ends());
+        }
+        ServerMsg::UdpFlowEnd {
+            session_id,
+            flow_id,
+        } => {
+            end_tunnel_flow(session_id, flow_id, ProtocolKind::Udp, access_ends());
+        }
+
         // Remaining tunnel-flow `ServerMsg` variants
         // (TunnelOpened / TcpForwardAccept / TcpForwardReject /
         // TcpHalfClose / TcpClosed / TunnelRevoked) target the
@@ -8221,14 +8254,19 @@ fn terminate_tunnel_quic_session(
     )
 }
 
-/// FR-158 P3a — what the exit answers to `rc:tunnel.resumed`: nothing for a
-/// claim it settles, or for a repeated answer, and `rc:tunnel.terminate` for a
-/// session it no longer holds. With the switch off the frame is not this
-/// connection's, and it answers nothing.
+/// FR-158 P3a — what the exit answers to `rc:tunnel.resumed`:
+/// `rc:tunnel.terminate` for a session it does not hold. With the switch off
+/// the frame is not this connection's, and it answers nothing.
+///
+/// FR-163 P2 — for a claim it settles, or a repeated answer, the session goes
+/// on, and the pod that answered may hold no record of its flows: while
+/// `flow_end` (the device's [`access_ends`]) is on, the answer is the flows of
+/// the session this device carries as its exit ([`report_tunnel_flows`]).
 fn answer_tunnel_resumed(
     kept_quic_peers: &mut KeptQuicPeers,
     tunnel_quic_peers: &mut TunnelQuicPeers,
     session_id: bson::oid::ObjectId,
+    flow_end: bool,
 ) -> Option<ClientMsg> {
     use crate::tunnel::kept::Resumed;
     match kept_quic_peers.resumed(session_id, tunnel_quic_peers) {
@@ -8236,8 +8274,73 @@ fn answer_tunnel_resumed(
             session_id,
             reason: CloseReason::IoError,
         }),
-        Resumed::Settled | Resumed::Duplicate | Resumed::Ignored => None,
+        Resumed::Settled | Resumed::Duplicate => report_tunnel_flows(session_id, flow_end),
+        Resumed::Ignored => None,
     }
+}
+
+/// FR-163 P2 — `rc:tunnel.flows`: the flows of `session_id` this device
+/// carries as its exit and that are not ended, with what each dialed, at most
+/// `tunnel_core::live_flows::MAX_FLOWS_PER_SESSION`. `None` while `on` (the
+/// device's [`access_ends`]) is off, as the device then does not say
+/// `tunnel-flow-end`, and for a session it carries no flow of. The server takes
+/// it as flows to decide again, never as a grant.
+fn report_tunnel_flows(session_id: bson::oid::ObjectId, on: bool) -> Option<ClientMsg> {
+    if !on {
+        return None;
+    }
+    let flows = tunnel_core::live_flows::live_flows()
+        .report(session_id, tunnel_core::live_flows::FlowSide::Exit);
+    (!flows.is_empty()).then_some(ClientMsg::TunnelFlows { session_id, flows })
+}
+
+/// FR-163 P2 — hold the flow the server asks this exit to dial in the
+/// process's live flows (`tunnel_core::live_flows`), from the arm that read the
+/// request, so an `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` that follows it on
+/// this connection finds it. Its handler holds the guard, and the flow leaves
+/// the registry when the handler returns.
+fn exit_flow(
+    session_id: bson::oid::ObjectId,
+    flow_id: u32,
+    proto: ProtocolKind,
+    dst_host: &str,
+    dst_port: u16,
+) -> tunnel_core::live_flows::LiveFlow {
+    tunnel_core::live_flows::live_flows().register(
+        session_id,
+        flow_id,
+        tunnel_core::live_flows::FlowSide::Exit,
+        proto,
+        dst_host,
+        dst_port,
+    )
+}
+
+/// FR-163 P2 — `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`: end the flow at
+/// every end this process is of it, the exit's handler and an agent origin's
+/// local flow alike, while the session goes on. While `on` (the device's
+/// [`access_ends`]) is off, the device does not say `tunnel-flow-end` and a
+/// frame that still arrives ends nothing. Returns how many ends it ended.
+fn end_tunnel_flow(
+    session_id: bson::oid::ObjectId,
+    flow_id: u32,
+    proto: ProtocolKind,
+    on: bool,
+) -> usize {
+    if !on {
+        warn!(
+            %session_id, flow_id, ?proto,
+            "rc:tunnel flow end ignored — ROOMLERD_ACCESS_ENDS is off on this device"
+        );
+        return 0;
+    }
+    let ended = tunnel_core::live_flows::live_flows().end(session_id, flow_id, proto);
+    if ended > 0 {
+        info!(%session_id, flow_id, ?proto, ended, "rc:tunnel flow ended at the server's word");
+    } else {
+        debug!(%session_id, flow_id, ?proto, "rc:tunnel flow end for a flow this process does not carry");
+    }
+    ended
 }
 
 /// R3 — per-tenant stash of QUIC tunnel peers that SURVIVE a transient
@@ -8769,13 +8872,15 @@ fn stub_displays() -> Vec<DisplayInfo> {
 /// What [`access_ends`] reads, after one of `tunnel_core::env::PREFIXES`.
 const ACCESS_ENDS_SWITCH: &str = "ACCESS_ENDS";
 
-/// FR-163 P2 — the device's switch for ending a granted session at the
-/// server's word (`ROOMLERD_ACCESS_ENDS`, default on). Read at each
-/// announcement ([`Announcer::now`]): off withdraws `ssh-revoke`
-/// ([`apply_revoke_word`]), so the server sends this device no
-/// `rc:ssh.revoke`, and a frame that still arrives ends nothing. Every build
-/// reads it; only a build with the `ssh-server` feature says the word. It
-/// changes only with the daemon's environment or config, so at a restart.
+/// FR-163 P2 — the device's switch for ending a granted session, or a tunnel
+/// flow, at the server's word (`ROOMLERD_ACCESS_ENDS`, default on). Read at
+/// each announcement ([`Announcer::now`]): off withdraws `ssh-revoke`
+/// ([`apply_revoke_word`]) and `tunnel-flow-end` ([`apply_flow_end_word`]), so
+/// the server sends this device no `rc:ssh.revoke` and no flow end, and a
+/// frame that still arrives ends nothing. Every build reads it; only a build
+/// with the `ssh-server` feature says `ssh-revoke`, and every build says
+/// `tunnel-flow-end`. It changes only with the daemon's environment or config,
+/// so at a restart.
 ///
 /// A process reads it from its own environment, and a worker the Windows
 /// service host started as the person also from the service's `Environment`
@@ -8830,6 +8935,17 @@ fn service_access_ends() -> bool {
 pub(crate) fn apply_revoke_word(rpc: &mut Vec<String>, on: bool) {
     if !on {
         let word = roomler_ai_remote_control::models::RpcCap::SshRevoke.wire();
+        rpc.retain(|w| w != word);
+    }
+}
+
+/// FR-163 P2 — take `tunnel-flow-end` out of `rpc` while [`access_ends`] is
+/// off, by equality, so the server sends this device no `rc:tunnel.tcp.end` /
+/// `rc:tunnel.udp.end` and expects no `rc:tunnel.flows`. Never adds it: every
+/// build says it (`encode::caps`).
+pub(crate) fn apply_flow_end_word(rpc: &mut Vec<String>, on: bool) {
+    if !on {
+        let word = RpcCap::TunnelFlowEnd.wire();
         rpc.retain(|w| w != word);
     }
 }
@@ -9040,6 +9156,7 @@ impl Announcer<'_> {
         crate::exec_service::apply_word(&mut caps.rpc, words.exec_system);
         crate::ssh_service::apply_word(&mut caps.rpc, words.ssh_system);
         apply_revoke_word(&mut caps.rpc, words.access_ends);
+        apply_flow_end_word(&mut caps.rpc, words.access_ends);
         if let Some(apps) = &words.apps {
             caps.apps = apps.clone();
         }
@@ -11617,6 +11734,7 @@ mod tests {
                 Duration::from_secs(2),
                 &forward,
                 tx,
+                exit_flow(sid, 1, ProtocolKind::Tcp, "127.0.0.1", dst_port),
             )
             .await;
         });
@@ -13924,7 +14042,7 @@ mod tests {
             let mut map = TunnelQuicPeers::new();
             let sid = ObjectId::new();
             let mut kept = keeping_table(&reap_tx);
-            let answer = answer_tunnel_resumed(&mut kept, &mut map, sid);
+            let answer = answer_tunnel_resumed(&mut kept, &mut map, sid, true);
             assert!(
                 matches!(
                     answer,
@@ -13938,9 +14056,68 @@ mod tests {
             let mut off = KeptQuicPeers::new(reap_tx.clone());
             off.begin_connection(false);
             assert!(
-                answer_tunnel_resumed(&mut off, &mut map, sid).is_none(),
+                answer_tunnel_resumed(&mut off, &mut map, sid, true).is_none(),
                 "the switch off: not answered"
             );
+        }
+
+        /// FR-163 P2 — a session that goes on (a repeated answer here: the
+        /// session is live and the table holds no claim for it) is answered,
+        /// by a device whose switch is on, with the flows it carries as the
+        /// session's exit and that are not ended, never its origin's flows;
+        /// with the switch off, or with no flow, it is answered with nothing,
+        /// as before.
+        #[tokio::test]
+        async fn a_resumed_session_that_goes_on_is_answered_with_its_exit_flows() {
+            use roomler_ai_remote_control::signaling::TunnelFlowReport;
+            use tunnel_core::live_flows::{FlowSide, live_flows};
+
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let peer = quic_peer_for(sid, &reap_tx);
+            let mut map = TunnelQuicPeers::from([(sid, Arc::clone(&peer))]);
+            let mut kept = keeping_table(&reap_tx);
+            assert!(
+                answer_tunnel_resumed(&mut kept, &mut map, sid, true).is_none(),
+                "no flow: nothing to name"
+            );
+
+            let _db = exit_flow(sid, 4, ProtocolKind::Tcp, "db", 5432);
+            let _dns = exit_flow(sid, 2, ProtocolKind::Udp, "dns", 53);
+            let ended = exit_flow(sid, 3, ProtocolKind::Tcp, "gone", 1);
+            ended.end().end();
+            let _origin =
+                live_flows().register(sid, 5, FlowSide::Origin, ProtocolKind::Tcp, "o", 1);
+            let report = |words: Option<ClientMsg>| match words {
+                Some(ClientMsg::TunnelFlows { session_id, flows }) if session_id == sid => {
+                    Some(flows)
+                }
+                Some(other) => panic!("not the session's flows: {other:?}"),
+                None => None,
+            };
+            assert_eq!(
+                report(answer_tunnel_resumed(&mut kept, &mut map, sid, true)),
+                Some(vec![
+                    TunnelFlowReport {
+                        flow_id: 2,
+                        proto: ProtocolKind::Udp,
+                        dst_host: "dns".into(),
+                        dst_port: 53,
+                    },
+                    TunnelFlowReport {
+                        flow_id: 4,
+                        proto: ProtocolKind::Tcp,
+                        dst_host: "db".into(),
+                        dst_port: 5432,
+                    },
+                ])
+            );
+            assert_eq!(
+                report(answer_tunnel_resumed(&mut kept, &mut map, sid, false)),
+                None,
+                "the switch off: nothing named"
+            );
+            peer.end();
         }
 
         /// FR-158 P3a — a refused claim, `rc:tunnel.terminate` asking to close
@@ -15198,6 +15375,85 @@ mod announce_tests {
         let mut rpc = vec![RpcCap::Ssh.wire().to_string()];
         super::apply_revoke_word(&mut rpc, true);
         assert_eq!(rpc, vec![RpcCap::Ssh.wire().to_string()]);
+    }
+
+    /// FR-163 P2 — every build says `tunnel-flow-end`, once, while the
+    /// device's switch is on, and the announcement after it goes off withdraws
+    /// it, by equality: the other tunnel words stay. A flipped switch is news
+    /// to the next beat.
+    #[test]
+    fn the_flow_end_word_follows_the_switch() {
+        use roomler_ai_remote_control::models::RpcCap;
+
+        let _probe = crate::encode::caps::loop_fixture();
+        let announcer = Announcer {
+            tunnel_resume: true,
+            ..primary()
+        };
+        let now = announcer.now(None);
+        let on = super::Announced {
+            access_ends: true,
+            ..now.clone()
+        };
+        let off = super::Announced {
+            access_ends: false,
+            ..now
+        };
+        let says = |words: &super::Announced, cap: RpcCap| {
+            announcer
+                .caps(words)
+                .rpc
+                .iter()
+                .filter(|w| *w == cap.wire())
+                .count()
+        };
+        assert_eq!(says(&on, RpcCap::TunnelFlowEnd), 1, "on: said once");
+        assert_eq!(says(&off, RpcCap::TunnelFlowEnd), 0, "off: withdrawn");
+        assert_eq!(says(&off, RpcCap::TunnelResume), 1, "off keeps the others");
+        assert_ne!(on, off, "a flipped switch is news to the next beat");
+
+        // The switch never adds the word.
+        let mut rpc = vec![RpcCap::TunnelResume.wire().to_string()];
+        super::apply_flow_end_word(&mut rpc, true);
+        assert_eq!(rpc, vec![RpcCap::TunnelResume.wire().to_string()]);
+    }
+
+    /// FR-163 P2 — `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` end the flow at
+    /// every end this process is of it, by session, flow id and protocol, and
+    /// nothing else; with the device's switch off a frame that still arrives
+    /// ends nothing.
+    #[test]
+    fn a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off() {
+        use roomler_ai_remote_control::models::ProtocolKind;
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+
+        let sid = bson::oid::ObjectId::new();
+        let exit = super::exit_flow(sid, 1, ProtocolKind::Tcp, "db", 5432);
+        let origin = live_flows().register(sid, 1, FlowSide::Origin, ProtocolKind::Tcp, "db", 5432);
+        let udp = super::exit_flow(sid, 1, ProtocolKind::Udp, "dns", 53);
+        let other = super::exit_flow(sid, 2, ProtocolKind::Tcp, "db", 5432);
+
+        assert_eq!(
+            super::end_tunnel_flow(sid, 1, ProtocolKind::Tcp, false),
+            0,
+            "the switch off: nothing ends"
+        );
+        assert!(!exit.end().is_ended() && !origin.end().is_ended());
+
+        assert_eq!(super::end_tunnel_flow(sid, 1, ProtocolKind::Tcp, true), 2);
+        assert!(
+            exit.end().is_ended() && origin.end().is_ended(),
+            "both ends"
+        );
+        assert!(!udp.end().is_ended(), "the other protocol goes on");
+        assert!(!other.end().is_ended(), "another flow goes on");
+        assert_eq!(super::end_tunnel_flow(sid, 1, ProtocolKind::Udp, true), 1);
+        assert!(udp.end().is_ended());
+        assert_eq!(
+            super::end_tunnel_flow(sid, 9, ProtocolKind::Tcp, true),
+            0,
+            "a flow this process does not carry"
+        );
     }
 
     /// FR-163 P2 — the switch in a service's `Environment` value, as a worker

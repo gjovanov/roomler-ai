@@ -15,7 +15,7 @@
 //!   (`tunnel_core::transport::webrtc_dc::confine_to_loopback`), and
 //!   [`vnet_setting_engine`] for a peer on a vnet;
 //! * the switches that production code passes its own values through where a
-//!   test reaches it: [`rc_engine`], [`gather`] and [`any_v4`]. Outside this
+//!   test reaches it: [`rc_engine`], [`gather`], [`any_v4`] and [`any_v6`]. Outside this
 //!   crate's own test build each is the identity, so a daemon on a real host
 //!   binds exactly as before. A test in another crate reaches the first through
 //!   the session peer's `Gather` (#4611): `OrgCtx::with_rc_gather` for the
@@ -33,7 +33,7 @@
 //! suite runs under scripts/test-binds-audit.ps1, which fails on any bind off
 //! loopback.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use tunnel_core::transport::webrtc_dc::Gather;
 use webrtc::api::setting_engine::SettingEngine;
@@ -87,6 +87,16 @@ pub(crate) const fn any_v4() -> Ipv4Addr {
     }
 }
 
+/// The address production binds an IPv6 socket on when any interface will
+/// do, `::`: `::1` in this crate's tests.
+pub(crate) const fn any_v6() -> Ipv6Addr {
+    if cfg!(test) {
+        Ipv6Addr::LOCALHOST
+    } else {
+        Ipv6Addr::UNSPECIFIED
+    }
+}
+
 /// A webrtc-rs engine for a test's own peer: host candidates on loopback,
 /// no mDNS socket. On a vnet, take [`vnet_setting_engine`] instead: a
 /// loopback filter leaves a vnet no address.
@@ -126,6 +136,7 @@ mod tests {
     #[test]
     fn in_a_test_every_switch_reads_loopback() {
         assert_eq!(any_v4(), Ipv4Addr::LOCALHOST);
+        assert_eq!(any_v6(), Ipv6Addr::LOCALHOST);
         assert_eq!(gather(Gather::AllInterfaces), Gather::LoopbackOnly);
         assert_eq!(gather(Gather::LoopbackOnly), Gather::LoopbackOnly);
     }

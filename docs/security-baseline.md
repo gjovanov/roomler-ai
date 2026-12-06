@@ -308,7 +308,7 @@ of the org it decides for, read at that decision**, and nothing else. The
 permission mask (`TenantDao::get_member_permissions`) and every rule that names a
 role (the tunnel forward, the overlay ACL, a device's remote-control, SSH and exec
 allow-lists) read through one filter, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:707`). Each reader, each writer and the delete
+(`crates/services/src/dao/tenant.rs:729`). Each reader, each writer and the delete
 are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used).
 
 - **Scoped to the org like any id.** A role of another org never satisfies a rule
@@ -354,7 +354,7 @@ admitted ends with it, on every pod.** The spec is
 |---|---|---|
 | a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:924`; the resume, `:1247` |
 | the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
-| a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1535` |
+| a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1591` |
 | an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3734` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
 
@@ -367,7 +367,7 @@ admitted ends with it, on every pod.** The spec is
   decides the sessions its own hub holds, and asks every other pod that holds one of
   the org's devices to do the same (`PodBus` `rc.access_recheck`). A session the
   decision does not admit ends, both ends told `rc:terminate` `admin_terminated` with
-  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:82`).
+  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:89`).
 - **Each pod re-checks its own sessions** every `rc.access_recheck_secs` (60 s) from
   the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`), so a
   session ends within that period even when the message about a change never reached
@@ -377,26 +377,39 @@ admitted ends with it, on every pod.** The spec is
   person who asked, on the pod that holds each, and so does each pod's re-check: a
   member of the device's org, holding `EXEC_DEVICE` there, and on the device's exec
   allow-list, by the rules a new call's gates 2 and 3 run (`the_right`, `the_allow_list`,
-  `crates/modules/fleet/src/access.rs:226`, `:256`). A call the decision does not admit
+  `crates/modules/fleet/src/access.rs:245`, `:275`). A call the decision does not admit
   is answered at once, refused `no_permission` or `caller_not_allowed`, and its device
-  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:337`;
+  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:356`;
   [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
 - **A roomler SSH session ends at a change.** The same changes, and an edit of a
   device's SSH allow-list in its users or roles, have the grants on the org's devices
   decided again for the person each was granted to, on the pod that holds each
   device, and so does each pod's re-check: a member of the device's org, holding
   `SSH_DEVICE` there, and on the device's SSH allow-list (`ssh_right`,
-  `ssh_allow_list`, `crates/modules/network/src/access.rs:126`, `:148`). A device
+  `ssh_allow_list`, `crates/modules/network/src/access.rs:130`, `:152`). A device
   that advertises `ssh-revoke` is told `rc:ssh.revoke` of each grant the decision
   does not admit, once per connection for a grant its worker holds and at every
   pass for one its SYSTEM service claimed, and ends the sessions that grant admitted
-  (`pass_here`, `crates/modules/network/src/access.rs:251`;
+  (`pass_here`, `crates/modules/network/src/access.rs:255`;
   [roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
+- **A tunnel forward's live flow is sent its end at a change.** The same changes have the live
+  flows the org's policies decide decided again through the forward gate, on the pod
+  whose gate admitted each, and so does each pod's re-check: the origin's row and the
+  exit's, the org's live policies, and the subject they match, the owner's membership
+  and roles included (`decide`, `crates/modules/network/src/flows.rs:813`). The exit,
+  and a device origin, are each sent `rc:tunnel.tcp.end` or `rc:tunnel.udp.end` for
+  each flow the gate does not admit, once per connection and only on a connection
+  that advertises `tunnel-flow-end`, and end that flow alone (`end_flow`,
+  `flows.rs:955`;
+  [tunnels.md](tunnels.md#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)).
+  What a resumed session's exit reports of its flows is recorded for the next
+  decision, and nothing is admitted on it.
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC
-  call or an SSH grant as it is until the next pass; a request whose membership or
-  role read fails is refused as one whose access could not be checked, never as a person
-  without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1370`); a
+  call, an SSH grant or a forward's flow as it is until the next pass; a request whose
+  membership or role read fails is refused as one whose access could not be checked,
+  never as a person without the right (`member_bits`,
+  `crates/modules/remote/src/controller.rs:1370`); a
   tunnel client's is answered as a row read that fails. A session
   request is refused when its device's row is gone or cannot be read (`device_read`,
   `crates/modules/remote/src/controller.rs:1350`). An owner's consent keeps the device's
@@ -404,18 +417,20 @@ admitted ends with it, on every pod.** The spec is
   `crates/modules/remote/src/access.rs:79`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
   or `rc access ended`, with `user`, `agent`, `session` (a Fleet RPC call's:
-  `exec_request`; an SSH grant's: `ssh_grant`), `cause` (`member_removed`,
-  `right_removed` or `recheck`) and `why`.
+  `exec_request`; an SSH grant's: `ssh_grant`; a forward's flow: `session`, `flow`,
+  `proto` and `dst`), `cause` (`member_removed`, `right_removed` or `recheck`) and
+  `why`.
 - **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
   `true`) turns off the ends of sessions at a change and the re-check, and
-  `rc.device_access_ends` (`:1287`, default `true`) those of Fleet RPC calls and
-  roomler SSH sessions; neither turns off a gate's rule.
+  `rc.device_access_ends` (`:1291`, default `true`) those of Fleet RPC calls, roomler
+  SSH sessions and tunnel forwards' flows; neither turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.
 
 `crates/tests/src/access_ends_with_membership_tests.rs` pins each gate and each end of a
 session, `crates/tests/src/access_ends_on_devices_tests.rs` each end of a Fleet RPC
-call, and `crates/tests/src/access_ends_ssh_tests.rs` each end of a roomler SSH grant.
+call, `crates/tests/src/access_ends_ssh_tests.rs` each end of a roomler SSH grant, and
+`crates/tests/src/access_ends_forwards_tests.rs` each end of a forward's flow.
 
 ### A tunnel policy is a grant: `MANAGE_AGENTS`, reads included
 
@@ -453,7 +468,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1594`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1649`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
