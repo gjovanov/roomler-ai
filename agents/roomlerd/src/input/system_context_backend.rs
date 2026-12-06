@@ -54,18 +54,26 @@
 //!
 //! ## Failure modes
 //!
-//! * `attach_to_winsta0` failing at startup → constructor returns
-//!   `Err(...)`. Caller falls back to the standard EnigoInjector
-//!   which still works in user context (the perUser MSI never gets
-//!   here because `worker_role::probe_self()` returns
-//!   `WorkerRole::User`).
+//! * The process not on `WinSta0` as the thread starts → the
+//!   constructor returns `Err(...)`, as it does when `Enigo` fails to
+//!   build. Since #4858 `attach_to_winsta0` runs once a process, from
+//!   `DesktopThread::start`: the first call that succeeds attaches the
+//!   process and keeps WinSta0's handle for its life, and later calls
+//!   open nothing; a call that fails remembers nothing, so the next
+//!   desktop thread tries again. The caller (`input::open_default`)
+//!   falls back to the standard EnigoInjector, which still works in
+//!   user context (the perUser MSI never gets here because
+//!   `worker_role::probe_self()` returns `WorkerRole::User`).
 //! * `try_change_desktop` failing per-event → log at warn and
 //!   dispatch against the last-known binding. Better than dropping
 //!   the event silently — the operator sees their click land on the
 //!   previous desktop, which is wrong but recoverable on the next
 //!   event after the rebind succeeds.
-//! * Enigo `SendInput` failing per-event → log at debug; events drop
-//!   silently (matches the user-context backend's behaviour).
+//! * Enigo `SendInput` failing per-event → the first failure of a
+//!   streak logs at warn, rebinds and retries that event once (a
+//!   desktop handle recycled by a lock or an unlock fails this way);
+//!   the streak's later failures drop their events, with a warn every
+//!   32nd. A success ends the streak.
 
 #![cfg(all(
     feature = "system-context",
