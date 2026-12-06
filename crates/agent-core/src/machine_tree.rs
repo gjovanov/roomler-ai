@@ -6267,6 +6267,177 @@ pub(crate) mod tests {
             }
         }
 
+        /// FR-145 P3b-2 — a save's close where `peer-auth\` is owned by an
+        /// account that is not an administrator, below a sealed machine folder
+        /// and below one another account owns: `peer-auth\` is kept aside
+        /// whole, by handle, as `peer-auth.set-aside`, holding what it held,
+        /// with its owner and DACL and the key file's as found. No `peer-auth\`
+        /// is left for the daemon to load, and the parent and the machine
+        /// folder end as found.
+        #[test]
+        fn a_keys_folder_another_account_owns_is_kept_aside_whole_by_handle() {
+            if !elevated_or_skip("peer-auth another account owns, kept aside whole") {
+                return;
+            }
+            let other = another_account();
+            for (cell, folder_theirs) in [("P3b2-F5a-s", false), ("P3b2-F5a-f", true)] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = enrolled_tree(root.path());
+                let name = "66f0c0ffee00000000000a01.json";
+                let keys = tree.keys();
+                assert!(
+                    icacls(&keys, &["/setowner", &format!("*{other}")])
+                        && icacls(&keys, &["/grant", &format!("*{other}:(OI)(CI)F")]),
+                    "{cell}: peer-auth to {other}"
+                );
+                if folder_theirs {
+                    assert!(
+                        icacls(tree.folder(), &["/setowner", &format!("*{other}")]),
+                        "{cell}: the machine folder to {other}"
+                    );
+                }
+                let found = sddls(
+                    &format!("{cell}-before"),
+                    &[
+                        tree.parent().to_path_buf(),
+                        tree.folder().to_path_buf(),
+                        keys.clone(),
+                        keys.join(name),
+                    ],
+                );
+                assert_eq!(
+                    keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON),
+                    Ok(()),
+                    "{cell}"
+                );
+                let aside = tree.folder().join("peer-auth.set-aside");
+                assert!(
+                    keys.symlink_metadata().is_err(),
+                    "{cell}: no peer-auth is left to load"
+                );
+                // Below a machine folder another account owns, the copy was
+                // not the machine's as found either.
+                let copy = if folder_theirs {
+                    "config.toml.prev.set-aside"
+                } else {
+                    "config.toml.prev"
+                };
+                assert_eq!(
+                    entry_names(tree.folder()),
+                    ["config.toml", copy, "peer-auth.set-aside"],
+                    "{cell}: peer-auth is kept aside whole"
+                );
+                assert_eq!(entry_names(&aside), [name], "{cell}: with what it held");
+                assert_eq!(
+                    std::fs::read(aside.join(name)).unwrap(),
+                    br#"{"version":1}"#
+                );
+                assert_eq!(
+                    sddls(
+                        &format!("{cell}-after"),
+                        &[
+                            tree.parent().to_path_buf(),
+                            tree.folder().to_path_buf(),
+                            aside.clone(),
+                            aside.join(name),
+                        ],
+                    ),
+                    found,
+                    "{cell}: every owner and DACL as found, under the name kept aside"
+                );
+            }
+        }
+
+        /// FR-145 P3b-2 — a save whose keep-aside cannot hold the machine
+        /// folder (`KeptBy::Refused`): here the sealed machine folder denies
+        /// Administrators the right to list it, which the keep-aside's walk
+        /// asks for and the close's opens do not. `peer-auth\` does not open,
+        /// so it was not the machine's as found, and it is not moved: the save
+        /// stops, naming it, why it is not moved and what to do. Every entry
+        /// is as found, and nothing is moved.
+        #[test]
+        fn a_keep_aside_that_cannot_hold_the_machine_folder_stops_the_save() {
+            /// Lifts the folder's deny whatever the test says, so that it can
+            /// be listed and removed.
+            struct Lifted<'a>(&'a Path);
+            impl Drop for Lifted<'_> {
+                fn drop(&mut self) {
+                    let _ = icacls(self.0, &["/remove:d", "*S-1-5-32-544"]);
+                }
+            }
+            if !elevated_or_skip("a keep-aside that cannot hold the machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = enrolled_tree(root.path());
+            set_dacl(
+                tree.folder(),
+                "D:P(D;;0x1;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            );
+            let lifted = Lifted(tree.folder());
+            let entries = [tree.parent().to_path_buf(), tree.folder().to_path_buf()];
+            let found = sddls("P3b2-F5c-before", &entries);
+            let why = keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON)
+                .expect_err("the save stops");
+            assert_eq!(sddls("P3b2-F5c-after", &entries), found, "as found");
+            drop(lifted);
+            assert!(
+                why.contains(&format!(
+                    "{} was not the machine's as found",
+                    tree.keys().display()
+                )),
+                "it names peer-auth: {why}"
+            );
+            assert!(
+                why.contains(&format!(
+                    "it is not moved ({} could not be used",
+                    tree.folder().display()
+                )),
+                "why: the keep-aside could not hold the machine folder: {why}"
+            );
+            assert!(why.contains("elevated prompt"), "and what to do: {why}");
+            assert_eq!(
+                entry_names(tree.folder()),
+                ["config.toml", "config.toml.prev", "peer-auth"],
+                "nothing is moved"
+            );
+        }
+
+        /// FR-145 P3b-2 — an I/O error while a save keeps aside what was not
+        /// the machine's as found: a key file that another account may
+        /// change, held open by a handle that shares no delete, is not moved.
+        /// The save stops, naming it and what to do, and the key file stays
+        /// where it is, holding what it held.
+        #[test]
+        fn a_key_file_that_cannot_be_moved_stops_the_save() {
+            if !elevated_or_skip("a key file that cannot be moved") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = enrolled_tree(root.path());
+            let key = tree.keys().join("66f0c0ffee00000000000a01.json");
+            assert!(icacls(
+                &key,
+                &["/grant", &format!("*{}:(M)", another_account())]
+            ));
+            let held = held_open(&key);
+            let why = keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON)
+                .expect_err("the save stops");
+            drop(held);
+            assert!(
+                why.contains(&format!("{} was not the machine's as found", key.display())),
+                "it names the key file: {why}"
+            );
+            assert!(why.contains("it is not moved ("), "and why: {why}");
+            assert!(why.contains("elevated prompt"), "and what to do: {why}");
+            assert_eq!(std::fs::read(&key).unwrap(), br#"{"version":1}"#);
+            assert_eq!(
+                entry_names(tree.folder()),
+                ["config.toml", "config.toml.prev", "peer-auth"],
+                "nothing is moved"
+            );
+        }
+
         /// A waiting host's tree whose parent has entries of its own that let
         /// Guests change and delete what it holds, with a file and a folder
         /// holding a file beside the machine folder, and a file in the machine

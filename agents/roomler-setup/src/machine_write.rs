@@ -1065,6 +1065,8 @@ mod tests {
         const LINK_TEST: &str = "machine_write::tests::on_ntfs::a_link_at_the_machine_folder_stops_setup_before_the_token_under_a_parent_another_account_owns";
         const NO_FOLDER_TEST: &str = "machine_write::tests::on_ntfs::the_parents_seal_leaves_a_missing_machine_folder_missing";
         const SAID_ALONE_TEST: &str = "machine_write::tests::on_ntfs::an_elevated_setup_that_stops_before_the_token_says_only_why";
+        const ENTRY_TEST: &str = "machine_write::tests::on_ntfs::a_machine_folder_that_is_no_folder_or_ends_elsewhere_stops_setup_before_the_token";
+        const KEPT_BY_REFUSED_TEST: &str = "machine_write::tests::on_ntfs::setup_stops_before_the_token_where_a_save_cannot_hold_the_machine_folder_to_keep_aside";
         /// A config with a key no build writes, planted in the machine folder.
         const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
                                agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
@@ -1929,6 +1931,194 @@ mod tests {
                 "it says nothing of a write that does not happen: {said}"
             );
             println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-2 — Setup where the parent is owned by an account that
+        /// is not an administrator, and at the machine folder's name stands a
+        /// file, or a folder whose short name is that name, so that the name
+        /// ends elsewhere: the parent's seal stops Setup before the token,
+        /// saying what is at the machine folder. What stands there keeps its
+        /// owner, its DACL and what it holds.
+        #[test]
+        fn a_machine_folder_that_is_no_folder_or_ends_elsewhere_stops_setup_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_entry_that_stops(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup beside a machine folder that is not one") {
+                return;
+            }
+            for case in ["file", "short-name"] {
+                let root = tempfile::tempdir().unwrap();
+                let parent = stand_in(root.path()).join("roomler");
+                let folder = parent.join("roomler");
+                std::fs::remove_dir(&folder).unwrap();
+                // Protected, so that the parent's seal hands it nothing.
+                let at = if case == "file" {
+                    std::fs::write(&folder, b"x").unwrap();
+                    set_dacl(&folder, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)");
+                    folder.clone()
+                } else {
+                    let long = parent.join("roomler-long");
+                    std::fs::create_dir(&long).unwrap();
+                    if !short_name(&long, "ROOMLER") {
+                        eprintln!(
+                            "SKIPPED the short-name case of {ENTRY_TEST}: this volume gives no \
+                             short names, so it proved nothing here"
+                        );
+                        continue;
+                    }
+                    set_dacl(
+                        &long,
+                        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+                    );
+                    long
+                };
+                assert!(icacls(
+                    &parent,
+                    &["/setowner", &format!("*{}", another_account())]
+                ));
+                let found = sddl(&at);
+                run_the_child_with(ENTRY_TEST, root.path(), &[(CASE, case)]);
+                assert_eq!(
+                    sddl(&at),
+                    found,
+                    "{case}: what stands there keeps its owner and DACL"
+                );
+                if case == "file" {
+                    assert_eq!(std::fs::read(&at).unwrap(), b"x", "a file still");
+                } else {
+                    assert_eq!(
+                        std::fs::read_dir(&at).unwrap().count(),
+                        0,
+                        "nothing is made in it"
+                    );
+                }
+            }
+        }
+
+        /// [`ENTRY_TEST`]'s child, on the stand-in under `root`: Setup's read
+        /// and the parent's seal, as Setup runs them before the enroll.
+        fn the_entry_that_stops(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let folder = config_path.parent().unwrap().to_path_buf();
+            let what = match std::env::var(CASE).as_deref() {
+                Ok("file") => format!("{} is not a folder", folder.display()),
+                Ok("short-name") => format!("{} ends elsewhere", folder.display()),
+                other => panic!("no such case: {other:?}"),
+            };
+            let said = match prepare(&config_path).and_then(|_| seal_parent(&config_path)) {
+                Ok(warnings) => panic!("Setup would go on to spend the token: {warnings:?}"),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            assert!(
+                said.contains(&what),
+                "it says what is at the machine folder: {said}"
+            );
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-2 — Setup where the sealed machine folder denies
+        /// Administrators the right to list it: a save's keep-aside cannot
+        /// hold the folder, so what was not the machine's as found
+        /// (`peer-auth\`, which does not open) is not moved, and Setup's read
+        /// stops before the enroll spends the token, saying why. The folder
+        /// keeps its owner and DACL, and nothing is made or moved in it.
+        #[test]
+        fn setup_stops_before_the_token_where_a_save_cannot_hold_the_machine_folder_to_keep_aside()
+        {
+            /// Lifts the folder's deny whatever the test says, so that it can
+            /// be listed and removed.
+            struct Lifted<'a>(&'a Path);
+            impl Drop for Lifted<'_> {
+                fn drop(&mut self) {
+                    let _ = icacls(self.0, &["/remove:d", "*S-1-5-32-544"]);
+                }
+            }
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_keep_aside_refused(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup where a save cannot hold the machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let folder = stand_in(root.path()).join("roomler").join("roomler");
+            set_dacl(&folder, "D:P(D;;0x1;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            assert!(icacls(&folder, &["/setowner", "*S-1-5-32-544"]));
+            let lifted = Lifted(&folder);
+            let found = sddl(&folder);
+            run_the_child_with(KEPT_BY_REFUSED_TEST, root.path(), &[]);
+            assert_eq!(sddl(&folder), found, "the machine folder as found");
+            drop(lifted);
+            assert_eq!(
+                std::fs::read_dir(&folder).unwrap().count(),
+                0,
+                "nothing is made or moved in it"
+            );
+        }
+
+        /// [`KEPT_BY_REFUSED_TEST`]'s child, on the stand-in under `root`:
+        /// Setup's read and the parent's seal, as Setup runs them before the
+        /// enroll.
+        fn the_keep_aside_refused(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let folder = config_path.parent().unwrap().to_path_buf();
+            let said = match prepare(&config_path).and_then(|_| seal_parent(&config_path)) {
+                Ok(warnings) => panic!("Setup would go on to spend the token: {warnings:?}"),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            assert!(
+                said.contains(&format!(
+                    "it is not moved ({} could not be used",
+                    folder.display()
+                )),
+                "why: a save could not hold the machine folder: {said}"
+            );
+            println!("{CHECKED}");
+        }
+
+        /// Give the entry at `path` the short (8.3) name `short`
+        /// (`fsutil file setshortname`). `false` where the volume gives no
+        /// short names, or the call failed.
+        fn short_name(path: &Path, short: &str) -> bool {
+            std::process::Command::new("fsutil")
+                .args(["file", "setshortname"])
+                .arg(path)
+                .arg(short)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }
+
+        /// [`run_the_child`] with `envs` set in the child, once FR-145's
+        /// switches are taken out of what it inherits.
+        fn run_the_child_with(test: &str, root: &Path, envs: &[(&str, &str)]) {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([test, "--exact", "--nocapture", "--test-threads=1"])
+                .env(ROOT, root);
+            for name in [
+                "ROOMLERD_MACHINE_TREE_REPAIR",
+                "ROOMLER_NODE_MACHINE_TREE_REPAIR",
+                "ROOMLERD_MACHINE_TREE_HELD",
+                "ROOMLER_NODE_MACHINE_TREE_HELD",
+            ] {
+                child.env_remove(name);
+            }
+            let out = child.envs(envs.iter().copied()).output().unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{envs:?}: {said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
         }
 
         /// FR-145 P3b — Setup's seal of the parent on a fresh host, where
