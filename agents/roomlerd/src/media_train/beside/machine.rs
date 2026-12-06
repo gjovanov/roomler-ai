@@ -1477,13 +1477,26 @@ fn a_shallow_queue_ends_it_by_its_first_loss() {
 /// and the target, which grows from what was offered, stayed under the link
 /// until the budget ran out (the real-time cell at 8 Mbit/s and 80 ms read
 /// 0.80 of the link on a floor).
+///
+/// FR-148 D97's cost: a clean sample comes in every round here (the
+/// rounds' least stood 0.23 ms over the least at most), so under the
+/// slack's message at the shown delivery two full judgements never come in
+/// a row, and the probe spends its padding budget at the link, after 15
+/// rounds and 523,200 B, its low edge 0.99 C, where master plateaued. It
+/// still reads the link, which is what this cell is for: a push-back, or a
+/// floor at 0.95 C or over (D96's bar for a budget end).
 #[test]
 fn a_step_longer_than_a_message_of_the_target_still_tops_up_to_it() {
     let o = assert_shape(Shape {
         tick: 2,
         ..Shape::grid(8_000_000, 80)
     });
-    assert!(o.probed.ended.is_push_back(), "{:?}", o.probed.ended);
+    let c = payload_bps(8_000_000);
+    assert!(
+        o.probed.ended.is_push_back() || o.probed.low_bps * 100 >= c * 95,
+        "{:?}",
+        o.probed
+    );
 }
 
 /// P-g beside a stream: an event 0.3 s in ends it with a floor, whatever it
@@ -2102,4 +2115,127 @@ fn the_slack_holds_one_message_at_the_link_whatever_the_estimate_reads() {
         "the slack {slack:?} under one message at the link ({message:?}), the estimate at \
          {estimate} B/s over the link's 1,000,000; the samples 1.1 ms over the least: {stop:?}"
     );
+}
+
+/// FR-148 D97: the slack's message is timed at the path's shown delivery,
+/// what the stream delivered over the clock's newest window less
+/// [`start_pipe`]'s two messages, and then the best closed round's: never
+/// the held rate the probe starts from, which no delivery showed. Given
+/// 8 Mbit/s held where the stream delivered 250,000 B over a second, the
+/// message is 1,200 B at 247,600 B/s, 4,846 µs (at the held rate it read
+/// 1.2 ms); a round that delivers 24,000 B in 50 ms shows 480,000 B/s, a
+/// message of 2.5 ms; a round that delivers less after it lowers nothing.
+#[test]
+fn the_slack_s_message_is_timed_at_the_path_s_shown_delivery() {
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 8_000_000,
+            ..given()
+        },
+    );
+    assert_eq!(b.start_rate, 1_000_000);
+    assert_eq!(b.slack(), Duration::from_micros(4_846));
+    b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
+    b.step(ms(50), &acked(24_000), &gauges(10_000, 0), quiet(4_000));
+    assert_eq!((b.train.rounds, b.shown), (1, 480_000));
+    assert_eq!(b.slack(), Duration::from_micros(2_500));
+    b.step(ms(100), &acked(36_000), &gauges(10_000, 0), quiet(4_000));
+    assert_eq!((b.train.rounds, b.shown), (2, 480_000));
+    assert_eq!(b.slack(), Duration::from_micros(2_500));
+}
+
+/// FR-148 D97 — a probe at 8 Mbit/s of stream that delivered it (a message
+/// at 1,000,000 B/s, 1.2 ms), stepped every 20 ms with a sample 2.5 ms over
+/// the least of 60 ms, over the slack at every delivery here, of a packet
+/// within the pipe: every four over half the least are a full judgement.
+/// `round(k)` is what the k-th step acknowledges and what is in flight
+/// after it; each step acknowledges more than was in flight at the step
+/// before, so each closes a round of 20 ms. Its stop and when, if any.
+fn rounds(round: impl Fn(u64) -> (u64, u64), upto: u64) -> (Beside, Option<(u64, Probed)>) {
+    let mut b = noisy(None);
+    b.step(ms(0), &acked(0), &gauges(round(0).1, 0), quiet(4_000));
+    let (mut t, mut a) = (0, 0);
+    while t < upto {
+        t += 20;
+        let (step, inflight) = round(t / 20);
+        a += step;
+        let g = sampled(inflight, ms(60) + Duration::from_micros(2_500));
+        if let BesideStep::Stopped(p) = b.step(ms(t), &acked(a), &g, quiet(4_000)) {
+            return (b, Some((t, p)));
+        }
+    }
+    (b, None)
+}
+
+/// 24,000 bytes grown 5 % a step for `growing` steps, then held.
+fn grown(k: u64, growing: u64) -> u64 {
+    (24_000.0 * 1.05_f64.powi(k.min(growing) as i32)) as u64
+}
+
+/// FR-148 D97: no plateau while the delivery grows. Every sample stands
+/// over the slack and the full judgements come every 80 ms, which made the
+/// plateau at 160 ms; each round delivers 5 % more than the one before, so
+/// the link was never shown full. And none where the delivery stops growing
+/// while the round before offered less than it by more than the grain:
+/// 72,000 B acknowledged a step and what is in flight falling 3,000 B a
+/// step, 3.45 MB/s offered and 3.6 MB/s delivered, a stream short of offer
+/// (BBR's app-limited round).
+#[test]
+fn a_plateau_waits_for_the_delivery_to_stop_growing() {
+    let (b, stop) = rounds(|k| (grown(k, u64::MAX), 10_000), 400);
+    assert!(stop.is_none(), "{stop:?}");
+    assert!(b.fulls >= 4, "{}", b.fulls);
+    assert_eq!((b.train.rounds, b.stalled), (20, 0));
+    let (b, stop) = rounds(|k| (72_000, 70_000 - 3_000 * k), 400);
+    assert!(stop.is_none(), "{stop:?}");
+    assert!(b.fulls >= 4, "{}", b.fulls);
+    assert_eq!((b.train.rounds, b.followed, b.stalled), (20, 3_600_000, 0));
+}
+
+/// FR-148 D97: a true plateau is still reached. Where the delivery never
+/// grows past its first round, rounds 2 and 3 stall by 60 ms and the plateau
+/// comes at the second full judgement, at 160 ms, as before D97. Where it
+/// grows 5 % a round for eight rounds and then holds, rounds 9 and 10 stall
+/// by 200 ms: the full judgements made at 80 and 160 ms wait, and the
+/// plateau comes at the third, at 240 ms, with its edges.
+#[test]
+fn a_plateau_comes_once_the_delivery_stops_growing() {
+    let (_, stop) = rounds(|_| (24_000, 10_000), 400);
+    let (t, p) = stop.expect("a stop");
+    assert_eq!((t, p.ended, p.rounds), (160, Ended::Stop(Stop::Plateau), 8));
+    let (b, stop) = rounds(|k| (grown(k, 8), 10_000), 400);
+    let (t, p) = stop.expect("a stop");
+    assert_eq!(
+        (t, p.ended, p.rounds),
+        (240, Ended::Stop(Stop::Plateau), 12)
+    );
+    assert_eq!((b.fulls, b.stalled), (3, 4));
+    assert!(p.high_bps.is_some_and(|h| h > p.low_bps), "{p:?}");
+}
+
+/// FR-148 D97 (O33): one carried rate a sample serves, the low edge's and
+/// the pipe's growth's, J/(s + N). A sample 2 ms over the least of 60 ms
+/// whose packet left with 40,000 B in flight: J is 37,600 B. With N at
+/// 2 ms it carried 37,600 B over 64 ms, 587,500 B/s, and the pipe grows to
+/// a message and 37,600 × 70/64, 42,325 B. With no N (`noise=none`) it is
+/// J/s: 606,451 B/s, and the pipe 43,651 B. N over the cap counts the cap,
+/// 5 ms: 561,194 B/s and 40,483 B.
+#[test]
+fn a_sample_s_carried_rate_counts_the_path_s_noise() {
+    let read = |noise: Option<Duration>| {
+        let mut b = Beside::new(1_200, Given { noise, ..given() });
+        b.step(ms(0), &acked(0), &gauges(10_000, 0), quiet(4_000));
+        b.step(
+            ms(20),
+            &acked(24_000),
+            &sampled(40_000, ms(62)),
+            quiet(4_000),
+        );
+        (b.judged, b.pipe)
+    };
+    assert_eq!(read(Some(ms(2))), (Some(587_500), 42_325));
+    assert_eq!(read(None), (Some(606_451), 43_651));
+    assert_eq!(read(Some(ms(8))), (Some(561_194), 40_483));
+    assert_eq!(Noise::of(None).to_string(), "none");
 }

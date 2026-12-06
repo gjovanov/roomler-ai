@@ -21,13 +21,16 @@
 //! - FR-148 D95 (R1′, R1″, R1‴): what it keeps in flight follows what the
 //!   link was shown to carry ([`Beside::pipe`]). Each sample proves J, what
 //!   its packet left in flight less two messages, carried in the time it
-//!   stood, both halves read by the association at the packet's departure,
-//!   and the pipe grows to F times J and a message, F the least and
-//!   [`STANDING`] over that time ([`Beside::judge`]); the pipe starts at the
-//!   same rule applied to what the stream delivered over the acknowledgement
-//!   clock's newest window ([`start_pipe`]); samples over the slack
-//!   of packets within the pipe judge it full, and two full judgements in a
-//!   row are the plateau. So a frame waits behind the probe for [`STANDING`],
+//!   stood and the path's noise (D97), both halves read by the association
+//!   at the packet's departure, and the pipe grows to F times J and a
+//!   message, F the least and [`STANDING`] over that time
+//!   ([`Beside::judge`]); the pipe starts at the same rule applied to what
+//!   the stream delivered over the acknowledgement clock's newest window
+//!   ([`start_pipe`]); samples over the slack of packets within the pipe
+//!   judge it full, and two full judgements in a row, with two closed rounds
+//!   whose delivery stopped growing while the probe offered what it had
+//!   delivered (D97's full-pipe rule), are the plateau. So a frame waits
+//!   behind the probe for [`STANDING`],
 //!   a message's serialisation and the one padding message ahead of it at
 //!   most, by construction, in every round and at every round trip, before
 //!   any stop fires.
@@ -79,6 +82,44 @@ use super::{
 /// sample's proof, is never more ([`factor_of`]).
 const GROWTH: (u64, u64) = (5, 4);
 
+/// FR-148 D97 — the closed rounds in a row that show the link full: a
+/// round whose delivery did not grow ([`FOLLOWED`]) while the round before
+/// it offered the delivery at the last growth, within the same grain, so
+/// the probe was not short of offer (BBR's full-pipe rule: its app-limited
+/// rounds count for nothing). A plateau's high edge needs them as well as
+/// [`PLATEAU_ROUNDS`] full judgements ([`Beside::note_round`],
+/// [`Beside::judge`]): a frame's packets queue behind their own frame, and
+/// two judgements of them read full while the link idles between frames.
+/// Calibrated offline on 79 probes traced on the harness, 69 of them
+/// plateaus: 59 at the link (high 0.95 C or over), and 10 under it (high
+/// 0.83 to 0.94 C, in their first three rounds, the link 78 to 83 % busy).
+/// At 2 the rule refuses all 10; of the 59, 12 reach theirs at their own
+/// round and the rest 1.9 rounds later on average, 4 at most (a bootstrap
+/// over the traced rounds near the link), none past the deadline; it shows
+/// the link full in 0 of 85 rounds with room (delivery under 0.90 C) at
+/// 150 ms and 4 Mbit/s, 5 of 99 at 80 ms and 2 of 68 at 8 Mbit/s. At 1: 40
+/// of the 59 at their round, but 19 of 85, 23 of 99 and 16 of 68 rounds
+/// with room shown full; at 3: 3 of 59, 3.3 rounds later.
+const FULL_ROUNDS: u32 = 2;
+
+/// FR-148 D97 — the grain of the full-pipe rule, as `(numerator,
+/// denominator)`: 4 %. A closed round's delivery grew where it is this much
+/// over the delivery at the last growth, D, or more, read delivery against
+/// delivery, round over round; and the round before offered D where its
+/// offer, this much over, reaches D. BBR's rule waits for 25 % over three
+/// rounds of a sender that doubles a round; this probe's target grows a
+/// quarter a round at most, and near the link its pipe holds the offer
+/// under C·(least + [`STANDING`]) and a message, 6 % over C at 150 ms,
+/// while a round's delivery jitters 3 to 5 % around the link on the harness
+/// (the grain of its length). Over the same 79 probes, all refusing the 10:
+/// at 3 %, 10 of the 59 at their round and 2.4 rounds later; at 5 %, 16 and
+/// 1.6 rounds later, but 1 of 85, 6 of 99 and 5 of 68 rounds with room
+/// shown full; with the offer read against D itself, no grain, 8 and 3.1
+/// rounds later, about 1 in 59 past the deadline, and the model at 8 Mbit/s
+/// and 80 ms with a 2 ms step spent its padding budget at the link with no
+/// plateau.
+const FOLLOWED: (u64, u64) = (26, 25);
+
 /// The most pipes [`padding_budget`] plans: F's least above 1 passes any top
 /// within them, or [`BUDGET`] is spent first.
 const PLANNED_PIPES: u32 = 256;
@@ -115,9 +156,10 @@ pub struct Given {
     /// The stream's rate, bits a second of SCTP payload: the in-flight
     /// budget's (`media_inflight::Budget::rate_bps`), which holds the most
     /// of the acknowledgement clock's figures over application-limited
-    /// seconds. The first round's target, the padding's pace, is a quarter
-    /// above it, and the slack ([`Beside::slack`]) reads a message at it;
-    /// the pipe never starts from it ([`Given::delivered`]).
+    /// seconds, and in those seconds the opening rate at least, which no
+    /// delivery showed. The first round's target, the padding's pace, is a
+    /// quarter above it; neither the pipe nor the slack's message
+    /// ([`Beside::slack`], FR-148 D97) reads it ([`Given::delivered`]).
     pub rate_bps: u64,
     /// The session's least acknowledgement delay (`media_inflight::Budget::least`):
     /// every round is judged against it from the first, and a lower sample
@@ -133,7 +175,9 @@ pub struct Given {
     /// (`media_inflight::Budget::newest`), B bytes acknowledged over the
     /// budget's last window W, a second or longer. The pipe starts from it
     /// ([`start_pipe`]), and the plan from the same pipe; a rate a hold or
-    /// the opening keeps never enters the pipe.
+    /// the opening keeps never enters the pipe. FR-148 D97: the slack's
+    /// message is timed at its rate, less the same two messages, until a
+    /// closed round shows more ([`Beside::slack`]).
     pub delivered: (u64, Duration),
     /// FR-148 D96 — the path's noise, N: what a sample that waited in no
     /// queue stands over the least on this path, the median over the
@@ -288,14 +332,15 @@ impl Ended {
 pub struct Probed {
     /// The best whole round's delivery rate, or the run's that stopped it on
     /// `delay`, as the train's (`Reading::low_bps`). At `plateau`, the most
-    /// a sample proved the link carries (D95's J over the time it stood);
-    /// the stream's where none was.
+    /// a sample proved the link carries (D95's J over the time it stood and
+    /// the path's noise, FR-148 D97); the stream's where none was.
     pub low_bps: u64,
     /// The offered rate of the round that pushed back with a standing queue
     /// and delivered less than it was offered; `None` otherwise, on a floor,
     /// and where it would be below the low edge (P-c). At `plateau`, the
     /// rate the full pipe offered over the least and the slack, which the
-    /// link did not carry: the bracket is then about F wide.
+    /// link did not carry, the closed rounds having shown it full (FR-148
+    /// D97, [`FULL_ROUNDS`]): the bracket is then about F wide.
     pub high_bps: Option<u64>,
     pub ended: Ended,
     /// The low edge is only a floor: every end but `delay`, `plateau` and
@@ -394,7 +439,8 @@ pub struct Beside {
     /// D95 — the pipe, bytes: what the padding keeps in flight within
     /// ([`Beside::pipe`]); and the most the samples proved the link carries,
     /// bytes a second: J, what a sample's packet left in flight less two
-    /// messages, over the time it stood ([`Beside::judge`]).
+    /// messages, over the time it stood and the path's noise
+    /// ([`Beside::judge`]).
     pipe: u64,
     judged: Option<u64>,
     /// The pipe's full judgement in progress: its samples over the slack so
@@ -409,6 +455,18 @@ pub struct Beside {
     grown: Option<(u64, (u64, u64))>,
     /// FR-148 D96 — the path's noise it was given ([`Given::noise`]).
     noise: Option<Duration>,
+    /// FR-148 D97 — the path's shown delivery, bytes a second: the most of
+    /// what the stream delivered over the clock's newest window, less
+    /// [`start_pipe`]'s two messages, and each closed round's delivery. The
+    /// slack's message is timed at it ([`Beside::slack`]).
+    shown: u64,
+    /// FR-148 D97 — the full-pipe rule ([`Beside::note_round`]): the
+    /// delivery at the last growth (0 before a round closed), the closed
+    /// rounds since then that did not grow while the round before them
+    /// offered it, and the last closed round's offered rate.
+    followed: u64,
+    stalled: u32,
+    round_offer: Option<u64>,
 }
 
 impl Beside {
@@ -431,6 +489,12 @@ impl Beside {
         // where the stream delivered 0.77, and every frame over the bar fell
         // in a probe's first 130 ms, its pipe still the start's.
         let pipe = start_pipe(given.delivered, least, train.msg);
+        // D97: what the stream delivered, less the same two messages, is a
+        // rate the link was shown to carry (C ≥ it, [`start_pipe`]'s proof).
+        let shown = rate(
+            given.delivered.0.saturating_sub(2 * train.msg),
+            given.delivered.1,
+        );
         Self {
             train,
             start_rate,
@@ -455,6 +519,10 @@ impl Beside {
             bracket: None,
             grown: None,
             noise: given.noise,
+            shown,
+            followed: 0,
+            stalled: 0,
+            round_offer: None,
         }
     }
 
@@ -545,9 +613,8 @@ impl Beside {
     /// no queue. The sample is the second packet of a SACK's pair, and a
     /// pair written in one step reads the first's serialisation ahead of
     /// it, the one [`Train::standing`] counts at the train's estimate; here
-    /// at the most of that estimate and the rate the probe started from,
-    /// that rate before any estimate. It judges nothing the pipe's growth
-    /// needs ([`Beside::judge`]).
+    /// at the path's shown delivery (FR-148 D97). It judges nothing the
+    /// pipe's growth needs ([`Beside::judge`]).
     ///
     /// FR-148 D96: or the path's noise, where that is more, up to
     /// [`NOISE_CAP`]. A sample whose packet waited in no queue still stands
@@ -556,9 +623,30 @@ impl Beside {
     /// a plain path and 2.9 to 3.6 ms with 2 ms of spread each way. Over one
     /// message's slack, two runs of such samples read as two full
     /// judgements, and a probe with room ended on a plateau at half the link.
+    ///
+    /// FR-148 D97: the message is timed at the most the path was shown to
+    /// deliver, what the stream delivered over the clock's newest window
+    /// ([`Given::delivered`], less [`start_pipe`]'s two messages) and each
+    /// closed round's delivery, and never at the estimate, which stays the
+    /// open train's search bound. Beside a stream the estimate is the most,
+    /// over the probe, of the rate over the newest 4 SACKs and 10 ms: an
+    /// upper bound that one bunch of SACKs lifts over the link, 1.19 to
+    /// 1.39 C on the harness, so the message came out up to 28 % short, and
+    /// a sample that waited behind one message at the link counted toward
+    /// the plateau. Nor at the rate the probe started from, the in-flight
+    /// budget's held rate, 0.96 to 0.995 C on the harness where the stream
+    /// delivered 0.77 C, which no delivery showed. A closed round's delivery
+    /// is taken over a round trip, so a bunch of SACKs moves it by its
+    /// edges only.
     fn slack(&self) -> Duration {
-        let message = time_of(self.train.msg, self.start_rate.max(self.train.estimate()));
-        message.max(self.noise.map_or(Duration::ZERO, |n| n.min(NOISE_CAP)))
+        time_of(self.train.msg, self.shown).max(self.noise())
+    }
+
+    /// FR-148 D96 — the path's noise the slack takes: N up to
+    /// [`NOISE_CAP`], zero with none. D97: J's carried rate counts it too
+    /// ([`Beside::judge`]).
+    fn noise(&self) -> Duration {
+        self.noise.map_or(Duration::ZERO, |n| n.min(NOISE_CAP))
     }
 
     /// D95 items 2 to 4 — `sample`, the sample of the least delay among the
@@ -608,6 +696,14 @@ impl Beside {
     /// grew again after 186 ms. A sample under the pipe proves too little
     /// to grow it, so a round the pipe did not hold proves nothing.
     ///
+    /// FR-148 D97 (O33): one carried rate a sample serves, the low edge's
+    /// and the pipe's growth's: J/(s + N), N the path's noise the slack
+    /// reads ([`Beside::noise`], at most [`NOISE_CAP`]), and so F =
+    /// (least + [`STANDING`])/(s + N). The sample kept is the least delay
+    /// among a step's SACKs, the one whose SACK came back fastest, so where
+    /// the return path spreads, its s reads short of the time J stood and
+    /// J/s over C. With no N (the line's `noise=none`) it is J/s.
+    ///
     /// The plateau. A full judgement is [`ROUND_SAMPLES`] samples that
     /// stood over the slack ([`Beside::slack`]), of packets that left
     /// within the pipe, over the span a run stands over: the least of them
@@ -615,8 +711,15 @@ impl Beside {
     /// with a clean one between them are not in a row; a frame's packets
     /// queue behind their own frame, so only the packet that drains the
     /// queue, a clean one, tells the pipe has room. True at
-    /// [`PLATEAU_ROUNDS`] full judgements in a row: the plateau, its edges
-    /// kept, J's best carried rate and the full pipe's offered rate.
+    /// [`PLATEAU_ROUNDS`] full judgements in a row while the closed rounds
+    /// show the link full ([`FULL_ROUNDS`], [`Beside::note_round`]): the
+    /// plateau, its edges kept, J's best carried rate and the full pipe's
+    /// offered rate. FR-148 D97: the full judgements alone came of frames
+    /// queued behind themselves while the link idled between them; on the
+    /// harness, plateaus in a probe's first three rounds with the link 78 to
+    /// 83 % busy and a high edge of 0.83 to 0.94 C. Where the link has room,
+    /// a round's delivery grows with the probe's offer, so its stall is the
+    /// full pipe's other half.
     fn judge(&mut self, sample: AckSample, at: Duration) -> bool {
         let Some(least) = self.train.min else {
             return false;
@@ -624,9 +727,10 @@ impl Beside {
         let (s, lo) = (sample.delay, sample.inflight);
         let pipe = self.pipe;
         let j = lo.saturating_sub(2 * self.train.msg);
-        let carried = rate(j, s);
+        let stood = s.saturating_add(self.noise());
+        let carried = rate(j, stood);
         self.judged = Some(self.judged.map_or(carried, |r| r.max(carried)));
-        let f = factor_of(least, s);
+        let f = factor_of(least, stood);
         let reach = self.train.msg.saturating_add(times(j, f));
         if reach > pipe {
             self.pipe = reach;
@@ -647,7 +751,7 @@ impl Beside {
         }
         self.full = None;
         self.fulls += 1;
-        if self.fulls < PLATEAU_ROUNDS {
+        if self.fulls < PLATEAU_ROUNDS || self.stalled < FULL_ROUNDS {
             return false;
         }
         let low = self.judged.unwrap_or(self.start_rate);
@@ -769,6 +873,7 @@ impl Beside {
             );
             self.note_queue(round.min);
             let stop = self.train.close_round(at, acked, sent);
+            self.note_round(self.train.last_round, offered_rate);
             self.last_round = Some((round.at, self.round_offered));
             self.round_offered = offered;
             if let Some(stop) = stop {
@@ -896,6 +1001,31 @@ impl Beside {
             self.offered.saturating_sub(self.round_offered),
             at.saturating_sub(self.train.round.at),
         )
+    }
+
+    /// FR-148 D97 — a closed round's `delivered` and `offered` rates, bytes
+    /// a second (the association's, the stream's bytes and the padding's).
+    /// The delivery is shown ([`Beside::slack`]); and the full-pipe rule
+    /// reads it against the delivery at the last growth, D: [`FOLLOWED`]
+    /// over D or more is a growth, and D takes it; under that, where the
+    /// round before offered D, within the same grain, the round stalled. A
+    /// round answers what the round before it offered, a round trip
+    /// earlier, so a delivery that did not grow after an offer under D shows
+    /// the offer and not the link, and counts for nothing (BBR's
+    /// app-limited round). The first round to close always grows, so the
+    /// link shows full at the third round's close at the earliest.
+    fn note_round(&mut self, delivered: u64, offered: u64) {
+        self.shown = self.shown.max(delivered);
+        if delivered >= times(self.followed, FOLLOWED) {
+            self.followed = delivered;
+            self.stalled = 0;
+        } else if self
+            .round_offer
+            .is_some_and(|o| times(o, FOLLOWED) >= self.followed)
+        {
+            self.stalled += 1;
+        }
+        self.round_offer = Some(offered);
     }
 
     /// Keeps the largest least delay over the least.
