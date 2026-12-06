@@ -1604,7 +1604,7 @@ mod tests {
         /// `peer-auth\`, each SYSTEM's and Administrators' alone: none was the
         /// machine's as found, since that account could have moved them in.
         /// Setup's read keeps each aside under the name no reader loads,
-        /// holding what it held, and says the config is set aside. The
+        /// holding what it held, and says the config is not carried over. The
         /// parent's seal goes on, the write that follows the enroll folds none
         /// of them, and the service's check takes what it leaves.
         #[test]
@@ -1666,10 +1666,10 @@ mod tests {
                 Ok(found) => found,
                 Err(failure) => panic!("Setup's read stopped: {}", failure.message),
             };
-            let said = format!("{} is set aside", config_path.display());
+            let said = format!("{} is not carried over", config_path.display());
             assert!(
                 found.prepared.warnings.iter().any(|w| w.starts_with(&said)),
-                "it says the config is set aside: {:?}",
+                "it says the config is not carried over: {:?}",
                 found.prepared.warnings
             );
             for (at, aside, held) in &kept {
