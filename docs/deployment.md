@@ -630,7 +630,7 @@ the server proxies the downloads and gets a cache-bust ping
 any family that page lacks** (`crates/modules/fleet/src/releases.rs`, #2468).
 Before that recovery, a family that ships less often than ~100 of the others
 fell off the page, and every route serving it 404'd. `tunnel-v0.3.0-rc.266`
-(2026-07-28) is still the newest tunnel release. From about 09-07 every
+(2026-07-28) was then the newest tunnel release. From about 09-07 every
 tunnel-client install (the wizard's tunnel role, `install.ps1 -Role
 tunnel-client`, `install.sh --role tunnel`) and `roomler self-update` failed
 with `404 no release matching version=latest`, for six weeks, unnoticed. The
@@ -638,8 +638,13 @@ tell is `GET /api/tunnel/latest-release` answering `[]`. The refresh report's
 `newest` read those two families by list position, not version, until the
 same fix.
 
-All assets carry `.sha256`, GPG `.asc`, and SLSA provenance (⚠️ except the
-last tunnel release: rc.266, cut 07-28, has only `.sha256`); releases are
+Every `agent-v*`, `tunnel-v*` and `setup-v*` release cut since #599, merged
+2026-08-23, carries a `.sha256` and a GPG `.asc` for each artifact. Its SLSA
+provenance is a GitHub attestation, not a release asset: check it with
+`gh attestation verify <file> --repo gjovanov/roomler-ai`. ⚠️ Those cut
+before #599 have only `.sha256`, and the tunnel lane cut nothing between
+`tunnel-v0.3.0-rc.266` of 2026-07-28 and `tunnel-v0.4.149` of 2026-10-21, so
+until 10-21 its newest release had no `.asc` and no provenance. Releases are
 published non-prerelease so `/releases/latest` stays resolvable for the fleet's
 auto-updaters. `/api/setup/{windows,linux,macos}` serve the newest `setup-v*`,
 so the wizard a new install downloads is only as current as the last lockstep
