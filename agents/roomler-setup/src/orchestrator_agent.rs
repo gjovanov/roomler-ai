@@ -682,8 +682,10 @@ async fn run_install_inner(
     // would read as the machine's, and a sealed folder moved into it would be
     // folded. Best-effort: a failure is said, and the install goes on, unless
     // what the machine folder holds could not be kept aside, or a folder could
-    // not be closed while the save judges what it holds: then it stops here,
-    // before the enroll spends the token.
+    // not be closed while the save judges what it holds, or (FR-145 P3b) a
+    // link, an entry that is not a folder, or one that ends elsewhere stands at
+    // the machine folder: then it stops here, before the enroll spends the
+    // token (`machine_write::seal_parent`).
     #[cfg(target_os = "windows")]
     if is_system_context && writer.is_local() {
         let warnings = crate::machine_write::seal_parent(&config_path)
