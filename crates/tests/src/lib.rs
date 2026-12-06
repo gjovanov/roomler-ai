@@ -2,6 +2,12 @@
 // Copyright (C) 2026 G ROX EOOD
 pub mod fixtures;
 
+/// FR-163 P2 — a tunnel forward's live flows end when the forward gate would
+/// not admit them: the flow's exit, and a device that originated it, are sent
+/// `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` when they say `tunnel-flow-end`,
+/// and a device that does not say it is sent nothing.
+#[cfg(test)]
+mod access_ends_forwards_tests;
 /// FR-163 P2 — a person's Fleet RPC calls in flight end with their membership
 /// of the device's org, their right to run commands there, or their place on
 /// the device's exec allow-list, and the command ends on the device.

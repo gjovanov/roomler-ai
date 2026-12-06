@@ -444,6 +444,12 @@ pub async fn handle_agent_socket(
     state
         .rc_hub
         .set_agent_ssh_revoke(agent_id, caps.has_rpc(RpcCap::SshRevoke));
+    // FR-163 P2 — whether it ends one flow of a tunnel session on
+    // `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`. Equality-matched through
+    // `has_rpc`.
+    state
+        .rc_hub
+        .set_agent_flow_end(agent_id, caps.has_rpc(RpcCap::TunnelFlowEnd));
     state.rc_hub.set_agent_record_support(agent_id, records);
     // FR-99 — whether the agent serves privacy mode (`privacy-mode`, only
     // while its owner allows it) or could (`privacy-available`).
@@ -1050,6 +1056,12 @@ pub async fn handle_agent_socket(
                                     state.rc_hub.set_agent_ssh_revoke(
                                         agent_id,
                                         caps.has_rpc(RpcCap::SshRevoke),
+                                    );
+                                    // FR-163 P2 — and its flow-end word, read
+                                    // at each announcement for the same reason.
+                                    state.rc_hub.set_agent_flow_end(
+                                        agent_id,
+                                        caps.has_rpc(RpcCap::TunnelFlowEnd),
                                     );
                                     // FR-92 — the owner re-allowed keep busy on
                                     // the device, so its word reappeared: hand it

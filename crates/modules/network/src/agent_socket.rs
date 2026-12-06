@@ -165,6 +165,19 @@ impl AgentMsgHandler for NetworkAgentSocket {
         )
         .await?;
         match msg {
+            // FR-163 P2 (D6) — a resumed session's exit names its flows:
+            // recorded for the access passes to decide, END-ONLY.
+            ClientMsg::TunnelFlows { session_id, flows } => {
+                let taken = crate::flows::take_report(
+                    state,
+                    ctx.agent_id,
+                    ctx.tenant_id,
+                    session_id,
+                    &flows,
+                );
+                debug!(agent = %ctx.agent_id, session = %session_id, reported = flows.len(), ?taken, "rc:tunnel.flows");
+                None
+            }
             ClientMsg::RelayProbeReport { results } => {
                 handle_relay_probe_report(state, ctx.agent_id, &results, last_probe_persist).await;
                 None

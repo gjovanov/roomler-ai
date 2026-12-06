@@ -426,6 +426,12 @@ pub struct ConnectedAgent {
     /// grants it was told to end ([`Hub::tell_ssh_revoke`]). Per CONNECTION,
     /// like every word above: a new connection is told again.
     pub ssh_revoke: access::SshRevokeConn,
+    /// FR-163 P2 — whether this connection ends one flow of a tunnel session
+    /// on `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` (`tunnel-flow-end`,
+    /// [`Hub::set_agent_flow_end`]), and the flows it was told to end
+    /// ([`Hub::tell_flow_end`]). Per CONNECTION: a new connection is told
+    /// again.
+    pub flow_end: access::FlowEndConn,
 }
 
 /// #4670 — how long after a removal's kick the removed device's connection
@@ -1132,6 +1138,8 @@ impl Hub {
             generation,
             // FR-163 P2 — its word is set right after registration.
             ssh_revoke: access::SshRevokeConn::default(),
+            // FR-163 P2 — its word is set right after registration too.
+            flow_end: access::FlowEndConn::default(),
         };
         // FR-138 — a row created before this instant belongs to an earlier
         // connection: the registration read's line.
@@ -4138,7 +4146,7 @@ impl CancelReason {
 // person controls as a member, and the end of one the remote module's
 // decision refuses. At the end of the file so no anchor above moves.
 mod access;
-pub use access::{AccessHolder, ExecAnswer, ExecHolder, LIMIT_ACCESS_ENDED};
+pub use access::{AccessHolder, ExecAnswer, ExecHolder, FlowKey, FlowTold, LIMIT_ACCESS_ENDED};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Tests

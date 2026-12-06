@@ -640,6 +640,12 @@ Windows in those hours installs 0.4.215, the second row of the table:
 - Later work, from P2's review: the wizard keeps the move's result for its run (the `OnceLock` in `settled_config`,
   § Where the id is kept (D6)). When its own move could not be made and another process moves the config during the
   wizard's enrollment round trip, the wizard's fresh config lands in the old place, where it is not used.
+- Later work, from P2's pull request (#4838): on a physical Mac whose two `sysctl` reads both fail, the hardware read
+  counts the Mac as virtual (`unwrap_or(true)` in `read_mac_hardware`,
+  `crates/agent-core/src/machine.rs:421` on master `c663575dc`), so that enrollment hashes its `en0` address and
+  makes a new id, and the next normal read makes another. The line came with FR-129 B2 (#3077), before FR-159, and
+  the setup wizard's macOS root half takes its id from the same read, so P2 left it as it is. No test reaches it: it
+  needs `ioreg` to answer while both `sysctl` reads fail.
 
 ## Field log
 

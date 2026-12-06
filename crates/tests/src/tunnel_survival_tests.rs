@@ -99,7 +99,7 @@ impl Front {
 }
 
 /// A TCP echo server on loopback: the forward's destination, on the exit.
-async fn echo_server() -> SocketAddr {
+pub(crate) async fn echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -116,7 +116,7 @@ async fn echo_server() -> SocketAddr {
 /// One round trip on `conn`: write `tag`, read it back within `within`. The
 /// `Err` says how it failed (an early EOF is the tunnel closing the
 /// connection).
-async fn echo(conn: &mut TcpStream, tag: &str, within: Duration) -> Result<(), String> {
+pub(crate) async fn echo(conn: &mut TcpStream, tag: &str, within: Duration) -> Result<(), String> {
     conn.write_all(tag.as_bytes())
         .await
         .map_err(|e| format!("write: {e}"))?;
@@ -134,7 +134,7 @@ async fn echo(conn: &mut TcpStream, tag: &str, within: Duration) -> Result<(), S
 
 /// A connection through the forward's local port. The flow binds its
 /// listener asynchronously, so the connect is retried briefly.
-async fn dial_forward(local: u16) -> Result<TcpStream, String> {
+pub(crate) async fn dial_forward(local: u16) -> Result<TcpStream, String> {
     let mut last = String::new();
     for _ in 0..60 {
         match TcpStream::connect(("127.0.0.1", local)).await {

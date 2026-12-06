@@ -557,6 +557,14 @@ impl AgentDao {
             .await
     }
 
+    /// The rows of `ids`, as the tunnel forward gate reads a forward's exit
+    /// and device origin (`base.find_by_ids`: by id alone, a tombstone
+    /// included), read on the primary whatever the connection string prefers.
+    /// FR-163: an access pass decides a live forward's flows on them.
+    pub async fn find_by_ids_on_the_primary(&self, ids: &[ObjectId]) -> DaoResult<Vec<Agent>> {
+        self.on_the_primary.find_by_ids(ids).await
+    }
+
     /// The per-device lookup that also returns a TOMBSTONE — for the readers
     /// whose job is the tombstone, and nothing else:
     ///
@@ -1809,6 +1817,28 @@ mod tests {
 
         // The control: a lookup of the device goes by it.
         assert!(agents.find_live_in_tenant(tenant, agent).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — an access pass reads a forward's devices, its exit and its
+    /// device origin, on the primary, whatever the connection string prefers,
+    /// while the forward gate's read of them keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_forwards_devices_on_the_primary() {
+        let (db, count) = read_probe::database("agent_reads");
+        let agents = AgentDao::new(&db);
+        let ids = [ObjectId::new(), ObjectId::new()];
+
+        let read = agents.find_by_ids_on_the_primary(&ids).await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: the gate's read goes by it.
+        assert!(agents.base.find_by_ids(&ids).await.is_err());
         assert!(read_probe::asked(&count) > 0, "the probe saw no read");
     }
 
