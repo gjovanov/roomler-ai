@@ -1387,7 +1387,8 @@ fn is_link(file: &File) -> std::io::Result<bool> {
     Ok(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
-fn links_of(file: &File) -> std::io::Result<u32> {
+/// How many names the file behind `file` has (its hard links).
+pub(super) fn links_of(file: &File) -> std::io::Result<u32> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a live handle; `info` is the struct the call fills in.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {

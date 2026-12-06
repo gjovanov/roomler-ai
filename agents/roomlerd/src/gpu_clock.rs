@@ -425,16 +425,33 @@ fn marker_path() -> Option<PathBuf> {
         .map(|d| d.join(MARKER))
 }
 
+/// FR-145 P3b-2 — in a process that holds its `service-logs`, the marker is
+/// written there by handle (`logging::held_logs::held_file`); in any other
+/// process, by path, as before.
 fn write_marker() {
-    if let Some(p) = marker_path() {
-        let _ = std::fs::write(p, b"pinned\n");
+    let Some(p) = marker_path() else {
+        return;
+    };
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
+        let _ = held.write_file(name, b"pinned\n");
+        return;
     }
+    let _ = std::fs::write(p, b"pinned\n");
 }
 
+/// [`write_marker`]'s removal: by handle where the marker is written by
+/// handle, never through a link; by path otherwise.
 fn remove_marker() {
-    if let Some(p) = marker_path() {
-        let _ = std::fs::remove_file(p);
+    let Some(p) = marker_path() else {
+        return;
+    };
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
+        let _ = held.remove_file(name);
+        return;
     }
+    let _ = std::fs::remove_file(p);
 }
 
 struct State {
@@ -741,5 +758,44 @@ mod tests {
         on_sessions_changed(2);
         on_sessions_changed(0);
         assert!(STATE.lock().unwrap().pin.is_none());
+    }
+
+    /// FR-145 P3b-2 — a process that holds its `service-logs` writes and
+    /// removes the pin's marker there by handle. With the folder swapped for
+    /// a junction, the marker lands in a sealed `service-logs` made again and
+    /// nothing where the junction leads, and a removal never deletes a marker
+    /// where a junction leads. At its seam the marker goes by path. In a
+    /// child, elevated.
+    #[cfg(windows)]
+    #[test]
+    fn the_marker_goes_by_handle_below_the_held_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, parent, swap_for_junction,
+        };
+        let Some(Case { dir, elsewhere, .. }) = child(true) else {
+            let root = tempfile::tempdir().unwrap();
+            let case = "the_marker_goes_by_handle_below_the_held_folder";
+            return parent(module_path!(), case, root.path());
+        };
+        let empty = |d: &std::path::Path| std::fs::read_dir(d).unwrap().next().is_none();
+        assert_eq!(marker_path(), Some(dir.join(MARKER)));
+        swap_for_junction(&dir, &elsewhere);
+        write_marker();
+        assert!(
+            empty(&elsewhere),
+            "the marker went where the junction leads"
+        );
+        assert!(dir.join(MARKER).is_file(), "the marker is below the folder");
+        remove_marker();
+        assert!(!dir.join(MARKER).exists(), "the marker is removed");
+
+        swap_for_junction(&dir, &elsewhere);
+        std::fs::write(elsewhere.join(MARKER), b"pinned\n").unwrap();
+        remove_marker();
+        assert!(
+            elsewhere.join(MARKER).is_file(),
+            "a marker where the junction leads was removed"
+        );
+        println!("{CHECKED}");
     }
 }
