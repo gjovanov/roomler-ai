@@ -1306,27 +1306,108 @@ mod tests {
         })
     }
 
-    /// Runs `start`, which spawns a handler, and returns its value once that
-    /// handler has dialed and waits for the exit's pool. While the pool is
-    /// shut, only `wait_pool_ready` takes the pool's lock: the test holds it,
-    /// so the handler waits once the lock the test lets go passes to it
-    /// instead of coming back free.
-    async fn waiting_for_the_pool<T>(exit: &AgentTunnelPeer, start: impl FnOnce() -> T) -> T {
-        let lock = Arc::clone(&exit.flow_demuxes);
-        let mut held = Arc::clone(&lock).lock_owned().await;
-        let started = start();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            drop(held);
-            match Arc::clone(&lock).try_lock_owned() {
-                Ok(again) => held = again,
-                Err(_) => return started,
+    /// The dial timeout the two cells below give each handler. A dial that
+    /// fails or times out is answered within it.
+    const DIAL: Duration = Duration::from_secs(2);
+
+    /// What those cells wait past [`DIAL`] before they take a handler that has
+    /// not answered for one that has dialed: room for a slow runner to poll
+    /// the handler, not a bound of its own.
+    const DIAL_MARGIN: Duration = Duration::from_secs(1);
+
+    /// A handler a cell started: its flow, its task, and the channel it
+    /// answers on.
+    struct Started {
+        flow_id: u32,
+        task: tokio::task::JoinHandle<()>,
+        answers: mpsc::Receiver<ClientMsg>,
+    }
+
+    impl Started {
+        /// Fails the cell, with the answer when there is one, if the handler
+        /// has answered or returned; `when` names the step.
+        fn has_not_answered(&mut self, when: &str) {
+            match self.answers.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Ok(answer) => panic!("flow {} was answered {when}: {answer:?}", self.flow_id),
+                Err(TryRecvError::Disconnected) => panic!(
+                    "flow {}'s handler returned without an answer {when}",
+                    self.flow_id
+                ),
             }
             assert!(
-                Instant::now() < deadline,
-                "the handler waits for the pool once it has dialed"
+                !self.task.is_finished(),
+                "flow {}'s handler returned {when}",
+                self.flow_id
             );
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The exit's pool lock, taken by the test before it starts a handler.
+    /// While the pool is shut only `wait_pool_ready` takes this lock, so a
+    /// handler that has dialed queues on it, and cannot look at the pool
+    /// before the test lets go ([`waiting_for_the_pool`]).
+    async fn hold_the_pool(exit: &AgentTunnelPeer) -> tokio::sync::OwnedMutexGuard<Vec<FlowDemux>> {
+        Arc::clone(&exit.flow_demuxes).lock_owned().await
+    }
+
+    /// Returns once each of `flows`, started while the test held the exit's
+    /// pool lock (`held`), has dialed, looked at the pool, found it shut and
+    /// gone to wait for it to open. Returns the instant the test let go of
+    /// the lock: no handler's wait for the pool starts before it.
+    ///
+    /// First the test waits until [`DIAL`] and [`DIAL_MARGIN`] have passed
+    /// since the last handler started (`last_start`). A dial that fails or
+    /// times out is answered within [`DIAL`], so a handler that has neither
+    /// answered nor returned by then has dialed, and waits on the lock the
+    /// test holds. Then the test lets go and takes the lock again: tokio hands
+    /// it out in the order it was asked for, so the test has it back once each
+    /// handler queued on it has had it. The one time this leans on is
+    /// [`DIAL`], which the handler enforces, with [`DIAL_MARGIN`] of room; the
+    /// timeout on taking the lock back only bounds a hang.
+    async fn waiting_for_the_pool(
+        exit: &AgentTunnelPeer,
+        held: tokio::sync::OwnedMutexGuard<Vec<FlowDemux>>,
+        last_start: Instant,
+        mut flows: [&mut Started; 2],
+    ) -> Instant {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            last_start + DIAL + DIAL_MARGIN,
+        ))
+        .await;
+        for flow in flows.iter_mut() {
+            flow.has_not_answered("while the test held the pool's lock");
+        }
+        let let_go = Instant::now();
+        drop(held);
+        let again = tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&exit.flow_demuxes).lock_owned(),
+        )
+        .await
+        .expect("the test has the pool's lock back once each handler queued on it has had it");
+        assert!(again.is_empty(), "the pool is still shut");
+        drop(again);
+        for flow in flows.iter_mut() {
+            flow.has_not_answered("once it found the pool shut");
+        }
+        let_go
+    }
+
+    /// The target's next connection: the one `flow`'s dial makes. A dial that
+    /// does not reach the target fails the cell with what its handler
+    /// answered.
+    async fn dialed_by(
+        target: &tokio::net::TcpListener,
+        flow: &mut Started,
+    ) -> tokio::net::TcpStream {
+        match tokio::time::timeout(DIAL + DIAL_MARGIN, target.accept()).await {
+            Ok(Ok((conn, _))) => conn,
+            not => panic!(
+                "flow {}'s dial reaches the target: {not:?}; its handler's answer: {:?}",
+                flow.flow_id,
+                flow.answers.try_recv()
+            ),
         }
     }
 
@@ -1363,59 +1444,61 @@ mod tests {
                 "127.0.0.1",
                 port,
             );
-            let (tx, rx) = mpsc::channel::<ClientMsg>(16);
+            let (tx, answers) = mpsc::channel::<ClientMsg>(16);
             let exit = Arc::clone(&exit);
-            let handler = tokio::spawn(async move {
-                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+            let task = tokio::spawn(async move {
+                let acl = open_acl();
                 handle_forward_request(
                     session_id,
                     flow_id,
                     "127.0.0.1",
                     port,
                     &acl,
-                    timeout,
+                    DIAL,
                     &exit,
                     tx,
                     live,
                 )
                 .await;
             });
-            (handler, rx)
+            Started {
+                flow_id,
+                task,
+                answers,
+            }
         };
 
-        // Each flow dials while the pool is shut, then waits for it; flow 1's
-        // connection is the target's first.
-        let (ended, mut ended_rx) = waiting_for_the_pool(&exit, || start(1)).await;
-        let (mut dialed, _) = tokio::time::timeout(wait, target.accept())
-            .await
-            .expect("flow 1 has dialed the target")
-            .unwrap();
-        let (control, mut control_rx) = waiting_for_the_pool(&exit, || start(2)).await;
-        let (mut control_conn, _) = tokio::time::timeout(wait, target.accept())
-            .await
-            .expect("flow 2 has dialed the target")
-            .unwrap();
+        // The test holds the pool's lock from before either flow starts: each
+        // dials, then waits on that lock. Flow 1's connection is the target's
+        // first.
+        let held = hold_the_pool(&exit).await;
+        let mut ended = start(1);
+        let mut dialed = dialed_by(&target, &mut ended).await;
+        let mut control = start(2);
+        let last_start = Instant::now();
+        let mut control_conn = dialed_by(&target, &mut control).await;
+        let let_go =
+            waiting_for_the_pool(&exit, held, last_start, [&mut ended, &mut control]).await;
 
-        // Flow 1's end comes while both wait; then the pool opens, inside their
-        // wait for it.
+        // Flow 1's end comes while both wait for the pool; then the pool opens.
         assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
-        assert!(
-            matches!(ended_rx.try_recv(), Err(TryRecvError::Empty)),
-            "nothing is answered before the pool opens"
-        );
+        ended.has_not_answered("before the pool opens");
         let drain = open_held(&offerer, &exit, &answer_sdp, outbound_rx).await;
 
-        let answer = tokio::time::timeout(POOL_READY, ended_rx.recv())
+        let answer = tokio::time::timeout(POOL_READY, ended.answers.recv())
             .await
             .expect("flow 1 is answered");
+        let spent = let_go.elapsed();
+        eprintln!(
+            "tcp cell: flow 1 was answered {} ms after the test let go of the pool's lock",
+            spent.as_millis()
+        );
         assert!(
             is_ended_reject(&answer, 1),
-            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}"
+            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}, {spent:?} after the test let go of the pool's lock"
         );
-        assert!(
-            ended_rx.recv().await.is_none(),
-            "and nothing else: no accept"
-        );
+        let after = ended.answers.recv().await;
+        assert!(after.is_none(), "and nothing else, no accept: {after:?}");
         let mut byte = [0u8; 1];
         let closed = tokio::time::timeout(wait, dialed.read(&mut byte))
             .await
@@ -1424,19 +1507,19 @@ mod tests {
             matches!(closed, Ok(0) | Err(_)),
             "flow 1's connection is closed: {closed:?}"
         );
-        tokio::time::timeout(wait, ended)
+        tokio::time::timeout(wait, ended.task)
             .await
             .expect("flow 1's handler returns")
             .unwrap();
 
         // The control: flow 2 is accepted once the pool opens and carries a
         // byte to the target.
-        let Some(ClientMsg::TcpForwardAccept { dc_index, .. }) =
-            tokio::time::timeout(POOL_READY, control_rx.recv())
-                .await
-                .unwrap()
-        else {
-            panic!("the exit accepts the control once the pool opens");
+        let dc_index = match tokio::time::timeout(POOL_READY, control.answers.recv())
+            .await
+            .expect("flow 2 is answered")
+        {
+            Some(ClientMsg::TcpForwardAccept { dc_index, .. }) => dc_index,
+            other => panic!("the exit accepts the control once the pool opens: {other:?}"),
         };
         tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
             .await
@@ -1455,7 +1538,7 @@ mod tests {
         assert_eq!(&byte, b"c");
 
         exit.close().await;
-        let _ = tokio::time::timeout(wait, control).await;
+        let _ = tokio::time::timeout(wait, control.task).await;
         drain.abort();
         offerer.close().await;
     }
@@ -1494,63 +1577,71 @@ mod tests {
                 "127.0.0.1",
                 port,
             );
-            let (tx, rx) = mpsc::channel::<ClientMsg>(16);
+            let (tx, answers) = mpsc::channel::<ClientMsg>(16);
             let exit = Arc::clone(&exit);
-            let handler = tokio::spawn(async move {
-                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+            let task = tokio::spawn(async move {
+                let acl = open_acl();
                 handle_udp_forward_request(
                     session_id,
                     flow_id,
                     "127.0.0.1",
                     port,
                     &acl,
-                    timeout,
+                    DIAL,
                     &exit,
                     tx,
                     live,
                 )
                 .await;
             });
-            (handler, rx)
+            Started {
+                flow_id,
+                task,
+                answers,
+            }
         };
 
-        // Each flow dials while the pool is shut, then waits for it.
-        let (ended, mut ended_rx) = waiting_for_the_pool(&exit, || start(1)).await;
-        let (control, mut control_rx) = waiting_for_the_pool(&exit, || start(2)).await;
+        // The test holds the pool's lock from before either flow starts: each
+        // dials, then waits on that lock.
+        let held = hold_the_pool(&exit).await;
+        let mut ended = start(1);
+        let mut control = start(2);
+        let last_start = Instant::now();
+        let let_go =
+            waiting_for_the_pool(&exit, held, last_start, [&mut ended, &mut control]).await;
 
-        // Flow 1's end comes while both wait; then the pool opens, inside their
-        // wait for it.
+        // Flow 1's end comes while both wait for the pool; then the pool opens.
         assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Udp), 1);
-        assert!(
-            matches!(ended_rx.try_recv(), Err(TryRecvError::Empty)),
-            "nothing is answered before the pool opens"
-        );
+        ended.has_not_answered("before the pool opens");
         let drain = open_held(&offerer, &exit, &answer_sdp, outbound_rx).await;
 
-        let answer = tokio::time::timeout(POOL_READY, ended_rx.recv())
+        let answer = tokio::time::timeout(POOL_READY, ended.answers.recv())
             .await
             .expect("flow 1 is answered");
+        let spent = let_go.elapsed();
+        eprintln!(
+            "udp cell: flow 1 was answered {} ms after the test let go of the pool's lock",
+            spent.as_millis()
+        );
         assert!(
             is_ended_reject(&answer, 1),
-            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}"
+            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}, {spent:?} after the test let go of the pool's lock"
         );
-        assert!(
-            ended_rx.recv().await.is_none(),
-            "and nothing else: no accept"
-        );
-        tokio::time::timeout(wait, ended)
+        let after = ended.answers.recv().await;
+        assert!(after.is_none(), "and nothing else, no accept: {after:?}");
+        tokio::time::timeout(wait, ended.task)
             .await
             .expect("flow 1's handler returns")
             .unwrap();
 
         // The control: flow 2 is accepted once the pool opens and its datagram
         // reaches the target.
-        let Some(ClientMsg::UdpForwardAccept { dc_index, .. }) =
-            tokio::time::timeout(POOL_READY, control_rx.recv())
-                .await
-                .unwrap()
-        else {
-            panic!("the exit accepts the control once the pool opens");
+        let dc_index = match tokio::time::timeout(POOL_READY, control.answers.recv())
+            .await
+            .expect("flow 2 is answered")
+        {
+            Some(ClientMsg::UdpForwardAccept { dc_index, .. }) => dc_index,
+            other => panic!("the exit accepts the control once the pool opens: {other:?}"),
         };
         tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
             .await
@@ -1567,7 +1658,7 @@ mod tests {
         assert_eq!(&buf[..n], b"q");
 
         exit.close().await;
-        let _ = tokio::time::timeout(wait, control).await;
+        let _ = tokio::time::timeout(wait, control.task).await;
         drain.abort();
         offerer.close().await;
     }
