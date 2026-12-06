@@ -1948,13 +1948,16 @@ fn r1_numbers() {
     }
 }
 
-/// FR-148 D96 — a probe given `noise` at 8 Mbit/s of stream: its slack
-/// before any estimate is one message at 1,000,000 B/s, 1.2 ms.
+/// FR-148 D96 — a probe given `noise` at 8 Mbit/s of stream, which the
+/// stream delivered over the clock's last second (less the two messages of
+/// [`start_pipe`]'s bound): its slack at the start is one message at
+/// 1,000,000 B/s, 1.2 ms.
 fn noisy(noise: Option<Duration>) -> Beside {
     Beside::new(
         1_200,
         Given {
             rate_bps: 8_000_000,
+            delivered: (1_002_400, Duration::from_secs(1)),
             noise,
             ..given()
         },
@@ -2030,4 +2033,73 @@ fn noise_over_half_of_standing_takes_the_cap_and_the_line_says_capped() {
     let mut b = noisy(Some(STANDING));
     let p = over_the_least(&mut b, NOISE_CAP + Duration::from_micros(500), 400).expect("a stop");
     assert_eq!(p.ended, Ended::Stop(Stop::Plateau), "{p:?}");
+}
+
+/// FR-148 D97 (red first): the slack holds one message at the link's rate,
+/// whatever the estimate reads. Beside a stream the estimate is the most,
+/// over the probe, of the rate over the newest 4 SACKs and 10 ms
+/// (`Train::disperse`): an upper bound by design, which one bunch of SACKs
+/// lifts over the link (on the harness, 4 SACKs in 13.1 to 16.1 ms where
+/// their bytes take 18.2 to 19.7 ms at C, and the estimate ends at 1.19 to
+/// 1.39 C). Timed at it, the slack's message is short of one at the link,
+/// so where N is under a message a sample that waited behind one message of
+/// the stream's, at the link's own rate, reads over the slack and counts
+/// toward the plateau. Here the link is the rate the probe is given and the
+/// stream delivered, 1,000,000 B/s, a message 1.2 ms, and N 0.8 ms; a frame
+/// of 48 messages left at once and its 24 SACKs come a message pair at a
+/// time, 2.4 ms apart, or with seven of them 1.8 ms apart and the next late
+/// by what they saved. Then samples 1.1 ms over the least, within one
+/// message at the link, every 15 ms.
+#[test]
+fn the_slack_holds_one_message_at_the_link_whatever_the_estimate_reads() {
+    let message = Duration::from_micros(1_200);
+    let run = |bunched: bool| {
+        let mut b = noisy(Some(Duration::from_micros(800)));
+        b.step(ms(0), &acked(0), &gauges(48 * MSG, 0), quiet(4_000));
+        let mut gaps = [2_400u64; 24];
+        if bunched {
+            gaps[5..12].fill(1_800);
+            gaps[12] = 2_400 + 7 * 600;
+        }
+        let (mut t, mut a) = (0, 0);
+        for gap in gaps {
+            t += gap;
+            a += 2 * MSG;
+            let g = gauges(48 * MSG - a, 0);
+            let step = b.step(Duration::from_micros(t), &acked(a), &g, quiet(4_000));
+            assert!(matches!(step, BesideStep::Write(_)), "{step:?}");
+        }
+        let (estimate, slack) = (b.train.estimate(), b.slack());
+        let mut stop = None;
+        for _ in 0..27 {
+            t += 15_000;
+            a += 2 * MSG;
+            let g = sampled(10_000, ms(60) + Duration::from_micros(1_100));
+            if let BesideStep::Stopped(p) =
+                b.step(Duration::from_micros(t), &acked(a), &g, quiet(4_000))
+            {
+                stop = Some(p);
+                break;
+            }
+        }
+        let plateau = stop
+            .as_ref()
+            .is_some_and(|p| p.ended == Ended::Stop(Stop::Plateau));
+        (estimate, slack, plateau, stop)
+    };
+    // Evenly spaced: the estimate is the link's, the slack one message at
+    // it, and the samples within it read clean.
+    let (estimate, slack, plateau, stop) = run(false);
+    assert_eq!((estimate, slack), (1_000_000, message));
+    assert!(!plateau, "{stop:?}");
+    // Bunched: the estimate reads a third over the link, by design. The
+    // slack must still hold one message at the link, and the same samples
+    // must not plateau.
+    let (estimate, slack, plateau, stop) = run(true);
+    assert_eq!(estimate, 1_333_333);
+    assert!(
+        slack >= message && !plateau,
+        "the slack {slack:?} under one message at the link ({message:?}), the estimate at \
+         {estimate} B/s over the link's 1,000,000; the samples 1.1 ms over the least: {stop:?}"
+    );
 }

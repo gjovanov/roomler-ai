@@ -1621,6 +1621,56 @@ async fn a_probe_with_room_reads_past_its_start_on_a_spread_path() {
     no_plateau_under_the_link(&r);
 }
 
+/// FR-148 D97 (red first) — a plateau beside a stream reads the link: every
+/// probe that stops on `plateau` has its high edge, the pipe over the least
+/// and the slack (`Beside::edge`), at 0.95 C or over
+/// ([`no_plateau_under_the_link`]). On the 4 Mbit/s relay at its 3 Mbit/s cap
+/// the stream stands at 0.77 C, and each frame, written at once, queues behind
+/// itself at the bottleneck: its packets' samples stand over the least, a
+/// real queue but the frame's, while the link idles between frames. Only a
+/// sample within the slack starts the judgement again, in practice a frame's
+/// head that found the bottleneck empty; where none comes for two
+/// judgements, the probe plateaued in its first round with its pipe near its
+/// start, the link 78 to 83 % busy, and its high edge read 0.84 to 0.94 C: a
+/// link the probe never filled. At 150 ms N (1.5 to 2.1 ms on this harness)
+/// is under one message at C (2.46 ms), so the slack is a message, and before
+/// D97 a message at the estimate, which one bunch of SACKs lifts over C: a
+/// sample that waited behind one message counted too. The run is long, so
+/// that W-stale's probes (every 45 s) give it four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn a_true_plateau_beside_a_stream_reads_the_link() {
+    let r = measured(Cell {
+        name: "a true plateau beside a stream reads the link, 4 Mbit/s, 150 ms",
+        rtt: Duration::from_millis(150),
+        run_for: secs(200),
+        ..Cell::relay("")
+    })
+    .await;
+    no_plateau_under_the_link(&r);
+}
+
+/// FR-148 D97 (red first) — as [`a_true_plateau_beside_a_stream_reads_the_link`],
+/// on a path that spreads 2 ms each way, as a field path does: N is over a
+/// message (3.4 to 4.1 ms here), so the slack is N's and the estimate is not
+/// read, and still no sample need come within it for two judgements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn a_true_plateau_beside_a_stream_reads_the_link_on_a_spread_path() {
+    let r = measured(Cell {
+        name: "a true plateau beside a stream reads the link, 4 Mbit/s, 150 ms, 2 ms of spread each way",
+        shape: Shape::Spread {
+            bps: 4_000_000,
+            jitter: Duration::from_millis(2),
+        },
+        rtt: Duration::from_millis(150),
+        run_for: secs(200),
+        ..Cell::relay("")
+    })
+    .await;
+    no_plateau_under_the_link(&r);
+}
+
 /// FR-148 D96 on a link where the path's noise, N, is over one message, so
 /// the probe's slack is N's and not a message's. The relay at a 6 Mbit/s
 /// ceiling, which the encoder pins: the stream stands at 0.77 C, and W-rate's
