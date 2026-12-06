@@ -1916,6 +1916,16 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-164 - how this device reads whether its screen is locked: from the session's own lock state first, and from the name of the desktop that has the input only where that cannot answer (default on). Off is the kill switch: each part of this device reads the lock as it did before. Windows. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_FROM_SESSION (wins when set).",
     },
     KeyMeta {
+        key: "lock_one_flight",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        // LIVE: re-seeded after a local set of the key; every lock reading
+        // reads it.
+        live: true,
+        kind: "tribool",
+        description: "FR-164 - how this device's lock readings wait: each kind of reading shares one reading in flight, which every part that asks meanwhile joins and waits on for at most a few seconds (default on). Off is the kill switch: every reading is a reading of its own, as before P2a: on its caller's thread, or on the blocking pool. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ONE_FLIGHT (wins when set).",
+    },
+    KeyMeta {
         key: "display_match",
         group: Group::RemoteDesktop,
         tier: Tier::Standard,
@@ -2268,6 +2278,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "privacy_mode_allowed" => Some(fmt_bool(cfg.privacy_mode_allowed)),
         "lock_on_end" => Some(fmt_lock_on_end(cfg.lock_on_end)),
         "lock_from_session" => cfg.lock_from_session.map(fmt_bool),
+        "lock_one_flight" => cfg.lock_one_flight.map(fmt_bool),
         "display_match" => Some(fmt_display_match(cfg.display_match)),
         "peer_auth" => Some(fmt_peer_auth(cfg.peer_auth)),
         "rc_clipboard" => Some(fmt_feature_policy(cfg.rc_clipboard)),
@@ -2326,6 +2337,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "privacy_mode_allowed" => cfg.privacy_mode_allowed = parse_bool_or(value, false)?,
         "lock_on_end" => cfg.lock_on_end = parse_lock_on_end(value)?,
         "lock_from_session" => cfg.lock_from_session = parse_tribool(value)?,
+        "lock_one_flight" => cfg.lock_one_flight = parse_tribool(value)?,
         "display_match" => cfg.display_match = parse_display_match(value)?,
         "peer_auth" => cfg.peer_auth = parse_peer_auth(value)?,
         // FR-101 P2b — cleared means the default, `on`; a value is read
@@ -3507,6 +3519,9 @@ mod tests {
             // FR-164 — re-seeded after every local `ConfigSet`; every lock
             // reading reads it.
             "lock_from_session",
+            // FR-164 P2a — re-seeded after a local set of the key; every lock
+            // reading reads it.
+            "lock_one_flight",
             "display_match",
             // FR-100 P1c — re-seeded by `adopt_local`; every offer reads it.
             "peer_auth",
@@ -3995,6 +4010,26 @@ mod tests {
             "a refused value changes nothing"
         );
         assert_eq!(owner_for("lock_from_session", ""), Owner::Session);
+    }
+
+    /// FR-164 P2a — `lock_one_flight` is a tribool as `lock_from_session` is:
+    /// set, echoed, cleared to the built-in, anything else refused; a LIVE key
+    /// the person at the screen owns, never pushed.
+    #[test]
+    fn lock_one_flight_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.lock_one_flight, None);
+        apply(&mut cfg, "lock_one_flight", Some("false")).unwrap();
+        assert_eq!(cfg.lock_one_flight, Some(false));
+        let entry = entry_for(&cfg, "lock_one_flight").unwrap();
+        assert_eq!(entry.value.as_deref(), Some("false"));
+        assert_eq!(entry.kind, "tribool");
+        assert!(!entry.restart_required, "LIVE");
+        apply(&mut cfg, "lock_one_flight", None).unwrap();
+        assert_eq!(cfg.lock_one_flight, None);
+        assert!(apply(&mut cfg, "lock_one_flight", Some("maybe")).is_err());
+        assert_eq!(cfg.lock_one_flight, None, "a refused value changes nothing");
+        assert_eq!(owner_for("lock_one_flight", ""), Owner::Session);
     }
 
     /// FR-99 P3 — `lock_on_end` takes its three words in any case, echoes them,
@@ -5097,6 +5132,7 @@ mod tests {
             "privacy_mode_allowed",
             "lock_on_end",
             "lock_from_session",
+            "lock_one_flight",
             "display_match",
             "peer_auth",
             "rc_clipboard",

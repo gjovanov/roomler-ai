@@ -14,9 +14,12 @@
 //!
 //! The SYSTEM-context DXGI arm reads `copy_readback`'s verdict to choose its CPU
 //! readback (`system_context::copy_readback`, R17 PR 2): at its open, and again when this
-//! process stores a verdict ([`stored`]). `cross_adapter`'s is read by PR 3's
-//! route. A session runs the child when its switches ask for the proof
-//! ([`trigger`]).
+//! process stores a verdict ([`stored`]). `cross_adapter`'s is read the same way
+//! by the route that lands the arm's frames on NVENC's adapter
+//! (`system_context::cross_adapter`, R17 PR 3, [`cross_adapter_route`]), and by
+//! an encoder opening its GPU input on a landed device, for its own cell
+//! ([`cross_adapter_cell_proven`]). A session runs the child when its switches
+//! ask for the proof ([`trigger`]).
 //!
 //! ## The key
 //!
@@ -814,23 +817,136 @@ pub(crate) fn stored() -> u64 {
 /// `no_verdict` (no file, another format, a stand-in's, or only counts),
 /// `stale_key`, `refused:<why>` or `could_not_try:<step>:<why>`.
 pub(crate) fn copy_readback_proven(file: Option<&CrossFile>, key: &CrossKey) -> Result<(), String> {
+    match &decided(file, |k| k == key)?.copy_readback {
+        Verdict::Proven => Ok(()),
+        Verdict::Refused(why) => Err(format!("refused:{why}")),
+    }
+}
+
+/// The verdicts `file` holds, when it is a duplicated frame's under a key that
+/// `key_holds`; else why not, in [`copy_readback_proven`]'s words.
+fn decided(
+    file: Option<&CrossFile>,
+    key_holds: impl FnOnce(&CrossKey) -> bool,
+) -> Result<&Verdicts, String> {
     let Some(file) = file else {
         return Err("no_verdict".into());
     };
     if file.version != FORMAT_VERSION || file.source != Source::Duplicate {
         return Err("no_verdict".into());
     }
-    if file.key != *key {
+    if !key_holds(&file.key) {
         return Err("stale_key".into());
     }
     match (&file.verdict, &file.could_not_try_cached) {
-        (Some(v), _) => match &v.copy_readback {
-            Verdict::Proven => Ok(()),
-            Verdict::Refused(why) => Err(format!("refused:{why}")),
-        },
+        (Some(v), _) => Ok(v),
         (None, Some(why)) => Err(format!("could_not_try:{why}")),
         (None, None) => Err("no_verdict".into()),
     }
+}
+
+/// FR-135 R17 PR 3 — the key's digest: SHA-256 of its JSON, in hex. The device
+/// a route lands its frames on carries it (`capture::gpu_frame::mark_landed`),
+/// so the encoder opening there reads a cell's verdict under the key that route
+/// was proven under, and under no other.
+pub(crate) fn key_digest(key: &CrossKey) -> String {
+    use sha2::{Digest, Sha256};
+    // A struct of strings and numbers: serialising it cannot fail.
+    let json = serde_json::to_vec(key).unwrap_or_default();
+    hex::encode(Sha256::digest(&json))
+}
+
+/// FR-135 R17 PR 3 — whether `file` proves the route under `key`: a duplicated
+/// frame crossed to a texture on the NVIDIA adapter unchanged, and at least one
+/// NVENC cell took landed frames (its `cross_adapter` proven). `Ok` with the
+/// key's digest, the mark the landing device gets; else why not, in
+/// [`copy_readback_proven`]'s words, or `no_cell` (no NVENC cell was tried).
+pub(crate) fn cross_adapter_route(
+    file: Option<&CrossFile>,
+    key: &CrossKey,
+) -> Result<String, String> {
+    let verdicts = decided(file, |k| k == key)?;
+    if verdicts
+        .cross_adapter
+        .values()
+        .any(|v| *v == Verdict::Proven)
+    {
+        return Ok(key_digest(key));
+    }
+    match verdicts.cross_adapter.values().find_map(|v| match v {
+        Verdict::Refused(why) => Some(why),
+        Verdict::Proven => None,
+    }) {
+        Some(why) => Err(format!("refused:{why}")),
+        None => Err("no_cell".into()),
+    }
+}
+
+/// FR-135 R17 PR 3 — a GPU input's gate on a landed device (`gpu_input::plan`,
+/// which only an FFmpeg build has): `cell`'s own `cross_adapter` verdict in
+/// `file`, under the key the device's `digest` names. Without it: `unproven`.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn cross_adapter_cell_proven(
+    file: Option<&CrossFile>,
+    digest: &str,
+    cell: &str,
+) -> Result<(), String> {
+    match decided(file, |k| key_digest(k) == digest)?
+        .cross_adapter
+        .get(cell)
+    {
+        Some(Verdict::Proven) => Ok(()),
+        Some(Verdict::Refused(why)) => Err(format!("refused:{why}")),
+        None => Err("no_cell".into()),
+    }
+}
+
+/// FR-135 R17 PR 3 — the verdict on disk now ([`path`], [`load`]), as an
+/// encoder opening on a landed device reads it.
+// Read by the GPU input's gate and by the SYSTEM arm's route
+// (`cross_adapter_proof`). A test build with neither reads it nowhere, so the
+// lint is off in every build without the GPU input.
+#[cfg_attr(
+    not(all(
+        target_os = "windows",
+        feature = "ffmpeg-encoder",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn load_current() -> Option<CrossFile> {
+    #[cfg(test)]
+    if let Some(file) = TEST_FILE.with(|f| f.borrow().clone()) {
+        return file;
+    }
+    path().and_then(|p| load(&p))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own verdict on disk, for its thread only ([`with_file`]).
+    static TEST_FILE: std::cell::RefCell<Option<Option<CrossFile>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `file` as the verdict on disk on this thread ([`load_current`]),
+/// for the GPU input's tests, its only callers.
+#[cfg(all(
+    test,
+    target_os = "windows",
+    feature = "ffmpeg-encoder",
+    any(feature = "mf-encoder", feature = "wgc-capture")
+))]
+pub(crate) fn with_file<T>(file: Option<CrossFile>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FILE.with(|f| *f.borrow_mut() = None);
+        }
+    }
+    TEST_FILE.with(|f| *f.borrow_mut() = Some(file));
+    let _reset = Reset;
+    f()
 }
 
 /// Shared with the parent's tests (`caps::cross`) and the trigger's.
@@ -1690,6 +1806,100 @@ pub(crate) mod tests {
             copy_readback_proven(load(&path).as_ref(), &key()),
             Ok(()),
             "what a capture reads after the move"
+        );
+    }
+
+    /// R17 PR 3 — a file under [`key`], from a duplicated frame, with
+    /// `copy_readback` proven and `cross` as the cells' `cross_adapter` verdicts.
+    pub(crate) fn route_file(cross: &[(&str, Verdict)]) -> CrossFile {
+        let mut file = proof_file(Verdict::Proven);
+        if let Some(v) = file.verdict.as_mut() {
+            v.cross_adapter = cross
+                .iter()
+                .map(|(cell, verdict)| (cell.to_string(), verdict.clone()))
+                .collect();
+        }
+        file
+    }
+
+    /// R17 PR 3, the route's gate: any NVENC cell's `cross_adapter` proven
+    /// under this very key opens it, with the key's digest for the landing
+    /// device's mark. Anything else says why not, in the readback's words.
+    #[test]
+    fn any_cell_s_proof_under_this_key_opens_the_route() {
+        let refused = Verdict::Refused("encode: it opened on CPU frames".into());
+        let file = route_file(&[
+            ("av1_nvenc", refused.clone()),
+            ("h264_nvenc", Verdict::Proven),
+        ]);
+        assert_eq!(
+            cross_adapter_route(Some(&file), &key()),
+            Ok(key_digest(&key()))
+        );
+        let none_proven = route_file(&[("av1_nvenc", refused.clone())]);
+        assert_eq!(
+            cross_adapter_route(Some(&none_proven), &key()).unwrap_err(),
+            "refused:encode: it opened on CPU frames"
+        );
+        assert_eq!(
+            cross_adapter_route(Some(&route_file(&[])), &key()).unwrap_err(),
+            "no_cell"
+        );
+        assert_eq!(cross_adapter_route(None, &key()).unwrap_err(), "no_verdict");
+        let updated = CrossKey {
+            build: "0.4.244/1/2".into(),
+            ..key()
+        };
+        assert_eq!(
+            cross_adapter_route(Some(&file), &updated).unwrap_err(),
+            "stale_key",
+            "PR 1's child's verdict is not PR 3's build's"
+        );
+        let stand_in = CrossFile {
+            source: Source::StandIn,
+            ..file.clone()
+        };
+        assert_eq!(
+            cross_adapter_route(Some(&stand_in), &key()).unwrap_err(),
+            "no_verdict"
+        );
+    }
+
+    /// R17 PR 3, the encoder's gate on a landed device: its own cell's verdict,
+    /// under the key whose digest the device carries.
+    #[test]
+    fn a_landed_device_s_encoder_reads_its_own_cell_under_the_device_s_key() {
+        let file = route_file(&[
+            ("av1_nvenc", Verdict::Refused("encode: no frame".into())),
+            ("h264_nvenc", Verdict::Proven),
+        ]);
+        let digest = key_digest(&key());
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            cross_adapter_cell_proven(Some(&file), &digest, "h264_nvenc"),
+            Ok(())
+        );
+        assert_eq!(
+            cross_adapter_cell_proven(Some(&file), &digest, "av1_nvenc").unwrap_err(),
+            "refused:encode: no frame"
+        );
+        assert_eq!(
+            cross_adapter_cell_proven(Some(&file), &digest, "hevc_nvenc").unwrap_err(),
+            "no_cell"
+        );
+        let other = key_digest(&CrossKey {
+            os: "26300.2".into(),
+            ..key()
+        });
+        assert_ne!(other, digest);
+        assert_eq!(
+            cross_adapter_cell_proven(Some(&file), &other, "h264_nvenc").unwrap_err(),
+            "stale_key",
+            "a device marked under another key"
+        );
+        assert_eq!(
+            cross_adapter_cell_proven(None, &digest, "h264_nvenc").unwrap_err(),
+            "no_verdict"
         );
     }
 }
