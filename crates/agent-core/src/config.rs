@@ -5749,12 +5749,12 @@ pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Un
 ///
 /// A link, an entry that is not a folder, or one that ends elsewhere at the
 /// machine folder is [`Untaken::Stopped`], in words that say what was found
-/// there: the save's own hold would refuse it after the token was spent. A
-/// machine folder another account owns is left to the take after the enroll,
-/// with one INFO line; that account can still turn it into a link during the
-/// enroll, which costs the token and is refused there. Any other refusal is
-/// [`Untaken::Failed`]. At any other path, and with
-/// `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+/// there. A machine folder another account owns is left to the take after the
+/// enroll, with one INFO line; any other refusal is [`Untaken::Failed`].
+/// Setup skips it after a failed take or seal. A link it does not find, such
+/// as one the machine folder's owner makes during the enroll, costs the
+/// token, and the save's own hold refuses it: nothing goes through it. At
+/// any other path, and with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
 #[cfg(windows)]
 pub fn check_machine_folder_before_the_token(
     path: &std::path::Path,

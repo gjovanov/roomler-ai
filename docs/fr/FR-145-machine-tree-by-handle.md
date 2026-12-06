@@ -325,13 +325,13 @@ above).
   (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5759`, from `seal_parent`,
   `agents/roomler-setup/src/machine_write.rs:478`). A link, an entry that is not a folder, or one that ends elsewhere
   there stops Setup, in words that say what was found. A machine folder another account owns is left for the take
-  after the enroll, with one INFO line; any other refusal is a warning. So a link at the machine folder, or on the
-  way to it, stops Setup before the token, unless another account owns the machine folder itself. That account can
-  still turn it into a link during the enroll, which costs the token and is refused there. Below a parent
-  Administrators own, the probe's walk already meets what is at the machine folder; the look is for a parent
-  another account owned until the take. Where that take or the seal fails (a warning), or
-  `ROOMLERD_MACHINE_TREE_REPAIR=0` leaves that parent untaken, a link at the machine folder below it is refused only
-  after the token, by the save's own hold.
+  after the enroll, with one INFO line; any other refusal is a warning. So Setup stops before the token at a link its
+  read finds at the machine folder or on the way to it, and at one its look finds at the machine folder. The read
+  goes no further where an account that is not an administrator owns the parent; below such a parent, Setup looks
+  once it has taken and sealed the parent, and it skips that look when the take or the seal fails (a warning), as
+  when the parent's owner makes the parent a link before the take. Setup does not find a link put there after it has
+  looked, such as one the machine folder's owner makes during the enroll. Wherever Setup does not stop at a link, the
+  token is spent, and the save's own hold refuses the link: nothing is written through it.
 - Setup's take takes the parent first and then makes the machine folder below it by handle (`make_machine_folder`,
   `crates/agent-core/src/config.rs:5656`), never in a parent another account owns. A link, an entry that is not a
   folder, or one that ends elsewhere at the machine folder is an error that names what was found. With

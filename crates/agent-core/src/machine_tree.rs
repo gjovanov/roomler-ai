@@ -91,11 +91,11 @@
 //!   follows a link and that alone holds a machine folder or parent another
 //!   account owns, so what such a folder holds is kept aside too
 //!   (`close_and_keep_aside`); Setup's probe, take and seal make the
-//!   folders they need through a walk, and a link at the machine folder, or
-//!   on the way to it, stops Setup before the enrollment token, unless
-//!   another account owns the machine folder itself (that account can still
-//!   turn it into a link during the enroll, which costs the token and is
-//!   refused there); the service's restart record and its
+//!   folders they need through a walk; a link that Setup's read finds at
+//!   the machine folder or on the way to it, or that its look finds at the
+//!   machine folder, stops Setup before the enrollment token, and one it
+//!   does not find is refused by the save's own hold once the token is spent,
+//!   so nothing goes through it; the service's restart record and its
 //!   unattended `recordings` folder are written and made below the held
 //!   machine folder. The machine folder's one-time rename onto the `roomler`
 //!   segment is gone: `appdirs::machine_global_dir` names the older segment
