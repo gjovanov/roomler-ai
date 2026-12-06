@@ -436,6 +436,23 @@ impl HeldPath {
         Self::machine_from(base, target, None, true)
     }
 
+    /// FR-145 P3b — the walk of a save's close as it keeps aside what the
+    /// machine folder holds that was not the machine's as found
+    /// (`machine_tree::kept_by`), and of nothing else:
+    /// [`HeldPath::machine_owned_if_there`] without its owner rule. A parent
+    /// or a machine folder another account owns is held too, as the
+    /// keep-aside by path moved what such a folder held. Each name is still
+    /// opened as itself, never through a link (a reparse point anywhere on
+    /// the way is refused), its final path checked, and nothing is made.
+    /// `Ok(None)`: a folder on the way, or `target`, is not there. Every
+    /// other writer keeps the owner rule.
+    pub(super) fn machine_for_the_keep_aside(
+        base: &Path,
+        target: &Path,
+    ) -> Result<Option<Self>, Refusal> {
+        Self::machine_from(base, target, None, false)
+    }
+
     /// The machine walk: `seal` makes what is not there (and gives the last
     /// name below the machine folder the leaf policy); `None` makes
     /// nothing. `owned`: the parent and the machine folder must each be an

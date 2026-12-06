@@ -467,6 +467,13 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// folder could not be closed while the save judges what it holds
 /// (`config::Untaken::Stopped`): the install stops there, before the enroll
 /// spends the token, saying so.
+///
+/// FR-145 P3b — once the parent is taken and sealed, what is at the machine
+/// folder (`config::check_machine_folder_before_the_token`, which makes
+/// nothing): a link, an entry that is not a folder, or one that ends
+/// elsewhere there stops the install the same way, unless another account
+/// owns the machine folder itself (that account can still turn it into a
+/// link during the enroll, which costs the token and is refused there).
 #[cfg(target_os = "windows")]
 pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
     if let Err(e) = roomlerd::config::take_machine_parent(config_path) {
@@ -476,10 +483,15 @@ pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
             )
         });
     }
-    match roomlerd::config::seal_machine_parent(config_path) {
+    if let Err(e) = roomlerd::config::seal_machine_parent(config_path) {
+        return untaken(e, |e| {
+            format!("could not restrict permissions on the machine-global config directory ({e})")
+        });
+    }
+    match roomlerd::config::check_machine_folder_before_the_token(config_path) {
         Ok(()) => Ok(Vec::new()),
         Err(e) => untaken(e, |e| {
-            format!("could not restrict permissions on the machine-global config directory ({e})")
+            format!("could not look at the machine-global config folder ({e})")
         }),
     }
 }

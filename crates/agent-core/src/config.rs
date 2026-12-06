@@ -4241,10 +4241,12 @@ pub fn probe_writable(path: &std::path::Path) -> std::io::Result<()> {
 /// link, a folder that is not there made sealed), and the save's temp file
 /// made below that handle and deleted through its own. A parent or machine
 /// folder owned by an account that is not an administrator is left as found
-/// and answers `Ok`, as a probe by path did: Setup's take, which follows on
-/// the background-service role, takes it for Administrators, and the save's
-/// own hold refuses it otherwise. Any other refusal is an `Err` that names the
-/// entry and why, before anything is spent.
+/// and answers `Ok`, as a probe by path did, with one INFO line that names it
+/// and its owner: Setup's take, which follows on the background-service role,
+/// takes it for Administrators, and the save's own hold refuses it otherwise.
+/// What is at the machine folder below such a parent, Setup looks at after
+/// its take ([`check_machine_folder_before_the_token`]). Any other refusal is
+/// an `Err` that names the entry and why, before anything is spent.
 #[cfg(windows)]
 fn probe_held(
     tree: &crate::machine_tree::MachineTree,
@@ -4261,9 +4263,17 @@ fn probe_held(
     let held = match HeldPath::machine_owned(tree.program_data(), folder, Seal::Private) {
         Ok(held) => held,
         Err(Refusal {
-            why: Why::Foreign { .. },
-            ..
-        }) => return Ok(()),
+            at,
+            why: Why::Foreign { owner },
+        }) => {
+            tracing::info!(
+                path = %at.display(), %owner,
+                "config: owned by an account that is not an administrator, so the probe goes no \
+                 further; Setup takes it for Administrators before the save, and the save's own \
+                 hold refuses it otherwise"
+            );
+            return Ok(());
+        }
         Err(r) => return Err(refused(r)),
     };
     let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
@@ -5587,7 +5597,9 @@ fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
 ///
 /// FR-145 P3b — the parent is taken first, and the machine folder is made
 /// after it, by handle (`make_machine_folder`), never in a parent another
-/// account owns.
+/// account owns. With `ROOMLERD_MACHINE_TREE_HELD=0`, the order before P3b:
+/// the machine folder made by path first (`create_dir_all`), and nothing
+/// taken when that fails.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
     let Some((tree, closed)) = machine_tree_for_a_save(path, false)? else {
@@ -5596,11 +5608,21 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
+    let held = crate::machine_tree::held_switch_on("config");
+    if !held {
+        std::fs::create_dir_all(tree.folder())
+            .map_err(|e| format!("creating {}: {e}", tree.folder().display()))?;
+    }
     // FR-145 P3b — the parent is taken first, so the machine folder is never
     // made in a parent another account owns.
     let parent = crate::machine_tree::adopt_machine_parent_under(&tree, &closed);
-    let folder = make_machine_folder(&tree)
-        .and_then(|()| crate::machine_tree::adopt_machine_folder_under(&tree, &closed));
+    let made = if held {
+        make_machine_folder(&tree)
+    } else {
+        Ok(())
+    };
+    let folder =
+        made.and_then(|()| crate::machine_tree::adopt_machine_folder_under(&tree, &closed));
     match (parent, folder) {
         (Ok(parent), Ok(folder)) => Ok(parent || folder),
         (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
@@ -5614,16 +5636,14 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
 /// link, never in a parent owned by an account that is not an administrator,
 /// and made sealed. One that is there is opened as it is, for the take that
 /// follows. A link, an entry that is not a folder, or one that ends elsewhere
-/// makes nothing and answers `Ok`: the take judges it in its own words. With
-/// `ROOMLERD_MACHINE_TREE_HELD=0`, `create_dir_all`, as before.
+/// makes nothing and answers `Err`, in words that say what was found there:
+/// the save's own hold refuses each of them too. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0` the take makes the folder by path instead.
 #[cfg(windows)]
 fn make_machine_folder(tree: &crate::machine_tree::MachineTree) -> std::result::Result<(), String> {
     use crate::machine_tree::{HeldPath, Seal, Why};
     let folder = tree.folder();
     let not_made = |e: &dyn std::fmt::Display| format!("creating {}: {e}", folder.display());
-    if !crate::machine_tree::held_switch_on("config") {
-        return std::fs::create_dir_all(folder).map_err(|e| not_made(&e));
-    }
     let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
         return Err(not_made(&"it has no name"));
     };
@@ -5631,7 +5651,9 @@ fn make_machine_folder(tree: &crate::machine_tree::MachineTree) -> std::result::
         .and_then(|parent| parent.open_or_make_dir(name, Seal::Private))
     {
         Ok(_) => Ok(()),
-        Err(r) if matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) => Ok(()),
+        Err(r) if matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) => {
+            Err(format!("{r}: no machine folder is made or taken there"))
+        }
         Err(r) => Err(not_made(&r)),
     }
 }
@@ -5703,6 +5725,59 @@ pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Un
         _ => crate::machine_tree::Closed::nothing(),
     };
     crate::machine_tree::seal_machine_parent_under(parent, &closed).map_err(Untaken::Failed)
+}
+
+/// FR-145 P3b — what Setup finds at the machine folder for the machine config
+/// at `path`, once it has taken and sealed the parent ([`take_machine_parent`],
+/// [`seal_machine_parent`]) and before the enroll spends the token. It makes
+/// nothing: the machine folder is held where it is there, by the walk that
+/// makes nothing (`machine_tree::HeldPath::machine_owned_if_there`), and the
+/// write after the enroll makes or takes it, as before.
+///
+/// A link, an entry that is not a folder, or one that ends elsewhere at the
+/// machine folder is [`Untaken::Stopped`], in words that say what was found
+/// there: the save's own hold would refuse it after the token was spent. A
+/// machine folder another account owns is left to the take after the enroll,
+/// with one INFO line; that account can still turn it into a link during the
+/// enroll, which costs the token and is refused there. Any other refusal is
+/// [`Untaken::Failed`]. At any other path, and with
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+#[cfg(windows)]
+pub fn check_machine_folder_before_the_token(
+    path: &std::path::Path,
+) -> std::result::Result<(), Untaken> {
+    use crate::machine_tree::{HeldPath, Why, held::Refusal};
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(());
+    };
+    if !crate::machine_tree::held_switch_on("config") {
+        return Ok(());
+    }
+    match HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()) {
+        Ok(_) => Ok(()),
+        Err(Refusal {
+            at,
+            why: Why::Foreign { owner },
+        }) if at == tree.folder() => {
+            tracing::info!(
+                path = %at.display(), %owner,
+                "config: the machine folder is owned by an account that is not an \
+                 administrator; the take after the enroll takes it for Administrators"
+            );
+            Ok(())
+        }
+        Err(r)
+            if r.at == tree.folder()
+                && matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) =>
+        {
+            Err(Untaken::Stopped(format!(
+                "{r}: the machine config is never written there, so the install stops. From an \
+                 elevated prompt, move it out of {}, then run Setup again.",
+                tree.parent().display()
+            )))
+        }
+        Err(r) => Err(Untaken::Failed(r.to_string())),
+    }
 }
 
 /// #3609 — keep the outgoing config at `path` as its `.prev`, through a new
@@ -6157,13 +6232,16 @@ fn machine_tree_for_a_save(
 }
 
 /// Why an elevated writer's take or seal of the machine folder's parent
-/// ([`take_machine_parent`], [`seal_machine_parent`]) did not finish.
+/// ([`take_machine_parent`], [`seal_machine_parent`]), or its look at the
+/// machine folder ([`check_machine_folder_before_the_token`]), did not finish.
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Untaken {
-    /// What the machine folder holds could not be kept aside, or a folder
-    /// could not be closed while the save judges what it holds (the text
-    /// names it and what to do): the writer stops before it spends anything.
+    /// What the machine folder holds could not be kept aside, a folder could
+    /// not be closed while the save judges what it holds, or a link, an entry
+    /// that is not a folder, or one that ends elsewhere stands at the machine
+    /// folder (the text names it and what to do): the writer stops before it
+    /// spends anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),
