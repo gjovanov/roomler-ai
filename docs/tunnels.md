@@ -2562,6 +2562,11 @@ looks at the flow's end before it dials and races the dial against it (`unless_e
 refusal an exit already sends, `AclDenied` (`ENDED_BEFORE_ACCEPT`, `:61`), so the
 origin's pending flow ends at once.
 
+Each handler looks at the flow's end again once its dial is done, before it accepts the
+flow: on webrtc-dc-v1 after it waits for its pool (`acceptor.rs:231`, `:517`), on quic-v1
+at once (`:316`, `:589`). A flow ended in between is refused the same way, and the socket
+it dialed closes.
+
 - **The registry** (`crates/tunnel-core/src/live_flows.rs`). Each flow a process
   carries is held by session, flow id and protocol, with its own end (`FlowEnd`,
   `crates/tunnel-core/src/forward.rs:597`), which joins its session's cancel
@@ -2626,6 +2631,7 @@ does not depend on it.
 | `udp::tests::an_origins_dc_udp_flow_ends_at_the_servers_end`, `…::an_origins_quic_udp_flow_ends_at_the_servers_end` (`crates/tunnel-core/src/udp.rs:685`, `:728`) | an origin's UDP flow ends at the server's end, with `server_terminated`, on both data planes |
 | `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:805`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
 | `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1055`, `:1150`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |
+| `tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed`, `…::a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1340`, `:1470`) | on webrtc-dc-v1, a flow whose end comes after its dial, while its handler waits for the pool, is refused when the pool opens and never accepted, and the TCP connection it dialed closes, while a flow not ended is accepted |
 | `signaling::announce_tests::the_flow_end_word_follows_the_switch`, `…::a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off` (`agents/roomlerd/src/signaling.rs:15275`, `:15316`), `signaling::tests::tunnel_keep::a_resumed_session_that_goes_on_is_answered_with_its_exit_flows` (`:13961`) | the verb and its switch; the arm; the report after `rc:tunnel.resumed` |
 
 ### A retired agent-session grant is refused (FR-137)
