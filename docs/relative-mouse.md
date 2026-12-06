@@ -63,7 +63,7 @@ sequenceDiagram
 - ⚠️ **Both frames are gated at both ends.** An older agent cannot parse them. The agent advertises
   `mouse-rel` in `AgentCaps.input` only where its injector carries relative motion
   ([`mod.rs:254`](../agents/roomlerd/src/input/mod.rs#L254) `advertises_mouse_rel`, appended at every
-  announcement, [`signaling.rs:9320`](../agents/roomlerd/src/signaling.rs#L9320)). The viewer offers the
+  announcement, [`signaling.rs:9315`](../agents/roomlerd/src/signaling.rs#L9315)). The viewer offers the
   control only to an agent that says so, matched by equality
   ([`relativeMouse.ts:17`](../ui/src/composables/relativeMouse.ts#L17) `agentSupportsRelativeMouse`).
 

@@ -293,6 +293,18 @@
 #     the sample is one chunk's (Karn's chunk left out, two SACKs whose
 #     least delay comes first, a gap block's chunk), and a chunk the
 #     pacer's tokens held is sampled at its departure.
+#   - src/association/gauges.rs (FR-148 D96): the same least-delay sample in
+#     a second word (`GaugeCounters::span_sample_min`), packed as
+#     `ack_sample_min` is and fed by the same SACKs, with one more
+#     `fetch_min` in `on_ack_sample`. Only its own take resets it
+#     (`GaugeReader::take_span`), and that take touches nothing else; `take`
+#     and `peek` never touch it, so the delivery sampler's take of
+#     `ack_sample_min` keeps every sample it had. Its one taker is the
+#     agent's probe session, once a span at rest, which reads the path's
+#     noise from it, so that a probe's slack beside a stream covers samples
+#     that waited in no queue. Nothing the association sends changes.
+#     `span_word_test` in gauges.rs holds its tests (the least across SACKs
+#     lands in each word, whole; a take of one word leaves the other).
 
 [package]
 edition = "2021"
