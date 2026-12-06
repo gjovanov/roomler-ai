@@ -3754,6 +3754,18 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
                                 every part that reads it, not the person's own screen or \
                                 session: on a root-mode install it stays root's",
     },
+    // FR-164 P2a — how the device's lock readings wait, and its kill switch:
+    // set where `lock_from_session` is, by whom it is, for the same reasons.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_one_flight"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change how its lock readings \
+                  wait",
+        person_socket: &[],
+        why_not_person_socket: "how the device's lock readings wait, a kill switch for every \
+                                part that reads the lock, not the person's own screen or \
+                                session: on a root-mode install it stays root's",
+    },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
     // change.
@@ -10049,6 +10061,10 @@ mod tests {
                  screen is locked",
             ),
             (
+                "lock_one_flight",
+                "only the person at this device's screen can change how its lock readings wait",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -10927,6 +10943,8 @@ mod tests {
             // person's on a root-mode install: how the device reads its
             // console's lock is the device's.
             ("lock_from_session", "FR-164", false),
+            // FR-164 P2a — likewise how its lock readings wait.
+            ("lock_one_flight", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -13221,6 +13239,17 @@ mod tests {
             let r = ask(ClientPeer::UNKNOWN, line).await;
             assert!(
                 matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("whether its screen is locked")),
+                "{line} → {r:?}"
+            );
+        }
+        // FR-164 P2a — and how its lock readings wait.
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_one_flight","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_one_flight"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("how its lock readings wait")),
                 "{line} → {r:?}"
             );
         }

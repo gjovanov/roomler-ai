@@ -344,6 +344,13 @@ fn last_input_tick() -> Option<u32> {
 #[cfg(target_os = "windows")]
 fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecure {
     let read = crate::lock_state::console_lock_or_secure_desktop(caller);
+    note(read);
+    read
+}
+
+/// Windows: the idle clock, and a lock already read, into the tracker.
+#[cfg(target_os = "windows")]
+fn note(read: crate::lock_state::LockedOrSecure) {
     let machine = [
         crate::keep_busy::last_remote_input_tick(),
         crate::keep_busy::last_own_move_tick(),
@@ -353,7 +360,17 @@ fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecur
         t.observe(input, &machine);
     }
     t.observe_lock(lock_seen(read), os_tick());
-    read
+}
+
+/// FR-164 P2a — Windows: one reading from a lock read elsewhere, with no
+/// read of its own: `lock_on_end`'s `auto` awaits its own kind's read in
+/// flight at a session's start, then this puts the idle clock and that lock
+/// into the tracker, as a sample does, and reads who is at the screen. The
+/// daemon starts the sampler at its own start, before any session.
+#[cfg(target_os = "windows")]
+pub fn read_with(lock: crate::lock_state::LockedOrSecure) -> Reading {
+    note(lock);
+    reading_of(lock)
 }
 
 /// Pure: what the tracker records as the screen locked (P1b): the session's
@@ -527,16 +544,7 @@ pub fn read_as(caller: crate::lock_state::Caller) -> Option<Reading> {
     ))]
     {
         start();
-        let lock = sample_as(caller);
-        let (ago, away) = {
-            let t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-            (t.person_ms_ago(os_tick()), t.away_since_lock())
-        };
-        Some(Reading {
-            presence: decided(lock, ago, away),
-            lock,
-            person_ms_ago: ago,
-        })
+        Some(reading_of(sample_as(caller)))
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -546,6 +554,24 @@ pub fn read_as(caller: crate::lock_state::Caller) -> Option<Reading> {
     {
         let _ = caller;
         None
+    }
+}
+
+/// One reading from `lock`, as read, and the tracker as it stands.
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+fn reading_of(lock: crate::lock_state::LockedOrSecure) -> Reading {
+    let (ago, away) = {
+        let t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        (t.person_ms_ago(os_tick()), t.away_since_lock())
+    };
+    Reading {
+        presence: decided(lock, ago, away),
+        lock,
+        person_ms_ago: ago,
     }
 }
 
