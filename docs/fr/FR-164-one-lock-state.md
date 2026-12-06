@@ -1,7 +1,7 @@
 # FR-164: One lock state — every part of the agent reads the console's lock from the session's own lock state
 
 **Issue:** [#4853](https://github.com/gjovanov/roomler-ai/issues/4853) · **Status:** claimed with #4853. P1 merged as
-#4862 and rides agent-v0.4.245; P2a (this PR, built on `fr164-p2a-one-flight`) gives each kind of lock read one read
+#4862 and rides agent-v0.4.245; P2a (#4882, built on `fr164-p2a-one-flight`) gives each kind of lock read one read
 in flight, bounded, with a ceiling for a read that never returns and a kill switch of its own, and rides
 agent-v0.4.246; P2's field reads follow on that release.
 
