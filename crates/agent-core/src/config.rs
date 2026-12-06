@@ -1699,6 +1699,18 @@ pub struct AgentConfig {
     /// person at the console or the daemon's own account.
     #[serde(default)]
     pub lock_from_session: Option<bool>,
+    /// FR-164 P2a — how this device's lock readings wait. Unset or `true`
+    /// (the built-in): each kind of reading shares one reading in flight,
+    /// which its callers join and wait on for a bounded time. `false`, the
+    /// kill switch: every reading is a reading of its own, as before P2a: on
+    /// its caller's thread, or on the blocking pool. `ROOMLERD_LOCK_ONE_FLIGHT`
+    /// wins when set. Read LIVE: re-seeded after a local `ConfigSet` of the key.
+    ///
+    /// ⚠️ Device-owned, as `lock_from_session` is: never pushed, absent from
+    /// `DesiredConfig`, and set over the LocalAPI only by the person at the
+    /// console or the daemon's own account.
+    #[serde(default)]
+    pub lock_one_flight: Option<bool>,
     /// FR-108 — whether a controller's display match may switch this host's
     /// display mode: `auto` (the default: only while nobody is using this
     /// screen), `always` (whenever asked, rc.191's behaviour) or `never`. Read
@@ -3286,6 +3298,7 @@ pub fn test_fixture() -> AgentConfig {
         privacy_mode_allowed: false,
         lock_on_end: Default::default(),
         lock_from_session: None,
+        lock_one_flight: None,
         display_match: Default::default(),
         peer_auth: Default::default(),
         rc_clipboard: Default::default(),
@@ -4241,11 +4254,22 @@ pub fn unreadable_copy_path(path: &std::path::Path) -> PathBuf {
 /// #3609 — into a new file of its own (`machine_tree::create_fresh`): a file
 /// left under that name would keep its owner and DACL through a copy into it.
 /// At the machine-global location on Windows it gets SYSTEM and Administrators
-/// alone through its handle, as the config does.
+/// alone through its handle, as the config does. FR-145 P3a — there it is
+/// written below the machine folder's handle ([`hold_for_a_save`]): made with
+/// SYSTEM and Administrators alone, flushed, and renamed onto its name
+/// relative to that handle; a refused hold writes nothing.
 pub fn keep_unreadable(path: &std::path::Path) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
     let dest = unreadable_copy_path(path);
     let bytes = std::fs::read(path)?;
+    #[cfg(windows)]
+    if let Some(held) =
+        hold_for_a_save(path).map_err(|e| std::io::Error::other(format!("{e:#}")))?
+    {
+        let name = name_of(&dest).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        held.write_file(&name, &bytes, crate::machine_tree::Seal::Private)?;
+        return Ok(dest);
+    }
     let mut copy = crate::machine_tree::create_fresh(&dest)?;
     copy.write_all(&bytes)?;
     copy.sync_all()?;
@@ -4813,6 +4837,16 @@ fn unknown_keys_said(raw: &str) -> Option<String> {
     (!keys.is_empty()).then(|| keys.join(", "))
 }
 
+/// Write `cfg` at `path` ([`save_with_base`], the file at `path` its base).
+///
+/// The machine-global config on Windows (`%ProgramData%\roomler\roomler`,
+/// [`crate::machine_tree`]) is saved by handle (FR-145 P3a): the machine
+/// folder is held first, at the end of a walk from `%ProgramData%` that
+/// refuses a link and a parent or machine folder owned by an account other
+/// than an administrator; the temp file, the `.prev` rotation, the rename
+/// onto `config.toml` and the copy of a config that does not load
+/// ([`keep_unreadable`]) all go below that handle, under the names a save by
+/// path uses. `ROOMLERD_MACHINE_TREE_HELD=0` saves by path, with one WARN.
 pub fn save(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
     save_with_base(path, Base::File(path), cfg, Kept::Keep)
 }
@@ -4945,7 +4979,19 @@ enum Base<'a> {
 /// copy it loaded over a live file that does not parse, and the keys to keep
 /// are the copy's. `kept`: [`Kept`].
 fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    // FR-145 P3a — at the machine-global location on Windows, the machine
+    // folder is held first, by its own handle at the end of a walk from
+    // `%ProgramData%` ([`hold_for_a_save`]). A link on the way, or a parent or
+    // machine folder that an account other than an administrator owns, stops
+    // the save here with nothing changed; every write below goes through that
+    // handle ([`place_held`]).
+    #[cfg(windows)]
+    let held = hold_for_a_save(path)?;
+    #[cfg(windows)]
+    let by_path = held.is_none();
+    #[cfg(not(windows))]
+    let by_path = true;
+    if by_path && let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating parent dir {}", parent.display()))?;
     }
@@ -4980,7 +5026,17 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
     };
     if fresh {
         let prev = prev_path(path);
-        match std::fs::remove_file(&prev) {
+        #[cfg(windows)]
+        let removed = match &held {
+            Some(held) => held
+                .remove_file(&name_of(&prev)?)
+                .map(drop)
+                .map_err(std::io::Error::from),
+            None => std::fs::remove_file(&prev),
+        };
+        #[cfg(not(windows))]
+        let removed = std::fs::remove_file(&prev);
+        match removed {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(
@@ -5000,6 +5056,10 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
         Base::File(base) => serialise_for(path, base, cfg, at_machine)?,
         Base::Checked(text) => serialise_over(cfg, text, &prev_path(path))?.0,
     };
+    #[cfg(windows)]
+    if let Some(held) = &held {
+        return place_held(held, path, &serialised, fresh, restore);
+    }
 
     // ATOMIC (P6 hardening): write a sibling temp file, then rename over
     // the target. The file holds `agent_token` — a torn `fs::write`
@@ -5114,6 +5174,115 @@ fn machine_tree_of(path: &std::path::Path) -> Option<crate::machine_tree::Machin
     }
     let tree = crate::machine_tree::MachineTree::here();
     path.starts_with(tree.folder()).then_some(tree)
+}
+
+/// FR-145 P3a — what a write at `path` goes through: at the machine-global
+/// location on Windows, the folder `path` is in, held by its own handle at the
+/// end of a walk from the tree's `%ProgramData%`
+/// (`machine_tree::HeldPath::machine_owned`). No link on the way; a folder
+/// that is not there is made sealed; the parent and the machine folder must
+/// each be owned by an administrator of this computer. A refusal is an `Err`
+/// that names the folder and why, with nothing changed. `None` anywhere else,
+/// and with `ROOMLERD_MACHINE_TREE_HELD=0` (one WARN), where the write goes by
+/// path.
+#[cfg(windows)]
+fn hold_for_a_save(path: &std::path::Path) -> Result<Option<crate::machine_tree::HeldPath>> {
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    if !crate::machine_tree::held_switch_on("config") {
+        return Ok(None);
+    }
+    let folder = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    crate::machine_tree::HeldPath::machine_owned(
+        tree.program_data(),
+        folder,
+        crate::machine_tree::Seal::Private,
+    )
+    .map(Some)
+    .with_context(|| {
+        format!(
+            "{} is not written, and nothing on its way is changed",
+            path.display()
+        )
+    })
+}
+
+/// `path`'s own name, for a write below the folder that holds it.
+#[cfg(windows)]
+fn name_of(path: &std::path::Path) -> Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .with_context(|| format!("{} has no file name", path.display()))
+}
+
+/// FR-145 P3a — the writes of [`save_with_base`] at the machine-global
+/// location, through `held`, the machine folder's handle, under the names a
+/// save by path uses. `serialised` goes into `config.toml.tmp.<pid>`, a new
+/// file made below that handle with SYSTEM and Administrators alone and
+/// flushed; a save that cannot write it stops here. Then the outgoing config
+/// is kept as `.prev` ([`rotate_prev_held`]), and the temp file is renamed
+/// onto the config's name relative to the handle. A restore takes the name
+/// only where no entry has it, and leaves one there as it is.
+#[cfg(windows)]
+fn place_held(
+    held: &crate::machine_tree::HeldPath,
+    path: &PathBuf,
+    serialised: &str,
+    fresh: bool,
+    restore: bool,
+) -> Result<()> {
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let name = name_of(path)?;
+    let temp = held
+        .write_temp(
+            &name_of(&tmp)?,
+            serialised.as_bytes(),
+            crate::machine_tree::Seal::Private,
+        )
+        .with_context(|| format!("writing config temp file {}", tmp.display()))?;
+    if !fresh
+        && !restore
+        && try_load(path).is_ok()
+        && let Err(e) = rotate_prev_held(held, path)
+    {
+        tracing::warn!(
+            path = %path.display(), error = %format!("{e:#}"),
+            "config: the outgoing config was not kept as .prev"
+        );
+    }
+    if restore {
+        return temp.place(&name, false).with_context(|| {
+            format!("putting the restored config in place at {}", path.display())
+        });
+    }
+    temp.place(&name, true)
+        .with_context(|| format!("renaming config into place at {}", path.display()))
+}
+
+/// FR-145 P3a — [`rotate_prev`] through `held`: the outgoing config's bytes,
+/// read only from a config that passes the machine tree's check
+/// ([`outgoing_bytes`]), written to `config.toml.prev.tmp.<pid>`, a new file
+/// made below the handle with SYSTEM and Administrators alone, and renamed
+/// onto `.prev` relative to it.
+#[cfg(windows)]
+fn rotate_prev_held(held: &crate::machine_tree::HeldPath, path: &std::path::Path) -> Result<()> {
+    let prev = prev_path(path);
+    let Some(bytes) = outgoing_bytes(path, true)? else {
+        return Ok(());
+    };
+    let tmp = prev.with_extension(format!("prev.tmp.{}", std::process::id()));
+    held.write_file_through(
+        &name_of(&tmp)?,
+        &name_of(&prev)?,
+        &bytes,
+        crate::machine_tree::Seal::Private,
+        true,
+    )
+    .with_context(|| format!("placing {}", prev.display()))
 }
 
 #[cfg(all(windows, test))]
@@ -10145,6 +10314,150 @@ tenant_id = "tid2"
                 sddls("M-f-save", &entries(&a)),
                 sddls("M-f-save-repair", &entries(&b))
             );
+        }
+
+        /// The names in `dir`, sorted.
+        fn names_in(dir: &std::path::Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// FR-145 P3a — an elevated save that writes a fresh config into a
+        /// tree the check judges not the machine's, every folder on the way
+        /// owned by SYSTEM or Administrators, leaves a tree the next check
+        /// judges the machine's: a machine folder Users may add to, a drifted
+        /// tree, and a config another account owns.
+        #[test]
+        fn an_elevated_fresh_save_leaves_a_tree_the_check_judges_the_machines() {
+            if !elevated_or_skip("a fresh save into a tree that was not the machine's") {
+                return;
+            }
+            for case in ["an open folder", "a drifted tree", "a config another owns"] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = match case {
+                    "an open folder" => {
+                        let tree = waiting_tree(root.path());
+                        std::fs::write(tree.config(), minimal_toml()).unwrap();
+                        tree
+                    }
+                    "a drifted tree" => unsealed_tree(root.path()),
+                    _ => {
+                        let tree = enrolled_tree(root.path());
+                        assert!(icacls(
+                            &tree.config(),
+                            &["/setowner", &format!("*{}", other_account())]
+                        ));
+                        tree
+                    }
+                };
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+                }
+                assert!(
+                    crate::machine_tree::check(&tree).is_err(),
+                    "{case}: not the machine's"
+                );
+                stand_in(&tree);
+                save_fresh(&tree.config(), &test_fixture())
+                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert_eq!(crate::machine_tree::check(&tree), Ok(()), "{case}");
+            }
+        }
+
+        /// FR-145 P3a — a save where the machine folder, or its parent, is
+        /// owned by an account that is not an administrator leaves the tree
+        /// exactly as found: every owner and DACL, what the folder holds, and
+        /// the config. The check still refuses the tree, and the save says
+        /// why, naming the folder.
+        #[test]
+        fn a_save_leaves_a_folder_or_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("a save in a tree another account owns") {
+                return;
+            }
+            for theirs in ["the machine folder", "the parent"] {
+                for fresh in [true, false] {
+                    let root = tempfile::tempdir().unwrap();
+                    let (tree, mut entries) = waiting_with_staging(root.path());
+                    std::fs::write(tree.config(), minimal_toml()).unwrap();
+                    entries.push(tree.config());
+                    let dir = match theirs {
+                        "the parent" => tree.parent(),
+                        _ => tree.folder(),
+                    };
+                    assert!(icacls(
+                        dir,
+                        &["/setowner", &format!("*{}", other_account())]
+                    ));
+                    let found = sddls("P3a-T2-before", &entries);
+                    let held = names_in(tree.folder());
+                    stand_in(&tree);
+                    let saved = if fresh {
+                        save_fresh(&tree.config(), &test_fixture())
+                    } else {
+                        save(&tree.config(), &test_fixture())
+                    };
+                    let why = format!("{:#}", saved.expect_err("the save is refused"));
+                    assert!(
+                        why.contains(&dir.display().to_string()) && why.contains("owned by"),
+                        "{theirs}: {why}"
+                    );
+                    assert_eq!(sddls("P3a-T2-after", &entries), found, "{theirs}: as found");
+                    assert_eq!(
+                        names_in(tree.folder()),
+                        held,
+                        "{theirs}: nothing set aside or written"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(tree.config()).unwrap(),
+                        minimal_toml()
+                    );
+                    assert!(
+                        crate::machine_tree::check(&tree).is_err(),
+                        "{theirs}: still refused"
+                    );
+                }
+            }
+        }
+
+        /// FR-145 P3a — a machine save makes nothing through a link on the
+        /// way: a junction where the parent goes, or where the machine folder
+        /// goes, to an empty folder elsewhere. The save is refused, and the
+        /// folder the link leads to stays empty.
+        #[test]
+        fn a_machine_save_makes_nothing_through_a_link_on_the_way() {
+            if !elevated_or_skip("a machine save beside a junction") {
+                return;
+            }
+            for at in ["the parent", "the machine folder"] {
+                let root = tempfile::tempdir().unwrap();
+                let pd = program_data(root.path());
+                let elsewhere = root.path().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                let parent = pd.join("roomler");
+                if at == "the parent" {
+                    junction(&parent, &elsewhere);
+                } else {
+                    std::fs::create_dir(&parent).unwrap();
+                    assert!(icacls(&parent, &["/setowner", "*S-1-5-32-544"]));
+                    junction(&parent.join("roomler"), &elsewhere);
+                }
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                let saved = save_fresh(&tree.config(), &test_fixture());
+                assert!(saved.is_err(), "{at}: refused");
+                assert!(
+                    names_in(&elsewhere).is_empty(),
+                    "{at}: nothing made where it leads: {:?}",
+                    names_in(&elsewhere)
+                );
+            }
         }
     }
 

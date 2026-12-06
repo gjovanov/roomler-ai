@@ -326,6 +326,13 @@ impl CopyReadback {
         self.gate.on()
     }
 
+    /// FR-135 R17 PR 3 — the ladder's word for how the arm reads a frame on
+    /// the CPU now (`map`, or `copy_readback`): `cross_adapter`'s moves go
+    /// from it and to it. Off, `map`.
+    pub(crate) fn cpu_form(&self) -> &'static str {
+        self.gate.form().wire()
+    }
+
     /// Whether D3D12 objects exist, made on this backend's device: `reset`
     /// keeps that device for them.
     pub(crate) fn has_path(&self) -> bool {
@@ -573,7 +580,7 @@ impl Path {
         };
         self.ready.signal(value)?;
         self.queue.run(
-            Some((self.ready.fence(), value)),
+            &[(self.ready.fence(), value)],
             |list| buffer.record(list, &surface),
             (self.done.fence(), value),
         )?;
@@ -621,7 +628,7 @@ impl Path {
 }
 
 /// The adapter a D3D11 device is on.
-fn adapter_of(device: &ID3D11Device) -> windows::core::Result<IDXGIAdapter1> {
+pub(super) fn adapter_of(device: &ID3D11Device) -> windows::core::Result<IDXGIAdapter1> {
     let dxgi: IDXGIDevice = device.cast()?;
     // SAFETY: a plain query on a live device.
     unsafe { dxgi.GetAdapter() }?.cast()
@@ -629,7 +636,7 @@ fn adapter_of(device: &ID3D11Device) -> windows::core::Result<IDXGIAdapter1> {
 
 /// The LUID of the adapter a D3D11 device is on, as the verdict's walk reads
 /// it.
-fn luid_of(device: &ID3D11Device) -> Result<i64, String> {
+pub(super) fn luid_of(device: &ID3D11Device) -> Result<i64, String> {
     let adapter = adapter_of(device).map_err(|e| format!("no_adapter:{e}"))?;
     // SAFETY: a plain query on a live adapter.
     let desc = unsafe { adapter.GetDesc1() }.map_err(|e| format!("no_adapter:{e}"))?;

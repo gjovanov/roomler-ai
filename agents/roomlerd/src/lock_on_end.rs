@@ -180,12 +180,10 @@ impl Start {
         }
     }
 
-    /// Read for an async caller, off the runtime's threads
-    /// ([`read_off_runtime`]).
+    /// Read for an async caller, off the runtime's threads ([`read_auto`]).
     async fn read(ask: Option<LockOnEnd>) -> Start {
         let policy = effective_policy(device_policy(), ask);
-        let (found, lock, source) =
-            read_off_runtime(policy, crate::lock_state::READ_BOUND, probe_found).await;
+        let (found, lock, source) = read_auto(policy).await;
         Start {
             policy,
             ask,
@@ -193,6 +191,72 @@ impl Start {
             lock,
             source,
         }
+    }
+}
+
+/// What `auto` needs at a session's start, under `policy`. FR-164 P2a — on
+/// Windows the lock is `auto`'s kind's one read in flight in `lock_state`
+/// ([`read_in_flight`]), and presence's tracker reads who is at the computer
+/// from it; elsewhere the reading runs through `spawn_blocking`
+/// ([`read_off_runtime`]): logind's hint on Linux, a Mac's own, not WTS.
+async fn read_auto(policy: LockOnEnd) -> (Found, &'static str, &'static str) {
+    #[cfg(target_os = "windows")]
+    {
+        read_in_flight(
+            policy,
+            crate::lock_state::READ_BOUND,
+            crate::lock_state::locked_or_secure_soon(crate::lock_state::Caller::LockOnEnd),
+            found_with,
+        )
+        .await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        read_off_runtime(policy, crate::lock_state::READ_BOUND, probe_found).await
+    }
+}
+
+/// FR-164 P2a — `auto`'s reading at a session's start on Windows: the lock
+/// through `read`, `auto`'s kind's one read in flight, joined by every start
+/// that reads meanwhile, which waits `bound` at most and holds no thread while
+/// it waits; then what was found from that lock (`found`). Nothing is read
+/// under `never` or `always`: `read` is never polled. A reading past its
+/// bound, or whose probe panicked, is nothing answered (D3): read as locked,
+/// so `auto` locks at the end, and each start says so, as
+/// [`read_off_runtime`] does. So is a start whose kind is at its cap of
+/// readings past their ceiling, which starts none: the cap says so, once per
+/// run, and the start adds no line of its own.
+#[cfg(any(target_os = "windows", test))]
+async fn read_in_flight<R>(
+    policy: LockOnEnd,
+    bound: Duration,
+    read: R,
+    found: impl FnOnce(crate::lock_state::LockedOrSecure) -> (Found, &'static str, &'static str),
+) -> (Found, &'static str, &'static str)
+where
+    R: std::future::Future<Output = crate::lock_state::Came<crate::lock_state::LockedOrSecure>>,
+{
+    use crate::lock_state::Came;
+    if policy != LockOnEnd::Auto {
+        return NOT_READ;
+    }
+    match read.await {
+        Came::Answer(lock) => found(lock),
+        Came::Panicked => {
+            warn!(
+                "lock_on_end: the lock reading at a session's start did not return; read as nothing answered"
+            );
+            nothing_answered()
+        }
+        Came::Late => {
+            warn!(
+                bound_ms = bound.as_millis() as u64,
+                caller = ?crate::lock_state::Caller::LockOnEnd,
+                "lock_on_end: the lock reading at a session's start did not return within its bound; read as nothing answered"
+            );
+            nothing_answered()
+        }
+        Came::Capped => nothing_answered(),
     }
 }
 
@@ -204,7 +268,9 @@ impl Start {
 /// awaits this waits no longer than `bound`. A reading that did not return in
 /// time, or at all (its probe panicked), is nothing answered (D3): read as
 /// locked, so `auto` locks at the end. One past the bound is left to finish
-/// on its own: its handle drops with the timeout.
+/// on its own: its handle drops with the timeout. FR-164 P2a — off Windows;
+/// Windows reads through [`read_in_flight`].
+#[cfg(any(not(target_os = "windows"), test))]
 async fn read_off_runtime<F>(
     policy: LockOnEnd,
     bound: Duration,
@@ -421,6 +487,19 @@ fn probe_found() -> (Found, &'static str, &'static str) {
         // found.
         None => (Found::default(), "-", "-"),
     }
+}
+
+/// FR-164 P2a — Windows: what `auto` found from a lock read in flight
+/// ([`read_in_flight`]), with presence's tracker, which tells a person's
+/// input from the machine's (AC3).
+#[cfg(target_os = "windows")]
+fn found_with(lock: crate::lock_state::LockedOrSecure) -> (Found, &'static str, &'static str) {
+    let r = crate::presence::read_with(lock);
+    (
+        found_from(r.lock, r.person_ms_ago),
+        r.lock.state_word(),
+        r.lock.source_word(),
+    )
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
@@ -831,5 +910,145 @@ mod tests {
             "{text}"
         );
         drop(let_go);
+    }
+
+    /// FR-164 P2a (AC8) — `auto`'s readings at many sessions' starts leave
+    /// one read in flight (Windows' path, [`read_in_flight`]): eight starts
+    /// under `auto`, while WTS does not answer, enter the probe once, and
+    /// each start, within its bound, is nothing answered, read as locked,
+    /// each saying so as before. Nothing is read under `never` or `always`;
+    /// an answer is what was found from it, and a probe that panicked is
+    /// nothing answered too. A start whose kind is at its cap is nothing
+    /// answered, and says no bound was missed: the cap says so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn many_auto_reads_leave_one_read_in_flight() {
+        use crate::lock_state::stand_in::{self, Stuck};
+        use crate::lock_state::{Caller, Came, LockState, Warns, read_soon};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        const N: usize = 8;
+        const BOUND: Duration = Duration::from_millis(200);
+        const SAID: &str = "did not return within its bound";
+        let heard = roomler_log_capture::Captured::default();
+        let _log = roomler_log_capture::set_default(
+            roomler_log_capture::fmt(heard.clone())
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        let slot = stand_in::fresh();
+        let (stuck, let_go) = Stuck::new();
+        let stuck = Arc::new(stuck);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let read = || {
+            let (stuck, entered) = (Arc::clone(&stuck), Arc::clone(&entered));
+            let read = move || {
+                entered.fetch_add(1, Ordering::Relaxed);
+                stuck.wait();
+                stand_in::wts(LockState::Unlocked)
+            };
+            read_soon(
+                slot,
+                stand_in::SHARED,
+                Caller::LockOnEnd,
+                BOUND,
+                Warns::Caller,
+                read,
+            )
+        };
+        let nothing_found =
+            |_: crate::lock_state::LockedOrSecure| -> (Found, &'static str, &'static str) {
+                unreachable!("nothing answered")
+            };
+        for policy in [LockOnEnd::Never, LockOnEnd::Always] {
+            let reading = read_in_flight(policy, BOUND, read(), nothing_found).await;
+            assert_eq!(reading, NOT_READ, "{policy:?}");
+        }
+        assert_eq!(
+            entered.load(Ordering::Relaxed),
+            0,
+            "read under never or always"
+        );
+        let mut starts = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            let reading = read();
+            starts.spawn(async move {
+                let began = std::time::Instant::now();
+                let found = read_in_flight(LockOnEnd::Auto, BOUND, reading, nothing_found).await;
+                (found, began.elapsed())
+            });
+        }
+        while let Some(start) = starts.join_next().await {
+            let ((found, lock, source), took) = start.unwrap();
+            assert!(
+                found.locked && wants_lock(LockOnEnd::Auto, found),
+                "{found:?}"
+            );
+            assert_eq!((lock, source), ("unknown", "none"));
+            assert!(
+                took < BOUND + Duration::from_secs(2),
+                "a start waited {took:?}"
+            );
+        }
+        // The kind's reader enters the probe, once for every start.
+        tokio::time::timeout(stand_in::WITHIN, async {
+            while entered.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the kind's reader enters the probe");
+        assert_eq!(
+            entered.load(Ordering::Relaxed),
+            1,
+            "one read in flight for every start"
+        );
+        let text = heard.text();
+        assert_eq!(text.matches(SAID).count(), N, "{text}");
+        assert!(
+            text.contains("bound_ms=200") && text.contains("caller=LockOnEnd"),
+            "{text}"
+        );
+        drop(let_go);
+        // An answer is what was found from it; a probe that panicked is
+        // nothing answered.
+        let locked = stand_in::wts(LockState::Locked);
+        let (found, lock, source) = read_in_flight(
+            LockOnEnd::Auto,
+            BOUND,
+            async move { Came::Answer(locked) },
+            |lock| {
+                (
+                    found_from(lock, None),
+                    lock.state_word(),
+                    lock.source_word(),
+                )
+            },
+        )
+        .await;
+        assert!(found.locked, "{found:?}");
+        assert_eq!((lock, source), ("locked", "wts"));
+        let (found, lock, source) = read_in_flight(
+            LockOnEnd::Auto,
+            BOUND,
+            async { Came::Panicked },
+            nothing_found,
+        )
+        .await;
+        assert!(found.locked, "{found:?}");
+        assert_eq!((lock, source), ("unknown", "none"));
+        // At the cap no read started: nothing answered, and no line that
+        // says a bound was missed.
+        let (found, lock, source) = read_in_flight(
+            LockOnEnd::Auto,
+            BOUND,
+            async { Came::Capped },
+            nothing_found,
+        )
+        .await;
+        assert!(found.locked, "{found:?}");
+        assert_eq!((lock, source), ("unknown", "none"));
+        let text = heard.saw(SAID);
+        assert_eq!(text.matches(SAID).count(), N, "{text}");
     }
 }

@@ -82,6 +82,11 @@ pub(crate) mod gpu_cross;
 // the COPY queue, where the `gpu-cross` child proved it, under the arm's gate.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
 pub(crate) mod copy_readback;
+// FR-135 R17 PR 3 — `cross_adapter`: the route that lands the DXGI-direct arm's
+// frames on NVENC's adapter, where the `gpu-cross` child proved it, under the
+// arm's gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod cross_adapter;
 // rc.105 Phase 0 — DXGI adapter/output enumeration for the hybrid-GPU
 // capture diagnostics. Uses the `windows` crate, gated on `mf-encoder`
 // (present in the production `full-hw` build).

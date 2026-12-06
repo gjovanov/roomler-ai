@@ -908,4 +908,35 @@ mod tests {
         let other = real.join("other.toml");
         assert!(!names_root_config(&other, &root), "{}", other.display());
     }
+
+    /// #4876 — a root verb's mark: `Status` reads the `moot` it writes as
+    /// `current` at once, from the record, though `x`'s loop last read
+    /// `rekey_pending` and has not looked since; `y`'s entry reads as it was.
+    #[test]
+    fn status_reads_the_verbs_mark_at_once() {
+        use crate::credential_rotation::testing::{carried, word};
+        use tunnel_core::localapi::Credentials;
+        let read = roots();
+        let rekey = FakeRekey::holding(&[("x", RekeyState::Pending), ("y", RekeyState::Pending)]);
+        let now = || -> Result<Option<Vec<u8>>> { Ok(rekey.bytes.lock().unwrap().clone()) };
+        let (x, y) = (
+            carried(Some(Credentials::RekeyPending)),
+            carried(Some(Credentials::RekeyPending)),
+        );
+        assert_eq!(word(&x, "x", now()), Some(Credentials::RekeyPending));
+        let (_, said) = write(&rekey, &read, &another_row(&read, "x"));
+        assert!(said.unwrap().is_empty());
+        assert_eq!(rekey.state("x"), RekeyState::Moot);
+        assert_eq!(x.get(), Some(Credentials::RekeyPending), "no look since");
+        assert_eq!(
+            word(&x, "x", now()),
+            Some(Credentials::Current),
+            "x: at once"
+        );
+        assert_eq!(
+            word(&y, "y", now()),
+            Some(Credentials::RekeyPending),
+            "y: as it was"
+        );
+    }
 }

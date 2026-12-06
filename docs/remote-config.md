@@ -442,6 +442,10 @@ new code for, or whose requirement is on the old path, is refused and named in
 the plan's `refused`. The first name a build honours is `capture_wait`, from the
 release that carries FR-135 R4a: the two DataChannel pumps wait in the capture
 ([remote-control.md §5.1g](remote-control.md#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)).
+The second is `capture_stage`, from the release that carries FR-135 R4b, and it
+stands on the first, so a device names both (`capture_wait,capture_stage`): the
+FFmpeg DataChannel pump captures on a thread of its own
+([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)).
 
 ⚠️ **`rc_sessions_survive_reattach`, FR-138's switch that keeps a live remote
 session through the loss of the control socket, is not pushable either.** It
@@ -695,8 +699,8 @@ which the daemon still refuses on the same terms as a local request.
    of the folder each time a recording starts. **Gate 4 is not among them.**
    `exec_enabled`, `ssh_enabled` and `remote_config_enabled` are served
    read-only there (`ConfigEntry::read_only = "root_only"`, `person_view`,
-   `:4012`), and a `ConfigSet` of them is refused by name with the
-   administrator's command (`not_on_the_person_socket_for_key`, `:4056`): on a
+   `:4024`), and a `ConfigSet` of them is refused by name with the
+   administrator's command (`not_on_the_person_socket_for_key`, `:4068`): on a
    root-mode install gate 4 stays `sudo roomler config set exec_enabled true`,
    on both OSes. The pane shows the root daemon's value of the switch, marked,
    instead of another daemon's — on a two-half Mac the machine-side rows come

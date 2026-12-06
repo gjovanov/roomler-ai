@@ -691,14 +691,14 @@ enum Command {
     /// Enumerate attached displays and print what roomlerd will
     /// report in `rc:agent.hello`. Cross-platform via `scrap`.
     Displays,
-    /// (M3 A1) Print the peer-presence marker file's state. The
-    /// marker is the IPC signal between the user-context worker
-    /// (writes when a controller is connected) and the SCM-supervisor
-    /// (reads to decide whether to swap to a SystemContext worker).
-    /// Use this on the host to diagnose "why isn't the SystemContext
-    /// worker spawning when I'm connected?": run with a controller
-    /// active and check that `fresh = true` and `age <= 5s`.
-    /// Compiled only when the `system-context` feature is on.
+    /// (M3 A1) Print the peer-presence lock's state. This command
+    /// reads only: it writes and removes nothing. A worker running
+    /// as SYSTEM writes the lock while a controller is connected to
+    /// it, and removes it when the session ends; nothing decides on
+    /// it. To check it, run this with a controller connected to the
+    /// SystemContext worker: expect `fresh = true` and
+    /// `age <= 5s`. Compiled only when the `system-context` feature
+    /// is on.
     #[cfg(feature = "system-context")]
     PeerPresenceStatus,
     /// Manage the auto-start-on-boot hook (Scheduled Task on Windows,
@@ -5475,6 +5475,9 @@ async fn run_cmd(
     // `ConfigSet` re-seeds it; the server cannot reach it), and before
     // presence's first reading, which reads the lock through it.
     roomlerd::lock_state::adopt_from_session(cfg.lock_from_session);
+    // FR-164 P2a — and how the lock readings wait (live too; a daemon that
+    // starts with the switch off says so once).
+    roomlerd::lock_state::adopt_one_flight(cfg.lock_one_flight);
     // FR-108 — the owner's display-match policy, likewise device-only, and the
     // presence sampler from here on (Windows), so a request mid-session can
     // tell the controller's input from a person's.
@@ -7967,10 +7970,7 @@ fn peer_presence_status_cmd() -> Result<()> {
         Some(age) => println!("age:          {:.1}s", age.as_secs_f64()),
         None => println!("age:          n/a (file missing or mtime unreadable)"),
     }
-    println!(
-        "fresh:        {}  (must be true for SystemContext spawn)",
-        snap.fresh
-    );
+    println!("fresh:        {}", snap.fresh);
     if let Some(err) = &snap.error {
         println!("error:        {err}");
     }
@@ -7986,40 +7986,20 @@ fn peer_presence_status_cmd() -> Result<()> {
     );
     println!();
     println!("Diagnostic notes:");
-    println!("  * The user-context worker writes the marker every");
-    println!("    HEARTBEAT_INTERVAL while WebRTC peer is Connected.");
-    println!("  * is_signaled() returns true iff exists AND age <= PRESENCE_MAX_AGE.");
-    println!("  * If `exists=false`: the worker isn't writing it.");
-    println!("    Check the worker's log for `peer_presence: first heartbeat written`");
+    println!("  * The SystemContext worker (running as SYSTEM) writes the lock");
+    println!("    every HEARTBEAT_INTERVAL while its WebRTC peer is Connected,");
+    println!("    and removes it when the peer disconnects. A worker that is");
+    println!("    not SYSTEM never writes it. Nothing decides on it.");
+    println!("  * fresh is true iff exists AND age <= PRESENCE_MAX_AGE.");
+    println!("  * If `exists=false` with a controller connected to the");
+    println!("    SystemContext worker: check that worker's log for");
+    println!("    `peer_presence: first heartbeat written`");
     println!("    or `peer_presence heartbeat write failed`.");
     println!("  * If `exists=true` but `fresh=false`: the worker stopped");
     println!("    heartbeating (peer disconnected or worker crashed).");
-    println!("  * If `error=Some(...)`: filesystem ACL issue. Verify");
-    println!(
-        "    {} is writable from the calling process.",
-        snap.path.display()
-    );
-
-    // Try a write-then-read round-trip from this process to surface
-    // ACL errors immediately (the calling user may differ from the
-    // user-context worker that the supervisor spawned).
-    println!();
-    println!("== self-write probe (this process) ======================");
-    match peer_presence::signal_connected() {
-        Ok(()) => {
-            println!("signal_connected(): OK");
-            let after = peer_presence::snapshot();
-            println!(
-                "post-write snapshot: exists={} age={:?} fresh={}",
-                after.exists, after.age, after.fresh
-            );
-        }
-        Err(e) => {
-            println!("signal_connected(): FAILED — {e}");
-            println!("This process cannot write the marker. The user-context");
-            println!("worker likely can't either. Check ACL on the parent dir.");
-        }
-    }
+    println!("  * If `error=Some(...)`: the lock or its folder could not be");
+    println!("    read; the error names which and why.");
+    println!("  * This command reads only: it writes and removes nothing.");
     Ok(())
 }
 

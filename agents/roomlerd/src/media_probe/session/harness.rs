@@ -45,7 +45,7 @@ use webrtc::sctp::stream::Stream;
 use super::*;
 use crate::encode::governor::{AppliedBitrate, GateSkip, GovernorFlags, RateGovernor};
 use crate::media_delivery::DeliverySampler;
-use crate::media_delivery::shaped_link::{self, OpenPath, Outages, ShapedConn, Tap, Tapped};
+use crate::media_delivery::shaped_link::{self, Noise, OpenPath, Outages, ShapedConn, Tap, Tapped};
 use crate::media_inflight::{Mode as Budget, PumpCount};
 use crate::media_probe::{Mode as Probes, SctpMeters, Unsent};
 use crate::media_train::cells::TURN;
@@ -107,12 +107,30 @@ enum Shape {
         at: Duration,
         len: Duration,
     },
+    /// FR-148 D96 — each packet's delivery comes up to `jitter` late, both
+    /// ways, each direction its own seeded draws ([`shaped_link::Noise`]),
+    /// in order: a return path that spreads as a field path's does.
+    Spread {
+        bps: u64,
+        jitter: Duration,
+    },
 }
 
 impl Shape {
     fn ends(self, t0: Clock, rtt: Duration) -> (ShapedConn, ShapedConn) {
         match self {
             Shape::Plain { bps } => shaped_link::shaped(bps, rtt / 2, QUEUE),
+            Shape::Spread { bps, jitter } => shaped_link::shaped_noisy(
+                bps,
+                rtt / 2,
+                QUEUE,
+                Noise {
+                    seed: 0x00F1_5EED,
+                    jitter,
+                    stall: Duration::ZERO,
+                    stall_every: Duration::ZERO,
+                },
+            ),
             Shape::Stepped { bps, at, to } => {
                 let (agent, viewer) = shaped_link::shaped(bps, rtt / 2, QUEUE);
                 (agent.with_step(t0 + at, to), viewer)
@@ -124,7 +142,10 @@ impl Shape {
     }
 
     fn bps(self) -> u64 {
-        let (Shape::Plain { bps } | Shape::Stepped { bps, .. } | Shape::Outage { bps, .. }) = self;
+        let (Shape::Plain { bps }
+        | Shape::Stepped { bps, .. }
+        | Shape::Outage { bps, .. }
+        | Shape::Spread { bps, .. }) = self;
         bps
     }
 
@@ -786,7 +807,7 @@ impl Line {
         let high = self.get("high_bps").parse::<u64>().ok().map(mbps);
         format!(
             "{:6.1}s ran  wants={} stop={} start={:.3} target={:.3} pipe={:.3} low={:.3} high={} \
-             moved={} lent={:.3} written={} wire={} rounds={} ms={} interval_s={}",
+             moved={} lent={:.3} written={} wire={} rounds={} noise={} ms={} interval_s={}",
             self.t.as_secs_f64(),
             self.get("wants"),
             self.get("stop"),
@@ -800,6 +821,7 @@ impl Line {
             self.num("written"),
             self.num("wire_bytes"),
             self.num("rounds"),
+            self.get("noise"),
             self.num("duration_ms"),
             self.get("interval_s"),
         )
@@ -1531,6 +1553,208 @@ async fn probe_bytes_within_budget() {
             "probe {i}: {spent} B over the share {share} B"
         );
     }
+}
+
+/// FR-148 D96 — a probe on a link with room stops on `plateau` only at the
+/// link: a plateau's high edge is the full pipe's offered rate, a rate the
+/// link did not carry, so it stands at 0.95 C or over (as in
+/// [`the_bracket_converges_on_c`]). On an 8 Mbit/s link the relay's stream
+/// fills about half of, a probe that plateaus under it read its samples'
+/// spread as a queue: the slack is one message at the probe's rate, about
+/// 1.2 ms here, and a sample whose packet never waited at the bottleneck
+/// stands over the least by the two directions' delivery spread.
+fn no_plateau_under_the_link(r: &Run) {
+    let c = r.cell.shape.payload_bps();
+    let ran = r.ran();
+    assert!(!ran.is_empty(), "a probe ran");
+    let mut under = Vec::new();
+    for (i, l) in ran.iter().enumerate() {
+        let high = l.get("high_bps").parse::<u64>().ok();
+        println!(
+            "probe {i} at {:.1}s: stop={} low {:.3} C high {}",
+            l.t.as_secs_f64(),
+            l.get("stop"),
+            l.num("low_bps") as f64 / c as f64,
+            high.map_or("none".to_owned(), |h| format!(
+                "{:.3} C",
+                h as f64 / c as f64
+            )),
+        );
+        if l.get("stop") == "plateau" && high.is_some_and(|h| h * 100 < c * 95) {
+            under.push(i);
+        }
+    }
+    assert!(
+        under.is_empty(),
+        "probes {under:?} plateaued under 0.95 C ({c} bps)"
+    );
+}
+
+/// D96's case on the harness's own link: its timer grain alone spreads a sample
+/// 0.5-2.3 ms each way (measured on this harness).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn a_probe_with_room_reads_past_its_start() {
+    let r = measured(Cell {
+        name: "a probe with room, 8 Mbit/s",
+        shape: Shape::Plain { bps: 8_000_000 },
+        ..Cell::relay("")
+    })
+    .await;
+    no_plateau_under_the_link(&r);
+}
+
+/// D96's case on a return path that spreads as a field path's does: each delivery
+/// up to 2 ms late, both ways, over the harness's timer grain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn a_probe_with_room_reads_past_its_start_on_a_spread_path() {
+    let r = measured(Cell {
+        name: "a probe with room, 8 Mbit/s, 2 ms of spread each way",
+        shape: Shape::Spread {
+            bps: 8_000_000,
+            jitter: Duration::from_millis(2),
+        },
+        ..Cell::relay("")
+    })
+    .await;
+    no_plateau_under_the_link(&r);
+}
+
+/// FR-148 D96 on a link where the path's noise, N, is over one message, so
+/// the probe's slack is N's and not a message's. The relay at a 6 Mbit/s
+/// ceiling, which the encoder pins: the stream stands at 0.77 C, and W-rate's
+/// top at the relay's learned most, 8 Mbit/s (`relay_max_hi_bps`), over C
+/// (7.82 Mbit/s of payload), so the padding budget plans pipes past the link
+/// ([`padding_budget`]), and the probe needs about 1.8 Mbit/s of padding to
+/// fill it, a fraction of its budget. (Under the relay's own 3 Mbit/s cap,
+/// W-rate's top is 6 Mbit/s, under C: every probe there ends on its budget
+/// or its deadline.) A pipe past C offers what the link cannot carry: a
+/// queue stands and grows by the excess each round, and the samples rise
+/// over any slack.
+///
+/// It asserts what D96 keeps. (a) No probe plateaued under the link
+/// ([`no_plateau_under_the_link`]): a slack of one message under the path's
+/// noise reads a sample that never waited at the bottleneck as a queue, and
+/// the probe stops on a plateau after a round or two, well under C; D96's
+/// slack takes the noise read at rest, so the samples' spread alone never
+/// reads as one. (b) The run read the link: a probe stopped on `plateau`
+/// with its high edge, the pipe's offer, 0.95 C or over, or ended with its
+/// low edge, the link's delivery, 0.95 C or over. A budget end with its low
+/// edge there reads the link as a plateau does: the low edge stands within
+/// 1.15x of W-rate's top, so the scheduler wants no probe after it either.
+///
+/// D96's cost is printed, not asserted: with N's slack over a message's, a
+/// plateau takes about two more rounds, and a probe can spend its padding
+/// budget first and end on `budget` at the link, its low edge near C and
+/// no high edge. Each probe printed: its stop; the time from its first
+/// padding write to its last; its rounds; its low and high edges against C;
+/// N and one message at its start; and the frames' delay in its span,
+/// against the bar of [`a_frames_delay_during_a_probe`], which it does not
+/// assert either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn a_probe_beside_a_stream_near_c_reads_the_link() {
+    let r = measured(Cell {
+        name: "a probe reads the link, 8 Mbit/s, the stream near C",
+        shape: Shape::Plain { bps: 8_000_000 },
+        ceiling: 6_000_000,
+        ..Cell::relay("")
+    })
+    .await;
+    let c = r.cell.shape.payload_bps();
+    let least = r.least().expect("the least");
+    let grain = 2 * r.step().unwrap_or(POLL);
+    let bar = least + NO_QUEUE + r.cell.shape.packet_time() + grain;
+    let delays = r.frame_delays(least);
+    let spans = r.span_times();
+    let ran = r.ran();
+    let mut at_the_link = 0;
+    let mut read_the_link = 0;
+    let mut since = Duration::ZERO;
+    for (i, l) in ran.iter().enumerate() {
+        // Its span: the last to start after the line before and before its
+        // own (a line is said once the sampler folded the reading).
+        let span = spans
+            .iter()
+            .copied()
+            .rfind(|&(s, _)| s >= since && s <= l.t);
+        since = l.t;
+        let writes: Vec<Duration> = span.map_or(Vec::new(), |(s, e)| {
+            r.writes
+                .iter()
+                .map(|&w| r.at(w))
+                .filter(|&w| w >= s && w <= e)
+                .collect()
+        });
+        let wrote = match (writes.first(), writes.last()) {
+            (Some(&first), Some(&last)) => format!("{:.0} ms", msf(last - first)),
+            _ => "none".to_owned(),
+        };
+        let mut frames: Vec<Duration> = span.map_or(Vec::new(), |(s, e)| {
+            delays
+                .iter()
+                .filter(|d| d.inside && d.t >= s && d.t <= e)
+                .map(|d| d.delay)
+                .collect()
+        });
+        frames.sort();
+        let high = l.get("high_bps").parse::<u64>().ok();
+        let start = l.num("start_bps");
+        let message = (start > 0)
+            .then(|| Duration::from_micros(r.msg * 8 * 1_000_000 / start))
+            .map_or(f64::NAN, msf);
+        let noise = l.get("noise");
+        println!(
+            "probe {i} at {:.1}s: wants={} stop={} wrote for {wrote} (rounds {}, took {} ms) \
+             low {:.3} C high {} | noise {} ms, one message at the start {message:.3} ms | \
+             frames in its span: n {} p90 {:.1} max {:.1} ms (bar {:.1}, {} over)",
+            l.t.as_secs_f64(),
+            l.get("wants"),
+            l.get("stop"),
+            l.num("rounds"),
+            l.num("duration_ms"),
+            l.num("low_bps") as f64 / c as f64,
+            high.map_or("none".to_owned(), |h| format!(
+                "{:.3} C",
+                h as f64 / c as f64
+            )),
+            if noise.is_empty() { "-" } else { noise },
+            frames.len(),
+            frames
+                .get(frames.len() * 9 / 10)
+                .copied()
+                .map_or(f64::NAN, msf),
+            frames.last().copied().map_or(f64::NAN, msf),
+            msf(bar),
+            frames.iter().filter(|&&d| d > bar).count(),
+        );
+        let plateau = l.get("stop") == "plateau" && high.is_some_and(|h| h * 100 >= c * 95);
+        if plateau {
+            at_the_link += 1;
+        }
+        if plateau || l.num("low_bps") * 100 >= c * 95 {
+            read_the_link += 1;
+        }
+    }
+    let mut inside: Vec<Duration> = delays
+        .iter()
+        .filter(|d| d.inside)
+        .map(|d| d.delay)
+        .collect();
+    inside.sort();
+    println!(
+        "frames in spans: n {} max {:.1} ms; bar {:.1} ms (least {:.1}); probes plateaued at the link: {at_the_link} of {}; \
+         probes that read the link (a plateau at it, or the low edge 0.95 C or over): {read_the_link} of {}",
+        inside.len(),
+        inside.last().copied().map_or(f64::NAN, msf),
+        msf(bar),
+        msf(least),
+        ran.len(),
+        ran.len(),
+    );
+    no_plateau_under_the_link(&r);
+    assert!(read_the_link > 0, "no probe read the link");
 }
 
 /// A frame's delay during a probe at most the least plus 10 ms plus one

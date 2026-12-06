@@ -17,6 +17,7 @@
 //!
 //! [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// The shortest an empty may take. It is what a backend that returns at once is
@@ -74,8 +75,169 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
     if !paths.is_new(crate::media_paths::MediaPath::CaptureWait) {
         return false;
     }
-    let held = dc_held_back(cfg!(target_os = "macos"), gpu_frames_at_open());
+    // R17 PR 3: the class is read only for a session on GPU frames whose
+    // `cross_adapter` is on ([`lands`]).
+    let gpu_frames = gpu_frames_at_open();
+    let held = dc_held_back(cfg!(target_os = "macos"), gpu_frames && !lands(paths));
     dc_capture_wait_on(paths, held)
+}
+
+/// FR-135 R17 PR 3 — whether this session's GPU frames land on another
+/// adapter's device (`system_context::cross_adapter`): its `cross_adapter` path
+/// is on, and this host is in the route's class. Such a session is not held back
+/// for `gpu_frames` ([`dc_held_back`]), so its pump waits in the capture.
+///
+/// ⚠️ The capture-hold rule stays as it is: a capture that waits hands out no
+/// GPU frame from its own device (`let gpu_frames = wait_ms == 0;` in
+/// `system_context::dxgi_direct`), because the wait holds that device's lock
+/// and an encoder reads a GPU frame on it from another thread. Landed frames
+/// are the one exception: they sit on the encoder adapter's device, which the
+/// waiting capture never locks. A claimed capture hands out no GPU frame on the
+/// panel's device at all, waiting or not. So a wrong answer here costs speed (a
+/// held session that could have waited, or a waiting one on CPU frames until
+/// its route opens), never a stall.
+///
+/// The class comes from the class cache that the SYSTEM capture's thread writes
+/// at every backend open, from the duplication's own adapter ([`note_class`]).
+/// While the cache is empty, as on a worker's first session, whose pump asks
+/// before any capture thread has bound to `WinSta0`, the adapters are walked; a
+/// walk that fails keeps the hold. One line says which: `cache`, `walk` or
+/// `walk_failed`. Only the SYSTEM worker's capture lands a frame, because
+/// `capture::open_with` gives the DXGI arm to that worker alone, so in a User
+/// worker, whose capture is WGC or scrap, the walk reads no class ([`walk_in`]).
+fn lands(paths: &crate::media_paths::MediaPaths) -> bool {
+    if !paths.is_new(crate::media_paths::MediaPath::CrossAdapter) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(class) = CLASS_STAND_IN.with(std::cell::Cell::get) {
+        return class;
+    }
+    let (class, source) = class_from(CLASS.load(Ordering::Acquire), class_walk);
+    tracing::info!(
+        class,
+        source,
+        "FR-135 R17: cross_adapter is on for this session: its capture hold reads the route's class"
+    );
+    class
+}
+
+/// R17 PR 3 — the class cache: [`CLASS_UNREAD`] until a SYSTEM capture's backend
+/// opens, then what that open read.
+static CLASS: AtomicU8 = AtomicU8::new(CLASS_UNREAD);
+const CLASS_UNREAD: u8 = 0;
+const NOT_IN_CLASS: u8 = 1;
+const IN_CLASS: u8 = 2;
+
+fn class_cell(class: bool) -> u8 {
+    if class { IN_CLASS } else { NOT_IN_CLASS }
+}
+
+/// R17 PR 3 — what a SYSTEM capture's backend open read of the route's class,
+/// from the duplication's own adapter: the truth [`lands`] reads first. A
+/// re-climb, a `reset` and a display change write it again.
+#[cfg_attr(
+    not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn note_class(class: bool) {
+    CLASS.store(class_cell(class), Ordering::Release);
+}
+
+/// The class from the cache's `cell`, or from `walk` while the cache is empty:
+/// the class, and where it came from. A failed walk reads as not in the class.
+fn class_from(cell: u8, walk: impl FnOnce() -> Result<bool, String>) -> (bool, &'static str) {
+    match cell {
+        IN_CLASS => (true, "cache"),
+        NOT_IN_CLASS => (false, "cache"),
+        _ => match walk() {
+            Ok(class) => (class, "walk"),
+            Err(_) => (false, "walk_failed"),
+        },
+    }
+}
+
+/// The adapters walked now, on a build with the SYSTEM-context DXGI arm
+/// (`system_context::cross_adapter::class_now`), in the SYSTEM worker alone
+/// ([`walk_in`]). No other build lands a frame.
+fn class_walk() -> Result<bool, String> {
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    {
+        let system_worker = crate::system_context::worker_role::probe_self()
+            .map(|role| role.is_system_context())
+            .map_err(|e| format!("worker_role:{e:#}"));
+        walk_in(
+            system_worker,
+            crate::system_context::cross_adapter::class_now,
+        )
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )))]
+    {
+        Err("this build has no SYSTEM-context DXGI arm".into())
+    }
+}
+
+/// The walk in this worker. Only the SYSTEM worker's DXGI arm lands a frame:
+/// `capture::open_with` gives that arm to `WorkerRole::SystemContext` alone,
+/// and a User worker, or one whose role does not read, takes the WGC or scrap
+/// cascade, whose GPU frames stay on the device they come from. So a User
+/// worker walks no adapter and reads no class, and its session on GPU frames
+/// keeps the hold, as before R17. A role that does not read fails the walk,
+/// which keeps the hold too.
+#[cfg_attr(
+    not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
+fn walk_in(
+    system_worker: Result<bool, String>,
+    class_now: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if system_worker? {
+        class_now()
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own class, for its thread only ([`with_class`]).
+    static CLASS_STAND_IN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `class` as the route's class on this thread, as a host in it (or
+/// not) would read it: no cache, no walk.
+#[cfg(test)]
+pub(crate) fn with_class<T>(class: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CLASS_STAND_IN.with(|c| c.set(None));
+        }
+    }
+    CLASS_STAND_IN.with(|c| c.set(Some(class)));
+    let _reset = Reset;
+    f()
 }
 
 /// What a pump's open hands its capture (FR-135 R17 widens R4a's answer here,
@@ -92,6 +254,11 @@ pub struct Open {
     /// reads its frames through the COPY queue where `gpu-cross` proved it
     /// (`system_context::copy_readback`). Every other capture ignores it.
     pub copy_readback: bool,
+    /// R17 PR 3's `cross_adapter` on for this session: a SYSTEM-context capture
+    /// on a host in the route's class lands its GPU frames on NVENC's adapter
+    /// where `gpu-cross` proved the route (`system_context::cross_adapter`).
+    /// Off, its worker makes nothing of it. Every other capture ignores it.
+    pub cross_adapter: bool,
     /// The session whose `rc:media-plan` the capture writes its moves to.
     pub session: Option<bson::oid::ObjectId>,
 }
@@ -106,7 +273,8 @@ impl From<bool> for Open {
 }
 
 /// A DataChannel pump's open: R4a's `paced` ([`dc_capture_wait`]), and this
-/// session's `copy_readback`. Read once per pump, as `paced` is.
+/// session's `copy_readback` and `cross_adapter`. Read once per pump, as
+/// `paced` is.
 pub fn dc_open(
     paced: bool,
     paths: &crate::media_paths::MediaPaths,
@@ -115,6 +283,7 @@ pub fn dc_open(
     Open {
         paced,
         copy_readback: paths.is_new(crate::media_paths::MediaPath::CopyReadback),
+        cross_adapter: paths.is_new(crate::media_paths::MediaPath::CrossAdapter),
         session: Some(session),
     }
 }
@@ -140,7 +309,8 @@ fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'sta
 ///   keeps its frames off the GPU, because the wait holds the device's lock and
 ///   the encoder reads a GPU frame on that device (`dxgi_direct.rs`), so
 ///   waiting would turn zero-copy off behind the session's back. It waits once
-///   the capture has a device of its own (R5).
+///   the capture has a device of its own (R5). R17 PR 3: a session whose frames
+///   land on another adapter's device is not this ([`lands`]).
 fn dc_held_back(macos: bool, gpu_frames: bool) -> Option<&'static str> {
     if macos {
         Some("macos")
@@ -492,6 +662,7 @@ mod tests {
                 Open {
                     paced,
                     copy_readback: false,
+                    cross_adapter: false,
                     session: None
                 }
             );
@@ -503,6 +674,7 @@ mod tests {
             Open {
                 paced: true,
                 copy_readback: true,
+                cross_adapter: false,
                 session: Some(session)
             }
         );
@@ -515,6 +687,105 @@ mod tests {
             assert!(!open.copy_readback, "{legacy:?} {canary:?}");
             assert_eq!(open.session, Some(session));
         }
+    }
+
+    /// FR-135 R17 PR 3, T10's open: `cross_adapter` reaches a capture only
+    /// through a DataChannel pump's open, from the session's own path, and
+    /// `rc_media_legacy` sends it back as any path. A `bool` (the RTP pump's,
+    /// every open outside a pump) leaves it off, so such a capture's worker
+    /// makes nothing of the route.
+    #[test]
+    fn only_a_dc_pump_s_open_carries_the_route() {
+        for paced in [false, true] {
+            assert!(!Open::from(paced).cross_adapter);
+        }
+        assert!(!Open::default().cross_adapter);
+        let session = bson::oid::ObjectId::new();
+        let on = dc_open(false, &paths(None, Some("cross_adapter")), session);
+        assert!(on.cross_adapter && !on.copy_readback);
+        assert_eq!(on.session, Some(session));
+        for (legacy, canary) in [
+            (None, None),
+            (Some("cross_adapter"), Some("cross_adapter")),
+            (None, Some("copy_readback")),
+        ] {
+            let open = dc_open(true, &paths(legacy, canary), session);
+            assert!(!open.cross_adapter, "{legacy:?} {canary:?}");
+        }
+    }
+
+    /// FR-135 R17 PR 3, T14, red first: with the class cache empty (no SYSTEM
+    /// capture has opened in this process yet) and the walk failing, the hold
+    /// stays: `walk_failed` reads as not in the class. A walk that answers is
+    /// taken as it answers.
+    #[test]
+    fn an_empty_class_cache_and_a_failed_walk_keep_the_hold() {
+        assert_eq!(
+            class_from(CLASS_UNREAD, || Err("CreateDXGIFactory1".into())),
+            (false, "walk_failed")
+        );
+        assert_eq!(class_from(CLASS_UNREAD, || Ok(true)), (true, "walk"));
+        assert_eq!(class_from(CLASS_UNREAD, || Ok(false)), (false, "walk"));
+    }
+
+    /// FR-135 R17 PR 3, T15, red first: once a capture's backend open has
+    /// written the class, the hold reads the cache and walks nothing.
+    #[test]
+    fn a_set_class_cache_lifts_the_hold_with_no_walk() {
+        let walks = std::cell::Cell::new(0);
+        let walk = || {
+            walks.set(walks.get() + 1);
+            Ok(false)
+        };
+        assert_eq!(class_from(class_cell(true), walk), (true, "cache"));
+        assert_eq!(class_from(class_cell(false), walk), (false, "cache"));
+        assert_eq!(walks.get(), 0, "a set cache walks nothing");
+    }
+
+    /// FR-135 R17 PR 3, T17, red first: only the SYSTEM worker's capture lands
+    /// a frame. A User worker's capture is WGC or scrap, whose GPU frames stay
+    /// on their own device, so its walk reads no class and walks no adapter,
+    /// whatever the adapters are: its session on GPU frames keeps R4a's hold
+    /// and stays off R4b's stage. A role that does not read keeps the hold.
+    /// Red: the walk without the role term.
+    #[test]
+    fn a_user_worker_s_session_keeps_the_hold_whatever_the_adapters() {
+        let walks = std::cell::Cell::new(0);
+        let in_class = || {
+            walks.set(walks.get() + 1);
+            Ok(true)
+        };
+        assert_eq!(walk_in(Ok(false), in_class), Ok(false));
+        assert_eq!(walks.get(), 0, "a User worker walks no adapter");
+        assert_eq!(
+            class_from(CLASS_UNREAD, || walk_in(Ok(false), in_class)),
+            (false, "walk")
+        );
+        assert_eq!(
+            class_from(CLASS_UNREAD, || walk_in(
+                Err("worker_role:x".into()),
+                in_class
+            )),
+            (false, "walk_failed")
+        );
+        assert_eq!(walks.get(), 0, "nor does a worker whose role does not read");
+        assert_eq!(walk_in(Ok(true), in_class), Ok(true));
+        assert_eq!(walks.get(), 1, "the SYSTEM worker walks them");
+    }
+
+    /// FR-135 R17 PR 3: with `cross_adapter` off, the class is never read: a
+    /// stand-in that would lift the hold changes nothing, and no line is
+    /// written. On, it decides.
+    #[test]
+    fn the_route_s_class_is_read_only_with_its_path_on() {
+        with_class(true, || {
+            assert!(!lands(&paths(None, None)));
+            assert!(!lands(&paths(Some("cross_adapter"), Some("cross_adapter"))));
+            assert!(lands(&paths(None, Some("cross_adapter"))));
+        });
+        with_class(false, || {
+            assert!(!lands(&paths(None, Some("cross_adapter"))))
+        });
     }
 
     /// The model runs in slow motion, 1000 to 1: the test clock's timers tick in
@@ -918,6 +1189,7 @@ mod tests {
             &format!("{LET_GO} {BACKOFF} capturer = {OPEN}"),
         );
         want(pump, &code, 2, "capture::open_async(");
+        want(pump, &code, 2, "capture::pace::dc_open(");
         want(pump, &code, 1, "frames_empty += 1;");
         want(
             pump,
@@ -933,11 +1205,17 @@ mod tests {
         want(pump, &arm, 1, "tokio::time::sleep(");
         want(pump, &arm, 1, &format!("{REST_FFMPEG} {SLEEP_FFMPEG}"));
         want(pump, &code, 1, &format!("let mut capturer = {OPEN}"));
+        // FR-135 R4b — the flip's reopen is the stage's on a staged session,
+        // and this pump's own on every other (`capture::stage`).
         want(
             pump,
             &code,
             1,
-            &format!("let t = watch.start(); {LET_GO} capturer = {OPEN}"),
+            &format!(
+                "let t = watch.start(); \
+                 if let Some(s) = stage.as_ref() {{ s.reopen_at(target_fps); }} else {{ \
+                 {LET_GO} capturer = {OPEN}"
+            ),
         );
         want(
             pump,
@@ -945,12 +1223,16 @@ mod tests {
             1,
             &format!("let t = watch.start(); {LET_GO} {BACKOFF} capturer = {OPEN}"),
         );
-        want(pump, &code, 3, "capture::open_async(");
+        // The fourth is the capture stage's reopen, the same paced open, which
+        // carries the session's `copy_readback` as the other three do.
+        want(pump, &code, 4, "capture::open_async(");
+        want(pump, &code, 4, "capture::pace::dc_open(");
         want(
             pump,
             &code,
             1,
-            "capture_wait = pace_capture, \"FFmpeg DC pump heartbeat (≈2s window)\"",
+            "capture_wait = pace_capture, capture_stage = stage.is_some(), \
+             \"FFmpeg DC pump heartbeat (≈2s window)\"",
         );
 
         for (pump, code) in [

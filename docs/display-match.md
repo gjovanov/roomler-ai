@@ -60,7 +60,7 @@ sequenceDiagram
 [`display_match.rs:1336`](../agents/roomlerd/src/display_match.rs#L1336) `may_switch` is the decision, pure and
 unit-tested. [`display_match.rs:1381`](../agents/roomlerd/src/display_match.rs#L1381) `request_for` runs it,
 switches, and logs rc.191's lines ("switched host display mode", "could not switch mode") as before. The
-control-channel arm sends the answer ([`peer.rs:11354`](../agents/roomlerd/src/peer.rs#L11354)).
+control-channel arm sends the answer ([`peer.rs:11458`](../agents/roomlerd/src/peer.rs#L11458)).
 
 ### The answers
 
@@ -102,13 +102,13 @@ roomler config set display_match auto     # auto (default) | always | never
 | `never` | never |
 
 - **Device-owned:** set over the LocalAPI only by the person at the console
-  ([`lib.rs:3761`](../crates/localapi/src/lib.rs#L3761), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
-  push it ([`models.rs:10904`](../crates/remote_control/src/models.rs#L10904)). A server that could set it could
+  ([`lib.rs:3773`](../crates/localapi/src/lib.rs#L3773), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
+  push it ([`models.rs:10906`](../crates/remote_control/src/models.rs#L10906)). A server that could set it could
   take every screen it reaches.
 - **Read live** at every request ([`display_match.rs:1259`](../agents/roomlerd/src/display_match.rs#L1259)
   `set_device_policy`).
 - ⚠️ A value this build does not know reads as `never`, the strictest, and never fails the config file
-  ([`config.rs:2957`](../crates/agent-core/src/config.rs#L2957) `DisplayMatchPolicy`).
+  ([`config.rs:2969`](../crates/agent-core/src/config.rs#L2969) `DisplayMatchPolicy`).
 
 ## Who is at the screen
 
@@ -130,7 +130,7 @@ That clock moves for every input, and FR-108's P0 measured both kinds moving it:
 
 A move within 250 ms of a machine input is that input
 ([`presence.rs:58`](../agents/roomlerd/src/presence.rs#L58) `MACHINE_SLACK_MS`). A sampler reads the clock
-every 500 ms from the worker's start ([`presence.rs:463`](../agents/roomlerd/src/presence.rs#L463) `start`),
+every 500 ms from the worker's start ([`presence.rs:480`](../agents/roomlerd/src/presence.rs#L480) `start`),
 so a request mid-session still tells the controller's input from a person's.
 
 - **Before the first reading nothing is known**, and an unknown is never read as an empty chair: the first
@@ -138,7 +138,7 @@ so a request mid-session still tells the controller's input from a person's.
 - **The decision** ([`presence.rs:87`](../agents/roomlerd/src/presence.rs#L87) `decide`): locked wins over
   everything; a lock after the person's last input means away (P1b, below); otherwise a person's input
   inside the window is `attended`.
-- **The source scan** ([`presence.rs:841`](../agents/roomlerd/src/presence.rs#L841)) fails the build on a
+- **The source scan** ([`presence.rs:867`](../agents/roomlerd/src/presence.rs#L867)) fails the build on a
   hook, raw input or a keyboard poll in `presence.rs` or `display_match.rs`, FR-92's rule.
 
 ### Locked waits for the unlock (P1b)

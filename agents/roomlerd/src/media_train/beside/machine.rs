@@ -34,6 +34,7 @@ fn given() -> Given {
         least: ms(60),
         top_bps: 8_000_000,
         delivered: (250_000, Duration::from_secs(1)),
+        noise: None,
     }
 }
 
@@ -1179,6 +1180,7 @@ fn run(shape: &Shape) -> Outcome {
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
         delivered: (delivered, Duration::from_secs(1)),
+        noise: None,
     };
     let mut b = Beside::new(1_200, given);
     let budget = b.budget();
@@ -1615,6 +1617,7 @@ fn explore(shape: &Shape, rate_bps: Option<u64>) -> Explored {
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
         delivered: (delivered, Duration::from_secs(1)),
+        noise: None,
     };
     let room = bytes_in(
         payload_bps(shape.bps) / 8,
@@ -1943,4 +1946,88 @@ fn r1_numbers() {
         let e = explore(&double, None);
         println!("{}", shown("double", &double, &e));
     }
+}
+
+/// FR-148 D96 — a probe given `noise` at 8 Mbit/s of stream: its slack
+/// before any estimate is one message at 1,000,000 B/s, 1.2 ms.
+fn noisy(noise: Option<Duration>) -> Beside {
+    Beside::new(
+        1_200,
+        Given {
+            rate_bps: 8_000_000,
+            noise,
+            ..given()
+        },
+    )
+}
+
+/// Samples every 20 ms from 20 ms to `upto`, each `over` the least of 60 ms
+/// and within the first pipe: where each stands over the slack, every four
+/// over half the least are a full judgement, and two in a row the plateau.
+fn over_the_least(b: &mut Beside, over: Duration, upto: u64) -> Option<Probed> {
+    b.step(ms(0), &acked(0), &gauges(10_000, 0), quiet(4_000));
+    let mut t = 0;
+    while t < upto {
+        t += 20;
+        let g = sampled(10_000, ms(60) + over);
+        if let BesideStep::Stopped(p) = b.step(ms(t), &acked(t * MSG), &g, quiet(4_000)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// FR-148 D96: N under one message leaves the slack one message,
+/// and samples that stand over it still reach the plateau.
+#[test]
+fn noise_under_one_message_leaves_the_slack_one_message() {
+    let message = Duration::from_micros(1_200);
+    assert_eq!(noisy(None).slack(), message);
+    assert_eq!(noisy(Some(Duration::from_micros(800))).slack(), message);
+    assert_eq!(noisy(Some(message)).slack(), message);
+    let mut b = noisy(Some(Duration::from_micros(800)));
+    let p = over_the_least(&mut b, Duration::from_micros(2_500), 400).expect("a stop");
+    assert_eq!(p.ended, Ended::Stop(Stop::Plateau), "{p:?}");
+    assert_eq!(
+        Noise::of(Some(Duration::from_micros(800))).to_string(),
+        "0.800"
+    );
+}
+
+/// FR-148 D96: N over one message is the slack. Samples 2.5 ms
+/// over the least, the harness's noise at rest, read as two full judgements
+/// with today's slack, and as clean with N at 3 ms.
+#[test]
+fn noise_over_one_message_is_the_slack() {
+    let noise = Duration::from_micros(3_000);
+    assert_eq!(noisy(Some(noise)).slack(), noise);
+    let mut b = noisy(None);
+    let p = over_the_least(&mut b, Duration::from_micros(2_500), 400).expect("a stop");
+    assert_eq!(p.ended, Ended::Stop(Stop::Plateau), "{p:?}");
+    let mut b = noisy(Some(noise));
+    let p = over_the_least(&mut b, Duration::from_micros(2_500), 400);
+    assert!(
+        p.as_ref()
+            .is_none_or(|p| p.ended != Ended::Stop(Stop::Plateau)),
+        "{p:?}"
+    );
+    assert_eq!((b.full, b.fulls), (None, 0));
+    assert_eq!(Noise::of(Some(noise)).to_string(), "3.000");
+}
+
+/// FR-148 D96: N over half of STANDING takes the cap, so a queue
+/// of the cap and more still counts, and the plateau stays reachable; the
+/// line says `capped`.
+#[test]
+fn noise_over_half_of_standing_takes_the_cap_and_the_line_says_capped() {
+    assert_eq!(NOISE_CAP, STANDING / 2);
+    for noise in [NOISE_CAP + Duration::from_micros(1), STANDING, 4 * STANDING] {
+        assert_eq!(noisy(Some(noise)).slack(), NOISE_CAP, "{noise:?}");
+        assert_eq!(Noise::of(Some(noise)), Noise::Capped);
+        assert_eq!(Noise::of(Some(noise)).to_string(), "capped");
+    }
+    assert_eq!(Noise::of(Some(NOISE_CAP)), Noise::Within(NOISE_CAP));
+    let mut b = noisy(Some(STANDING));
+    let p = over_the_least(&mut b, NOISE_CAP + Duration::from_micros(500), 400).expect("a stop");
+    assert_eq!(p.ended, Ended::Stop(Stop::Plateau), "{p:?}");
 }

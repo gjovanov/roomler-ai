@@ -7,4 +7,4 @@ agent_env_reads=184 # p33:PROBE-3: retires with FR-148 P5, when the harness's ce
 viewer_knobs=32 # r0:CLOCK-1: retires after a week of field reads with the calibration on
 pump_lines_rtp=1304 # p0:PROBE-3: retires with FR-148 P5, when the train's task no longer needs the dispatcher to carry the session's end
 pump_lines_vp9_dc=1542 # p33:PROBE-1: retires with FR-148 P5, when the one controller reads the plan's facts itself and owns the session's probes
-pump_lines_ffmpeg_dc=3923 # p33:PROBE-2: retires with FR-148 P5, when the one controller reads the plan's facts itself and owns the session's probes
+pump_lines_ffmpeg_dc=4027 # r4b:STAGE-1: retires with #4769's delete, after the stage's default flips and reads clean; p33:PROBE-2: retires with FR-148 P5, when the one controller reads the plan's facts itself and owns the session's probes; p4b6:CHAIN-1 still retires with r4a:WAIT-1, at #3275's delete
