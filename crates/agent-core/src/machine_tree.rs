@@ -97,9 +97,9 @@
 //!   does not find is refused by the save's own hold once the token is spent,
 //!   so nothing goes through it; the service's restart record and its
 //!   unattended `recordings` folder are written and made below the held
-//!   machine folder. The machine folder's one-time rename onto the `roomler`
-//!   segment is gone: `appdirs::machine_global_dir` names the older segment
-//!   for as long as it is the only one there. The gate follows in P3b-2.
+//!   machine folder. The one-time rename onto the `roomler` segment is gone:
+//!   `appdirs::machine_global_dir` names the older one while it alone is
+//!   there. P3b-2: the key folder's seal, and the gate (`machine_folder_gate`).
 //!
 //! Kill switches, read from the process environment only (the service's
 //! `Environment` block), never from the config: `ROOMLERD_MACHINE_TREE_REPAIR=0`
