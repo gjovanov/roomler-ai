@@ -2546,8 +2546,8 @@ sequenceDiagram
     Note over P: the flow leaves the table
 ```
 
-**On the device** (the arm, `agents/roomlerd/src/signaling.rs:7820`; `end_tunnel_flow`,
-`:8329`): the flow ends at every end this process is of it, with `server_terminated`,
+**On the device** (the arm, `agents/roomlerd/src/signaling.rs:7815`; `end_tunnel_flow`,
+`:8324`): the flow ends at every end this process is of it, with `server_terminated`,
 and its session and the session's other flows go on.
 
 | The device is the flow's | What it does |
@@ -2572,15 +2572,15 @@ it dialed closes.
   `crates/tunnel-core/src/forward.rs:597`), which joins its session's cancel
   (`FlowCancel::with_end`, `forward.rs:570`): the flow stops as it stops at its
   session's end. An exit holds a flow from the arm that reads its request, before the
-  handler runs (`exit_flow`, `agents/roomlerd/src/signaling.rs:8307`), and a client's
+  handler runs (`exit_flow`, `agents/roomlerd/src/signaling.rs:8302`), and a client's
   driver from before it asks for the flow, so an end that follows the server's answer
   finds it. A flow leaves the registry when its handler returns. An end latches: a
   flow still dialing ends as it starts. An end for a flow the process does not carry,
   or one already ended, changes nothing (a DEBUG line); one that ends a flow writes an
-  INFO line, `rc:tunnel flow ended at the server's word` (`signaling.rs:8344`).
+  INFO line, `rc:tunnel flow ended at the server's word` (`signaling.rs:8339`).
 - **The verb.** Every build advertises `tunnel-flow-end`
   (`agents/roomlerd/src/encode/caps.rs:5022`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
-  at each announcement (`apply_flow_end_word`, `agents/roomlerd/src/signaling.rs:8951`),
+  at each announcement (`apply_flow_end_word`, `agents/roomlerd/src/signaling.rs:8946`),
   read as it is for `ssh-revoke`
   ([roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
   While the switch is off, a frame that still arrives ends nothing, with a WARN, and
@@ -2591,7 +2591,7 @@ on a pod that holds no record of its flows. After `rc:tunnel.resumed`, an exit w
 verb answers a claim it settles, and a repeated answer, with `rc:tunnel.flows
 {session_id, flows}`: the flows of that session it carries as its exit and that are
 not ended, each with its flow id, protocol and destination, at most 4096
-(`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8293`; `ClientMsg::TunnelFlows`,
+(`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8288`; `ClientMsg::TunnelFlows`,
 `crates/remote_control/src/signaling.rs:1983`). The server takes the report only to end
 flows (`take_report`, `crates/modules/network/src/flows.rs:1107`, from the device
 socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
@@ -2632,7 +2632,7 @@ does not depend on it.
 | `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:805`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
 | `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1055`, `:1150`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |
 | `tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed`, `…::a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1340`, `:1470`) | on webrtc-dc-v1, a flow whose end comes after its dial, while its handler waits for the pool, is refused when the pool opens and never accepted, and the TCP connection it dialed closes, while a flow not ended is accepted |
-| `signaling::announce_tests::the_flow_end_word_follows_the_switch`, `…::a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off` (`agents/roomlerd/src/signaling.rs:15275`, `:15316`), `signaling::tests::tunnel_keep::a_resumed_session_that_goes_on_is_answered_with_its_exit_flows` (`:13961`) | the verb and its switch; the arm; the report after `rc:tunnel.resumed` |
+| `signaling::announce_tests::the_flow_end_word_follows_the_switch`, `…::a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off` (`agents/roomlerd/src/signaling.rs:15385`, `:15426`), `signaling::tests::tunnel_keep::a_resumed_session_that_goes_on_is_answered_with_its_exit_flows` (`:14071`) | the verb and its switch; the arm; the report after `rc:tunnel.resumed` |
 
 ### A retired agent-session grant is refused (FR-137)
 

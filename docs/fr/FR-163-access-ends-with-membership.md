@@ -323,7 +323,7 @@ its merge.
   flow limit, and a flow it names that does not belong to that session's originator and exit is dropped. A server
   that does not know the tag skips the frame. Built in PR-3: the exit answers a claim it settles, and a repeated
   answer, with the flows it carries as that session's exit (`report_tunnel_flows`,
-  `agents/roomlerd/src/signaling.rs:8293`), and the server reads a report only from the exit of a session kept live
+  `agents/roomlerd/src/signaling.rs:8288`), and the server reads a report only from the exit of a session kept live
   on its pod and records it under the kept session's own origin, owner and org, at most 4096 flows (`take_report`,
   `crates/modules/network/src/flows.rs:1107`).
 - **D7, what the person's decision reads.** Decided: the person only: their membership of the device's org, the
