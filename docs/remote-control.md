@@ -8099,9 +8099,9 @@ arrive (`crates/tests/src/agent_handover_tests.rs`):
 one without the overlay features as the integration suite builds the daemon,
 listens there (`:2823`). A shipped daemon has the monitor and never does, and
 the call answers how many connections listened, so a test on such a build fails
-instead of passing on nothing. No host has run the hand-over yet: the read on
-a corporate laptop whose default route moves, RED at `shadow` and GREEN at
-`act`, is owed (FR-22's acceptance criteria).
+instead of passing on nothing. Lab guests have run the hand-over against production at `act` (`0.4.242` on 2026-12-02, `0.4.243` on 2026-12-03): RED at `shadow`, then GREEN at `act`, and each acted record reads `acted=true wrong=false exit=handover`.
+The fleet runs at `shadow`, the default. FR-22's 7-day read of its records (2026-12-06) found 4 hand-overs the rule would have made, from 3 changes, and none of them wrong.
+That leaves every host class short of a verdict, so the hand-over is offered by default to no class, and a device acts only when its own key is `act` (FR-22, P5a and P5c).
 
 ### 12.2 Memory after a session ends (#2024)
 

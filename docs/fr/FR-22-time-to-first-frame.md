@@ -14,8 +14,10 @@ tunnel peers' closes: the next dial comes 1.0 s after the end on 0.4.241, where 
 (2026-11-29), and by the operator's ruling of 2026-12-01 (option (a)) it is judged by a lab
 read with a released agent and by P5a's 7-day read. The lab read is green: on `0.4.242`
 (2026-12-02) red at `shadow` and green at `act` four times out of four, and again on `0.4.243`
-(2026-12-03) with FR-162's socket budget at `act`. P5a's 7-day read is due 2026-12-06, and the
-FR stays open for it. Part 6, the path wake (after a dial with no HTTP answer, the control
+(2026-12-03) with FR-162's socket budget at `act`. P5a's 7-day read, taken on 2026-12-06, holds
+800 records, 12 hand-overs, 0 wrong and 0 holds, and every host class is still `THIN`. Whether
+that meets P5a's box, and with it P5b's last clause, is the operator's ruling (§ Open decisions),
+and the FR stays open for it. Part 6, the path wake (after a dial with no HTTP answer, the control
 socket's reconnect wait ends once another socket of the daemon has reached the server), is on
 master since 2026-12-01 (#4752, `9a253a47b`) and runs on the corporate laptops since agent
 `0.4.243` reached them on 2026-12-02. Their first day held no return it could wake. The reads of
@@ -273,6 +275,11 @@ leaves a warning with no ending.
       change on a device in four orgs is four hand-overs). The read is
       `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9), which also says
       what it takes a host class to be and where a record's own limits leave the bar weak.
+      *(The 7-day read, 2026-12-06: 800 records over the 7 days from 2026-11-29 17:00Z, with 12
+      hand-overs, 0 wrong and 0 holds. 8 of the 12 are P5b's two lab guests. The fleet's 4 are 3
+      on Windows and 1 on macOS, and Linux has none outside the lab. Every class is still `THIN`,
+      so each is named as not read and the hand-over is offered to none of them by default.
+      Whether that meets this box is open: § Open decisions.)*
 - [ ] **Part 5, the hand-over (P5b).** On a lab guest whose default route moves to a second path
       that carries a new socket while the old one is silent, with the released agent against
       production's server at `act`: RED first with the device's key at `shadow` (the control
@@ -289,7 +296,8 @@ leaves a warning with no ending.
       idle and a resume after sleep among them, wrong hand-overs that never reach the hold.)*
       *(The lab half is read: on `0.4.242` on 2026-12-02, red at `shadow` and green at `act` four
       times out of four, and on `0.4.243` on 2026-12-03 with FR-162's socket budget at `act`, green
-      twice. The field log has both. P5a's 7-day read, due 2026-12-06, is still owed.)*
+      twice. The field log has both. P5a's 7-day read was taken on 2026-12-06 with every class
+      still `THIN`, and whether that meets the last clause is open: § Open decisions.)*
 - [x] **Part 5, docs.** `docs/remote-control.md` says how a control socket is replaced after a
       network change: the race, its diagram, the config key, the shadow record's fields and the
       hold, in house style with `file:line` anchors, and `docs/README.md`'s row names it.
@@ -362,6 +370,20 @@ leaves a warning with no ending.
   P5b's key is. And a device with no overlay, which has no relay socket, keeps today's ladder;
   the other choice needs a signal such a host does not have today, and is decided once a field
   read says how long such a host waits.
+- **P5a at its 7-day read, with every class `THIN` (operator, open since 2026-12-06).** The read
+  of 2026-12-06 (§ Field log) holds 12 hand-overs in 800 records, none of them wrong and no hold.
+  8 are P5b's lab guests'. The fleet's 4 (3 on Windows, 1 on macOS) leave every class far under
+  the 20 a verdict needs. Options:
+  - **(a)** The box is met by its own rule for this case: a class still `THIN` at 7 days is named
+    as not read, and the hand-over is offered to none of them by default (P5c). P5a's box is
+    ticked, and with it P5b's last clause, and the hand-over stays a device's own choice by its key.
+  - **(b)** The box waits for a class with a verdict. Shadow runs on, and the read is taken again
+    every 7 days. At this week's rate the first class, Windows, would reach 20 in about seven weeks.
+  - **(c)** The bar is re-worded.
+
+  Recommended: (a). The bar is there so that a rule that hands over wrongly never becomes the
+  default. Under (a) it becomes the default for no class, and the read records that none of its
+  12 hand-overs was wrong.
 
 ## Out of scope
 
@@ -395,6 +417,7 @@ leaves a warning with no ending.
 | 2026-12-03 | released `0.4.243`; one lab guest against production with FR-162's socket budget at `act` | **The hand-over still passes under the socket budget (FR-162 AC5).** The same cell, with the device's key at `act`: one move and one return, 130 s apart, both green. The replacement's hello came 2.00 s after the daemon saw the change (2.76 s after the move), each record reads a hand-over that acted and was not wrong with no hold, and the server replaced the old connection at that hello. The budget ended no socket ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7376551317)) |
 | 2026-12-04 | released `0.4.243` on three corporate laptops (two on `0.4.244` since 2026-12-03 20:24Z and 2026-12-04 00:19Z); their own daemon logs over 2026-12-02 to 2026-12-04, read through device exec (no database read) | **Part 6's first returns: 4 from 2 laptops, every woken loop's hello 0.8 to 1.3 s after the relay socket's.** On the 2026-12-02 evening one laptop with two control loops had three returns (21:20Z, 22:17Z and 22:53Z), and a second laptop had one at 00:08Z on 2026-12-04, still on `0.4.243`. Each return carries the `(FR-22 P6)` line, and the relay socket's upgrade woke every loop in the same millisecond. Six loops came back. The five that Part 6 woke, whose last dial had begun 10.7 to 49.9 s ahead, said hello 0.80, 0.94, 1.0, 1.2 and 1.34 s after the relay's connect (the bound is 3 s; before Part 6 it was 16.6 to 31.0 s), and the wake moved their dials ahead of the ladder by 0.95 to 32.4 s. The sixth, whose last dial had begun 6.75 s ahead, came back by its own ladder dial at 1.85 s (the bound is 12 s). While no socket of the daemon could connect, for two minutes before the 22:17Z return and 26 s before the 22:53Z one, every dial ended in a TLS close on the ladder's own steps, with no P6 line among them. The third laptop logged no P6 line, and no return has come on `0.4.244` yet. The box wants 5 returns from 2 hosts, so one more is owed ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7397112905)) |
 | 2026-12-04 | released `0.4.244` on the same three corporate laptops; their own daemon logs for 2026-12-04, read through device exec (no database read) | **Part 6's fifth return, the first on `0.4.244`: the box is met with 5 returns from 2 laptops.** At 18:09Z, three minutes after the server's pods were replaced, the laptop with two control loops came back, and the relay socket's upgrade woke both loops in the same millisecond. Their last dials had begun 45.9 and 57.9 s ahead, on the ladder's 60 s step, and they said hello 0.94 and 1.45 s after the relay's connect (the bound is 3 s); the wake moved their dials ahead of the ladder's by 14.0 and 1.5 s. From the old pods' end (18:06:13Z and 18:06:25Z) to 18:09:08Z, every control dial and every relay dial of that laptop ended in a TLS close before any HTTP answer, with no P6 line among them. The relay's own dials came about 10.4 s apart in that outage, so the wake can come up to one such step after the path is back. With the four returns of the row above, every loop Part 6 woke said hello 0.80 to 1.45 s after the relay's connect, and every `(FR-22 P6)` line belongs to a return. Part 6's box is ticked on it ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7423555067)) |
+| 2026-12-06 | released `0.4.241` to `0.4.245` at `shadow`, two lab guests at `act`; production's records | **P5a's 7-day read: 800 records, 12 hand-overs, 0 wrong, 0 holds, and every class still `THIN`.** `scripts/handover-shadow-read.cjs` read the 7 days from 2026-11-29 17:00Z, one day a call. 2026-11-29 and 2026-11-30 keep their counts from the read of 2026-12-01, because a batch is kept only 7 days; the other days were read on 2026-12-06. Records a day: 7, 23, 27, 37, 95, 267, 211 and 133 (2026-12-06 to 17:00Z), from 3 devices on the first evening and 7 to 11 on each day after it. By class: Windows 688 races and 3 hand-overs, macOS 87 and 1, Linux 25 and 8. All 8 Linux hand-overs are P5b's two lab guests', the only records at `act`. Bar 2's one `FAILS`, 5 hand-overs of one loop from 00:00:28Z on 2026-12-02, is the first lab guest, whose route was moved six times 130 s apart on purpose. The fleet's 4 are on `0.4.244`: two Windows devices on 2026-12-04 (one of them in two orgs, so its one change raced two loops) and one Mac on 2026-12-05. In each the old socket ended inside the race, on a read error 19.2 s after the change or at the probe's 20 s limit, so none was wrong, and at `act` each would have moved the control plane about 16 to 18 s sooner. 736 of the 800 races were a ready replacement dial beside an old socket that answered. One Windows device made 602 of the 644 Windows races from 2026-12-03 on, about one every 6 to 9 minutes, and none of them was a hand-over. The record does not say what that device reports as a MAJOR change. Every class is named as not read. Whether that meets P5a's box is open (§ Open decisions) ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7465672840)) |
 
 ## Field-verification — 2026-10-06 (prod `0.4.116`) — the stall traced end to end
 
