@@ -344,16 +344,24 @@ impl ConfigWriter {
         matches!(self, Self::Local { .. })
     }
 
-    /// [`prepare`], here or in the step.
+    /// [`prepare`], here or in the step. Here on the background-service role,
+    /// as in the step, the parent is then taken and sealed
+    /// ([`sealed_after_the_read`]).
     pub async fn prepare(&mut self) -> Result<Prepared, Failure> {
         match self {
             Self::Local {
                 config_path,
+                is_system_context,
                 existing,
-                ..
             } => {
                 let found = prepare(config_path)?;
                 *existing = found.existing.map(Box::new);
+                #[cfg(target_os = "windows")]
+                if *is_system_context {
+                    return sealed_after_the_read(config_path, found.prepared);
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = is_system_context;
                 Ok(found.prepared)
             }
             #[cfg(target_os = "windows")]
@@ -496,6 +504,23 @@ pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
     }
 }
 
+/// What the read as found (`prepared`, from [`prepare`]) gives the person once
+/// the parent is taken and sealed ([`seal_parent`]), as the step and an
+/// elevated wizard both run them on the background-service role: the seal's
+/// warnings, then the read's. #3666: only once the config was read as found:
+/// sealed first, a parent another account made would read as the machine's,
+/// and a sealed folder moved into it would be folded.
+///
+/// FR-145 P3b-2 — a stop at the seal is said alone. The read's warnings say
+/// what the install will write (a fresh config in place of one that is not
+/// carried over, a last good copy used), which no install that stops before
+/// the token writes.
+#[cfg(target_os = "windows")]
+fn sealed_after_the_read(config_path: &Path, mut prepared: Prepared) -> Result<Prepared, Failure> {
+    prepared.warnings.splice(0..0, seal_parent(config_path)?);
+    Ok(prepared)
+}
+
 /// [`seal_parent`]'s answer for `e`: a stop before the token, or the warning
 /// `said` words.
 #[cfg(target_os = "windows")]
@@ -621,24 +646,20 @@ pub fn serve<R: BufRead, W: Write>(
     #[allow(unused_mut)]
     let mut prepared = found.prepared;
     // The parent taken and sealed, as an elevated wizard does, here and only
-    // for the machine's own config. #3666: only once the config was read as
-    // found (`prepare`): sealed first, a parent another account made would
-    // read as the machine's, and a sealed folder moved into it would be folded.
+    // for the machine's own config (`sealed_after_the_read`).
     #[cfg(target_os = "windows")]
     if config_path == roomlerd::config::machine_global_config_path().as_path() {
         let sealed = {
             let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
-            seal_parent(config_path)
+            sealed_after_the_read(config_path, prepared)
         };
-        match sealed {
-            Ok(warnings) => {
-                prepared.warnings.splice(0..0, warnings);
-            }
+        prepared = match sealed {
+            Ok(prepared) => prepared,
             Err(failure) => {
                 let _ = send(writer, &Answer::Failed(failure));
                 return Served::Failed;
             }
-        }
+        };
     }
     if send(writer, &Answer::Prepared(prepared)).is_err() {
         return Served::HungUp;
@@ -1043,6 +1064,7 @@ mod tests {
         const KEEP_ASIDE_STOPS_TEST: &str = "machine_write::tests::on_ntfs::under_a_parent_another_account_owns_setup_stops_before_the_token_when_it_cannot_keep_aside";
         const LINK_TEST: &str = "machine_write::tests::on_ntfs::a_link_at_the_machine_folder_stops_setup_before_the_token_under_a_parent_another_account_owns";
         const NO_FOLDER_TEST: &str = "machine_write::tests::on_ntfs::the_parents_seal_leaves_a_missing_machine_folder_missing";
+        const SAID_ALONE_TEST: &str = "machine_write::tests::on_ntfs::an_elevated_setup_that_stops_before_the_token_says_only_why";
         /// A config with a key no build writes, planted in the machine folder.
         const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
                                agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
@@ -1819,6 +1841,92 @@ mod tests {
             assert!(
                 said.contains(&format!("{} is a link", folder.display())),
                 "it says what is at the machine folder: {said}"
+            );
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-2 — an elevated Setup, which writes the machine's
+        /// config in its own process, where an account that is not an
+        /// administrator owns the parent and the machine folder is a junction
+        /// to a folder holding a config. The parent's seal stops Setup before
+        /// the token, and the person is told that stop alone, as the step's
+        /// answer tells it: nothing of what the read would have said about the
+        /// config, which describes a write that does not happen. What the
+        /// junction leads to is as it was.
+        #[test]
+        fn an_elevated_setup_that_stops_before_the_token_says_only_why() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_stop_said_alone(Path::new(&root));
+            }
+            if !elevated_or_skip("an elevated Setup that stops before the token") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let parent = stand_in(root.path()).join("roomler");
+            let folder = parent.join("roomler");
+            std::fs::remove_dir(&folder).unwrap();
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let config = elsewhere.join("config.toml");
+            std::fs::write(&config, PLANTED).unwrap();
+            junction(&folder, &elsewhere);
+            assert!(icacls(
+                &parent,
+                &["/setowner", &format!("*{}", another_account())]
+            ));
+            let target = (sddl(&elsewhere), sddl(&config));
+            run_the_child(SAID_ALONE_TEST, root.path());
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                PLANTED,
+                "the config where the junction leads holds what it held"
+            );
+            assert_eq!(
+                (sddl(&elsewhere), sddl(&config)),
+                target,
+                "what the junction leads to keeps its entries"
+            );
+            let left: Vec<String> = std::fs::read_dir(&elsewhere)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                left,
+                vec!["config.toml".to_string()],
+                "nothing is made or kept aside where the junction leads"
+            );
+        }
+
+        /// [`SAID_ALONE_TEST`]'s child, on the stand-in under `root`: the
+        /// writer of an elevated Setup, read up to the enroll.
+        fn the_stop_said_alone(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let folder = config_path.parent().unwrap().to_path_buf();
+            let mut writer = ConfigWriter::new(None, &config_path, true, true).expect("a writer");
+            let said = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(writer.prepare())
+            {
+                Ok(prepared) => panic!(
+                    "Setup would go on to the token, saying {:?}",
+                    prepared.warnings
+                ),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            assert!(
+                said.contains(&format!("{} is a link", folder.display())),
+                "it says what is at the machine folder: {said}"
+            );
+            assert!(
+                !said.contains("carried over") && !said.contains("fresh config"),
+                "it says nothing of a write that does not happen: {said}"
             );
             println!("{CHECKED}");
         }
