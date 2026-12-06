@@ -4244,9 +4244,9 @@ pub fn probe_writable(path: &std::path::Path) -> std::io::Result<()> {
 /// and answers `Ok`, as a probe by path did, with one INFO line that names it
 /// and its owner: Setup's take, which follows on the background-service role,
 /// takes it for Administrators, and the save's own hold refuses it otherwise.
-/// What is at the machine folder below such a parent, Setup looks at after
-/// its take ([`check_machine_folder_before_the_token`]). Any other refusal is
-/// an `Err` that names the entry and why, before anything is spent.
+/// What is at the machine folder below such a parent, Setup looks at once it
+/// has taken and sealed the parent ([`check_machine_folder_before_the_token`]).
+/// Any other refusal is an `Err` that names the entry and why, before anything is spent.
 #[cfg(windows)]
 fn probe_held(
     tree: &crate::machine_tree::MachineTree,
