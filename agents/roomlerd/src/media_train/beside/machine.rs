@@ -1499,6 +1499,34 @@ fn a_step_longer_than_a_message_of_the_target_still_tops_up_to_it() {
     );
 }
 
+/// FR-148 D97: a least shorter than the stream's frame interval, a LAN or a
+/// same-city path: 8 Mbit/s at 20 ms, the stream 30 frames a second at 0.7
+/// of the link. A round can then hold no frame, and its offer reads the
+/// stream as nothing, while the full-pipe rule asks the round before a
+/// stall to have offered the delivery at the last growth. Before the
+/// deadline the probe reaches a plateau at the link (a high edge at 0.95 C
+/// or over) or ends on a floor at 0.95 C or over; never a plateau under
+/// 0.95 C. Here the rounds' offer swings from 0.90 to 1.19 C with the frames
+/// they hold; the delivery grows to the third round and stalls in the
+/// fourth and fifth, and the plateau comes in the sixth, 191 ms in, its low
+/// edge 0.99 C and its high 1.42 C. The fourth round's raw delivery read
+/// 1.017 C, and showed 0.947 C.
+#[test]
+fn a_least_shorter_than_the_frame_interval_still_reads_the_link() {
+    let c = payload_bps(8_000_000);
+    let o = assert_shape(Shape {
+        stream_bps: c * 7 / 10,
+        ..Shape::grid(8_000_000, 20)
+    });
+    let p = &o.probed;
+    assert_ne!(p.ended, Ended::Stop(Stop::Deadline), "{p:?}");
+    if p.ended == Ended::Stop(Stop::Plateau) {
+        assert!(p.high_bps.is_some_and(|h| h * 100 >= c * 95), "{p:?}");
+    } else {
+        assert!(p.floor_only && p.low_bps * 100 >= c * 95, "{p:?}");
+    }
+}
+
 /// P-g beside a stream: an event 0.3 s in ends it with a floor, whatever it
 /// read.
 #[test]
@@ -2118,13 +2146,14 @@ fn the_slack_holds_one_message_at_the_link_whatever_the_estimate_reads() {
 }
 
 /// FR-148 D97: the slack's message is timed at the path's shown delivery,
-/// what the stream delivered over the clock's newest window less
-/// [`start_pipe`]'s two messages, and then the best closed round's: never
-/// the held rate the probe starts from, which no delivery showed. Given
+/// what the stream delivered over the clock's newest window and then the
+/// best closed round's, each less [`start_pipe`]'s two messages: never the
+/// held rate the probe starts from, which no delivery showed. Given
 /// 8 Mbit/s held where the stream delivered 250,000 B over a second, the
 /// message is 1,200 B at 247,600 B/s, 4,846 µs (at the held rate it read
-/// 1.2 ms); a round that delivers 24,000 B in 50 ms shows 480,000 B/s, a
-/// message of 2.5 ms; a round that delivers less after it lowers nothing.
+/// 1.2 ms); a round that delivers 24,000 B in 50 ms (480,000 B/s) shows
+/// 21,600 B over it, 432,000 B/s, a message of 2,777 µs; a round that
+/// delivers less after it lowers nothing.
 #[test]
 fn the_slack_s_message_is_timed_at_the_path_s_shown_delivery() {
     let mut b = Beside::new(
@@ -2138,11 +2167,94 @@ fn the_slack_s_message_is_timed_at_the_path_s_shown_delivery() {
     assert_eq!(b.slack(), Duration::from_micros(4_846));
     b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
     b.step(ms(50), &acked(24_000), &gauges(10_000, 0), quiet(4_000));
-    assert_eq!((b.train.rounds, b.shown), (1, 480_000));
-    assert_eq!(b.slack(), Duration::from_micros(2_500));
+    assert_eq!(
+        (b.train.rounds, b.train.last_round, b.shown),
+        (1, 480_000, 432_000)
+    );
+    assert_eq!(b.slack(), Duration::from_micros(2_777));
     b.step(ms(100), &acked(36_000), &gauges(10_000, 0), quiet(4_000));
-    assert_eq!((b.train.rounds, b.shown), (2, 480_000));
-    assert_eq!(b.slack(), Duration::from_micros(2_500));
+    assert_eq!((b.train.rounds, b.shown), (2, 432_000));
+    assert_eq!(b.slack(), Duration::from_micros(2_777));
+}
+
+/// FR-148 D97: a closed round shows the link at most. Its delivery is read
+/// between two SACKs, so its bytes hold the message the bottleneck began
+/// before the first and the one the receiver held at the last, and at a
+/// short least its raw figure reads over the link; what it shows is less
+/// those two messages over its span, as the stream's figure is
+/// ([`start_pipe`]). On a link of 1,000,000 B/s, rounds of 20 ms whose SACKs
+/// acknowledge 22,400 B, the link's 20,000 B and the two messages, read
+/// 1,120,000 B/s raw, 1.12 C: `shown` stays at the link, and the slack one
+/// message at it, 1.2 ms (at the raw figure, 1,071 µs).
+#[test]
+fn a_round_read_over_the_link_shows_the_link_at_most() {
+    let mut b = Beside::new(1_200, given());
+    assert_eq!(b.shown, 247_600);
+    b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
+    for k in 1..=3_u32 {
+        let t = u64::from(k);
+        b.step(
+            ms(20 * t),
+            &acked(22_400 * t),
+            &gauges(20_000, 0),
+            quiet(4_000),
+        );
+        assert_eq!((b.train.rounds, b.train.last_round), (k, 1_120_000));
+        assert_eq!(b.shown, 1_000_000);
+    }
+    assert_eq!(b.slack(), Duration::from_micros(1_200));
+}
+
+/// FR-148 D97: with nothing shown, the slack's message is timed at 1 B/s,
+/// so no sample judges full before a round closes and shows a delivery;
+/// after it, the plateau still comes. A probe beside a still screen, whose
+/// stream delivered two messages over the clock's last second, with
+/// 20,000 B in flight at the start; samples 2.5 ms over the least of 60 ms,
+/// of packets within the pipe, every 20 ms. Over 160 ms, while the bytes in
+/// flight at the start are acknowledged 2,400 B a step and the first round
+/// stays open, none counts, where on a probe whose stream showed
+/// 1,000,000 B/s the same samples make two full judgements. At 180 ms the
+/// round closes on 43,200 B over 180 ms and shows 226,666 B/s, a slack of
+/// 5.29 ms; rounds of 24,000 B in 20 ms then show 1,080,000 B/s, a slack of
+/// 1.11 ms, and stall from the third: the plateau at 340 ms.
+#[test]
+fn with_nothing_shown_no_sample_judges_full_until_a_round_shows_a_delivery() {
+    let sample = || sampled(3_600, ms(60) + Duration::from_micros(2_500));
+    let early = |b: &mut Beside| {
+        b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
+        for t in 1..=8 {
+            let step = b.step(ms(20 * t), &acked(2_400 * t), &sample(), quiet(4_000));
+            assert!(matches!(step, BesideStep::Write(_)), "{step:?}");
+        }
+        (b.train.rounds, b.fulls)
+    };
+    assert_eq!(early(&mut noisy(None)), (0, 2));
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 19_200,
+            delivered: (2_400, Duration::from_secs(1)),
+            ..given()
+        },
+    );
+    assert_eq!((b.shown, b.slack()), (0, Duration::from_secs(1_200)));
+    assert_eq!(early(&mut b), (0, 0));
+    assert_eq!(b.full, None);
+    let (mut a, mut stop) = (19_200, None);
+    for t in 9..=30 {
+        a += 24_000;
+        if let BesideStep::Stopped(p) = b.step(ms(20 * t), &acked(a), &sample(), quiet(4_000)) {
+            stop = Some((20 * t, p));
+            break;
+        }
+        if t == 9 {
+            assert_eq!((b.train.rounds, b.shown, b.fulls), (1, 226_666, 0));
+            assert_eq!(b.slack(), Duration::from_micros(5_294));
+        }
+    }
+    let (t, p) = stop.expect("a stop");
+    assert_eq!((t, p.ended, p.rounds), (340, Ended::Stop(Stop::Plateau), 9));
+    assert_eq!(b.shown, 1_080_000);
 }
 
 /// FR-148 D97 — a probe at 8 Mbit/s of stream that delivered it (a message

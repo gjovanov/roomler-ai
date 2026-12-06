@@ -456,9 +456,11 @@ pub struct Beside {
     /// FR-148 D96 — the path's noise it was given ([`Given::noise`]).
     noise: Option<Duration>,
     /// FR-148 D97 — the path's shown delivery, bytes a second: the most of
-    /// what the stream delivered over the clock's newest window, less
-    /// [`start_pipe`]'s two messages, and each closed round's delivery. The
-    /// slack's message is timed at it ([`Beside::slack`]).
+    /// what the stream delivered over the clock's newest window and what
+    /// each closed round delivered over its own span, each less
+    /// [`start_pipe`]'s two messages, so the link carries it (C ≥ it). The
+    /// slack's message is timed at it ([`Beside::slack`]); 0 where nothing
+    /// was shown yet.
     shown: u64,
     /// FR-148 D97 — the full-pipe rule ([`Beside::note_round`]): the
     /// delivery at the last growth (0 before a round closed), the closed
@@ -625,19 +627,28 @@ impl Beside {
     /// judgements, and a probe with room ended on a plateau at half the link.
     ///
     /// FR-148 D97: the message is timed at the most the path was shown to
-    /// deliver, what the stream delivered over the clock's newest window
-    /// ([`Given::delivered`], less [`start_pipe`]'s two messages) and each
-    /// closed round's delivery, and never at the estimate, which stays the
-    /// open train's search bound. Beside a stream the estimate is the most,
-    /// over the probe, of the rate over the newest 4 SACKs and 10 ms: an
-    /// upper bound that one bunch of SACKs lifts over the link, 1.19 to
-    /// 1.39 C on the harness, so the message came out up to 28 % short, and
-    /// a sample that waited behind one message at the link counted toward
-    /// the plateau. Nor at the rate the probe started from, the in-flight
-    /// budget's held rate, 0.96 to 0.995 C on the harness where the stream
-    /// delivered 0.77 C, which no delivery showed. A closed round's delivery
-    /// is taken over a round trip, so a bunch of SACKs moves it by its
-    /// edges only.
+    /// deliver (`shown`), what the stream delivered over the
+    /// clock's newest window ([`Given::delivered`]) and what each closed
+    /// round delivered over its own span, each less [`start_pipe`]'s two
+    /// messages, and never at the estimate, which stays the open train's
+    /// search bound. Beside a stream the estimate is the most, over the
+    /// probe, of the rate over the newest 4 SACKs and 10 ms: an upper bound
+    /// that one bunch of SACKs lifts over the link, 1.19 to 1.39 C on the
+    /// harness, so the message came out up to 28 % short, and a sample that
+    /// waited behind one message at the link counted toward the plateau.
+    /// Nor at the rate the probe started from, the in-flight budget's held
+    /// rate, 0.96 to 0.995 C on the harness where the stream delivered
+    /// 0.77 C, which no delivery showed. A round's delivery is taken between
+    /// two SACKs, so its bytes hold the message the bottleneck began before
+    /// the first and the one the receiver held at the last: at a short least
+    /// its raw figure reads over the link, and a message timed at it comes
+    /// out short of one at the link again.
+    ///
+    /// With nothing shown (`shown` 0: a probe beside a still screen, whose
+    /// stream delivered two messages or less over the window), the message
+    /// is timed at `time_of`'s floor of 1 B/s, so no sample judges full until
+    /// a round closes and shows a delivery; no plateau comes before the
+    /// third closed round anyway ([`FULL_ROUNDS`]).
     fn slack(&self) -> Duration {
         time_of(self.train.msg, self.shown).max(self.noise())
     }
@@ -872,8 +883,15 @@ impl Beside {
                 at.saturating_sub(from_at),
             );
             self.note_queue(round.min);
+            // FR-148 D97: what the round showed the link carries, its bytes
+            // less [`start_pipe`]'s two messages over the span its delivery
+            // is read over (`Train::close_round`).
+            let showed = rate(
+                acked.saturating_sub(round.acked).saturating_sub(2 * msg),
+                self.train.span(round.at, round.acked, at, acked),
+            );
             let stop = self.train.close_round(at, acked, sent);
-            self.note_round(self.train.last_round, offered_rate);
+            self.note_round(self.train.last_round, showed, offered_rate);
             self.last_round = Some((round.at, self.round_offered));
             self.round_offered = offered;
             if let Some(stop) = stop {
@@ -1004,9 +1022,12 @@ impl Beside {
     }
 
     /// FR-148 D97 — a closed round's `delivered` and `offered` rates, bytes
-    /// a second (the association's, the stream's bytes and the padding's).
-    /// The delivery is shown ([`Beside::slack`]); and the full-pipe rule
-    /// reads it against the delivery at the last growth, D: [`FOLLOWED`]
+    /// a second (the association's, the stream's bytes and the padding's),
+    /// and what it `showed` the link carries: its bytes less [`start_pipe`]'s
+    /// two messages over its own span, which only lifts `shown`
+    /// ([`Beside::slack`]). The full-pipe rule reads the raw figures, like
+    /// against like, as it was calibrated: the delivery against the delivery
+    /// at the last growth, D: [`FOLLOWED`]
     /// over D or more is a growth, and D takes it; under that, where the
     /// round before offered D, within the same grain, the round stalled. A
     /// round answers what the round before it offered, a round trip
@@ -1014,8 +1035,8 @@ impl Beside {
     /// the offer and not the link, and counts for nothing (BBR's
     /// app-limited round). The first round to close always grows, so the
     /// link shows full at the third round's close at the earliest.
-    fn note_round(&mut self, delivered: u64, offered: u64) {
-        self.shown = self.shown.max(delivered);
+    fn note_round(&mut self, delivered: u64, showed: u64, offered: u64) {
+        self.shown = self.shown.max(showed);
         if delivered >= times(self.followed, FOLLOWED) {
             self.followed = delivered;
             self.stalled = 0;
