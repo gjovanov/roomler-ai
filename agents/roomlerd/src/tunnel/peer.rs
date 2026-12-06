@@ -280,20 +280,20 @@ impl AgentTunnelPeer {
 
     /// Wait until the DC pool is fully open + every demux is
     /// installed. Idempotent; resolves immediately if already ready.
+    ///
+    /// Otherwise ONE wait for the opener's wake-up, at most `timeout`,
+    /// then one more check of the pool: `false` when the wait runs out,
+    /// else that check's answer. On `false` the acceptor refuses the flow.
+    ///
+    /// The order is `wait_ready`'s (#4891): it registers for the wake-up
+    /// BEFORE the first check, so a pool that opens between that check
+    /// and the wait still wakes this waiter at once. Registered after the
+    /// check, that wake-up was lost and the flow refused at the timeout.
     pub async fn wait_pool_ready(&self, timeout: std::time::Duration) -> bool {
-        if !self.flow_demuxes.lock().await.is_empty() {
-            return true;
-        }
-        let notified = self.pool_ready.notified();
-        tokio::pin!(notified);
-        let waited = tokio::time::timeout(timeout, notified.as_mut()).await;
-        if waited.is_err() {
-            return false;
-        }
-        // Double-check — `notify_waiters` only wakes pending waiters,
-        // not new ones, so a slow consumer that registered between
-        // wake + check could see an empty Vec. Re-read to be sure.
-        !self.flow_demuxes.lock().await.is_empty()
+        wait_ready(&self.pool_ready, timeout, || async move {
+            !self.flow_demuxes.lock().await.is_empty()
+        })
+        .await
     }
 
     /// Number of DCs in the pool. Stable at [`tunnel_core::transport::
@@ -358,6 +358,186 @@ impl AgentTunnelPeer {
             debug!(session_id = %self.session_id, %e, "TunnelPeer close errored");
         }
         self.flow_demuxes.lock().await.clear();
+    }
+}
+
+/// #4891 — the wait behind [`AgentTunnelPeer::wait_pool_ready`], generic over
+/// the check of the pool (`is_open`) so a test can open the pool exactly
+/// between the check and the wait. `true` at once when `is_open` says so;
+/// else ONE wait for `ready`, at most `timeout` (`false` when it runs out),
+/// then `is_open` once more.
+async fn wait_ready<F, Fut>(
+    ready: &tokio::sync::Notify,
+    timeout: std::time::Duration,
+    mut is_open: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    // Created BEFORE the check, and that order is the fix. tokio delivers a
+    // `notify_waiters()` to every `Notified` created before it, polled or not,
+    // and to none created after it. The opener installs the demuxes, THEN
+    // notifies (the task `accept_offer` spawns), so either the check below
+    // sees them, or their notify comes after this line and wakes the wait.
+    // Created after the check, a pool that opened in between was never
+    // delivered: the wait ran its whole `timeout` and the flow was refused.
+    let notified = ready.notified();
+    tokio::pin!(notified);
+    if is_open().await {
+        return true;
+    }
+    let waited = tokio::time::timeout(timeout, notified.as_mut()).await;
+    if waited.is_err() {
+        return false;
+    }
+    // Woken, so the opener installed the demuxes before it notified. This
+    // check finds them gone only if the peer was closed since the wake-up:
+    // `close` clears them, and a closed pool is not ready.
+    is_open().await
+}
+
+/// #4891 — `wait_ready`'s order, in virtual time, where a wake-up the wait
+/// misses shows as its whole timeout passing at once. `Pool` stands in for the
+/// peer, and its first check can open it exactly as that check returns: the
+/// gap the opener task can land in on a live peer.
+#[cfg(test)]
+mod wait_ready_tests {
+    use super::wait_ready;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::Instant;
+
+    /// The acceptor's budget (`POOL_READY_WAIT`).
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// The pool as the wait sees it: whether the demuxes are installed, the
+    /// opener's `Notify`, and how many times it was checked.
+    struct Pool {
+        installed: AtomicBool,
+        ready: Notify,
+        checks: AtomicUsize,
+        /// The opener runs as the FIRST check returns: it installs the pool,
+        /// THEN notifies, as the task `accept_offer` spawns does.
+        opens_in_the_gap: bool,
+    }
+
+    impl Pool {
+        fn with(installed: bool, opens_in_the_gap: bool) -> Self {
+            Self {
+                installed: AtomicBool::new(installed),
+                ready: Notify::new(),
+                checks: AtomicUsize::new(0),
+                opens_in_the_gap,
+            }
+        }
+
+        /// Not open, and nothing opens it unless the test does.
+        fn not_open() -> Self {
+            Self::with(false, false)
+        }
+
+        fn already_open() -> Self {
+            Self::with(true, false)
+        }
+
+        /// Not open at the first check, and opened as that check returns.
+        fn opening_in_the_gap() -> Self {
+            Self::with(false, true)
+        }
+
+        /// One check, as `wait_pool_ready`'s read of `flow_demuxes`.
+        async fn is_open(&self) -> bool {
+            let installed = self.installed.load(Ordering::SeqCst);
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 0 && self.opens_in_the_gap {
+                self.installed.store(true, Ordering::SeqCst);
+                self.ready.notify_waiters();
+            }
+            installed
+        }
+
+        async fn wait(&self) -> bool {
+            wait_ready(&self.ready, WAIT, || self.is_open()).await
+        }
+
+        fn checks(&self) -> usize {
+            self.checks.load(Ordering::SeqCst)
+        }
+    }
+
+    /// #4891 — the pool opens between the check and the wait. Its wake-up
+    /// reaches the waiter at once. With the check before the `Notified` (the
+    /// order up to #4891) the wake-up was lost, and the wait gave up after
+    /// all of `WAIT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_opens_between_the_check_and_the_wait_wakes_the_waiter() {
+        let pool = Pool::opening_in_the_gap();
+        let started = Instant::now();
+        let ready = pool.wait().await;
+        let took = started.elapsed();
+        assert!(
+            ready,
+            "the pool opened between the check and the wait, and the waiter missed its \
+             wake-up: it gave up after {took:?}"
+        );
+        assert_eq!(took, Duration::ZERO, "woken at once, not at the timeout");
+        assert_eq!(
+            pool.checks(),
+            2,
+            "the check, then the one after the wake-up"
+        );
+    }
+
+    /// Pinned: an open pool is ready at once, on one check and no wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_pool_is_ready_at_once() {
+        let pool = Pool::already_open();
+        let started = Instant::now();
+        assert!(pool.wait().await, "an open pool is ready");
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait");
+        assert_eq!(pool.checks(), 1, "one check");
+    }
+
+    /// Pinned: a pool that never opens is given up after exactly the timeout,
+    /// with no check after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_never_opens_is_given_up_after_exactly_the_timeout() {
+        let pool = Pool::not_open();
+        let started = Instant::now();
+        assert!(!pool.wait().await, "a pool that never opens is not ready");
+        assert_eq!(started.elapsed(), WAIT, "the whole timeout, and no more");
+        assert_eq!(pool.checks(), 1, "no check after a timeout");
+    }
+
+    /// Pinned: after a wake-up the second check decides. The opener installs
+    /// the pool and notifies, then `close` clears it before the woken waiter
+    /// checks again: not ready, at the wake-up and not at the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_closed_after_its_wake_up_is_not_ready() {
+        const OPENS_AT: Duration = Duration::from_secs(1);
+        let pool = Pool::not_open();
+        let started = Instant::now();
+        let (ready, ()) = tokio::join!(pool.wait(), async {
+            tokio::time::sleep(OPENS_AT).await;
+            pool.installed.store(true, Ordering::SeqCst);
+            pool.ready.notify_waiters();
+            pool.installed.store(false, Ordering::SeqCst);
+        });
+        assert!(
+            !ready,
+            "woken, but the pool was closed before the second check"
+        );
+        assert_eq!(
+            started.elapsed(),
+            OPENS_AT,
+            "at the wake-up, not at the timeout"
+        );
+        assert_eq!(
+            pool.checks(),
+            2,
+            "the check, then the one after the wake-up"
+        );
     }
 }
 
