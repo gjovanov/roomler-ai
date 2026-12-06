@@ -5660,6 +5660,57 @@ pub(crate) mod tests {
         );
     }
 
+    /// FR-145 — the switch's WARN names the variable that turned the switch
+    /// off: `ROOMLER_NODE_MACHINE_TREE_HELD=0` when that alias did, never the
+    /// `ROOMLERD_` name nobody set. A child process runs it: the switch is read
+    /// from the process environment, and a site warns once a process.
+    #[cfg(windows)]
+    #[test]
+    fn the_switch_warn_names_the_variable_that_turned_it_off() {
+        const CHILD: &str = "ROOMLER_NODE_TEST_SWITCH_WARN";
+        const CHECKED: &str = "switch warn case: checked";
+        if std::env::var_os(CHILD).is_some() {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
+                .with_target(false)
+                .finish();
+            let on =
+                roomler_log_capture::with_default(subscriber, || held_switch_on("machine tree"));
+            assert!(!on, "the alias turned the switch off");
+            let text = log.text();
+            let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+            assert!(
+                matches!(
+                    warned[..],
+                    [line] if line.contains("machine tree: ROOMLER_NODE_MACHINE_TREE_HELD=0")
+                        && !line.contains("ROOMLERD_")
+                ),
+                "{text}"
+            );
+            println!("{CHECKED}");
+            return;
+        }
+        let module = module_path!();
+        let test = format!(
+            "{}::the_switch_warn_names_the_variable_that_turned_it_off",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("ROOMLER_NODE_MACHINE_TREE_HELD", "0")
+            .env_remove("ROOMLERD_MACHINE_TREE_HELD")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the case: {said}");
+    }
+
     #[cfg(windows)]
     pub(crate) mod on_ntfs {
         use super::super::test_support::*;
@@ -6078,11 +6129,15 @@ pub(crate) mod tests {
         /// FR-145 P3b — a save's close, where the machine folder or its
         /// parent is owned by an account that is not an administrator and the
         /// folder holds a config, its copy and a key file that were not the
-        /// machine's as found: nothing in the machine folder is kept aside,
-        /// and every entry keeps its name, owner, DACL and contents. The
-        /// check still refuses the tree.
+        /// machine's as found: each is kept aside below the machine folder, as
+        /// before P3b, under the name no reader loads, keeping its owner, its
+        /// DACL and what it holds. The parent, the machine folder and
+        /// `peer-auth\` are written back as found. The check still refuses the
+        /// tree, and a writer's walk ([`HeldPath::machine_owned_if_there`])
+        /// still refuses the folder another account owns: only the keep-aside
+        /// holds it.
         #[test]
-        fn a_saves_close_leaves_a_folder_or_parent_another_account_owns_as_found() {
+        fn a_saves_close_keeps_aside_by_handle_under_a_folder_or_parent_another_account_owns() {
             if !elevated_or_skip("a save's close in a tree another account owns") {
                 return;
             }
@@ -6093,7 +6148,8 @@ pub(crate) mod tests {
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let tree = unsealed_tree(root.path());
-                let key = tree.keys().join("66f0c0ffee00000000000a01.json");
+                let name = "66f0c0ffee00000000000a01.json";
+                let key = tree.keys().join(name);
                 let entries = vec![
                     tree.parent().to_path_buf(),
                     tree.folder().to_path_buf(),
@@ -6110,7 +6166,6 @@ pub(crate) mod tests {
                     icacls(dir, &["/setowner", &format!("*{other}")]),
                     "{theirs} to {other}"
                 );
-                let held = entry_names(tree.folder());
                 let found = sddls(&format!("{cell}-before"), &entries);
                 assert_eq!(
                     keep_aside_what_was_not_the_machines(
@@ -6121,26 +6176,54 @@ pub(crate) mod tests {
                     Ok(()),
                     "{theirs}"
                 );
+                let key_name = format!("peer-auth.{name}.set-aside");
+                let aside = |file: &str| tree.folder().join(file);
+                let (config, copy, key_aside) = (
+                    aside("config.toml.set-aside"),
+                    aside("config.toml.prev.set-aside"),
+                    aside(&key_name),
+                );
                 assert_eq!(
                     entry_names(tree.folder()),
-                    held,
-                    "{theirs}: nothing in the machine folder is kept aside"
+                    [
+                        "config.toml.prev.set-aside",
+                        "config.toml.set-aside",
+                        "peer-auth",
+                        key_name.as_str(),
+                    ],
+                    "{theirs}: what was not the machine's is kept aside"
                 );
+                assert!(
+                    entry_names(&tree.keys()).is_empty(),
+                    "{theirs}: no key file is left to load"
+                );
+                let moved = vec![
+                    tree.parent().to_path_buf(),
+                    tree.folder().to_path_buf(),
+                    config.clone(),
+                    copy.clone(),
+                    tree.keys(),
+                    key_aside.clone(),
+                ];
                 assert_eq!(
-                    sddls(&format!("{cell}-after"), &entries),
+                    sddls(&format!("{cell}-after"), &moved),
                     found,
-                    "{theirs}: every owner and DACL as found"
+                    "{theirs}: every owner and DACL as found, under the names kept aside"
                 );
-                assert_eq!(
-                    std::fs::read(tree.config()).unwrap(),
-                    b"agent_token = \"t\"\n"
-                );
-                assert_eq!(
-                    std::fs::read(tree.prev()).unwrap(),
-                    b"agent_token = \"p\"\n"
-                );
-                assert_eq!(std::fs::read(&key).unwrap(), br#"{"version":1}"#);
+                assert_eq!(std::fs::read(&config).unwrap(), b"agent_token = \"t\"\n");
+                assert_eq!(std::fs::read(&copy).unwrap(), b"agent_token = \"p\"\n");
+                assert_eq!(std::fs::read(&key_aside).unwrap(), br#"{"version":1}"#);
                 assert!(check(&tree).is_err(), "{theirs}: still refused");
+                assert!(
+                    matches!(
+                        HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()),
+                        Err(held::Refusal {
+                            why: Why::Foreign { .. },
+                            ..
+                        })
+                    ),
+                    "{theirs}: a writer's walk still refuses it"
+                );
             }
         }
 

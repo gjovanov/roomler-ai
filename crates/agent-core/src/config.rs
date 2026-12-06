@@ -10664,6 +10664,97 @@ tenant_id = "tid2"
                 names_in(&pd)
             );
         }
+
+        /// FR-145 P3b — with `ROOMLERD_MACHINE_TREE_HELD=0` an elevated
+        /// writer's take runs in the order it had before P3b: the machine
+        /// folder is made by path first, and nothing is taken when that
+        /// fails. Here a file stands at the machine folder's name, below a
+        /// parent another account owns: the take says it could not make the
+        /// folder, the parent keeps its owner and DACL, and the file stays a
+        /// file. A child process runs the take, because the switch is read
+        /// from the process environment.
+        #[test]
+        fn with_the_switch_off_a_take_that_cannot_make_the_machine_folder_takes_nothing() {
+            const ROOT: &str = "ROOMLER_NODE_TEST_TAKE_ORDER_ROOT";
+            const CHECKED: &str = "take order case: checked";
+            if let Some(root) = std::env::var_os(ROOT) {
+                let parent = std::path::Path::new(&root)
+                    .join("ProgramData")
+                    .join("roomler");
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                let taken = take_machine_folder(&tree.config());
+                let said = format!("creating {}", tree.folder().display());
+                assert!(
+                    matches!(&taken, Err(why) if why.starts_with(&said)),
+                    "{taken:?}"
+                );
+                println!("{CHECKED}");
+                return;
+            }
+            if !elevated_or_skip("the take's order with the switch off") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), &other_account());
+            std::fs::write(tree.folder(), b"x").unwrap();
+            let parent = [tree.parent().to_path_buf()];
+            let found = sddls("P3b-T44-before", &parent);
+            let module = module_path!();
+            let test = format!(
+                "{}::with_the_switch_off_a_take_that_cannot_make_the_machine_folder_takes_nothing",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(ROOT, root.path())
+                .env("ROOMLERD_MACHINE_TREE_HELD", "0")
+                .env_remove("ROOMLER_NODE_MACHINE_TREE_HELD")
+                .env_remove("ROOMLERD_MACHINE_TREE_REPAIR")
+                .env_remove("ROOMLER_NODE_MACHINE_TREE_REPAIR")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+            assert_eq!(
+                sddls("P3b-T44-after", &parent),
+                found,
+                "the parent as found"
+            );
+            assert_eq!(std::fs::read(tree.folder()).unwrap(), b"x", "a file still");
+        }
+
+        /// FR-145 P3b — Setup's probe, where `%ProgramData%\roomler` is owned
+        /// by an account that is not an administrator, stops at that folder
+        /// and says so in one INFO line that names the folder and its owner.
+        #[test]
+        fn the_probe_says_in_one_line_where_another_accounts_parent_stopped_it() {
+            if !elevated_or_skip("the probe's line under a parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let other = other_account();
+            let tree = parent_alone(root.path(), &other);
+            stand_in(&tree);
+            let (cap, _scope) = captured();
+            let probed = probe_writable(&tree.config());
+            assert!(probed.is_ok(), "{probed:?}");
+            let text = cap.text();
+            let parent = tree.parent().display().to_string();
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("INFO") && l.contains(&parent))
+                .collect();
+            assert!(
+                matches!(lines[..], [line] if line.contains(&other)),
+                "one INFO line naming {parent} and its owner {other}: {text}"
+            );
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only

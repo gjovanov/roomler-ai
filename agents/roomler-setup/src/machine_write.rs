@@ -1027,6 +1027,17 @@ mod tests {
         const SWITCH_TEST: &str = "machine_write::tests::on_ntfs::the_repair_switch_skips_the_parents_take_and_never_its_seal";
         const STOPS_TEST: &str = "machine_write::tests::on_ntfs::the_install_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge";
         const SEAL_STOP_TEST: &str = "machine_write::tests::on_ntfs::the_parents_seal_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge";
+        const KEEP_ASIDE_TEST: &str = "machine_write::tests::on_ntfs::under_a_folder_another_account_owns_setup_keeps_aside_what_was_not_the_machines";
+        const KEEP_ASIDE_STOPS_TEST: &str = "machine_write::tests::on_ntfs::under_a_parent_another_account_owns_setup_stops_before_the_token_when_it_cannot_keep_aside";
+        const LINK_TEST: &str = "machine_write::tests::on_ntfs::a_link_at_the_machine_folder_stops_setup_before_the_token_under_a_parent_another_account_owns";
+        const NO_FOLDER_TEST: &str = "machine_write::tests::on_ntfs::the_parents_seal_leaves_a_missing_machine_folder_missing";
+        /// A config with a key no build writes, planted in the machine folder.
+        const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
+                               agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
+                               machine_name = \"planted\"\nplanted_marker = \"planted\"\n";
+        /// A key file the daemon loads from `peer-auth\`, and what it holds.
+        const KEY_FILE: &str = "66f0c0ffee00000000000a01.json";
+        const KEY_HELD: &str = r#"{"version":1}"#;
         /// Which parent [`the_switch_case`] finds: `link` or `plain`.
         const CASE: &str = "ROOMLER_TEST_MACHINE_WRITE_CASE";
         const CHECKED: &str = "MACHINE WRITE CHECKED";
@@ -1572,6 +1583,274 @@ mod tests {
                 "the owners and entries as found"
             );
             assert_eq!(std::fs::read(tree.prev()).unwrap(), copy);
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b — Setup where the parent, then the machine folder, is
+        /// owned by an account that is not an administrator, and a sealed
+        /// machine folder holds a config, its copy and a key file in
+        /// `peer-auth\`, each SYSTEM's and Administrators' alone: none was the
+        /// machine's as found, since that account could have moved them in.
+        /// Setup's read keeps each aside under the name no reader loads,
+        /// holding what it held, and says the config is set aside. The
+        /// parent's seal goes on, the write that follows the enroll folds none
+        /// of them, and the service's check takes what it leaves.
+        #[test]
+        fn under_a_folder_another_account_owns_setup_keeps_aside_what_was_not_the_machines() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_keep_aside(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's keep-aside under a folder another account owns") {
+                return;
+            }
+            let other = another_account();
+            for theirs in ["the parent", "the machine folder"] {
+                let root = tempfile::tempdir().unwrap();
+                let parent = stand_in(root.path()).join("roomler");
+                let folder = parent.join("roomler");
+                set_dacl(&folder, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                assert!(icacls(&folder, &["/setowner", "*S-1-5-32-544"]));
+                let keys = folder.join("peer-auth");
+                std::fs::create_dir(&keys).unwrap();
+                assert!(icacls(&keys, &["/setowner", "*S-1-5-32-544"]));
+                for (file, held) in [
+                    (folder.join("config.toml"), PLANTED),
+                    (folder.join("config.toml.prev"), PLANTED),
+                    (keys.join(KEY_FILE), KEY_HELD),
+                ] {
+                    std::fs::write(&file, held).unwrap();
+                    set_dacl(&file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+                    assert!(icacls(&file, &["/setowner", "*S-1-5-32-544"]));
+                }
+                let dir = match theirs {
+                    "the parent" => &parent,
+                    _ => &folder,
+                };
+                assert!(
+                    icacls(dir, &["/setowner", &format!("*{other}")]),
+                    "{theirs} to {other}"
+                );
+                run_the_child(KEEP_ASIDE_TEST, root.path());
+            }
+        }
+
+        /// [`KEEP_ASIDE_TEST`]'s child, on the stand-in under `root`.
+        fn the_keep_aside(root: &Path) {
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let tree = MachineTree::here();
+            let aside = |name: &str| tree.folder().join(name);
+            let kept = [
+                (config_path.clone(), aside("config.toml.set-aside"), PLANTED),
+                (tree.prev(), aside("config.toml.prev.set-aside"), PLANTED),
+                (
+                    tree.keys().join(KEY_FILE),
+                    aside(&format!("peer-auth.{KEY_FILE}.set-aside")),
+                    KEY_HELD,
+                ),
+            ];
+            let found = match prepare(&config_path) {
+                Ok(found) => found,
+                Err(failure) => panic!("Setup's read stopped: {}", failure.message),
+            };
+            let said = format!("{} is set aside", config_path.display());
+            assert!(
+                found.prepared.warnings.iter().any(|w| w.starts_with(&said)),
+                "it says the config is set aside: {:?}",
+                found.prepared.warnings
+            );
+            for (at, aside, held) in &kept {
+                assert!(!at.exists(), "{} is no longer at its name", at.display());
+                assert_eq!(
+                    std::fs::read_to_string(aside).ok().as_deref(),
+                    Some(*held),
+                    "{} holds what {} held",
+                    aside.display(),
+                    at.display()
+                );
+            }
+            match seal_parent(&config_path) {
+                Ok(warnings) => assert!(warnings.is_empty(), "{warnings:?}"),
+                Err(failure) => panic!("the parent's seal stopped: {}", failure.message),
+            }
+            let written = write(
+                &config_path,
+                found.existing,
+                issued(),
+                &advanced(),
+                true,
+                WindowsInstallFlavour::PerMachine,
+            );
+            match written {
+                Ok(_) => {}
+                Err(Stopped::Failed(failure)) => panic!("not written: {}", failure.message),
+                Err(Stopped::Refused(e)) => panic!("refused: {e:#}"),
+            }
+            let config = std::fs::read_to_string(&config_path).unwrap();
+            assert!(!config.contains("planted"), "nothing folded: {config}");
+            assert!(!tree.prev().exists(), "no copy is kept");
+            assert_eq!(
+                std::fs::read_dir(tree.keys()).unwrap().count(),
+                0,
+                "no key file is loaded"
+            );
+            for (_, aside, held) in &kept {
+                assert_eq!(
+                    std::fs::read_to_string(aside).ok().as_deref(),
+                    Some(*held),
+                    "{} as it was kept",
+                    aside.display()
+                );
+            }
+            assert_eq!(machine_tree::check(&tree), Ok(()), "the service takes it");
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b — Setup where the parent is owned by an account that is
+        /// not an administrator, and a sealed machine folder holds a copy that
+        /// was not the machine's as found, with every name it is kept aside
+        /// under taken by a folder: Setup's read stops before the enroll spends
+        /// the token, and says so. The parent, the folder and the copy keep
+        /// their owners and entries, and the copy what it holds.
+        #[test]
+        fn under_a_parent_another_account_owns_setup_stops_before_the_token_when_it_cannot_keep_aside()
+         {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_install_that_stops(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup under a parent another account owns, beside a copy") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let parent = stand_in(root.path()).join("roomler");
+            let folder = parent.join("roomler");
+            set_dacl(&folder, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            assert!(icacls(&folder, &["/setowner", "*S-1-5-32-544"]));
+            let copy = folder.join("config.toml.prev");
+            std::fs::write(&copy, "agent_token = \"p\"\n").unwrap();
+            set_dacl(&copy, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+            assert!(icacls(&copy, &["/setowner", "*S-1-5-32-544"]));
+            for n in 0..10 {
+                let name = match n {
+                    0 => "config.toml.prev.set-aside".to_string(),
+                    n => format!("config.toml.prev.set-aside-{n}"),
+                };
+                std::fs::create_dir(folder.join(name)).unwrap();
+            }
+            assert!(icacls(
+                &parent,
+                &["/setowner", &format!("*{}", another_account())]
+            ));
+            let found = [sddl(&parent), sddl(&folder), sddl(&copy)];
+            run_the_child(KEEP_ASIDE_STOPS_TEST, root.path());
+            assert_eq!(
+                [sddl(&parent), sddl(&folder), sddl(&copy)],
+                found,
+                "the owners and entries as found"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&copy).unwrap(),
+                "agent_token = \"p\"\n"
+            );
+        }
+
+        /// FR-145 P3b — Setup where the parent is owned by an account that is
+        /// not an administrator, and the machine folder is a junction to an
+        /// empty folder elsewhere: the probe stops at that parent, so the
+        /// parent's seal stops Setup before the enroll spends the token,
+        /// saying what is at the machine folder. Nothing is made where the
+        /// junction leads, which keeps its owner and DACL.
+        #[test]
+        fn a_link_at_the_machine_folder_stops_setup_before_the_token_under_a_parent_another_account_owns()
+         {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_link_that_stops(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup beside a link at the machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let parent = stand_in(root.path()).join("roomler");
+            let folder = parent.join("roomler");
+            std::fs::remove_dir(&folder).unwrap();
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            junction(&folder, &elsewhere);
+            assert!(icacls(
+                &parent,
+                &["/setowner", &format!("*{}", another_account())]
+            ));
+            let target = sddl(&elsewhere);
+            run_the_child(LINK_TEST, root.path());
+            assert_eq!(
+                std::fs::read_dir(&elsewhere).unwrap().count(),
+                0,
+                "nothing is made where the junction leads"
+            );
+            assert_eq!(sddl(&elsewhere), target, "what it leads to is as it was");
+        }
+
+        /// [`LINK_TEST`]'s child, on the stand-in under `root`: Setup's read
+        /// and the parent's seal, as Setup runs them before the enroll.
+        fn the_link_that_stops(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let folder = config_path.parent().unwrap().to_path_buf();
+            let said = match prepare(&config_path).and_then(|_| seal_parent(&config_path)) {
+                Ok(warnings) => panic!("Setup would go on to spend the token: {warnings:?}"),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            assert!(
+                said.contains(&format!("{} is a link", folder.display())),
+                "it says what is at the machine folder: {said}"
+            );
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b — Setup's seal of the parent on a fresh host, where
+        /// neither `%ProgramData%\roomler` nor the machine folder is there:
+        /// the parent is made and sealed, as it always has been, and the
+        /// machine folder is still not there. What the seal checks before the
+        /// token makes nothing; the write after the enroll makes the folder.
+        #[test]
+        fn the_parents_seal_leaves_a_missing_machine_folder_missing() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_seal_that_makes_no_folder(Path::new(&root));
+            }
+            if !elevated_or_skip("the parent's seal where no machine folder is") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let parent = stand_in(root.path()).join("roomler");
+            std::fs::remove_dir(parent.join("roomler")).unwrap();
+            std::fs::remove_dir(&parent).unwrap();
+            run_the_child(NO_FOLDER_TEST, root.path());
+            assert!(parent.is_dir(), "the parent is made");
+            assert!(
+                std::fs::symlink_metadata(parent.join("roomler")).is_err(),
+                "no machine folder is made"
+            );
+        }
+
+        /// [`NO_FOLDER_TEST`]'s child, on the stand-in under `root`.
+        fn the_seal_that_makes_no_folder(root: &Path) {
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            match seal_parent(&config_path) {
+                Ok(warnings) => assert!(warnings.is_empty(), "{warnings:?}"),
+                Err(failure) => panic!("the parent's seal stopped: {}", failure.message),
+            }
+            let folder = config_path.parent().unwrap();
+            assert!(
+                std::fs::symlink_metadata(folder).is_err(),
+                "{} is not made",
+                folder.display()
+            );
             println!("{CHECKED}");
         }
 
