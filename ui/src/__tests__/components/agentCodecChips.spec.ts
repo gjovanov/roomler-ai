@@ -73,7 +73,10 @@ describe('codecChips', () => {
         max_simultaneous_sessions: 1,
       }),
     )
-    expect(chips.map((c) => c.label)).toEqual(['H.264 HW', 'H.265 HW', 'AV1 SW'])
+    // FR-135 R13 — the chips are the device's cells: AV1 is a codec this
+    // agent negotiates, with no encoder of its own, so no "AV1 SW" chip says
+    // it has one.
+    expect(chips.map((c) => c.label)).toEqual(['H.264 HW', 'H.265 HW'])
   })
 
   it('treats h264 as HW if any backend with that stem is HW', () => {
@@ -198,7 +201,9 @@ describe('FR-77 — codecChips reads video_cells when the agent sends them', () 
         max_simultaneous_sessions: 2,
       },
     } as unknown as Parameters<typeof codecChips>[0]
-    expect(codecChips(legacy).map((c) => c.label)).toEqual(['H.265 SW'])
+    // FR-135 R13 — without `video_cells` too: the intake reads `ffmpeg-*` as
+    // hardware, as the picker always has (it chipped 'H.265 SW' before).
+    expect(codecChips(legacy).map((c) => c.label)).toEqual(['H.265 HW'])
     const withCells = {
       ...legacy,
       capabilities: {
