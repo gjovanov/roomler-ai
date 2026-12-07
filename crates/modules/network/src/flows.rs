@@ -11,9 +11,9 @@
 //!   either side closes it, and when its session ends on this pod; this pod's
 //!   re-check also drops the flows of a session it holds no part of. At most
 //!   [`MAX_FLOWS_PER_SESSION`] flows of one session and [`MAX_FLOWS_PER_POD`]
-//!   in all, each naming a host of at most [`MAX_HOST_BYTES`]: past any bound
-//!   a flow is admitted as the gate decided and not recorded, with a WARN, and
-//!   no pass ends it.
+//!   in all: past either bound a flow is admitted as the gate decided and not
+//!   recorded, with a WARN, and no pass ends it. The gate refuses a host longer
+//!   than [`MAX_HOST_BYTES`], so a flow it admits fits the table's host bound.
 //! * **The decision** ([`decide`]): each flow again through the forward gate,
 //!   on durable state read from the database: the origin's row and the
 //!   exit's, the org's live policies, the owner's membership and roles, the
@@ -79,11 +79,11 @@ pub use tunnel_core::live_flows::MAX_FLOWS_PER_SESSION;
 /// share of its session's entry, so a full table holds less than 256 MiB.
 pub const MAX_FLOWS_PER_POD: usize = 262_144;
 
-/// The longest destination host this pod records, in bytes: the longest name
-/// a SOCKS5 request can carry. A flow that names a longer host is not
-/// recorded, and a report's row that names one is dropped. A host is never
-/// shortened: a pass decides a flow on the host it carries, or not at all.
-pub const MAX_HOST_BYTES: usize = 255;
+/// The longest destination host this pod records, in bytes: the forward
+/// gate's own bound, past which it refuses a forward. A report's row that
+/// names a longer host is dropped. A host is never shortened: a pass decides
+/// a flow on the host it carries, or not at all.
+pub use tunnel_core::policy::MAX_HOST_BYTES;
 
 /// What the forward gate decided a session's flows on: who asked, the exit,
 /// and the org whose policies decide.
