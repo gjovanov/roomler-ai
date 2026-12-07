@@ -293,6 +293,15 @@ fail. Everything the viewer knows about cells goes through ONE derivation,
 `ui/src/composables/videoCells.ts` — the codec picker and the admin codec chips
 read the same functions.
 
+⚠️ **Since FR-135 R13** the picker's verdicts and connect's pick come from one rank
+over these cells and one table of what the browser decodes (`rankRows`,
+`ui/src/composables/videoCells.ts:885`), described in
+[remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
+The diagram and the auto-rank below are the rank before it (`cellAvailability` and its
+probes, `pickAutoTransport`), which `roomler-rc-rank-legacy=1` brings back for one
+browser until R13's second PR deletes them. The stored choice (#3651) below is read
+by both.
+
 A stored pick is held to the device again at connect, because the picker only greys
 what a person is about to choose. A choice also becomes this browser's default for
 every other device, and a per-device override outlives an agent losing a cell. The

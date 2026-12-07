@@ -2866,7 +2866,7 @@ priority order:
 codec preference:  AV1  > H.265  > H.264
 ```
 
-H.264 is the safe default — every browser decodes it. AV1 only if the controller's `RTCRtpReceiver.getCapabilities('video')` advertises it. We negotiate this in the SDP exchange.
+H.264 is the safe default: nearly every browser decodes it (Firefox only with its OpenH264 plugin). AV1 only if the controller's `RTCRtpReceiver.getCapabilities('video')` advertises it. We negotiate this in the SDP exchange. That is the RTP track's codec. Over the data channel the viewer picks the codec and the chroma itself, from one rank over the device's cells and what this browser decodes ([§11.23](#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)).
 
 ### 5.3 Adaptive streaming
 
@@ -5028,6 +5028,15 @@ The viewer could refuse before it asks, from its own `browser_caps` and the
 device's cells, but only with a second copy of `session_codec` in the
 browser. The agent's check stays the authority either way, because an older
 viewer will still ask.
+
+Since FR-135 R13 the picker reads the browser's own answers: it greys H.264 where
+neither the data channel nor the RTP track decodes it (`browserNoH264`), and codec
+Auto takes a data-channel cell that decodes in software where the device has one
+(row 11 of [§11.23](#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)). So a
+Firefox without H.264 meets this refusal only where nothing the device sends decodes.
+There the session still asks on the RTP track, the page says so under the picker
+(`nothingDecodes`), and the refusal above follows: the viewer still does not refuse
+before it asks.
 
 ⚠️ **Both halves are needed.** A server without #2251 drops the code and sends
 the bare `error`, which the viewer retries as before. An agent without it fails
@@ -7421,6 +7430,191 @@ carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:1983`), wh
 server records for its next decision and admits nothing on. What ends, where, and
 within what time:
 [tunnels.md](tunnels.md#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163).
+
+### 11.23 One codec rank over the device's cells (FR-135 R13)
+
+The viewer chooses a session's video in two places: the picker greys the cells this
+browser cannot run, and connect picks the transport, the codec and the chroma it asks
+the device for. Until R13 the two read what the browser decodes in different ways. The
+picker built its verdicts in the view from five probe results, and connect ran its own
+rank (`pickAutoTransport`, `ui/src/composables/useRemoteControl.ts:3758`) and four
+explicit branches, each with its own probes. R13's RED, a truth table of ten rows on
+seven browser answer sets, found them disagreeing on 19 of its 70 cells, from six
+causes ([FR-135 §13](fr/FR-135-one-rc-media-pipeline.md#13-field-log), 2026-12-06). Now
+one table of the browser's answers and one rank over the device's cells decide both. A
+row carries the string the decoder is configured with and the chroma the request asks
+for, so the picker, the request and the decoder cannot disagree.
+
+```mermaid
+flowchart TB
+  Q["probeDecodes(), once a page<br/>11 isConfigSupported · 4 decodingInfo · 1 getCapabilities"] --> T["the decode table<br/>W1-W7 · M1-M4 · R"]
+  C["the device record<br/>video_cells · transports"] --> R
+  F["failedCellKeys()<br/>remembered failures + this page's bans"] --> R
+  T --> R["rankRows()<br/>a row per codec × chroma on the data channel, then the RTP track"]
+  R --> AV["availabilityFromRows()<br/>rc.cellVerdicts"]
+  AV --> P["the picker<br/>greyed cells carry remote.codec.reason.*"]
+  P -- "the stored choice" --> PK
+  R --> PK["pickRow(rows, choice)<br/>the Auto order, or the explicit codec's rows"]
+  PK --> RQ["rc:session.request<br/>preferred_transport · chroma_pref"]
+  PK --> W["rc-dc-worker<br/>configured with the row's string"]
+  PK --> N["the page's caption<br/>when the session runs another row"]
+  PK --> V3["rc.connect v3<br/>pick · rank · decodes"]
+  L["roomler-rc-rank-legacy=1"] -. "the rank before R13" .-> OLD["pickAutoTransport · connect's five readings<br/>legacyCellVerdicts"]
+```
+
+**The twelve questions.** `probeDecodes` asks them once a page, at load, so the answers
+are there before a person opens the picker (`decodeTable`, `useRemoteControl.ts:6624`).
+Each string is asked once while the page lives (module scope, as the legacy probes'
+memo). A question that throws answers no and is asked again at the next connect. No
+timeout is added, as the legacy probes have none: a bound would turn a slow first start
+of the GPU process into a worse codec. Connect awaits the whole table before it ranks,
+and the picker shows a pending table as `checking`.
+
+| Id | What it asks | The string(s) | Read for |
+|---|---|---|---|
+| W1 | `VideoDecoder.isConfigSupported({ codec })`, the codec alone | `vp09.01.10.08` (VP9 profile 1) | VP9 4:4:4 |
+| W2 | the same | `vp09.00.10.08` (profile 0) | VP9 4:2:0 |
+| W3 | the same | `hev1.1.6.L153.B0` (Main) | HEVC 4:2:0 |
+| W4 | the same | `hev1.4.10.L153.B0` (Rext) | HEVC 4:4:4 |
+| W5 | the same | `av01.0.13M.08` | AV1 4:2:0 |
+| W6 | the same, the first rung accepted | `avc1.640034`, `avc1.640033`, `avc1.64002A` | H.264 4:2:0 on the data channel |
+| W7 | the same, the first rung accepted | `avc1.F40034`, `avc1.F40033`, `avc1.F4002A` | H.264 4:4:4 |
+| M1 | `navigator.mediaCapabilities.decodingInfo`: a file, 1920×1200 at 60 fps, 8 Mbit/s, read as `supported && smooth && powerEfficient` | `hev1.1.6.L153.B0` | HEVC's gate and its hardware grade, both chromas |
+| M2 | the same | `av01.0.13M.08` | AV1's hardware grade |
+| M3 | the same | `vp09.00.10.08` | VP9 4:2:0's hardware grade |
+| M4 | the same | `avc1.64002A` | H.264 4:2:0's hardware grade |
+| R | `RTCRtpReceiver.getCapabilities('video')` lists `video/H264` | — | the RTP track. A list with no codec a negotiation picks is `unknown`, which the rank reads as yes, as before |
+
+The strings are the legacy probes' and the decode worker's, moved and not changed, and a
+test locks the two copies together until R13's second PR deletes the legacy ones
+(`DECODE_QUESTIONS`, `ui/src/composables/videoCells.ts:492`; `HARDWARE_QUESTIONS`,
+`:516`). `decodes(table, codec, chroma)` (`:652`) answers yes with the string the worker
+gets, no with the reason, or pending. MediaCapabilities orders the rank and never
+refuses a decode on its own, with one exception: HEVC needs M1 as well, because
+Chromium has no software HEVC decoder, so WebCodecs' yes without it is a platform
+decoder that cannot keep up (rc.186's hang at 1080p). The picker then greys HEVC as
+`browserHevcNotSmooth`, never as "can't decode".
+
+**A row's gates,** first failure wins, in the legacy picker's order (`dcRow`, `:832`):
+the cell failed on real bytes here before (`failedBefore`); no session runs that chroma
+(`av1NoHw444`); the browser does not decode it (`browserNo…`, `browserVp9Profile0Only`,
+`browserHevcNotSmooth`, or `checking` while pending); the device has no such cell
+(`agentNo…`); the device does not offer that codec on a data channel (`agentNoDc…`, for
+example Media Foundation HEVC, which the picker used to offer and connect re-ranked).
+Before the device record arrives a 4:2:0 row is optimistic, and a 4:4:4 row needs proof
+from both ends, because a chroma mismatch is a black screen. The RTP row (`rtpRow`,
+`:862`) is H.264 4:2:0: `checking`, then `browserNoH264` where R is no. The failed cells
+are one reading for the picker and connect (`failedCellKeys`, `:781`): a remembered
+4:2:0 failure and a page's ban cover both chromas of the codec, a 4:4:4 failure its own
+cell, so the picker greys before the first connect what connect would refuse.
+
+**The order.** Codec Auto takes the first row that runs (`autoOrder`, `:940`), rung for
+rung the legacy rank's. "Hardware on both ends" is the cell's `hw` and the decode's
+hardware grade; Auto never takes an optimistic row.
+
+| # | Row | Taken when |
+|---|---|---|
+| 1 | DC HEVC 4:4:4 | 4:4:4 is asked (explicitly, or chroma Auto on Sharper), hardware on both ends |
+| 2 | DC H.264 4:4:4 | 4:4:4 is asked explicitly |
+| 3 | DC VP9 4:4:4 on a hardware cell | 4:4:4 is asked explicitly |
+| 4 | DC VP9 4:4:4 | 4:4:4 is asked explicitly |
+| 5 | DC AV1 4:2:0 | hardware on both ends |
+| 6 | DC HEVC 4:2:0 | hardware on both ends |
+| 7 | DC VP9 4:2:0 | hardware on both ends, on any hardware VP9 cell |
+| 8 | DC H.264 4:2:0 | hardware on both ends |
+| 9 | DC VP9 on its software cell, at the dial's chroma (`resolveChroma`) | the browser decodes every chroma that cell has: Chrome, so it runs above the track as #2231 chose. A browser that decodes profile 0 only (Firefox) keeps the track |
+| 10 | the RTP track | R is yes or unknown |
+| 11 | the best data-channel row that decodes, AV1, then HEVC, VP9, H.264 | the RTP track cannot decode here |
+| 12 | the RTP track anyway, with the reason `nothingDecodes` | nothing decodes; the agent's `no_common_codec` follows (§11.7) |
+
+An explicit codec takes its own rows (`pickRow`, `:989`): the chroma the dial resolves
+first, then the other one, and H.264's rows include the RTP track. If none of them runs,
+the Auto order does, and the page says why. A pick stored as the RTP track (`webrtc`,
+which the legacy `roomler-rc-h264-rtp=1` writes for a plain H.264 pick) stays on the
+track, unless the track cannot decode here.
+
+The row sets the request: `preferred_transport` is its transport, absent for the RTP
+track; `chroma_pref` is its chroma, sent where it always was (always for VP9, for HEVC
+and H.264 at 4:4:4); the worker starts with its string (`useRemoteControl.ts:12222`);
+the pill's HW decode reads its grade (`viewerDecodeHw`). The wire's shapes do not
+change, so an older agent sees nothing new.
+
+**The picker** binds `rc.cellVerdicts` (`useRemoteControl.ts:6679`;
+`ui/src/views/remote/RemoteControl.vue:4162`), `availabilityFromRows` of the same rows
+(`videoCells.ts:897`). A cell's verdict is its row's, and H.264 4:2:0 runs if either its
+data-channel row or the RTP track does. When the last connect runs another row than the
+pick, a caption under the picker says which and why (`rc-rank-note`, `RemoteControl.vue:1729`;
+`remote.codec.rankNote`): *"This session runs AV1 · Standard (4:2:0): This browser
+decodes HEVC, but not smoothly in hardware"*. Before R13 that was a console line.
+
+**What a person sees, by the RED's cause:**
+
+| Cause | The RED's cells | Before R13 | With one rank |
+|---|---|---|---|
+| R-A: VP9 4:2:0 asked as profile 1 | 4a, 4b, 7a, 7b on Firefox, with and without H.264 | VP9 greyed at both chromas as "can't decode VP9 profile 1", while connect ran VP9 4:2:0 anyway: from a stored pick, an explicit one or #2231's rung. A stored VP9 4:4:4 pick ran 4:2:0 and nothing said so | VP9 4:2:0 is offered. VP9 4:4:4 is greyed: "This browser decodes VP9 profile 0 only (4:2:0)". A stored 4:4:4 pick runs 4:2:0, and the caption says why |
+| R-B: HEVC that is not smooth in hardware | 2 and 6 on a Chromium whose HEVC is a slow platform decoder | HEVC offered; the session ran VP9 4:2:0 or the RTP track, with a console line | HEVC greyed: "This browser decodes HEVC, but not smoothly in hardware". A stored HEVC pick runs the Auto order, and the caption says why |
+| R-C: MediaCapabilities alone | 3 and 4b where MediaCapabilities and WebCodecs disagree (no field browser known) | Auto ran AV1 or VP9 4:2:0 on MediaCapabilities alone: a black page, then a ban and a reconnect | each row's gate is WebCodecs on its own string, so the rank skips the row |
+| R-D: profile against chroma | 7b on the four Chromium answer sets, a device whose VP9 default is 4:2:0 | VP9 with chroma Auto on Sharper asked the agent for 4:4:4 and configured profile 0 | the worker's string is the row's: profile 1 for a 4:4:4 request |
+| R-E: H.264 with no browser gate | 1 and 8 on Firefox without H.264 | H.264 offered as working everywhere; the session ended with `no_common_codec` | H.264 greyed: "This browser can't decode H.264 (in Firefox, the OpenH264 plugin adds it)" |
+| R-F: a last resort that skipped AV1 | 3 on Firefox without H.264 | Auto ran the RTP track, and the session ended with `no_common_codec` | row 11 runs AV1 over the data channel, decoded in software |
+
+Four changes the RED does not drive. The picker reads `checking` for its first
+milliseconds, where it read a false "can't decode". **A hardware VP9 cell other than
+`vp9_qsv` now takes row 7**: the rank reads cells, where it used to test the encoder's
+name, and the agent lists `vp9_vaapi` as a hardware VP9 data-channel cell, so a Linux
+VA-API host can now run VP9 4:2:0 over the data channel. A failed first frame is banned
+and remembered, as for any cell. A cell the device does not offer on a data channel
+(Media Foundation HEVC) is greyed `agentNoDcHevc`. And the pill's HW/SW on the RTP
+track and the admin page's codec chips read the device's cells
+(`agentCan(cellsFromCaps(caps), …)`, `RemoteControl.vue:4854`; `codecChips`,
+`ui/src/components/admin/agentCodecChips.ts:27`), where a test on encoder names read
+every FFmpeg hardware encoder as software.
+
+**Unchanged:** Firefox with H.264 stays on the RTP track (row 9's gate), until its field
+session compares VP9 4:2:0 over the data channel with it. The data-channel transfer
+stays off (§11.14.1; FR-135's D18 keeps it so until R13's reads per browser class), and the
+RTP transform path runs as before under both ranks.
+
+**The switch.** `localStorage.setItem('roomler-rc-rank-legacy', '1')` and a reconnect
+bring back the rank before R13 for this browser: `pickAutoTransport`, connect's five
+readings, its eager probes and the picker's feed, which moved from the view into the
+composable unchanged (`legacyCellVerdicts`, `useRemoteControl.ts:6648`). It is read at
+each connect and by the picker (`storedRankLegacy`, `:4591`); anything but `1`, or
+storage that cannot be read, is the one rank. The legacy arm reads nothing from the new
+table, so a bug in the table cannot reach the rollback. The table is still asked under
+the switch, so the record carries the answers either way. Ledger row `r13:RANK-1`; it
+retires with R13's second PR, after a field week per browser class with it unset.
+
+**What the record carries (`rc.connect` v3).** Six fields join the connect record
+(`RC_CONNECT_RECORD_VERSION`, `ui/src/composables/rcConnectTimingUpload.ts:133`). Each
+is taken by its shape (`:251-256`), so no free text can ride in, and none carries a
+user-agent string, a version or a device model.
+
+| Field | Values |
+|---|---|
+| `painted_by` | `dc` (the data-channel worker's first frame, `useRemoteControl.ts:9198`), `transform` (the RTP transform worker's, `:8682`) or `video` (the track's first media when neither runs, `:5947`). `<video>` marks no first frame, so its value rides the record that closes the attempt. The transform's share is what its retirement waits on |
+| `pick` | the row the attempt ran: `dc:<codec>:<chroma>` or `rtp:h264` (`:12316`), under either rank |
+| `rank` | `one`, or `legacy` under the switch |
+| `decodes` | the twelve answers W1-W7, M1-M4, then R, each `Y`, `N` or `U` (`decodeAnswers`, `videoCells.ts:696`) |
+| `ua` | the engine: `chromium`, `firefox`, `webkit` or `other`. Every browser on iOS is `webkit` (`uaFamily`, `rcConnectTimingUpload.ts:113`) |
+| `mobile` | `navigator.userAgentData.mobile` where the browser gives it, else a phone or tablet user agent (`mobileBrowser`, `:124`) |
+
+The record grows by about 110 bytes a line (121 at most); the upload's rate cap is
+unchanged.
+
+| Piece | Where |
+|---|---|
+| the table and its reads | `probeDecodes`, `ui/src/composables/videoCells.ts:617`; `decodes`, `:652`; `decodeHw`, `:682`; `rtpH264`, `:690`; `receiverH264`, `:592` |
+| the rows and the pick | `rankRows`, `:885`; `dcCodecsFromCaps`, `:762`; `availabilityFromRows`, `:897`; `pickRow`, `:989` |
+| connect | the one-rank branch, `ui/src/composables/useRemoteControl.ts:11847`, ahead of the legacy chain at `:11892`; the request's transport, `:12318` |
+| the picker's rows, live | `rankRowsNow`, `:6665`, recomputed on each ban (`banDcTransport`, `:9370`) |
+| the strings | `en.json`'s `remote.codec.reason.*` (`ui/src/locales/en.json:61-70`) and `remote.codec.rankNote` (`:21`) |
+| tests | `ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`, the RED, now in two passes: the switch unset, all 70 cells agree; the switch set, exactly the 19 red cells disagree, asserted inverted (`RC_RANK_RED=1` asserts them plainly). Where nothing the device offers decodes (five cells, all on Firefox without H.264), the one-rank pass asserts the RTP track and the `nothingDecodes` caption in place of "what runs is offered". `videoCells.rank.spec.ts`: the table against each legacy probe, the gates, the order rung by rung, and a sweep of tables, devices and choices for "what runs is offered", "an offered pick runs" and "the profile is the chroma". `rcConnectTimingUpload.spec.ts`: v3 |
+
+**Field.** Not field-verified yet: each browser class in FR-135 §12 owes a session with
+the switch unset, phones included, before R13's second PR deletes the legacy rank and
+the switch. The transform worker goes in the same PR only once its share of first frames
+reads zero for 7 days.
 
 ## 12. Performance targets & budget
 
