@@ -118,12 +118,24 @@ export function uaFamily(ua: string): RcUaFamily {
   return 'other'
 }
 
-/** A phone or a tablet: the browser's own hint where it gives one
- *  (`navigator.userAgentData.mobile`, Chromium), else the user-agent's
- *  `Mobi`, Android, iPhone, iPad or iPod. Pure. */
-export function mobileBrowser(ua: string, uaDataMobile?: boolean | null): boolean {
-  if (typeof uaDataMobile === 'boolean') return uaDataMobile
-  return /Mobi|Android|iPhone|iPad|iPod/.test(ua)
+/** A phone or a tablet. True when the user agent names one (`Mobi`, Android,
+ *  iPhone, iPad, iPod); when the browser's own platform hint is Android or iOS
+ *  (`navigator.userAgentData.platform`: Chrome on an Android tablet reports
+ *  `mobile` false, and in desktop mode its user agent is Linux's); or when a
+ *  Mac's user agent comes with more than one touch point (iPadOS Safari sends
+ *  the Mac's user agent by default, and no Mac has a touch screen). Otherwise
+ *  the browser's own hint, `navigator.userAgentData.mobile` (Chromium). Only
+ *  the boolean reaches the record. Pure. */
+export function mobileBrowser(
+  ua: string,
+  uaDataMobile?: boolean | null,
+  uaDataPlatform?: string | null,
+  maxTouchPoints?: number | null,
+): boolean {
+  if (/Mobi|Android|iPhone|iPad|iPod/.test(ua)) return true
+  if (uaDataPlatform === 'Android' || uaDataPlatform === 'iOS') return true
+  if (/Macintosh/.test(ua) && typeof maxTouchPoints === 'number' && maxTouchPoints > 1) return true
+  return uaDataMobile === true
 }
 
 export const RC_CONNECT_LOG_TARGET = 'rc.connect'

@@ -2630,14 +2630,13 @@ import { createLatest } from '@/composables/remoteDirListing'
 import {
   PICKER_CHROMAS,
   PICKER_CODECS,
-  agentCan,
   cellsFromCaps,
   choiceFromPicker,
   chromaSelectable,
   codecSelectable,
   pickerFromChoice,
+  rtpTrackEncodeHw,
   type Availability,
-  type CellCodec,
   type PickerChroma,
   type PickerCodec,
 } from '@/composables/videoCells'
@@ -4838,20 +4837,12 @@ const statsCodecLabel = computed(() => {
   const display = lower
     .replace(/^h(\d{3})$/, (_m, n) => `H.${n}`)
     .toUpperCase()
-  // HW/SW from the device's cells (FR-135 R13: the one reading of what a
-  // device encodes, `cellsFromCaps`, where an encoder name read SW for every
-  // FFmpeg hardware encoder); SW for a codec it has no hardware cell for, or
-  // one the stats name that is no cell (the safe assumption: reporting HW
-  // when uncertain would mislead the operator about latency expectations).
-  const cellCodec: CellCodec | null = lower === 'h264'
-    ? 'h264'
-    : lower === 'h265' || lower === 'hevc'
-      ? 'hevc'
-      : lower === 'av1' || lower === 'vp9'
-        ? lower
-        : null
-  const hasHw = cellCodec !== null
-    && agentCan(cellsFromCaps(agent.value?.capabilities), cellCodec, 'yuv420').hw
+  // HW/SW from the device's cells that serve the track (FR-135 R13,
+  // `rtpTrackEncodeHw`: the track's H.264 is Media Foundation, then OpenH264,
+  // never an FFmpeg cell); SW for a codec it has no hardware cell for, or one
+  // the stats name that is no cell (the safe assumption: reporting HW when
+  // uncertain would mislead the operator about latency expectations).
+  const hasHw = rtpTrackEncodeHw(cellsFromCaps(agent.value?.capabilities), lower)
   return `${display} ${hasHw ? 'HW' : 'SW'}`
 })
 const statsBitrateLabel = computed(() => {

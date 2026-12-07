@@ -67,7 +67,8 @@
         "agentNoDcHevc": "This device can’t send HEVC over the data channel",
         "agentNoDcVp9": "This device can’t send VP9 over the data channel",
         "agentNoDcH264": "This device can’t send H.264 over the data channel",
-        "nothingDecodes": "Nothing this device sends decodes in this browser"
+        "nothingDecodes": "Nothing this device sends decodes in this browser",
+        "deviceUnknown": "Not offered until this device's encoders are known"
       }
     },
     "session": {

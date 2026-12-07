@@ -390,16 +390,43 @@ describe('FR-135 R13 — v3: who painted, what ran, which rank, what this browse
     expect(uaFamily('curl/8.5.0')).toBe('other')
   })
 
-  it('mobileBrowser: the browser\'s own hint first, else the user-agent', () => {
+  it('mobileBrowser: a phone or a tablet by its user agent, else the browser\'s own hint', () => {
     expect(mobileBrowser(CHROME_WIN)).toBe(false)
     expect(mobileBrowser(CHROME_ANDROID)).toBe(true)
     expect(mobileBrowser(FIREFOX_ANDROID)).toBe(true)
     expect(mobileBrowser(CHROME_IOS)).toBe(true)
     expect(mobileBrowser(IPAD)).toBe(true)
     expect(mobileBrowser(SAFARI_MAC)).toBe(false)
-    // Chromium's `userAgentData.mobile` wins where it is given.
-    expect(mobileBrowser(CHROME_ANDROID, false)).toBe(false)
+    // A user agent that names a phone or a tablet wins over Chromium's
+    // `userAgentData.mobile`, which a tablet's Chrome reports as false.
+    expect(mobileBrowser(CHROME_ANDROID, false)).toBe(true)
+    // With nothing in the user agent, Chromium's hint decides.
     expect(mobileBrowser(CHROME_WIN, true)).toBe(true)
     expect(mobileBrowser(CHROME_WIN, null)).toBe(false)
+  })
+
+  it('mobileBrowser: an iPad on its desktop-class user agent and an Android tablet\'s Chrome are tablets; a Mac and a Windows desktop are not', () => {
+    // iPadOS Safari sends the Mac's user agent by default and has no
+    // `userAgentData`; no Mac has a touch screen.
+    const IPADOS_SAFARI =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15'
+    expect(mobileBrowser(IPADOS_SAFARI, undefined, undefined, 5)).toBe(true)
+    // Chrome on an Android tablet: `mobile` false, platform Android, in its
+    // tablet user agent (no `Mobile` token) and in desktop mode (a Linux one).
+    const ANDROID_TABLET_CHROME =
+      'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    const DESKTOP_MODE_CHROME =
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    expect(mobileBrowser(ANDROID_TABLET_CHROME, false, 'Android', 5)).toBe(true)
+    expect(mobileBrowser(DESKTOP_MODE_CHROME, false, 'Android', 5)).toBe(true)
+    expect(mobileBrowser(DESKTOP_MODE_CHROME, false, 'iOS', 5)).toBe(true)
+    // The same desktop-mode user agent on a Linux desktop is not.
+    expect(mobileBrowser(DESKTOP_MODE_CHROME, false, 'Linux', 0)).toBe(false)
+    // A Mac (no touch points, or one from a stray digitizer) and a Windows
+    // desktop, touch screen or not, are not.
+    expect(mobileBrowser(SAFARI_MAC, undefined, undefined, 0)).toBe(false)
+    expect(mobileBrowser(SAFARI_MAC, undefined, undefined, 1)).toBe(false)
+    expect(mobileBrowser(CHROME_WIN, false, 'Windows', 0)).toBe(false)
+    expect(mobileBrowser(CHROME_WIN, false, 'Windows', 10)).toBe(false)
   })
 })

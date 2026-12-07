@@ -34,7 +34,10 @@ import {
   DECODE_QUESTION_IDS,
   DECODE_QUESTIONS,
   HARDWARE_QUESTIONS,
+  agentCan,
   availabilityFromRows,
+  cellsFromCaps,
+  chromaSelectable,
   dcCodecsFromCaps,
   decodeAnswers,
   decodeHw,
@@ -43,6 +46,7 @@ import {
   pickRow,
   rankRows,
   rtpH264,
+  rtpTrackEncodeHw,
   type Cell,
   type CellChroma,
   type CellCodec,
@@ -401,12 +405,20 @@ describe('FR-135 R13 — rankRows: one row per way a session can run', () => {
     expect(rtp(mf).ok).toBe(true)
   })
 
-  it('before the device record: 4:2:0 rows are optimistic, 4:4:4 needs proof from both ends', () => {
+  it('before the device record: VP9, AV1 and HEVC 4:2:0 are optimistic; 4:4:4 and H.264 on the data channel wait for it', () => {
     const r = rows(DEVICES.nvenc!, CHROME, { capsLoaded: false })
-    expect(row(r, 'hevc', 'yuv420')).toMatchObject({ ok: true, optimistic: true })
-    expect(row(r, 'hevc', 'yuv444')).toMatchObject({ ok: false, reason: 'agentNoHevc444' })
-    expect(row(r, 'vp9', 'yuv444')).toMatchObject({ ok: false, reason: 'agentNoVp9' })
-    expect(row(r, 'h264', 'yuv444')).toMatchObject({ ok: false, reason: 'agentNoH264_444' })
+    for (const codec of ['hevc', 'av1', 'vp9'] as const) {
+      expect(row(r, codec, 'yuv420'), codec).toMatchObject({ ok: true, optimistic: true })
+    }
+    // A chroma mismatch is a black screen, and only some devices send H.264
+    // over the data channel: no reason names a device the page has not read.
+    for (const [codec, chroma] of [['hevc', 'yuv444'], ['vp9', 'yuv444'], ['h264', 'yuv444'], ['h264', 'yuv420']] as const) {
+      expect(row(r, codec, chroma), `${codec}:${chroma}`).toMatchObject({ ok: false, reason: 'deviceUnknown' })
+    }
+    expect(row(r, 'av1', 'yuv444').reason).toBe('av1NoHw444')
+    // What the browser lacks is still said first.
+    expect(row(rows(DEVICES.nvenc!, FIREFOX, { capsLoaded: false }), 'vp9', 'yuv444').reason).toBe('browserVp9Profile0Only')
+    expect(rtp(r)).toMatchObject({ ok: true, reason: 'h264' })
   })
 
   it('the RTP track: checking, no H.264 in the receiver, or yes (an empty list reads yes)', () => {
@@ -430,6 +442,22 @@ describe('FR-135 R13 — the picker reads the rows', () => {
     const a = availabilityFromRows(rows(DEVICES.nvenc!, CHROME, { capsLoaded: false }))
     expect(a.hevc.yuv420.ok).toBe(true)
     expect(a.hevc.yuv420.hw).toBeUndefined()
+    // H.264 4:2:0 is offered on the track, as before R13; 4:4:4 waits for the record.
+    expect(a.h264.yuv420).toMatchObject({ ok: true, reason: 'h264' })
+    expect(a.h264.yuv420.hw).toBeUndefined()
+    expect(a.vp9.yuv444).toMatchObject({ ok: false, reason: 'deviceUnknown' })
+  })
+
+  it('the chroma dropdown under codec Auto, before the device record: not known yet, never "no cell exists"', () => {
+    const before = availabilityFromRows(rows(DEVICES.nvenc!, CHROME, { capsLoaded: false }))
+    expect(chromaSelectable(before, 'auto', 'yuv444')).toEqual({ ok: false, reason: 'deviceUnknown' })
+    expect(chromaSelectable(before, 'auto', 'yuv420')).toEqual({ ok: true, reason: 'chroma420' })
+    // A browser that decodes no 4:4:4 at all says so, record or not.
+    const firefox = availabilityFromRows(rows(DEVICES.nvenc!, FIREFOX, { capsLoaded: false }))
+    expect(chromaSelectable(firefox, 'auto', 'yuv444')).toEqual({ ok: false, reason: 'no444Anywhere' })
+    // With the record, a device with no 4:4:4 cell says so.
+    const known = availabilityFromRows(rows(DEVICES.openh264!, CHROME))
+    expect(chromaSelectable(known, 'auto', 'yuv444')).toEqual({ ok: false, reason: 'no444Anywhere' })
   })
 })
 
@@ -486,6 +514,14 @@ describe('FR-135 R13 — pickRow: codec Auto, rung by rung', () => {
     const p = pick(rows(DEVICES.openh264!, FIREFOX_NOH264), 'auto', 'auto')
     expect([ran(p), p.reason]).toEqual(['rtp', 'nothingDecodes'])
   })
+
+  it('12, before the device record: the track anyway, and the page says what this browser lacks, not what the device sends', () => {
+    const r = rows(DEVICES.nvenc!, FIREFOX_NOH264, { capsLoaded: false })
+    for (const [codec, chroma] of [['auto', 'auto'], ['h264', 'auto'], ['h264', 'yuv420']] as const) {
+      const p = pick(r, codec, chroma)
+      expect([ran(p), p.reason], `${codec}/${chroma}`).toEqual(['rtp', 'browserNoH264'])
+    }
+  })
 })
 
 describe('FR-135 R13 — pickRow: an explicit pick', () => {
@@ -518,6 +554,19 @@ describe('FR-135 R13 — pickRow: an explicit pick', () => {
     expect(ran(pick(rows(DEVICES.nvenc!, CHROME, { capsLoaded: false }), 'hevc', 'yuv420'))).toBe('hevc:yuv420')
   })
 
+  it('before the device record (an external page never gets one), an explicit H.264 runs the RTP track, as before R13', () => {
+    const r = rows(DEVICES.nvenc!, CHROME, { capsLoaded: false })
+    for (const chroma of ['auto', 'yuv420'] as const) {
+      const p = pick(r, 'h264', chroma)
+      expect([p.row.transport, p.reason], chroma).toEqual(['webrtc', null])
+    }
+  })
+
+  it('before the device record, an explicit VP9 4:4:4 on Sharper runs VP9 4:2:0, and says the device is not known yet', () => {
+    const p = pick(rows(DEVICES.nvenc!, CHROME, { capsLoaded: false }), 'vp9', 'yuv444', 'sharper')
+    expect([ran(p), p.reason, p.row.string]).toEqual(['vp9:yuv420', 'deviceUnknown', 'vp09.00.10.08'])
+  })
+
   it('`roomler-rc-h264-rtp` keeps H.264 on the track, unless the track does not decode', () => {
     expect(ran(pick(rows(DEVICES.nvenc!, CHROME), 'h264', 'auto', 'sharper', true))).toBe('rtp')
     const p = pick(rows(DEVICES.nvenc!, FIREFOX_NOH264), 'h264', 'auto', 'sharper', true)
@@ -540,28 +589,49 @@ describe('FR-135 R13 — one rank for the picker and connect, over every table a
     for (const chroma of ['auto', ...CELL_CHROMAS] as PickerChroma[]) choices.push([codec, chroma])
   }
 
+  // A reason that states a fact about the device: before its record the page
+  // has read none, so no caption may say one.
+  const DEVICE_CLAIM = /^agentNo|^nothingDecodes$/
+
+  function sweep(r: RankRow[], beforeRecord: boolean) {
+    const a = availabilityFromRows(r)
+    for (const [codec, chroma] of choices) {
+      for (const priority of ['sharper', 'smoother'] as RcPriority[]) {
+        const p = pick(r, codec, chroma, priority)
+        const at = `${codec}/${chroma}/${priority} → ${ran(p)}`
+        if (beforeRecord) {
+          // C, before the record: a session that runs a greyed row is on the
+          // RTP track and states a reason, and no reason is a device's.
+          if (!a[p.row.codec][p.row.chroma].ok) {
+            expect(p.row.transport, at).toBe('webrtc')
+            expect(p.reason, at).not.toBeNull()
+          }
+          if (p.reason !== null) expect(p.reason, at).not.toMatch(DEVICE_CLAIM)
+        } else if (p.reason !== 'nothingDecodes') {
+          // C: what runs is a cell the picker offers, unless nothing decodes.
+          expect(a[p.row.codec][p.row.chroma].ok, at).toBe(true)
+        } else {
+          expect(p.row.transport, at).toBe('webrtc')
+        }
+        // E: the worker's profile is the chroma the request asks for.
+        if (p.row.string !== null) expect(p.row.string, at).toMatch(profile[`${p.row.codec}:${p.row.chroma}`]!)
+        // F: a cell the picker offers, picked explicitly, runs.
+        if (codec !== 'auto' && chroma !== 'auto' && a[codec][chroma].ok) {
+          expect([p.row.codec, p.row.chroma, p.reason], at).toEqual([codec, chroma, null])
+        }
+      }
+    }
+  }
+
   for (const [tid, t] of TABLES) {
     for (const [did, d] of Object.entries(DEVICES)) {
-      it(`${did} on ${tid}`, () => {
-        const r = rows(d, t)
-        const a = availabilityFromRows(r)
-        for (const [codec, chroma] of choices) {
-          for (const priority of ['sharper', 'smoother'] as RcPriority[]) {
-            const p = pick(r, codec, chroma, priority)
-            const at = `${codec}/${chroma}/${priority} → ${ran(p)}`
-            // C: what runs is a cell the picker offers, unless nothing decodes.
-            if (p.reason !== 'nothingDecodes') expect(a[p.row.codec][p.row.chroma].ok, at).toBe(true)
-            else expect(p.row.transport, at).toBe('webrtc')
-            // E: the worker's profile is the chroma the request asks for.
-            if (p.row.string !== null) expect(p.row.string, at).toMatch(profile[`${p.row.codec}:${p.row.chroma}`]!)
-            // F: a cell the picker offers, picked explicitly, runs.
-            if (codec !== 'auto' && chroma !== 'auto' && a[codec][chroma].ok) {
-              expect([p.row.codec, p.row.chroma, p.reason], at).toEqual([codec, chroma, null])
-            }
-          }
-        }
-      })
+      it(`${did} on ${tid}`, () => sweep(rows(d, t), false))
     }
+  }
+
+  // Every external page, for its whole life: no device record.
+  for (const [tid, t] of TABLES) {
+    it(`before the device record, on ${tid}`, () => sweep(rows(DEVICES.nvenc!, t, { capsLoaded: false }), true))
   }
 })
 
@@ -575,6 +645,49 @@ describe('FR-135 R13 — the device and the failures the rows read', () => {
       .toEqual(['av1', 'hevc', 'vp9'])
     expect(dcCodecsFromCaps(caps(['webrtc'], ['mf-h265-hw'])).size).toBe(0)
     expect(dcCodecsFromCaps(null).size).toBe(0)
+  })
+
+  it('the pill\'s HW/SW on the RTP track: H.264 there is Media Foundation, then OpenH264, so only an `mf` hardware cell reads HW', () => {
+    const caps = (o: Record<string, unknown>) => o as unknown as AgentCapabilities
+    // A Mac: OpenH264 serves the track; VideoToolbox's H.264 serves the data channel and the recorder only.
+    const mac = cellsFromCaps(caps({
+      video_cells: [
+        { codec: 'h264', backend: 'openh264', chroma: ['yuv420'], hw: false },
+        { codec: 'h264', backend: 'videotoolbox', chroma: ['yuv420'], hw: true },
+        { codec: 'hevc', backend: 'videotoolbox', chroma: ['yuv420'], hw: true },
+      ],
+    }))
+    // An agent that sends no cells: its FFmpeg H.264 is a data-channel encoder too.
+    const old = cellsFromCaps(caps({ hw_encoders: ['openh264-sw', 'ffmpeg-h264_vaapi'], transports: ['webrtc', 'data-channel-h264'] }))
+    // Windows with Media Foundation's hardware H.264, from cells or from the legacy names.
+    const mf = cellsFromCaps(caps({
+      video_cells: [
+        { codec: 'h264', backend: 'openh264', chroma: ['yuv420'], hw: false },
+        { codec: 'h264', backend: 'mf', chroma: ['yuv420'], hw: true },
+        { codec: 'hevc', backend: 'mf', chroma: ['yuv420'], hw: true },
+      ],
+    }))
+    const mfLegacy = cellsFromCaps(caps({ hw_encoders: ['openh264-sw', 'mf-h264-hw'] }))
+    // A Media Foundation H.264 the probe found to be software is not hardware.
+    const mfSw = [cell('h264', 'mf', ['yuv420'], false), OPENH264]
+    expect({
+      mac: rtpTrackEncodeHw(mac, 'H264'),
+      old: rtpTrackEncodeHw(old, 'h264'),
+      mf: rtpTrackEncodeHw(mf, 'h264'),
+      mfLegacy: rtpTrackEncodeHw(mfLegacy, 'h264'),
+      mfSw: rtpTrackEncodeHw(mfSw, 'h264'),
+    }).toEqual({ mac: false, old: false, mf: true, mfLegacy: true, mfSw: false })
+    // VP9, AV1 and HEVC read the device's cells as before: every encoder that serves them on the track is hardware.
+    for (const cells of [mac, old, mf, DEVICES.nvenc!.cells, DEVICES.vaapiVp9!.cells, DEVICES.libvpx!.cells, []]) {
+      for (const [name, codec] of [['h265', 'hevc'], ['hevc', 'hevc'], ['av1', 'av1'], ['vp9', 'vp9']] as const) {
+        expect(rtpTrackEncodeHw(cells, name), name).toBe(agentCan(cells, codec, 'yuv420').hw)
+      }
+    }
+    expect(rtpTrackEncodeHw(mac, 'H265')).toBe(true)
+    expect(rtpTrackEncodeHw(DEVICES.libvpx!.cells, 'vp9')).toBe(false)
+    // A codec the stats name that is no cell reads SW.
+    expect(rtpTrackEncodeHw(DEVICES.nvenc!.cells, 'vp8')).toBe(false)
+    expect(rtpTrackEncodeHw(DEVICES.nvenc!.cells, '')).toBe(false)
   })
 
   it('failedCellKeys: a 4:2:0 failure and a ban cover the codec, a 4:4:4 failure its cell only', () => {
@@ -600,9 +713,8 @@ describe('FR-135 R13 — the switch, `roomler-rc-rank-legacy`', () => {
     expect(storedRankLegacy()).toBe(false)
     localStorage.setItem(RANK_LEGACY_STORAGE_KEY, '1')
     expect(storedRankLegacy()).toBe(true)
-    localStorage.setItem(RANK_LEGACY_STORAGE_KEY, ' 1 ')
-    expect(storedRankLegacy()).toBe(true)
-    for (const v of ['0', 'true', 'on', '']) {
+    // Exactly `1`, read as `roomler-rc-h264-rtp` is read: no trim.
+    for (const v of ['0', 'true', 'on', '', ' 1 ', '1 ', ' 1', '01']) {
       localStorage.setItem(RANK_LEGACY_STORAGE_KEY, v)
       expect(storedRankLegacy()).toBe(false)
     }

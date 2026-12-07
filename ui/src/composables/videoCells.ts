@@ -133,6 +133,29 @@ export function agentCan(cells: Cell[], codec: CellCodec, chroma: CellChroma): {
   return { ok: hits.length > 0, hw: hits.some((c) => c.hw) }
 }
 
+/** The pill's HW/SW for a session on the agent's RTP track, from the codec
+ *  its stats name (`h264`, `h265` or `hevc`, `av1`, `vp9`; anything else reads
+ *  SW). Only a cell that serves the track counts. The track's H.264 is Media
+ *  Foundation, then OpenH264 (the agent's `encode/cell_table.rs`: the H.264
+ *  rows whose paths hold `Rtp`), and every FFmpeg H.264 cell serves the data
+ *  channel and the recorder only, so the track's H.264 is hardware only on a
+ *  hardware `mf` cell. HEVC on the track is FFmpeg's hardware cascade, then
+ *  Media Foundation, AV1 is Media Foundation alone, and VP9 never rides it, so
+ *  those read the device's cells as a whole. Pure. */
+export function rtpTrackEncodeHw(cells: Cell[], statsCodec: string): boolean {
+  const lower = statsCodec.toLowerCase()
+  const codec: CellCodec | null = lower === 'h264'
+    ? 'h264'
+    : lower === 'h265' || lower === 'hevc'
+      ? 'hevc'
+      : lower === 'av1' || lower === 'vp9'
+        ? lower
+        : null
+  if (codec === null) return false
+  if (codec === 'h264') return cells.some((c) => c.codec === 'h264' && c.backend === 'mf' && c.hw)
+  return agentCan(cells, codec, 'yuv420').hw
+}
+
 // ── The picker's two axes ──────────────────────────────────────────────────
 
 export const PICKER_CODECS = ['auto', 'av1', 'hevc', 'vp9', 'h264'] as const
@@ -336,7 +359,12 @@ export function codecSelectable(a: Availability, codec: PickerCodec, chroma: Pic
 export function chromaSelectable(a: Availability, codec: PickerCodec, chroma: PickerChroma): CellVerdict {
   if (chroma === 'auto') return { ok: true, reason: 'autoChroma' }
   if (codec === 'auto') {
-    const any = CELL_CODECS.map((c) => a[c][chroma]).find((v) => v.ok)
+    const verdicts = CELL_CODECS.map((c) => a[c][chroma])
+    const any = verdicts.find((v) => v.ok)
+    // FR-135 R13 — before the device record a cell may still exist (an
+    // external page never gets one): say so, not that none does. The legacy
+    // feed never yields `deviceUnknown`.
+    if (!any && verdicts.some((v) => v.reason === 'deviceUnknown')) return { ok: false, reason: 'deviceUnknown' }
     if (!any) return { ok: false, reason: chroma === 'yuv444' ? 'no444Anywhere' : 'no420Anywhere' }
     // Under codec Auto the 4:2:0 entry describes the FORMAT, not whichever codec happened to pass first.
     return chroma === 'yuv420' ? { ok: true, reason: 'chroma420' } : any
@@ -853,9 +881,12 @@ function dcRow(i: RankInputs, codec: CellCodec, chroma: CellChroma): RankRow {
   else if (d.answer !== 'yes') reason = d.reason ?? 'checking'
   else if (i.capsLoaded && hits.length === 0) reason = agentNoReason(codec, chroma)
   else if (i.capsLoaded && !i.dc.has(codec)) reason = AGENT_NO_DC[codec]
-  // Before the device record, 4:4:4 needs proof from both ends: a chroma
-  // mismatch is a black screen.
-  else if (!i.capsLoaded && chroma === 'yuv444') reason = agentNoReason(codec, chroma)
+  // Before the device record (an external page never gets one), 4:4:4 needs
+  // proof from both ends, because a chroma mismatch is a black screen, and so
+  // does H.264 on the data channel, which only some devices send: an explicit
+  // H.264 pick then runs the RTP track, as before R13. The reason names no
+  // device fact the page has not read.
+  else if (!i.capsLoaded && (chroma === 'yuv444' || codec === 'h264')) reason = 'deviceUnknown'
   return reason === null ? { ...row, ok: true, reason: okReason(codec, chroma, encHw) } : { ...row, reason }
 }
 
@@ -978,6 +1009,12 @@ function autoOrder(rows: readonly RankRow[], chroma: PickerChroma, priority: RcP
       const r = dc(codec, ch)
       if (usable(r)) return take(r, '11: the RTP track does not decode here')
     }
+  }
+  // Before the device record every data-channel row is optimistic, and this
+  // order takes none, so the page knows nothing of what the device sends: it
+  // says what this browser lacks, the track's own reason (`browserNoH264`).
+  if (rows.some((r) => r.optimistic)) {
+    return { row: rtp, reason: rtp.reason, rung: '12: before the device record, the RTP track does not decode here' }
   }
   return { row: rtp, reason: 'nothingDecodes', rung: '12: nothing this device sends decodes here' }
 }

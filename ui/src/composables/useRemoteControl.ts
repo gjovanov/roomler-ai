@@ -4581,16 +4581,20 @@ export function storedDcWorker(): boolean {
 /** FR-135 R13 — the per-browser switch back to the codec rank as it was
  *  before R13. `localStorage.setItem('roomler-rc-rank-legacy', '1')`, then
  *  reconnect, restores `pickAutoTransport`, connect's five readings and the
- *  picker's feed from the eager probes, byte for byte. Anything else, no
- *  value, or storage that cannot be read is the one rank over the device's
- *  cells (`rankRows` and `pickRow` in `videoCells.ts`). The transform path is
+ *  picker's feed from the eager probes, byte for byte; a page loaded with it
+ *  set asks none of the one rank's questions (`probeDecodes`). Anything but
+ *  exactly `1`, no value, or storage that cannot be read is the one rank
+ *  over the device's cells (`rankRows` and `pickRow` in `videoCells.ts`). The
+ *  pill's HW/SW and the admin page's codec chips read the cells under both
+ *  (ledger `view:M21`, `view:C18`). The transform path is
  *  the same under both. Read at each connect, and by the picker. Retires with
  *  R13's second PR (ledger `r13:RANK-1`). Pure + exported for tests. */
 export const RANK_LEGACY_STORAGE_KEY = 'roomler-rc-rank-legacy'
 
 export function storedRankLegacy(): boolean {
   try {
-    return (globalThis.localStorage?.getItem(RANK_LEGACY_STORAGE_KEY) ?? '').trim() === '1'
+    // Exactly `1`, as `roomler-rc-h264-rtp` is read (`storedH264Rtp`).
+    return globalThis.localStorage?.getItem(RANK_LEGACY_STORAGE_KEY) === '1'
   } catch {
     return false
   }
@@ -5593,6 +5597,9 @@ export function useRemoteControl(
     // and its ABSENCE is the record of a stall in `requesting`.
     const outcome: RcConnectOutcome = reason === 'first-frame' ? 'first_frame' : reason
     const ua = globalThis.navigator?.userAgent ?? ''
+    const nav = globalThis.navigator as unknown as
+      | { userAgentData?: { mobile?: boolean; platform?: string }; maxTouchPoints?: number }
+      | undefined
     connectTimingUploader.send(snap, {
       tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
       agentOrgId: lastConnectArgs?.orgId ?? null,
@@ -5607,10 +5614,10 @@ export function useRemoteControl(
       rank: rankArm.value,
       decodes: decodeAnswers(decodeTable.value),
       ua: uaFamily(ua),
-      mobile: mobileBrowser(
-        ua,
-        (globalThis.navigator as unknown as { userAgentData?: { mobile?: boolean } } | undefined)?.userAgentData?.mobile,
-      ),
+      // A phone or a tablet: the platform and the touch points tell an
+      // Android tablet's Chrome and an iPad's desktop-class Safari apart;
+      // only the boolean is recorded.
+      mobile: mobileBrowser(ua, nav?.userAgentData?.mobile, nav?.userAgentData?.platform, nav?.maxTouchPoints),
     })
     // FR-22 - tell the OPERATOR, not just the console. A devtools line
     // is invisible during exactly the sessions this exists to explain,
@@ -6616,21 +6623,25 @@ export function useRemoteControl(
     h264High444Supported.value = codec !== null
   })
 
-  /** FR-135 R13 — this browser's twelve decode answers (`probeDecodes`),
-   *  asked once a page, now, so the picker has them before a person opens it.
-   *  `null` until they arrive, which the picker shows as "checking". Asked
-   *  under both arms of `roomler-rc-rank-legacy`, so the `rc.connect` record
-   *  carries them either way; the legacy arm never reads them to decide. */
-  const decodeTable = ref<DecodeTable | null>(null)
-  void probeDecodes().then(
-    (t) => {
-      decodeTable.value = t
-    },
-    () => {},
-  )
   /** FR-135 R13 — which rank this browser runs. Read now for the picker, and
    *  again at each connect. */
   const rankArm = ref<RcRankArm>(storedRankLegacy() ? 'legacy' : 'one')
+  /** FR-135 R13 — this browser's twelve decode answers (`probeDecodes`),
+   *  asked once a page, now, so the picker has them before a person opens it.
+   *  `null` until they arrive, which the picker shows as "checking". Asked
+   *  under the one rank only: a page loaded with `roomler-rc-rank-legacy=1`
+   *  asks none of them (the legacy arm decides from its own probes), and its
+   *  `rc.connect` records carry twelve `U`s. A connect under the one rank asks
+   *  them itself. */
+  const decodeTable = ref<DecodeTable | null>(null)
+  if (rankArm.value === 'one') {
+    void probeDecodes().then(
+      (t) => {
+        decodeTable.value = t
+      },
+      () => {},
+    )
+  }
   /** FR-135 R13 — bumped by each ban this page makes, so the picker reads the
    *  failure it has just learned. */
   const failedCellsSeen = ref(0)
@@ -6661,6 +6672,10 @@ export function useRemoteControl(
         : new Set<string>(),
     }),
   )
+  /** FR-135 R13 — an external page's device, by the key connect files its
+   *  failed cells under (`ext:<code>`, set by `connectExternal`): the page
+   *  reads no device row, so it has no agent id. */
+  const externalDeviceKey = ref<string | null>(null)
   /** FR-135 R13 — the one rank's rows for this device in this browser. */
   const rankRowsNow = computed(() => {
     void failedCellsSeen.value
@@ -6669,7 +6684,8 @@ export function useRemoteControl(
       cells: cellsFromCaps(caps),
       dc: dcCodecsFromCaps(caps),
       table: decodeTable.value,
-      failed: failedCells(agent?.value?.id ?? null),
+      // The key connect reads them under (`codecAgentId`).
+      failed: failedCells(agent?.value?.id ?? externalDeviceKey.value),
       capsLoaded: !!caps,
     })
   })
@@ -8579,6 +8595,16 @@ export function useRemoteControl(
       if (codecAgentId) persistCodecChoice(codecAgentId, choice)
     },
   })
+  // FR-135 R13 — the caption tells what the LAST connect runs instead of the
+  // pick. A new codec, chroma or dial is what the next connect reads, so the
+  // caption no longer describes it; `disconnect` clears it as well.
+  watch(
+    [codecChoice, priority],
+    () => {
+      rankNote.value = null
+    },
+    { flush: 'sync' },
+  )
 
   /** Persist-free twin of the `codecChoice` setter, used ONLY by the
    *  connect-time per-agent restore: writes the four refs directly so a
@@ -12397,7 +12423,11 @@ export function useRemoteControl(
     forgetExternalAuth()
     externalAuth = auth
     const permissions = `VIEW | INPUT | CLIPBOARD | FILES${audioEnabled.value ? ' | AUDIO' : ''}`
-    return connect(`ext:${auth.connectCode}`, permissions, false, undefined)
+    // FR-135 R13 — the key connect remembers this device's failed cells
+    // under; the picker reads them under the same one.
+    const deviceKey = `ext:${auth.connectCode}`
+    externalDeviceKey.value = deviceKey
+    return connect(deviceKey, permissions, false, undefined)
   }
 
   function disconnect() {
@@ -12431,6 +12461,8 @@ export function useRemoteControl(
     // until the next connect() names an agent again.
     codecAgentId = null
     codecUserPickedThisSession = false
+    // FR-135 R13 — the caption describes the session that just ended.
+    rankNote.value = null
     if (sessionId.value && pc) {
       ws.sendRaw({
         t: 'rc:terminate',

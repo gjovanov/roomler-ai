@@ -49,6 +49,7 @@ import type { RcCodecChoice } from '@/composables/useRemoteControl'
 import {
   choiceFromPicker,
   codecSelectable,
+  rememberCellFailure,
   type Availability,
   type CellChroma,
   type CellCodec,
@@ -573,7 +574,35 @@ async function session(set: AnswerSet, caps: AgentCapabilities, choice: RcCodecC
     req: requests[0]!,
     worker: typeof init?.codec === 'string' ? init.codec : null,
     note: p.rc.rankNote.value?.reason ?? null,
+    arm: p.rc.rankArm.value,
   }
+}
+
+/** A row's three picks, as `disagreements` makes them: the row's cell, its
+ *  codec with chroma Auto (when that is another choice), and codec Auto. */
+function choicesOf(row: Row): RcCodecChoice[] {
+  const cellPick = choiceFromPicker(row.codec, row.codec === 'av1' ? 'auto' : row.chroma)
+  const codecPick = choiceFromPicker(row.codec, 'auto')
+  return codecPick !== cellPick ? [cellPick, codecPick, 'auto'] : [cellPick, 'auto']
+}
+
+/** What each of a row's picks asks the agent for and configures the decoder
+ *  with, on one arm of the switch: `preferred_transport` (absent: the RTP
+ *  track), `chroma_pref`, and the decode worker's string. */
+async function sessionsOf(row: Row, set: AnswerSet, arm: Arm) {
+  if (arm === 'legacy') localStorage.setItem('roomler-rc-rank-legacy', '1')
+  else localStorage.removeItem('roomler-rc-rank-legacy')
+  const out: Record<string, { preferred_transport: unknown; chroma_pref: unknown; worker: string | null }> = {}
+  for (const choice of choicesOf(row)) {
+    const s = await session(set, capsOf(row.device), choice)
+    if (s.arm !== arm) throw new Error(`harness: "${choice}" ran the ${s.arm} rank, and this side is the ${arm} one`)
+    out[choice] = {
+      preferred_transport: s.req.preferred_transport ?? null,
+      chroma_pref: s.req.chroma_pref ?? null,
+      worker: s.worker,
+    }
+  }
+  return out
 }
 
 // ── The checks ──────────────────────────────────────────────────────────────
@@ -760,4 +789,120 @@ describe.each([
       }
     })
   }
+})
+
+// The two passes above show each of the other 51 cells agreeing with
+// decodes() under both ranks. This shows each runs the same session under
+// both: every pick asks the agent for the same transport and chroma, and
+// configures the same decoder. Each device here offers one data-channel codec
+// (and the RTP track), so a fallback from one codec to another is not driven.
+describe('FR-135 R13: the 51 cells outside the RED run the same session under both ranks', () => {
+  for (const row of ROWS) {
+    for (const set of SETS) {
+      if ((RED_CELLS[row.id] ?? []).includes(set.id)) continue
+      it(`row ${row.id} on ${set.id}: each pick, the same request and decoder under both`, async () => {
+        standIns(set.a)
+        const one = await sessionsOf(row, set, 'one')
+        const legacy = await sessionsOf(row, set, 'legacy')
+        expect(one, `row ${row.id} on ${set.id}, by pick: the one rank, then the rank before R13`).toEqual(legacy)
+      })
+    }
+  }
+})
+
+describe('FR-135 R13: what the switch and the caption leave behind', () => {
+  const set = SETS.find((s) => s.id === 'chrome-hevc-slow')!
+
+  /** A connect whose pick (HEVC) does not run here: the page says why. */
+  async function noted() {
+    standIns(set.a)
+    const p = page(set, capsOf(DEV.hevc))
+    await settle()
+    p.rc.codecChoice.value = 'hevc'
+    await p.rc.connect(AGENT, PERMS, false, TENANT)
+    await settle()
+    expect(p.rc.rankNote.value?.reason, 'the caption before the change').toBe('browserHevcNotSmooth')
+    return p
+  }
+
+  it('the caption ends with its session: a hang-up clears it', async () => {
+    const p = await noted()
+    p.rc.disconnect()
+    expect(p.rc.rankNote.value).toBeNull()
+  })
+
+  it('the caption ends with a new codec', async () => {
+    const p = await noted()
+    p.rc.codecChoice.value = 'auto'
+    expect(p.rc.rankNote.value).toBeNull()
+  })
+
+  it('the caption ends with a new chroma', async () => {
+    const p = await noted()
+    p.rc.codecChoice.value = 'hevc-420'
+    expect(p.rc.rankNote.value).toBeNull()
+  })
+
+  it('the caption ends with a new dial', async () => {
+    const p = await noted()
+    p.rc.setPriority('smoother')
+    expect(p.rc.rankNote.value).toBeNull()
+  })
+
+  it('a page loaded with the switch set asks none of the one rank\'s questions, and its record says so', async () => {
+    for (const arm of ['legacy', 'one'] as Arm[]) {
+      localStorage.clear()
+      localStorage.setItem('roomler-rc-local-relay', '0')
+      if (arm === 'legacy') localStorage.setItem('roomler-rc-rank-legacy', '1')
+      standIns(SETS[0]!.a)
+      const p = page(SETS[0]!, capsOf(DEV.vp9Sw))
+      const upload = globalThis.fetch as unknown as MockInstance
+      await settle()
+      expect(p.rc.decodeTable.value === null, `${arm}: no table`).toBe(arm === 'legacy')
+      await p.rc.connect(AGENT, PERMS, false, TENANT)
+      await settle()
+      p.rc.disconnect()
+      const records = upload.mock.calls
+        .filter((c) => c[0] === '/api/log/browser')
+        .map((c) => JSON.parse(String((c[1] as RequestInit).body)).lines[0].fields as Msg)
+      expect(records.map((f) => [f.rank, f.decodes]), arm).toEqual([[arm, arm === 'legacy' ? 'U'.repeat(12) : 'Y'.repeat(12)]])
+    }
+  })
+
+  it('an external page reads its remembered failures under the key connect files them under', async () => {
+    const ext = SETS[0]!
+    standIns(ext.a)
+    const mod = loaded.get(ext.id)!
+    setActivePinia(createPinia())
+    const ws = mod.ws.useWsStore()
+    const sent: Msg[] = []
+    ws.sendRaw = (m: unknown) => {
+      sent.push(m as Msg)
+    }
+    ws.onRcMessage = () => () => {}
+    ws.forceRedial = vi.fn()
+    ws.setTenantAffinity = vi.fn()
+    ws.getDialedTid = () => TENANT
+    ws.status = 'connected'
+    globalThis.fetch = vi.fn(async () => ({})) as unknown as typeof fetch
+    // No device row on an external page: the agent stays null.
+    const rc = mod.rc.useRemoteControl(ref<Agent | null>(null), { external: true, userId: () => null })
+    // A 4:4:4 failure connect remembered on an earlier visit: it covers that
+    // cell only, so no ban of the transport stands in for it (a 4:2:0 one
+    // becomes this page's ban at connect). `rememberCellFailure` writes
+    // storage only, so the page's own copy of the module reads it.
+    rememberCellFailure('ext:CODE42', 'vp9', 'yuv444', navigator.userAgent)
+    await settle()
+    // The page does not know its device until the login is handed over.
+    expect(rc.cellVerdicts.value.vp9.yuv444.reason).toBe('deviceUnknown')
+    rc.codecChoice.value = 'vp9-444'
+    await rc.connectExternal({ connectCode: 'CODE42', attemptId: 'attempt-1', appKey: new Uint8Array(32) })
+    await settle()
+    const requests = sent.filter((m) => m.t === 'rc:extauth.session')
+    expect(requests).toHaveLength(1)
+    // Connect skipped the failed cell and says so, and the picker greys it for the same reason.
+    expect([requests[0]!.preferred_transport, requests[0]!.chroma_pref]).toEqual(['data-channel-vp9-444', 'yuv420'])
+    expect(rc.rankNote.value?.reason).toBe('failedBefore')
+    expect(rc.cellVerdicts.value.vp9.yuv444).toMatchObject({ ok: false, reason: 'failedBefore' })
+  })
 })
