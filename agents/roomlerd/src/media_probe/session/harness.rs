@@ -1693,6 +1693,9 @@ async fn a_true_plateau_beside_a_stream_reads_the_link_on_a_spread_path() {
 /// low edge, the link's delivery, 0.95 C or over. A budget end with its low
 /// edge there reads the link as a plateau does: the low edge stands within
 /// 1.15x of W-rate's top, so the scheduler wants no probe after it either.
+/// At a relay least a probe here ends on its budget with a floor that
+/// spreads around (b)'s bar, about one run in six under it by less than
+/// 0.1 % of C, and O35 and P3-4 own the climb's reach (FR-148 D97).
 ///
 /// D96's cost is printed, not asserted: with N's slack over a message's, a
 /// plateau takes about two more rounds, and a probe can spend its padding
