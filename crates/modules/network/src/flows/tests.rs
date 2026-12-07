@@ -997,6 +997,470 @@ async fn a_device_away_is_told_at_the_next_pass() {
     assert_eq!(counters.flows_told.load(Ordering::SeqCst), 1);
 }
 
+// FR-163 — a refused flow's end for a device connected to another pod
+// ([`other_pods`]).
+
+use std::sync::atomic::AtomicBool;
+
+use roomler_ai_mod_fleet::access::ALERT_UNREACHED;
+use serde_json::json;
+
+use super::other_pods::{FlowEndAsk, MAX_FLOWS_PER_ASK, OtherPods, Told, answer_ask};
+
+/// This pod's id in the cells.
+const THIS_POD: &str = "pod-1";
+
+/// One pod: [`Teller`] is its hub, and no device has a presence record, so a
+/// pass asks for none elsewhere.
+impl OtherPods for Teller {
+    fn this_pod(&self) -> &str {
+        THIS_POD
+    }
+
+    fn presence(
+        &self,
+        devices: &[ObjectId],
+    ) -> impl Future<Output = Result<Vec<Option<String>>, String>> + Send {
+        std::future::ready(Ok(vec![None; devices.len()]))
+    }
+
+    fn ask(
+        &self,
+        pod: &str,
+        _ask: &FlowEndAsk,
+    ) -> impl Future<Output = Result<Vec<Told>, String>> + Send {
+        std::future::ready(Err(format!("there is no pod {pod}")))
+    }
+}
+
+/// This pod and the others, answered from memory: this pod's hub (`here`),
+/// each device's presence record, and each other pod's hub, asked with the
+/// bus's own body and answer ([`answer_ask`]). A pod in `silent` does not
+/// answer, and with `presence_fails` the records cannot be read. Every read
+/// and every ask is kept.
+#[derive(Default)]
+struct Pods {
+    here: Teller,
+    records: HashMap<ObjectId, String>,
+    hubs: HashMap<String, Teller>,
+    silent: Mutex<HashSet<String>>,
+    presence_fails: AtomicBool,
+    reads: Mutex<Vec<Vec<ObjectId>>>,
+    asked: Mutex<Vec<(String, FlowEndAsk)>>,
+}
+
+impl Pods {
+    /// Another pod, `pod`, with a hub of its own.
+    fn with_hub(mut self, pod: &str) -> Self {
+        self.hubs.insert(pod.to_string(), Teller::default());
+        self
+    }
+
+    /// `device`'s presence record names `pod`.
+    fn on(mut self, device: ObjectId, pod: &str) -> Self {
+        self.records
+            .insert(device, format!("{pod}/epoch-1/conn-1/1700000000000"));
+        self
+    }
+
+    fn hub(&self, pod: &str) -> &Teller {
+        &self.hubs[pod]
+    }
+
+    /// `pod` stops answering, or answers again.
+    fn silent(&self, pod: &str, silent: bool) {
+        let mut pods = self.silent.lock().unwrap();
+        if silent {
+            pods.insert(pod.to_string());
+        } else {
+            pods.remove(pod);
+        }
+    }
+
+    /// Every ask: the pod, and what it was asked.
+    fn asked(&self) -> Vec<(String, FlowEndAsk)> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// Every read of the records: the devices it read.
+    fn reads(&self) -> Vec<Vec<ObjectId>> {
+        self.reads.lock().unwrap().clone()
+    }
+}
+
+impl FlowTeller for Pods {
+    fn tell_flow_end(
+        &self,
+        agent: ObjectId,
+        tenant: ObjectId,
+        flow: FlowKey,
+    ) -> RcResult<FlowTold> {
+        self.here.tell_flow_end(agent, tenant, flow)
+    }
+}
+
+impl OtherPods for Pods {
+    fn this_pod(&self) -> &str {
+        THIS_POD
+    }
+
+    fn presence(
+        &self,
+        devices: &[ObjectId],
+    ) -> impl Future<Output = Result<Vec<Option<String>>, String>> + Send {
+        self.reads.lock().unwrap().push(devices.to_vec());
+        std::future::ready(if self.presence_fails.load(Ordering::SeqCst) {
+            Err("the presence records could not be read".to_string())
+        } else {
+            Ok(devices
+                .iter()
+                .map(|device| self.records.get(device).cloned())
+                .collect())
+        })
+    }
+
+    fn ask(
+        &self,
+        pod: &str,
+        ask: &FlowEndAsk,
+    ) -> impl Future<Output = Result<Vec<Told>, String>> + Send {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((pod.to_string(), ask.clone()));
+        let answer = if self.silent.lock().unwrap().contains(pod) {
+            Err(format!("{pod} did not answer within the deadline"))
+        } else {
+            match self.hubs.get(pod) {
+                Some(hub) => answer_ask(hub, true, &ask.body())
+                    .and_then(|answer| Told::read_answer(&answer, ask.flows.len())),
+                None => Err(format!("{pod} has no handler")),
+            }
+        };
+        std::future::ready(answer)
+    }
+}
+
+/// A pass whose teller is `pods`: this pod's hub, and the other pods.
+fn pass_over<'a>(
+    pods: &'a Pods,
+    flows: &'a Flows,
+    counters: &'a SshAccessPasses,
+    reader: &'a Reader,
+) -> Pass<'a, Pods, Reader> {
+    Pass {
+        teller: pods,
+        flows,
+        counters,
+        reader,
+        enforced: true,
+    }
+}
+
+/// What the database of every org in `orgs` answers, with no live policy:
+/// each of their flows is refused.
+fn refusing(orgs: &[Org]) -> Reader {
+    let mut reader = Reader::default();
+    for org in orgs {
+        let theirs = org.reader(vec![]);
+        reader.devices.extend(theirs.devices);
+        reader.clients.extend(theirs.clients);
+        reader.members.extend(theirs.members);
+    }
+    reader
+}
+
+/// The lines of `text` that carry `alert = rc_access_unreached`.
+fn unreached_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.contains(ALERT_UNREACHED))
+        .collect()
+}
+
+/// FR-163 — a refused flow's device that is not connected to this pod is
+/// asked for on the pod its presence record names, after the pass's own
+/// tells: one read of the records a pass, and one ask a device and a pass,
+/// naming each refused flow the device is to be told, for the org whose
+/// policies refused it. That pod's hub tells the device once per connection,
+/// and this pod counts each end sent there and writes each flow's line once.
+/// An exit and a device origin, each on a pod of its own, are asked for
+/// alike, and a device connected here is told here.
+#[tokio::test]
+async fn a_device_on_another_pod_is_asked_for_there_once_a_pass_with_all_its_flows() {
+    let (away, here) = (Org::new(), Org::new());
+    let flows = Flows::default();
+    let (sa, sh) = (ObjectId::new(), ObjectId::new());
+    let refused = [(1, false), (2, false), (1, true)];
+    for (flow_id, udp) in refused {
+        flows.record(sa, away.device_session(), flow_id, udp, HOST, PORT);
+    }
+    flows.record(sh, here.client_session(), 1, false, HOST, PORT);
+    let reader = refusing(&[away, here]);
+    let counters = SshAccessPasses::default();
+    let pods = Pods::default()
+        .with_hub("pod-2")
+        .with_hub("pod-3")
+        .on(away.exit, "pod-2")
+        .on(away.device, "pod-3");
+    pods.here.connect(here.exit, true);
+    pods.hub("pod-2").connect(away.exit, true);
+    pods.hub("pod-3").connect(away.device, true);
+    let pass = pass_over(&pods, &flows, &counters, &reader);
+
+    let (sent, lines) = captured(Level::INFO, async {
+        let first = pass
+            .run(flows.rows(Scope::Held), Cause::MemberRemoved)
+            .await;
+        let again = pass.run(flows.rows(Scope::Held), Cause::Recheck).await;
+        [first, again]
+    })
+    .await;
+
+    assert_eq!(
+        sent,
+        [1 + 3 + 3, 0],
+        "the exit here, and the exit and the origin there, each once a connection"
+    );
+    let theirs: HashSet<FlowKey> = refused
+        .into_iter()
+        .map(|(flow_id, udp)| FlowKey {
+            session_id: sa,
+            flow_id,
+            udp,
+        })
+        .collect();
+    let asked = pods.asked();
+    assert_eq!(asked.len(), 4, "one ask a device and a pass: {asked:?}");
+    for (pod, device) in [("pod-2", away.exit), ("pod-3", away.device)] {
+        let asks: Vec<&FlowEndAsk> = asked
+            .iter()
+            .filter(|(p, _)| p == pod)
+            .map(|(_, ask)| ask)
+            .collect();
+        assert_eq!(asks.len(), 2, "{pod} is asked once a pass: {asked:?}");
+        for ask in asks {
+            assert_eq!((ask.tenant, ask.device), (away.tenant, device));
+            assert_eq!(ask.flows.len(), theirs.len(), "{ask:?}");
+            assert_eq!(
+                ask.flows.iter().copied().collect::<HashSet<_>>(),
+                theirs,
+                "each refused flow, in the one ask"
+            );
+        }
+    }
+    let read = vec![away.device.min(away.exit), away.device.max(away.exit)];
+    assert_eq!(
+        pods.reads(),
+        [read.clone(), read],
+        "one read a pass, of the devices not connected here"
+    );
+    assert_eq!(counters.flows_told.load(Ordering::SeqCst), 7);
+    assert_eq!(counters.flows_unsent.load(Ordering::SeqCst), 0);
+    assert_eq!(ended_lines(&lines).len(), 4, "a line a flow: {lines}");
+    assert!(
+        flows.holds(sa, 1, false) && flows.holds(sa, 1, true) && flows.holds(sh, 1, false),
+        "the records stay until a close"
+    );
+}
+
+/// FR-163 — a refused flow's device that is not connected to this pod, whose
+/// presence record is missing, is not a record, or names this pod, is asked
+/// for nowhere: its flow keeps its record, and the next pass after it
+/// connects here tells it.
+#[tokio::test]
+async fn a_device_with_no_record_or_one_naming_this_pod_is_asked_for_nowhere() {
+    let orgs = [Org::new(), Org::new(), Org::new()];
+    let [none, garbled, here] = orgs;
+    let flows = Flows::default();
+    let sessions: Vec<ObjectId> = orgs
+        .iter()
+        .map(|org| {
+            let sid = ObjectId::new();
+            flows.record(sid, org.client_session(), 1, false, HOST, PORT);
+            sid
+        })
+        .collect();
+    let reader = refusing(&orgs);
+    let mut pods = Pods::default().with_hub("pod-2").on(here.exit, THIS_POD);
+    pods.records.insert(garbled.exit, "pod-2".to_string());
+    pods.hub("pod-2").connect(none.exit, true);
+    pods.hub("pod-2").connect(garbled.exit, true);
+    let counters = SshAccessPasses::default();
+    let pass = pass_over(&pods, &flows, &counters, &reader);
+
+    let (sent, text) = captured(
+        Level::DEBUG,
+        pass.run(flows.rows(Scope::Held), Cause::Recheck),
+    )
+    .await;
+
+    assert_eq!(sent, 0);
+    assert!(pods.asked().is_empty(), "asked nowhere: {:?}", pods.asked());
+    assert_eq!(pods.reads().len(), 1, "the records are read once");
+    assert!(unreached_lines(&text).is_empty(), "{text}");
+    assert_eq!(counters.flows_told.load(Ordering::SeqCst), 0);
+    assert!(
+        sessions.iter().all(|sid| flows.holds(*sid, 1, false)),
+        "each flow keeps its record"
+    );
+
+    for org in orgs {
+        pods.here.connect(org.exit, true);
+    }
+    assert_eq!(pass.run(flows.rows(Scope::Held), Cause::Recheck).await, 3);
+    assert!(pods.asked().is_empty());
+}
+
+/// FR-163 — an ask that fails or times out is one WARN a pass for its pod,
+/// with `alert = rc_access_unreached`, the asks it left and their flows, and
+/// the pass asks that pod no more. Records that cannot be read are one WARN a
+/// pass as well. The flows keep their records, and the next pass asks again:
+/// once the pod answers, each device is told.
+#[tokio::test]
+async fn an_ask_that_fails_is_one_warn_a_pass_and_is_asked_again_at_the_next() {
+    let (a, b) = (Org::new(), Org::new());
+    let flows = Flows::default();
+    let (sa, sb) = (ObjectId::new(), ObjectId::new());
+    flows.record(sa, a.client_session(), 1, false, HOST, PORT);
+    flows.record(sa, a.client_session(), 2, false, HOST, PORT);
+    flows.record(sb, b.client_session(), 1, true, HOST, PORT);
+    let reader = refusing(&[a, b]);
+    let pods = Pods::default()
+        .with_hub("pod-2")
+        .on(a.exit, "pod-2")
+        .on(b.exit, "pod-2");
+    pods.hub("pod-2").connect(a.exit, true);
+    pods.hub("pod-2").connect(b.exit, true);
+    let counters = SshAccessPasses::default();
+    let pass = pass_over(&pods, &flows, &counters, &reader);
+
+    pods.silent("pod-2", true);
+    let (sent, text) = captured(
+        Level::WARN,
+        pass.run(flows.rows(Scope::Held), Cause::Recheck),
+    )
+    .await;
+    assert_eq!(sent, 0);
+    let lines = unreached_lines(&text);
+    assert_eq!(lines.len(), 1, "one WARN for the pod: {text}");
+    assert!(
+        lines[0].contains("pod-2") && lines[0].contains("asks=2") && lines[0].contains("flows=3"),
+        "it names the pod, the asks it left and their flows: {text}"
+    );
+    assert_eq!(pods.asked().len(), 1, "the pass asks the pod no more");
+
+    pods.silent("pod-2", false);
+    pods.presence_fails.store(true, Ordering::SeqCst);
+    let (sent, text) = captured(
+        Level::WARN,
+        pass.run(flows.rows(Scope::Held), Cause::Recheck),
+    )
+    .await;
+    assert_eq!(sent, 0);
+    let lines = unreached_lines(&text);
+    assert_eq!(lines.len(), 1, "one WARN for the read: {text}");
+    assert!(
+        lines[0].contains("devices=2") && lines[0].contains("flows=3"),
+        "{text}"
+    );
+    assert_eq!(
+        pods.asked().len(),
+        1,
+        "nothing is asked without the records"
+    );
+    assert!(
+        flows.holds(sa, 1, false) && flows.holds(sa, 2, false) && flows.holds(sb, 1, true),
+        "the flows keep their records"
+    );
+
+    pods.presence_fails.store(false, Ordering::SeqCst);
+    let (sent, text) = captured(
+        Level::WARN,
+        pass.run(flows.rows(Scope::Held), Cause::Recheck),
+    )
+    .await;
+    assert_eq!(sent, 3, "the next pass asks again, and each device is told");
+    assert!(unreached_lines(&text).is_empty(), "{text}");
+    assert_eq!(pods.asked().len(), 3);
+    assert_eq!(counters.flows_told.load(Ordering::SeqCst), 3);
+}
+
+/// FR-163 — the asked pod decides nothing: its answer tells the device each
+/// flow the ask names, through its hub and for the org the ask names, once
+/// per connection, and says what each tell did, in order. It reads nothing.
+/// The hub sends nothing to a connection without the word, and a device not
+/// connected there is answered as away. With `rc.device_access_ends` off
+/// there nothing is told, and a body that is not an ask, or names more than
+/// [`MAX_FLOWS_PER_ASK`] flows, is refused.
+#[test]
+fn the_asked_pod_tells_through_its_hub_and_decides_nothing() {
+    let (tenant, sid) = (ObjectId::new(), ObjectId::new());
+    let (device, quiet, gone) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+    let key = |flow_id, udp| FlowKey {
+        session_id: sid,
+        flow_id,
+        udp,
+    };
+    let flows = vec![key(1, false), key(1, true)];
+    let ask = |device| FlowEndAsk {
+        tenant,
+        device,
+        flows: flows.clone(),
+    };
+    let hub = Teller::default();
+    hub.connect(device, true);
+    hub.connect(quiet, false);
+    let told = |ends: bool, device| {
+        let answer = answer_ask(&hub, ends, &ask(device).body()).expect("an ask is answered");
+        Told::read_answer(&answer, flows.len()).expect("an answer names each flow")
+    };
+
+    assert_eq!(told(true, device), [Told::Sent; 2]);
+    assert_eq!(told(true, device), [Told::Already; 2], "once a connection");
+    assert_eq!(told(true, quiet), [Told::NoVerb; 2]);
+    assert_eq!(told(true, gone), [Told::Away; 2]);
+    let each = |device| flows.iter().map(move |flow| (device, tenant, *flow));
+    let asked: Vec<_> = each(device)
+        .chain(each(device))
+        .chain(each(quiet))
+        .chain(each(gone))
+        .collect();
+    assert_eq!(hub.asked(), asked, "each flow, for the org the ask names");
+
+    assert_eq!(told(false, device), [Told::Off; 2]);
+    let too_many = FlowEndAsk {
+        flows: (0..=MAX_FLOWS_PER_ASK as u32)
+            .map(|flow_id| key(flow_id, false))
+            .collect(),
+        ..ask(device)
+    };
+    for body in [
+        json!({}),
+        json!({ "tenant_id": "not an id", "agent_id": device.to_hex(), "flows": [] }),
+        json!({
+            "tenant_id": tenant.to_hex(),
+            "agent_id": device.to_hex(),
+            "flows": [{ "flow_id": 1 }],
+        }),
+        too_many.body(),
+    ] {
+        assert!(answer_ask(&hub, true, &body).is_err(), "refused: {body}");
+    }
+    assert_eq!(hub.asked(), asked, "nothing more is told");
+
+    assert_eq!(FlowEndAsk::parse(&ask(device).body()), Ok(ask(device)));
+    for answer in [
+        json!({}),
+        json!({ "told": ["sent"] }),
+        json!({ "told": ["sent", "maybe"] }),
+    ] {
+        assert!(
+            Told::read_answer(&answer, flows.len()).is_err(),
+            "no answer: {answer}"
+        );
+    }
+}
+
 /// A resumed session's report is taken only from its exit, of its org, for
 /// a session kept live on this pod, and is recorded under the kept session's
 /// own origin, owner and org.

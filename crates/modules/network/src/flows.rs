@@ -28,11 +28,11 @@
 //!   [`MAX_UNREAD_LINES`] a pass, then one WARN that counts the rest.
 //! * **The end** ([`end_flow`]): a flow the gate refuses is named in
 //!   `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` to its exit, and to its device
-//!   origin, each connected to this pod and advertising `tunnel-flow-end`,
-//!   once per connection ([`Hub::tell_flow_end`]); a new connection is told
-//!   again. The record stays until a close or the session's end takes it out.
-//!   A connection without the word is sent nothing (a DEBUG line). The first
-//!   time this pod tells a flow it writes one INFO line, `rc access ended`.
+//!   origin, each advertising `tunnel-flow-end`, once per connection
+//!   ([`Hub::tell_flow_end`]), on whichever pod holds its socket: this one, or
+//!   the one its presence record names, asked after the pass ([`other_pods`]).
+//!   The record stays until a close or the session's end takes it out. The
+//!   first time a flow is told, this pod writes one INFO line, `rc access ended`.
 //! * **A resumed session** ([`take_report`]): a kept session resumed on this
 //!   pod may have flows this pod never admitted. After `rc:tunnel.resumed`,
 //!   its exit's `rc:tunnel.flows` names them, and they are recorded for the
@@ -55,7 +55,7 @@ use bson::oid::ObjectId;
 use dashmap::DashMap;
 use roomler_ai_mod_fleet::access::{Cause, Ended, ended};
 use roomler_ai_mod_fleet::hub::{FlowKey, FlowTold, Hub};
-use roomler_ai_remote_control::error::Result as RcResult;
+use roomler_ai_remote_control::error::{Error as RcError, Result as RcResult};
 use roomler_ai_remote_control::models::{Agent, TunnelClient};
 use roomler_ai_remote_control::signaling::TunnelFlowReport;
 use roomler_ai_services::dao::base::{DaoError, DaoResult};
@@ -909,9 +909,9 @@ impl FlowTeller for Hub {
     }
 }
 
-/// What a pass works with: who tells the devices, this pod's flow table, the
-/// counters, what it reads with, and the generation test's switch
-/// (`rc.token_generation_check`).
+/// What a pass works with: who tells the devices, here and through the other
+/// pods ([`other_pods`]), this pod's flow table, the counters, what it reads
+/// with, and the generation test's switch (`rc.token_generation_check`).
 pub(crate) struct Pass<'a, T, R> {
     pub teller: &'a T,
     pub flows: &'a Flows,
@@ -920,47 +920,46 @@ pub(crate) struct Pass<'a, T, R> {
     pub enforced: bool,
 }
 
-impl<T: FlowTeller + Sync, R: FlowReader> Pass<'_, T, R> {
-    /// One pass over `rows`: each flow decided again ([`decide`]) and each
-    /// refused one ended ([`end_flow`]). A read that failed is one WARN, with
+impl<T: FlowTeller + other_pods::OtherPods, R: FlowReader> Pass<'_, T, R> {
+    /// One pass over `rows`: each flow decided again ([`decide`]), each refused
+    /// one ended here ([`end_flow`]) and then on the pods that hold its devices
+    /// not connected here ([`Pass::ask_away`]). A failed read is one WARN with
     /// the number of flows it left undecided ([`Unreads`], at most
-    /// [`MAX_UNREAD_LINES`] a pass). Returns how many connections were sent a
-    /// flow end.
+    /// [`MAX_UNREAD_LINES`] a pass). Returns how many connections were sent an end.
     pub(crate) async fn run(&self, rows: Vec<FlowRow>, cause: Cause) -> usize {
         if rows.is_empty() {
             return 0;
         }
         let mut reads = Reads::default();
         reads.read_devices(self.reader, &rows).await;
-        let mut sent = 0;
+        let (mut sent, mut away) = (0, other_pods::Away::default());
         let mut unreads = Unreads::default();
         for row in &rows {
             match decide(row, &mut reads, self.reader, self.enforced).await {
                 FlowDecision::Keep => {}
                 FlowDecision::Unknown(unread) => unreads.count(unread),
                 FlowDecision::End(why) => {
-                    sent += end_flow(self.teller, self.flows, self.counters, row, cause, &why);
+                    sent += end_flow(self, row, cause, &why, &mut away);
                 }
             }
         }
         unreads.say(cause, MAX_UNREAD_LINES);
-        sent
+        sent + self.ask_away(away, cause).await
     }
 }
 
-/// End one refused flow: `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` to its
-/// exit and to its device origin, each when its connection to this hub
-/// advertises `tunnel-flow-end`, once per connection. The INFO line the first
-/// time this pod tells the flow. Returns how many connections were sent it.
-fn end_flow(
-    teller: &impl FlowTeller,
-    flows: &Flows,
-    counters: &SshAccessPasses,
-    row: &FlowRow,
+/// End one refused flow: `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` to its exit
+/// and to its device origin, each when its connection to this hub advertises
+/// `tunnel-flow-end`, once per connection; a device not connected here goes in
+/// `away`, for the pod that holds it. Returns how many connections were sent it.
+fn end_flow<'r, T: FlowTeller, R>(
+    pass: &Pass<'_, T, R>,
+    row: &'r FlowRow,
     cause: Cause,
     why: &str,
+    away: &mut other_pods::Away<'r>,
 ) -> usize {
-    let s = row.session;
+    let (s, counters) = (row.session, pass.counters);
     let flow = row.key();
     let mut devices = vec![s.exit];
     if let Principal::Agent(origin) = s.principal
@@ -970,7 +969,7 @@ fn end_flow(
     }
     let mut sent = 0;
     for device in devices {
-        match teller.tell_flow_end(device, s.policy_tenant, flow) {
+        match pass.teller.tell_flow_end(device, s.policy_tenant, flow) {
             Ok(FlowTold::Sent) => sent += 1,
             Ok(FlowTold::AlreadyTold) => {}
             Ok(FlowTold::NoVerb) => {
@@ -980,6 +979,7 @@ fn end_flow(
                     "rc access: the device does not advertise tunnel-flow-end; it was sent nothing for the flow"
                 );
             }
+            Err(RcError::AgentOffline(_)) => away.add(device, s.policy_tenant, row, why),
             Err(e) => {
                 debug!(
                     agent = %device, session = %row.session_id, flow = row.flow_id, %e,
@@ -990,32 +990,38 @@ fn end_flow(
     }
     if sent > 0 {
         counters.flows_told.fetch_add(sent as u64, Ordering::SeqCst);
-        if flows.first_told(flow) {
-            let dst = format!("{}:{}", row.dst_host, row.dst_port);
-            ended(
-                s.owner,
-                s.exit,
-                Ended::Flow {
-                    session: row.session_id,
-                    flow: row.flow_id,
-                    proto: if row.udp { "udp" } else { "tcp" },
-                    dst: &dst,
-                },
-                cause,
-                why,
-            );
-        }
+        first_end(pass.flows, row, cause, why);
     }
     sent
 }
 
+/// The `rc access ended` line, the first time this pod tells `row`'s flow:
+/// through its own hub ([`end_flow`]) or through another pod's ([`other_pods`]).
+fn first_end(flows: &Flows, row: &FlowRow, cause: Cause, why: &str) {
+    if flows.first_told(row.key()) {
+        let dst = format!("{}:{}", row.dst_host, row.dst_port);
+        ended(
+            row.session.owner,
+            row.session.exit,
+            Ended::Flow {
+                session: row.session_id,
+                flow: row.flow_id,
+                proto: if row.udp { "udp" } else { "tcp" },
+                dst: &dst,
+            },
+            cause,
+            why,
+        );
+    }
+}
+
 /// One flows pass on this pod over `scope`, after network's SSH pass in the
 /// same queued run ([`crate::access`]). Returns how many connections were
-/// sent a flow end.
+/// sent a flow end, here or through another pod.
 pub(crate) async fn pass_here(state: &NetworkState, scope: Scope, cause: Cause) -> usize {
     let rows = state.tunnel_flows.rows(scope);
     Pass {
-        teller: state.fleet.rc_hub.as_ref(),
+        teller: &other_pods::Cluster(state),
         flows: &state.tunnel_flows,
         counters: &state.ssh_access.passes,
         reader: &Primary(state),
@@ -1189,6 +1195,8 @@ fn record_report(
         .count();
     Report::Recorded { recorded, overlong }
 }
+
+pub(crate) mod other_pods;
 
 #[cfg(test)]
 mod tests;
