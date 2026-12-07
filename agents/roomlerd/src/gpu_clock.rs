@@ -426,8 +426,10 @@ fn marker_path() -> Option<PathBuf> {
 }
 
 /// FR-145 P3b-2 — in a process that holds its `service-logs`, the marker is
-/// written there by handle (`logging::held_logs::held_file`); in any other
-/// process, by path, as before.
+/// written there by handle (`logging::held_logs::held_file`). With the switch
+/// on, a marker in the machine folder that no hold covers is not written at
+/// all (`held_logs::not_by_path`). Anywhere else, and with the switch at 0,
+/// by path, as before.
 fn write_marker() {
     let Some(p) = marker_path() else {
         return;
@@ -437,11 +439,16 @@ fn write_marker() {
         let _ = held.write_file(name, b"pinned\n");
         return;
     }
+    #[cfg(windows)]
+    if crate::logging::held_logs::not_by_path(&p) {
+        return;
+    }
     let _ = std::fs::write(p, b"pinned\n");
 }
 
 /// [`write_marker`]'s removal: by handle where the marker is written by
-/// handle, never through a link; by path otherwise.
+/// handle, never through a link; never by path in the machine folder while
+/// the switch is on; by path otherwise.
 fn remove_marker() {
     let Some(p) = marker_path() else {
         return;
@@ -449,6 +456,10 @@ fn remove_marker() {
     #[cfg(windows)]
     if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
         let _ = held.remove_file(name);
+        return;
+    }
+    #[cfg(windows)]
+    if crate::logging::held_logs::not_by_path(&p) {
         return;
     }
     let _ = std::fs::remove_file(p);
@@ -796,6 +807,85 @@ mod tests {
             elsewhere.join(MARKER).is_file(),
             "a marker where the junction leads was removed"
         );
+        println!("{CHECKED}");
+    }
+
+    /// FR-145 P3b-2 — with the switch on, a process that holds no
+    /// `service-logs` never writes or removes the pin's marker in the
+    /// machine folder by path. Here a process with a service role names the
+    /// marker in a stand-in machine folder's `service-logs` and holds none:
+    /// neither that folder nor where a junction at its name leads gets a
+    /// marker, or loses one, and the process says so in one line, once. With
+    /// the switch at 0 the marker goes by path, as before. In a child; no
+    /// elevation.
+    #[cfg(windows)]
+    #[test]
+    fn with_no_hold_the_marker_never_goes_by_path_in_the_machine_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, run_in_child, test_path,
+        };
+        const CASE: &str = "with_no_hold_the_marker_never_goes_by_path_in_the_machine_folder";
+        let Some(Case { dir, elsewhere, .. }) = child(false) else {
+            let test = test_path(module_path!(), CASE);
+            for env in [&[][..], &[("ROOMLERD_MACHINE_TREE_HELD", "0")][..]] {
+                let root = tempfile::tempdir().unwrap();
+                run_in_child(root.path(), &test, env);
+            }
+            return;
+        };
+        crate::logging::set_service_logging(crate::logging::ServiceLogRole::Worker);
+        // The stand-in machine folder's `service-logs`, with no hold. A child
+        // with no role would name its profile's folder instead, so this comes
+        // before any write.
+        assert_eq!(marker_path(), Some(dir.join(MARKER)));
+        let empty = |d: &std::path::Path| std::fs::read_dir(d).unwrap().next().is_none();
+        let switch_off = std::env::var_os("ROOMLERD_MACHINE_TREE_HELD").is_some();
+        std::fs::create_dir(&dir).unwrap();
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
+            .with_target(false)
+            .without_time()
+            .finish();
+        roomler_log_capture::with_default(subscriber, || {
+            if switch_off {
+                write_marker();
+                assert!(dir.join(MARKER).is_file(), "by path, as before");
+                remove_marker();
+                assert!(!dir.join(MARKER).exists(), "removed by path, as before");
+                return;
+            }
+            write_marker();
+            assert!(empty(&dir), "written by path in the machine folder");
+            std::fs::write(dir.join(MARKER), b"pinned\n").unwrap();
+            remove_marker();
+            assert!(
+                dir.join(MARKER).is_file(),
+                "removed by path in the machine folder"
+            );
+            std::fs::remove_file(dir.join(MARKER)).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            roomler_node_core::machine_tree::test_support::junction(&dir, &elsewhere);
+            write_marker();
+            assert!(empty(&elsewhere), "written where the junction leads");
+            std::fs::write(elsewhere.join(MARKER), b"pinned\n").unwrap();
+            remove_marker();
+            assert!(
+                elsewhere.join(MARKER).is_file(),
+                "removed where the junction leads"
+            );
+        });
+        let text = log.text();
+        let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+        if switch_off {
+            assert!(warned.is_empty(), "{text}");
+        } else {
+            assert!(
+                matches!(warned[..], [line] if line.contains(
+                    "nothing is written, renamed or removed by path in the machine folder"
+                )),
+                "one line, once: {text}"
+            );
+        }
         println!("{CHECKED}");
     }
 }

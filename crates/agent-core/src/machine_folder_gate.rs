@@ -195,10 +195,14 @@ type Row = (&'static str, &'static str, &'static [&'static str], Why);
 /// profile with the same code).
 const SWITCH_OR_ELSEWHERE: &str = "with the switch at 0, or for a file outside the machine folder";
 
-/// A `service-logs` writer's by-path branch: in a process that holds the
-/// folder, it writes by handle (`logging::held_logs`).
-const HOLDS_NO_LOGS: &str = "a process that holds no `service-logs`: no service role, the switch \
-                             at 0, or a refused hold, whose logs are in the profile's own folder";
+/// A `service-logs` writer's by-path branch, in the folder `init` opened
+/// (`logging::log_dir`): with the switch on, a process with a service role
+/// holds `service-logs` there and writes by handle (`logging::held_logs`), or,
+/// its hold refused, logs in its profile's folder. So what else it writes by
+/// path is in a profile's log folder, as is the install record's copy there
+/// that a settle rewrites (#3302).
+const HOLDS_NO_LOGS: &str = "a profile's log folder: where a process with no service role logs, \
+                             or one whose hold of `service-logs` was refused";
 
 /// A writer of a file in `service-logs` with no write by path of its own: it
 /// writes through `caps_cache::write_atomic`, whose row is the by-path branch.
@@ -362,6 +366,9 @@ const BY_PATH: &[Row] = &[
         &["fs::write"],
         Why::Switch(HOLDS_NO_LOGS),
     ),
+    // With the switch on, its by-path branch leaves a file in the machine
+    // folder that no hold covers alone (`held_logs::not_by_path`), as the
+    // marker's two below do.
     (
         "agents/roomlerd/src/encode/caps_cache.rs",
         "write_atomic",
@@ -371,7 +378,7 @@ const BY_PATH: &[Row] = &[
             "fs::rename",
             "fs::remove_file",
         ],
-        Why::Switch(HOLDS_NO_LOGS),
+        Why::Switch(SWITCH_OR_ELSEWHERE),
     ),
     (
         "agents/roomlerd/src/post_install.rs",
@@ -410,13 +417,13 @@ const BY_PATH: &[Row] = &[
         "agents/roomlerd/src/gpu_clock.rs",
         "write_marker",
         &["fs::write"],
-        Why::Switch(HOLDS_NO_LOGS),
+        Why::Switch(SWITCH_OR_ELSEWHERE),
     ),
     (
         "agents/roomlerd/src/gpu_clock.rs",
         "remove_marker",
         &["fs::remove_file"],
-        Why::Switch(HOLDS_NO_LOGS),
+        Why::Switch(SWITCH_OR_ELSEWHERE),
     ),
     (
         "agents/roomlerd/src/encode/caps_cache.rs",

@@ -31,12 +31,17 @@
 //! tracing-appender's writer and every other writer by path, as before, with
 //! one WARN that names the switch. A process with no role holds nothing.
 //!
+//! FR-145 P3b-2 — with the switch on, a writer acts in the machine tree only
+//! through a hold: a file there that no hold of this process covers is
+//! neither written, renamed nor removed ([`not_by_path`]).
+//!
 //! The crash recorder's records and its verdicts ledger keep their own walk
 //! (FR-145 P1): already by handle, for each write.
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -291,7 +296,7 @@ pub fn held_dir(dir: &Path) -> Option<&'static HeldLogDir> {
 /// The held folder and the name of `path`, when `path` is a file directly in
 /// the folder this process holds. `None` for any other path, and in a process
 /// that holds none (no role, the switch at `0`, a refused hold): the caller
-/// writes by path, as before.
+/// writes by path, as before, unless [`not_by_path`] says it may not.
 pub fn held_file(path: &Path) -> Option<(&'static HeldLogDir, &str)> {
     let name = path.file_name()?.to_str()?;
     Some((held_dir(path.parent()?)?, name))
@@ -301,6 +306,28 @@ pub fn held_file(path: &Path) -> Option<(&'static HeldLogDir, &str)> {
 fn in_machine_tree(dir: &Path) -> bool {
     crate::appdirs::names_below(dir, &crate::appdirs::machine_program_data())
         .is_some_and(|names| !names.is_empty())
+}
+
+/// FR-145 P3b-2 — the by-path branch of a writer whose `path` no hold covers
+/// ([`held_file`] found none): `true` when FR-145's switch is on and `path` is
+/// in the machine tree ([`in_machine_tree`]). There a file is written, renamed
+/// or removed only through a hold, so the writer does nothing and goes on as
+/// after a failed write. The first such path is said in one WARN a process.
+/// `false` with the switch at `0`, and for a path outside the machine tree (a
+/// person's daemon, a profile's folder): the writer acts by path, as before.
+pub fn not_by_path(path: &Path) -> bool {
+    if !in_machine_tree(path) || crate::machine_tree::held_switch_turned_off_by().is_some() {
+        return false;
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            path = %path.display(),
+            "logging: nothing is written, renamed or removed by path in the machine folder: no \
+             hold of this process covers the file"
+        );
+    }
+    true
 }
 
 /// The day's log of a role process in the machine tree, `dir` held for the
