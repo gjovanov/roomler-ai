@@ -166,8 +166,9 @@ pub struct Given {
     /// of the acknowledgement clock's figures over application-limited
     /// seconds, and in those seconds the opening rate at least, which no
     /// delivery showed. The first round's target, the padding's pace, is a
-    /// quarter above it; neither the pipe nor the slack's message
-    /// ([`Beside::slack`], FR-148 D97) reads it ([`Given::delivered`]).
+    /// quarter above it; neither the pipe, the slack's message
+    /// ([`Beside::slack`], FR-148 D97) nor the low edge ([`Beside::low`])
+    /// reads it ([`Given::delivered`]).
     pub rate_bps: u64,
     /// The session's least acknowledgement delay (`media_inflight::Budget::least`):
     /// every round is judged against it from the first, and a lower sample
@@ -338,10 +339,13 @@ impl Ended {
 /// bytes, the stream's and the padding's together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probed {
-    /// The best whole round's delivery rate, or the run's that stopped it on
-    /// `delay`, as the train's (`Reading::low_bps`). At `plateau`, the most
-    /// a sample proved the link carries (D95's J over the time it stood and
-    /// the path's noise, FR-148 D97); the stream's where none was.
+    /// FR-148 D97 (R16) — the best proof the probe holds, at every end
+    /// ([`Beside::low`]): the most of what a sample proved the link carries
+    /// (D95's J over the time it stood and the path's noise) and what the
+    /// path was shown to deliver (the stream over the clock's newest window,
+    /// or a closed round over its span, each less two messages). Never a
+    /// round's raw delivery, the open train's low edge (`Reading::low_bps`),
+    /// which reads over the link.
     pub low_bps: u64,
     /// The offered rate of the round that pushed back with a standing queue
     /// and delivered less than it was offered; `None` otherwise, on a floor,
@@ -455,9 +459,10 @@ pub struct Beside {
     /// far and the step of its first; and its full judgements in a row.
     full: Option<(u32, Duration)>,
     fulls: u32,
-    /// The plateau's edges, bytes a second: J's best carried rate, and the
-    /// full pipe's offered rate ([`Beside::edge`]).
-    bracket: Option<(u64, u64)>,
+    /// The plateau's high edge, bytes a second: the full pipe's offered rate
+    /// ([`Beside::edge`]), where the pipe's judgement found the plateau. Its
+    /// low edge is every end's ([`Beside::low`]).
+    plateau: Option<u64>,
     /// The J and the F of the pipe's last growth: the pipe is a message and
     /// F times J.
     grown: Option<(u64, (u64, u64))>,
@@ -467,8 +472,8 @@ pub struct Beside {
     /// what the stream delivered over the clock's newest window and what
     /// each closed round delivered over its own span, each less
     /// [`start_pipe`]'s two messages, so the link carries it (C ≥ it). The
-    /// slack's message is timed at it ([`Beside::slack`]); 0 where nothing
-    /// was shown yet.
+    /// slack's message is timed at it ([`Beside::slack`]), and the low edge
+    /// reads it ([`Beside::low`]); 0 where nothing was shown yet.
     shown: u64,
     /// FR-148 D97 — the full-pipe rule ([`Beside::note_round`]): the
     /// delivery over two rounds at the last growth, D (0 before the first
@@ -531,7 +536,7 @@ impl Beside {
             judged: None,
             full: None,
             fulls: 0,
-            bracket: None,
+            plateau: None,
             grown: None,
             noise: given.noise,
             shown,
@@ -621,9 +626,28 @@ impl Beside {
     /// The plateau's high edge for a full pipe of `bytes`, bytes a second:
     /// its offered rate over the least and the slack, the round trip its
     /// samples passed, so a rate the link did not carry. The low edge is
-    /// J's best carried rate ([`Beside::judge`]), which the link did.
+    /// the best proof the probe holds ([`Beside::low`]), a rate the link
+    /// did.
     fn edge(&self, bytes: u64) -> u64 {
         rate(bytes, self.least() + self.slack())
+    }
+
+    /// FR-148 D97 (R16) — the low edge, bytes a second, at every end
+    /// ([`Beside::end`]): the best proof the probe holds, the most of what a
+    /// sample proved the link carries, J's best carried rate, J/(s + N)
+    /// ([`Beside::judge`]), and what the path was shown to deliver, `shown`
+    /// ([`Beside::slack`]): each a rate the link carried (C ≥ it), so their
+    /// most is one. Neither falls, so the low edge only rises, and only by
+    /// proof. Never `Train::best`, the best round's raw delivery: its bytes
+    /// hold the message the bottleneck began before the round's first SACK
+    /// and the one the receiver held at its last, so it is no proof either
+    /// way. On the harness a budget end's low edge read it at 1.003 C under
+    /// D96, over the link; near C, under D97 before this, at 0.943 to
+    /// 0.966 C, where the same probes' J/(s + N) read 0.961 to 0.970 C. Nor
+    /// the rate the probe started from, which no delivery showed
+    /// ([`Given::rate_bps`]). 0 where nothing was shown and no sample came.
+    fn low(&self) -> u64 {
+        self.judged.unwrap_or(0).max(self.shown)
     }
 
     /// D95's slack, the plateau's: what a sample stands over the least with
@@ -739,13 +763,14 @@ impl Beside {
     /// queue, a clean one, tells the pipe has room. True at
     /// [`PLATEAU_ROUNDS`] full judgements in a row while the closed rounds
     /// show the link full ([`FULL_ROUNDS`], [`Beside::note_round`]): the
-    /// plateau, its edges kept, J's best carried rate and the full pipe's
-    /// offered rate. FR-148 D97: the full judgements alone came of frames
-    /// queued behind themselves while the link idled between them; on the
-    /// harness, plateaus in a probe's first three rounds with the link 78 to
-    /// 83 % busy and a high edge of 0.83 to 0.94 C. Where the link has room,
-    /// a round's delivery grows with the probe's offer, so its stall is the
-    /// full pipe's other half.
+    /// plateau, its high edge kept, the full pipe's offered rate
+    /// ([`Beside::edge`]); its low edge is the best proof the probe holds,
+    /// as at every end ([`Beside::low`]). FR-148 D97: the full judgements
+    /// alone came of frames queued behind themselves while the link idled
+    /// between them; on the harness, plateaus in a probe's first three
+    /// rounds with the link 78 to 83 % busy and a high edge of 0.83 to
+    /// 0.94 C. Where the link has room, a round's delivery grows with the
+    /// probe's offer, so its stall is the full pipe's other half.
     fn judge(&mut self, sample: AckSample, at: Duration) -> bool {
         let Some(least) = self.train.min else {
             return false;
@@ -780,8 +805,7 @@ impl Beside {
         if self.fulls < PLATEAU_ROUNDS || self.stalled < FULL_ROUNDS {
             return false;
         }
-        let low = self.judged.unwrap_or(self.start_rate);
-        self.bracket = Some((low, self.edge(pipe).max(low)));
+        self.plateau = Some(self.edge(pipe));
         true
     }
 
@@ -1134,22 +1158,18 @@ impl Beside {
             first_window: 0,
         });
         let floor_only = !ended.is_push_back();
-        let (low_bps, high_bps) = match self.bracket.filter(|_| ended == Ended::Stop(Stop::Plateau))
-        {
-            Some((low, high)) => (low * 8, Some(high * 8)),
-            None => {
-                let low_bps = self.train.best * 8;
-                let high_bps = self
-                    .train
-                    .high
-                    .map(|h| h * 8)
-                    .filter(|&h| !floor_only && h >= low_bps);
-                (low_bps, high_bps)
-            }
+        // FR-148 D97 (R16): one low edge at every end. At `plateau` the high
+        // edge is the full pipe's offer, never under the low; elsewhere the
+        // train's, the offer of the round or the run that pushed back, where
+        // the path pushed back and it passes the low (P-c).
+        let low = self.low();
+        let high = match self.plateau.filter(|_| ended == Ended::Stop(Stop::Plateau)) {
+            Some(edge) => Some(edge.max(low)),
+            None => self.train.high.filter(|&h| !floor_only && h >= low),
         };
         let probed = Probed {
-            low_bps,
-            high_bps,
+            low_bps: low * 8,
+            high_bps: high.map(|h| h * 8),
             ended,
             floor_only,
             void: ended == Ended::Event(Event::Carrier),

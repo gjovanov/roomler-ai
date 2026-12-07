@@ -2333,13 +2333,18 @@ fn a_plateau_waits_for_the_delivery_to_stop_growing() {
 /// round for eight rounds and then holds, the delivery over rounds 8 and 9
 /// is 2.4 % over the one over rounds 7 and 8, under the grain: rounds 9 and
 /// 10 stall by 200 ms, the full judgements made at 80 and 160 ms wait, and
-/// the plateau comes at the third, at 240 ms, with its edges.
+/// the plateau comes at the third, at 240 ms, with its edges. Those rounds
+/// deliver 12,000 B grown to 17,729 B, showing 766,450 B/s at most, under
+/// the full pipe's offer, 1,163,398 B/s, which its full judgements say the
+/// link did not carry. Rounds of twice as much showed 1,652,900 B/s, a link
+/// that carried more than that offer, and since the low edge reads what the
+/// rounds showed (FR-148 D97, R16), the bracket closed on it.
 #[test]
 fn a_plateau_comes_once_the_delivery_stops_growing() {
     let (_, stop) = rounds(|_| (24_000, 10_000), 400);
     let (t, p) = stop.expect("a stop");
     assert_eq!((t, p.ended, p.rounds), (160, Ended::Stop(Stop::Plateau), 8));
-    let (b, stop) = rounds(|k| (grown(k, 8), 10_000), 400);
+    let (b, stop) = rounds(|k| (grown(k, 8) / 2, 10_000), 400);
     let (t, p) = stop.expect("a stop");
     assert_eq!(
         (t, p.ended, p.rounds),
@@ -2586,8 +2591,9 @@ fn ended_as(
 /// each less two messages ([`Beside::note_round`]). Never `Train::best`, the
 /// best round's raw delivery: its bytes hold the message the bottleneck
 /// began before the round's first SACK and the one the receiver held at its
-/// last, so it reads over the link, as a budget end's low edge read
-/// 1.003 C on the harness under D96, where the same probes' proofs read
+/// last, so it is no proof either way. On the harness a budget end's low
+/// edge read it at 1.003 C under D96, over the link; near C, under D97
+/// before this, at 0.943 to 0.966 C, where the same probes' J/(s + N) read
 /// 0.961 to 0.970 C. Here the link is 1,000,000 B/s, C, and its rounds of
 /// 20 ms acknowledge 22,400 B, the link's 20,000 B and the two messages:
 /// 1,120,000 B/s raw (1.12 C), showing C. A probe that ends on its budget,
