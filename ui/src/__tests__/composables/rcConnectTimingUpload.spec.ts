@@ -5,6 +5,8 @@ import { beginAttempt, type RcConnectTiming } from '@/composables/rcConnectTimin
 import {
   buildConnectTimingUpload,
   createConnectTimingUploader,
+  mobileBrowser,
+  uaFamily,
   RC_CONNECT_LOG_TARGET,
   RC_CONNECT_RECORD_VERSION,
   RC_CONNECT_UPLOAD_MAX_PER_MIN,
@@ -78,7 +80,8 @@ describe('FR-22 part 4 — the connect record', () => {
   it('carries the attempt, afterDrop, the outcome, the hidden flag, the ttff and every mark reached', () => {
     const f = buildConnectTimingUpload(painted, ctx(), 0)!.lines[0].fields
     expect(f.v).toBe(RC_CONNECT_RECORD_VERSION)
-    expect(RC_CONNECT_RECORD_VERSION).toBe(2)
+    // 3 since FR-135 R13 (`painted_by`, `pick`, `rank`, `decodes`, `ua`, `mobile`).
+    expect(RC_CONNECT_RECORD_VERSION).toBe(3)
     expect(f.outcome).toBe('first_frame')
     expect(f.attempt).toBe(1)
     expect(f.after_drop).toBe(false)
@@ -282,5 +285,121 @@ describe('FR-22 part 4 — the uploader is best effort by construction', () => {
     } finally {
       globalThis.fetch = saved
     }
+  })
+})
+
+describe('FR-135 R13 — v3: who painted, what ran, which rank, what this browser decodes', () => {
+  const CHROME_WIN =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  const EDGE_WIN = `${CHROME_WIN} Edg/131.0.0.0`
+  const FIREFOX_LINUX = 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0'
+  const SAFARI_MAC =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  const CHROME_IOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1'
+  const CHROME_ANDROID =
+    'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+  const FIREFOX_ANDROID = 'Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0'
+  const IPAD = 'Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
+
+  it('carries the six fields when the session gives them', () => {
+    const f = buildConnectTimingUpload(
+      painted,
+      ctx({ paintedBy: 'dc', pick: 'dc:hevc:yuv444', rank: 'one', decodes: 'YYYYYYYYNNNY', ua: 'chromium', mobile: false }),
+      0,
+    )!.lines[0].fields
+    expect(f.painted_by).toBe('dc')
+    expect(f.pick).toBe('dc:hevc:yuv444')
+    expect(f.rank).toBe('one')
+    expect(f.decodes).toBe('YYYYYYYYNNNY')
+    expect(f.ua).toBe('chromium')
+    expect(f.mobile).toBe(false)
+  })
+
+  it('a `<video>` paint rides the record that closes the attempt, on the RTP row, under either rank', () => {
+    const f = buildConnectTimingUpload(
+      stalledRequesting,
+      ctx({ outcome: 'closed', paintedBy: 'video', pick: 'rtp:h264', rank: 'legacy', decodes: 'NYNNYYNNNNNY' }),
+      0,
+    )!.lines[0].fields
+    expect(f.painted_by).toBe('video')
+    expect(f.pick).toBe('rtp:h264')
+    expect(f.rank).toBe('legacy')
+    expect(f.outcome).toBe('closed')
+  })
+
+  it('omits each one it does not have: absent, never a guess', () => {
+    const f = buildConnectTimingUpload(painted, ctx(), 0)!.lines[0].fields
+    for (const k of ['painted_by', 'pick', 'rank', 'decodes', 'ua', 'mobile']) expect(k in f).toBe(false)
+    const n = buildConnectTimingUpload(
+      painted,
+      ctx({ paintedBy: null, pick: null, rank: null, decodes: null, ua: null, mobile: null }),
+      0,
+    )!.lines[0].fields
+    for (const k of ['painted_by', 'pick', 'rank', 'decodes', 'ua', 'mobile']) expect(k in n).toBe(false)
+  })
+
+  it('takes each by shape, so no free text rides in: no user-agent, no version, no model', () => {
+    const odd = buildConnectTimingUpload(
+      painted,
+      ctx({
+        paintedBy: 'canvas' as never,
+        pick: 'dc:hevc:yuv444 Chrome/131.0',
+        rank: 'beta' as never,
+        decodes: 'YYYYYYYYNNNYY',
+        ua: CHROME_WIN as never,
+        mobile: 'yes' as never,
+      }),
+      0,
+    )!
+    const f = odd.lines[0].fields
+    for (const k of ['painted_by', 'pick', 'rank', 'decodes', 'ua', 'mobile']) expect(k in f).toBe(false)
+    const json = JSON.stringify(odd)
+    expect(json).not.toContain('Chrome/')
+    expect(json).not.toContain('Mozilla')
+    // The other picks are rejected too: a codec or a chroma the cells do not
+    // name, the RTP track with any codec but H.264, the twelve answers in
+    // anything but Y, N and U.
+    for (const pick of ['dc:vp8:yuv420', 'dc:h264:yuv422', 'rtp:vp9', 'webrtc', 'dc:h264']) {
+      expect('pick' in buildConnectTimingUpload(painted, ctx({ pick }), 0)!.lines[0].fields).toBe(false)
+    }
+    for (const decodes of ['yyyyyyyyyyyy', 'YYYYYYYYYYY', 'YYYYYYYYYYYX', '']) {
+      expect('decodes' in buildConnectTimingUpload(painted, ctx({ decodes }), 0)!.lines[0].fields).toBe(false)
+    }
+  })
+
+  it('stays a small record with all six', () => {
+    const body = buildConnectTimingUpload(
+      painted,
+      ctx({ build: 'a8924d0890b924c2', paintedBy: 'transform', pick: 'dc:vp9:yuv420', rank: 'one', decodes: 'UUUUUUUUUUUU', ua: 'other', mobile: true }),
+      0,
+    )!
+    expect(JSON.stringify(body).length).toBeLessThan(1400)
+  })
+
+  it('uaFamily: the engine, every iOS browser is WebKit, and nothing finer', () => {
+    expect(uaFamily(CHROME_WIN)).toBe('chromium')
+    expect(uaFamily(EDGE_WIN)).toBe('chromium')
+    expect(uaFamily(CHROME_ANDROID)).toBe('chromium')
+    expect(uaFamily(FIREFOX_LINUX)).toBe('firefox')
+    expect(uaFamily(FIREFOX_ANDROID)).toBe('firefox')
+    expect(uaFamily(SAFARI_MAC)).toBe('webkit')
+    expect(uaFamily(CHROME_IOS)).toBe('webkit')
+    expect(uaFamily(IPAD)).toBe('webkit')
+    expect(uaFamily('')).toBe('other')
+    expect(uaFamily('curl/8.5.0')).toBe('other')
+  })
+
+  it('mobileBrowser: the browser\'s own hint first, else the user-agent', () => {
+    expect(mobileBrowser(CHROME_WIN)).toBe(false)
+    expect(mobileBrowser(CHROME_ANDROID)).toBe(true)
+    expect(mobileBrowser(FIREFOX_ANDROID)).toBe(true)
+    expect(mobileBrowser(CHROME_IOS)).toBe(true)
+    expect(mobileBrowser(IPAD)).toBe(true)
+    expect(mobileBrowser(SAFARI_MAC)).toBe(false)
+    // Chromium's `userAgentData.mobile` wins where it is given.
+    expect(mobileBrowser(CHROME_ANDROID, false)).toBe(false)
+    expect(mobileBrowser(CHROME_WIN, true)).toBe(true)
+    expect(mobileBrowser(CHROME_WIN, null)).toBe(false)
   })
 })

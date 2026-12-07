@@ -18,6 +18,8 @@
       "label": "Codec",
       "chromaLabel": "Colour detail",
       "appliesNext": "applies on next Connect",
+      "rankNote": "This session runs {ran}: {reason}",
+      "videoTrack": "H.264 on the video track",
       "codecs": {
         "auto": "Auto (recommended)",
         "av1": "AV1",
@@ -55,7 +57,17 @@
         "vp9444hw": "Sharpest text, ~1.5× bitrate — hardware encode (Intel), software decode",
         "failedBefore": "Failed to decode on this browser earlier — retried after a browser or driver update",
         "no444Anywhere": "No 4:4:4 cell exists for this device and browser",
-        "no420Anywhere": "Nothing decodes here"
+        "no420Anywhere": "Nothing decodes here",
+        "checking": "Checking what this browser decodes…",
+        "browserHevcNotSmooth": "This browser decodes HEVC, but not smoothly in hardware",
+        "browserNoVp9Profile0": "This browser can’t decode VP9",
+        "browserVp9Profile0Only": "This browser decodes VP9 profile 0 only (4:2:0)",
+        "browserNoH264": "This browser can’t decode H.264 (in Firefox, the OpenH264 plugin adds it)",
+        "agentNoDcAv1": "This device can’t send AV1 over the data channel",
+        "agentNoDcHevc": "This device can’t send HEVC over the data channel",
+        "agentNoDcVp9": "This device can’t send VP9 over the data channel",
+        "agentNoDcH264": "This device can’t send H.264 over the data channel",
+        "nothingDecodes": "Nothing this device sends decodes in this browser"
       }
     },
     "session": {

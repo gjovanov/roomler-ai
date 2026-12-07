@@ -27,13 +27,28 @@ import {
 import { friendlyExtauthRefusal } from './useExternalLogin'
 import {
   agentOffersDcTransport,
+  availabilityFromRows,
+  cellAvailability,
   cellCodecOfTransport,
   cellKey,
   cellsFromCaps,
+  dcCodecsFromCaps,
+  decodeAnswers,
+  failedCellKeys,
+  pickerFromChoice,
+  pickRow,
+  probeDecodes,
+  rankRows,
   rememberCellFailure,
   rememberedCellFailures,
   resolveChroma,
   transportForSession,
+  type Availability,
+  type CellChroma,
+  type CellCodec,
+  type DecodeTable,
+  type RankPick,
+  type RankTransport,
 } from '@/composables/videoCells'
 import {
   bestClockSample,
@@ -92,7 +107,14 @@ import {
   type RcConnectMark,
   type RcConnectRecorder,
 } from './rcConnectTiming'
-import { createConnectTimingUploader, type RcConnectOutcome } from './rcConnectTimingUpload'
+import {
+  createConnectTimingUploader,
+  mobileBrowser,
+  uaFamily,
+  type RcConnectOutcome,
+  type RcPaintedBy,
+  type RcRankArm,
+} from './rcConnectTimingUpload'
 import { bytesMoving, classifyStall, createDecodeRestartLadder, kfWholeSum, type DecodeRestartStep, type StallClass } from './rcDecodeRestart'
 import { createResumeRecordUploader } from './rcResumeRecord'
 import { createHoldPaintGap, createSessionHold, holdWindowFor, type RcHoldPaintGap, type RcHoldSummary } from './rcSessionHold'
@@ -4556,6 +4578,34 @@ export function storedDcWorker(): boolean {
   return DC_WORKER_DEFAULT
 }
 
+/** FR-135 R13 — the per-browser switch back to the codec rank as it was
+ *  before R13. `localStorage.setItem('roomler-rc-rank-legacy', '1')`, then
+ *  reconnect, restores `pickAutoTransport`, connect's five readings and the
+ *  picker's feed from the eager probes, byte for byte. Anything else, no
+ *  value, or storage that cannot be read is the one rank over the device's
+ *  cells (`rankRows` and `pickRow` in `videoCells.ts`). The transform path is
+ *  the same under both. Read at each connect, and by the picker. Retires with
+ *  R13's second PR (ledger `r13:RANK-1`). Pure + exported for tests. */
+export const RANK_LEGACY_STORAGE_KEY = 'roomler-rc-rank-legacy'
+
+export function storedRankLegacy(): boolean {
+  try {
+    return (globalThis.localStorage?.getItem(RANK_LEGACY_STORAGE_KEY) ?? '').trim() === '1'
+  } catch {
+    return false
+  }
+}
+
+/** FR-135 R13 — why a session does not run what the picker shows, for the
+ *  page to say: the row it runs, and the reason (an i18n key under
+ *  `remote.codec.reason.*`). */
+export interface RcRankNote {
+  transport: RankTransport
+  codec: CellCodec
+  chroma: CellChroma
+  reason: string
+}
+
 /** FR-135 R3 — how long after the worker's first answer the page waits to hear
  *  a moved channel arrived. The worker answers `init-canvas` before it reads
  *  the channel, in the same run of its queue, so this only has to cover a
@@ -5542,6 +5592,7 @@ export function useRemoteControl(
     // and `disconnect`/`failWith` clear `lastConnectArgs` only afterwards -
     // and its ABSENCE is the record of a stall in `requesting`.
     const outcome: RcConnectOutcome = reason === 'first-frame' ? 'first_frame' : reason
+    const ua = globalThis.navigator?.userAgent ?? ''
     connectTimingUploader.send(snap, {
       tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
       agentOrgId: lastConnectArgs?.orgId ?? null,
@@ -5549,6 +5600,17 @@ export function useRemoteControl(
       sessionId: sessionId.value,
       outcome,
       errorCode: attemptErrorCode,
+      // FR-135 R13 (v3) — who painted, what ran, which rank, the twelve
+      // answers, and the browser family only (no user-agent string).
+      paintedBy: sessionPaintedBy,
+      pick: sessionPick,
+      rank: rankArm.value,
+      decodes: decodeAnswers(decodeTable.value),
+      ua: uaFamily(ua),
+      mobile: mobileBrowser(
+        ua,
+        (globalThis.navigator as unknown as { userAgentData?: { mobile?: boolean } } | undefined)?.userAgentData?.mobile,
+      ),
     })
     // FR-22 - tell the OPERATOR, not just the console. A devtools line
     // is invisible during exactly the sessions this exists to explain,
@@ -5878,6 +5940,12 @@ export function useRemoteControl(
         mediaEverFlowed = true
         deadAirStreak.value = 0
         reconnectAttempt.value = 0
+        // FR-135 R13 (v3) — `<video>` marks no first frame of its own: the
+        // track's first media is its paint, and it rides the record that
+        // closes the attempt. A transform or a decode worker says its own.
+        if (sessionPaintedBy === null && sessionDcTransport === null && !webcodecsActive.value) {
+          sessionPaintedBy = 'video'
+        }
       }
       // FR-93 P2d-2 — the first frame ends any wait the agent announced. P5f —
       // the first frame after the notice: one counted with it may predate it.
@@ -6547,6 +6615,77 @@ export function useRemoteControl(
   void isH264High444DecodeSupported().then((codec) => {
     h264High444Supported.value = codec !== null
   })
+
+  /** FR-135 R13 — this browser's twelve decode answers (`probeDecodes`),
+   *  asked once a page, now, so the picker has them before a person opens it.
+   *  `null` until they arrive, which the picker shows as "checking". Asked
+   *  under both arms of `roomler-rc-rank-legacy`, so the `rc.connect` record
+   *  carries them either way; the legacy arm never reads them to decide. */
+  const decodeTable = ref<DecodeTable | null>(null)
+  void probeDecodes().then(
+    (t) => {
+      decodeTable.value = t
+    },
+    () => {},
+  )
+  /** FR-135 R13 — which rank this browser runs. Read now for the picker, and
+   *  again at each connect. */
+  const rankArm = ref<RcRankArm>(storedRankLegacy() ? 'legacy' : 'one')
+  /** FR-135 R13 — bumped by each ban this page makes, so the picker reads the
+   *  failure it has just learned. */
+  const failedCellsSeen = ref(0)
+  /** FR-135 R13 — the cells that failed on real bytes for `agentId` in this
+   *  browser: the remembered ones (FR-77) and this page's bans, read as
+   *  connect has always read them (`failedCellKeys`). */
+  function failedCells(agentId: string | null): Set<string> {
+    const remembered = agentId
+      ? rememberedCellFailures(agentId, globalThis.navigator?.userAgent ?? '')
+      : new Set<string>()
+    return failedCellKeys(remembered, failedDcTransports)
+  }
+  /** FR-135 R13 — the picker's feed before R13, moved here from
+   *  RemoteControl.vue unchanged: what `cellVerdicts` is under the switch. */
+  const legacyCellVerdicts = computed<Availability>(() =>
+    cellAvailability({
+      cells: cellsFromCaps(agent?.value?.capabilities),
+      capsLoaded: !!agent?.value?.capabilities,
+      browser: {
+        av1: av1Supported.value,
+        hevc: hevcSupported.value,
+        hevcRext: hevcRextSupported.value,
+        h264High444: h264High444Supported.value,
+        vp9: vp9_444Supported.value,
+      },
+      failed: agent?.value?.id
+        ? rememberedCellFailures(agent.value.id, globalThis.navigator?.userAgent ?? '')
+        : new Set<string>(),
+    }),
+  )
+  /** FR-135 R13 — the one rank's rows for this device in this browser. */
+  const rankRowsNow = computed(() => {
+    void failedCellsSeen.value
+    const caps = agent?.value?.capabilities
+    return rankRows({
+      cells: cellsFromCaps(caps),
+      dc: dcCodecsFromCaps(caps),
+      table: decodeTable.value,
+      failed: failedCells(agent?.value?.id ?? null),
+      capsLoaded: !!caps,
+    })
+  })
+  /** FR-135 R13 — the picker's verdicts, one per cell. The view binds this;
+   *  connect picks from the same rows (`pickRow`), so a cell the picker offers
+   *  is a cell connect runs. Under the switch it is the feed before R13. */
+  const cellVerdicts = computed<Availability>(() =>
+    rankArm.value === 'legacy' ? legacyCellVerdicts.value : availabilityFromRows(rankRowsNow.value),
+  )
+  /** FR-135 R13 — why the last connect does not run what was chosen, for the
+   *  page to say; `null` when it does (and always under the switch). */
+  const rankNote = ref<RcRankNote | null>(null)
+  /** FR-135 R13 (`rc.connect` v3) — who painted this attempt's first frame,
+   *  and the row it ran (`dc:<codec>:<chroma>` or `rtp:h264`). */
+  let sessionPaintedBy: RcPaintedBy | null = null
+  let sessionPick: string | null = null
 
   /** P1 — latest per-hop diagnostics window from the active decode worker
    *  (null until the first stats window on a DC path). */
@@ -8539,6 +8678,8 @@ export function useRemoteControl(
       if (msg.type === 'first-frame' && typeof msg.width === 'number' && typeof msg.height === 'number') {
         mediaIntrinsicW.value = msg.width
         mediaIntrinsicH.value = msg.height
+        // FR-135 R13 (v3) — the transform's reach is what its retirement waits on.
+        sessionPaintedBy ??= 'transform'
         markConnect('first_frame')
         logConnectTiming('first-frame')
         // FR-130 P2 — what the decoder says it produced (P3 reads it per session).
@@ -9054,6 +9195,7 @@ export function useRemoteControl(
       mediaIntrinsicW.value = msg.width
       mediaIntrinsicH.value = msg.height
       dcFramesDecoded.value = Math.max(dcFramesDecoded.value, 1)
+      sessionPaintedBy ??= 'dc'
       markConnect('first_frame')
       logConnectTiming('first-frame')
       // rc.100 - the worker reports the size it paints as width/height and
@@ -9231,6 +9373,8 @@ export function useRemoteControl(
     if (codecAgentId && failedCodec) {
       rememberCellFailure(codecAgentId, failedCodec, sessionCellChroma, globalThis.navigator?.userAgent ?? '')
     }
+    // FR-135 R13 — the picker reads the ban too (`failedCells`).
+    failedCellsSeen.value++
   }
 
   function stopDcPath() {
@@ -10399,6 +10543,9 @@ export function useRemoteControl(
     // exactly the case that reproduced with no snackbar.
     connectTiming = beginAttempt(reconnectAttempt.value + 1, sessionEverPainted)
     attemptErrorCode = null
+    // FR-135 R13 (v3) — each attempt says its own row and its own painter.
+    sessionPaintedBy = null
+    sessionPick = null
     armVisibilityTiming()
     // Per-ATTEMPT, not per-user-connect: each retry has to earn "media
     // flowed" again, otherwise one good session would excuse every frameless
@@ -11693,7 +11840,56 @@ export function useRemoteControl(
         `[rc] ${videoTransport.value} not advertised by this agent — running the auto rank for this session.`,
       )
     }
-    if (sessionTransport === 'auto') {
+    // FR-135 R13 — one rank over the device's cells: the picker's rows, so a
+    // pick the picker offers is the pick that runs, and the row carries the
+    // decoder's string and the request's chroma. Under this browser's
+    // `roomler-rc-rank-legacy=1` the readings below run as they always have.
+    const rankLegacy = storedRankLegacy()
+    rankArm.value = rankLegacy ? 'legacy' : 'one'
+    rankNote.value = null
+    let rankPick: RankPick | null = null
+    if (!rankLegacy) {
+      // Awaited whole, as the legacy probes are, so the rank never reads a
+      // pending answer.
+      const table = await probeDecodes()
+      decodeTable.value = table
+      const rankCaps = agent?.value?.capabilities
+      const chosen = pickerFromChoice(codecChoice.value)
+      rankPick = pickRow(
+        rankRows({
+          cells: cellsFromCaps(rankCaps),
+          dc: dcCodecsFromCaps(rankCaps),
+          table,
+          failed: failedCells(codecAgentId),
+          capsLoaded: !!rankCaps,
+        }),
+        {
+          codec: chosen.codec,
+          chroma: chosen.chroma,
+          priority: priority.value,
+          // `roomler-rc-h264-rtp` maps a plain H.264 pick to the track.
+          rtpOnly: sessionTransport === 'webrtc',
+        },
+      )
+      const row = rankPick.row
+      if (row.transport !== 'webrtc') {
+        preferredTransport = row.transport
+        // The request's chroma is the row's, sent where it always has been:
+        // always for VP9, and for HEVC and H.264 at 4:4:4.
+        if (row.codec === 'vp9') chromaOverride = row.chroma
+        hevcRextPick = row.codec === 'hevc' && row.chroma === 'yuv444'
+        h264_444Pick = row.codec === 'h264' && row.chroma === 'yuv444'
+        if (row.codec === 'h264') h264DcCodec = row.string
+      }
+      viewerDecodeHw.value = row.decHw
+      console.info(
+        `[rc] one rank → ${row.transport === 'webrtc' ? 'webrtc' : `${row.transport} ${row.chroma} ${row.string}`} (rung ${rankPick.rung})`,
+      )
+      if (rankPick.reason) {
+        rankNote.value = { transport: row.transport, codec: row.codec, chroma: row.chroma, reason: rankPick.reason }
+        console.info(`[rc] the session does not run the pick (${codecChoice.value}): ${rankPick.reason}`)
+      }
+    } else if (sessionTransport === 'auto') {
       // rc.190 (A3) — HW×HW auto-rank. A codec is only smooth when it's
       // hardware on BOTH ends (field: VP9 is SW-encoded on non-Intel
       // hosts; HEVC/AV1 can be SW-decoded on weak viewers). Cross the
@@ -12023,7 +12219,11 @@ export function useRemoteControl(
     // an agent with a plan says so, and `onMediaPlan` shows the track (FR-135 R2).
     // FR-135 R3 — one worker for every DC transport; what differs is the
     // codec string and the name the path goes by (`DcPathLabel`).
-    if (preferredTransport === 'data-channel-vp9-444') {
+    if (rankPick && preferredTransport !== null && rankPick.row.string !== null) {
+      // FR-135 R13 — the row's string: the profile the worker configures is
+      // the chroma the request asks for, by construction.
+      startDcPath(preferredTransport === 'data-channel-hevc' ? 'hevc' : 'vp9-444', rankPick.row.string, preferredTransport)
+    } else if (preferredTransport === 'data-channel-vp9-444') {
       // rc.190 - when the pick forced 4:2:0 (auto-rank / HEVC fallback),
       // configure the worker for profile 0 explicitly so the codec
       // string matches the bitstream the agent will emit, instead of
@@ -12111,6 +12311,9 @@ export function useRemoteControl(
           : preferredTransport === 'data-channel-h264' && h264_444Pick
             ? 'yuv444'
             : 'yuv420'
+    // FR-135 R13 (`rc.connect` v3) — the row this attempt runs, under either rank.
+    const pickedCodec = cellCodecOfTransport(preferredTransport)
+    sessionPick = pickedCodec ? `dc:${pickedCodec}:${sessionCellChroma}` : 'rtp:h264'
     if (preferredTransport) {
       requestPayload.preferred_transport = preferredTransport
       // rc.62 — chroma_pref is only meaningful on the
@@ -14737,6 +14940,14 @@ export function useRemoteControl(
      *  preferredCodec+renderPath). Read for the picker's value; assign to
      *  apply a choice. Replaces the 4 transport toggles + 2 dropdowns. */
     codecChoice,
+    /** FR-135 R13 — the picker's verdicts, one per cell, from the rows connect
+     *  picks from (the feed before R13 under `roomler-rc-rank-legacy=1`); the
+     *  arm in force; why the last connect does not run the pick; and this
+     *  browser's twelve decode answers. */
+    cellVerdicts,
+    rankArm,
+    rankNote,
+    decodeTable,
     /** loopback-TURN corp-relay opt-in (Phase 2, default OFF) + its setter.
      *  When on, `connect()` probes the local agent's loopback TURN and relays
      *  through it — bypasses the capped far-coturn relay on corp networks. */

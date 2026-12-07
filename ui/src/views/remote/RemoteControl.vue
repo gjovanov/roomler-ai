@@ -1723,6 +1723,15 @@
               data-testid="rc-picker-chroma"
             />
           </div>
+          <!-- FR-135 R13 — the session runs something other than the pick:
+               say what, and why, instead of a console line. -->
+          <div
+            v-if="rankNoteText"
+            class="text-caption text-medium-emphasis mt-n2 mb-4 ml-1"
+            data-testid="rc-rank-note"
+          >
+            {{ rankNoteText }}
+          </div>
           <v-select
             v-model="resolutionPresetValue"
             :items="resolutionOptions"
@@ -2621,14 +2630,14 @@ import { createLatest } from '@/composables/remoteDirListing'
 import {
   PICKER_CHROMAS,
   PICKER_CODECS,
-  cellAvailability,
+  agentCan,
   cellsFromCaps,
   choiceFromPicker,
   chromaSelectable,
   codecSelectable,
   pickerFromChoice,
-  rememberedCellFailures,
   type Availability,
+  type CellCodec,
   type PickerChroma,
   type PickerCodec,
 } from '@/composables/videoCells'
@@ -3725,8 +3734,9 @@ const isWebCodecsRender = computed<boolean>(() => rc.webcodecsActive.value)
 
 // FR-77 — what the AGENT can encode is read through the ONE cell derivation
 // (`cellsFromCaps`: the agent's `video_cells`, or the legacy fields for an
-// older agent) inside `cellAvail` below; the per-codec computeds this used to
-// carry are gone with the single-axis picker.
+// older agent) inside the composable's `cellVerdicts`, which `cellAvail` below
+// binds; the per-codec computeds this used to carry are gone with the
+// single-axis picker.
 // Opt-in "receive host audio" toggle. Same "takes effect on next
 // Connect" shape as the transport toggles above (the recvonly audio
 // transceiver + `audio_enabled` request flag are fixed at offer time),
@@ -4143,27 +4153,22 @@ const codecChoice = rc.codecChoice
 // `vp9_444Supported`); an unsupported choice is disabled with the reason as a
 // subtitle. `props` is spread onto the v-list-item Vuetify renders.
 // FR-77 — the validity matrix behind the two dropdowns: the agent's cells
-// (one derivation for new and old agents) crossed with this browser's decode
-// probes and the decode failures remembered for this device. 4:2:0 cells stay
-// optimistic until the device record arrives (connect() holds the pick to that
-// record, #3167); every 4:4:4 cell demands proof from both ends, because a
-// chroma mismatch is a black screen.
-const cellAvail = computed<Availability>(() =>
-  cellAvailability({
-    cells: cellsFromCaps(agent.value?.capabilities),
-    capsLoaded: !!agent.value?.capabilities,
-    browser: {
-      av1: rc.av1Supported.value,
-      hevc: rc.hevcSupported.value,
-      hevcRext: rc.hevcRextSupported.value,
-      h264High444: rc.h264High444Supported.value,
-      vp9: rc.vp9_444Supported.value,
-    },
-    failed: agent.value?.id
-      ? rememberedCellFailures(agent.value.id, globalThis.navigator?.userAgent ?? '')
-      : new Set<string>(),
-  }),
-)
+// (one derivation for new and old agents) crossed with what this browser
+// decodes and the decode failures remembered for this device. 4:2:0 cells stay
+// optimistic until the device record arrives; every 4:4:4 cell demands proof
+// from both ends, because a chroma mismatch is a black screen. FR-135 R13 —
+// the composable builds it from the same rows connect picks from (`rankRows`),
+// so a cell offered here is a cell connect runs.
+const cellAvail = computed<Availability>(() => rc.cellVerdicts.value)
+/** FR-135 R13 — what the last connect runs instead of the pick, and why. */
+const rankNoteText = computed(() => {
+  const n = rc.rankNote.value
+  if (!n) return ''
+  const ran = n.transport === 'webrtc'
+    ? t('remote.codec.videoTrack')
+    : `${t(`remote.codec.codecs.${n.codec}`)} · ${t(`remote.codec.chromas.${n.chroma}`)}`
+  return t('remote.codec.rankNote', { ran, reason: t(`remote.codec.reason.${n.reason}`) })
+})
 /** The codec axis, written through to the stored choice with the chroma
  *  axis left as it is (and vice versa), so both persist per agent exactly as
  *  the single choice did. */
@@ -4833,13 +4838,20 @@ const statsCodecLabel = computed(() => {
   const display = lower
     .replace(/^h(\d{3})$/, (_m, n) => `H.${n}`)
     .toUpperCase()
-  // Guess HW/SW from the agent's caps if available; default to SW
-  // (the safe assumption — reporting HW when uncertain would
-  // mislead the operator about latency expectations).
-  const enc = agent.value?.capabilities?.hw_encoders ?? []
-  const hasHw = enc.some(
-    (e) => e.toLowerCase().includes(lower) && e.toLowerCase().includes('-hw'),
-  )
+  // HW/SW from the device's cells (FR-135 R13: the one reading of what a
+  // device encodes, `cellsFromCaps`, where an encoder name read SW for every
+  // FFmpeg hardware encoder); SW for a codec it has no hardware cell for, or
+  // one the stats name that is no cell (the safe assumption: reporting HW
+  // when uncertain would mislead the operator about latency expectations).
+  const cellCodec: CellCodec | null = lower === 'h264'
+    ? 'h264'
+    : lower === 'h265' || lower === 'hevc'
+      ? 'hevc'
+      : lower === 'av1' || lower === 'vp9'
+        ? lower
+        : null
+  const hasHw = cellCodec !== null
+    && agentCan(cellsFromCaps(agent.value?.capabilities), cellCodec, 'yuv420').hw
   return `${display} ${hasHw ? 'HW' : 'SW'}`
 })
 const statsBitrateLabel = computed(() => {
