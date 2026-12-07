@@ -431,12 +431,13 @@ fn holds(meta: &syn::Meta, build: Build) -> Holds {
             }
         }
         syn::Meta::List(list) => {
-            let nested: Vec<Holds> = list
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )
-                .map(|p| p.iter().map(|m| holds(m, build)).collect())
-                .unwrap_or_default();
+            // A list the parser cannot read may hold: what it gates is read.
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return Holds::Maybe;
+            };
+            let nested: Vec<Holds> = nested.iter().map(|m| holds(m, build)).collect();
             if list.path.is_ident("not") {
                 match nested.first() {
                     Some(Holds::Yes) => Holds::No,
@@ -467,7 +468,8 @@ fn holds(meta: &syn::Meta, build: Build) -> Holds {
 }
 
 /// Is the thing these attributes sit on compiled into `build`? What the gate
-/// cannot tell (a feature) is: looking at too much is the safe side.
+/// cannot tell (a feature, a `cfg` it cannot read) is: looking at too much is
+/// the safe side.
 pub(super) fn compiled(attrs: &[syn::Attribute], build: Build) -> bool {
     attrs.iter().all(|attr| {
         !attr.path().is_ident("cfg")

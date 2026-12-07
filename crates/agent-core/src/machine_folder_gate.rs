@@ -12,7 +12,8 @@
 //! daemon, Setup and the per-Machine package's custom actions compiles, with
 //! every package of this repository each of them links ([`ROOTS`], walked as
 //! [`crate::folder_gate`] walks the daemon). Code behind `cfg(test)` or the
-//! `test-fixtures` feature is not read.
+//! `test-fixtures` feature is not read. A `cfg` the gate cannot read counts
+//! as compiled.
 //!
 //! **What acts on the machine folder**: a function, `const` or `static`
 //! whose body names it:
@@ -34,9 +35,13 @@
 //!
 //! **What counts as a write by path**: a call of one of [`FS_WRITES`] in
 //! `std::fs` or `tokio::fs`, one of [`TYPE_WRITES`] (`File::create`,
-//! `OpenOptions::new`, …), `machine_tree::create_fresh`, or one of the Win32
-//! calls in [`OS_WRITES`]; called, or passed as a value; by its path, imported
-//! by name, or renamed; in a macro's arguments too.
+//! `OpenOptions::new`, `DirBuilder::new`, `tempfile`'s
+//! `Builder::tempdir_in` and `NamedTempFile::persist`, …),
+//! `machine_tree::create_fresh`, or one of the Win32 calls in
+//! [`OS_WRITES`]; called, or passed as a value; by its path, imported by
+//! name, or renamed; and a call of a method of [`METHOD_WRITES`]
+//! (`.tempdir_in`, `.persist`, …), whatever its receiver; in a macro's
+//! arguments too.
 //!
 //! **The rule**: outside [`HELD`], such a function makes no write by path,
 //! or exactly the writes its row names, each row with its reason ([`Why`]).
@@ -51,8 +56,10 @@
 //! path that no row names (the rows name every such function known); a path
 //! that reaches a write through a method (`tree.folder()`: a parser does not
 //! know a receiver's type) or through a helper of a helper that is not a
-//! function returning a path; and a process the roots do not link, such as
-//! the tray, which runs as the signed-in person.
+//! function returning a path; a write by a method whose name many types
+//! share (`open`, `create`) on an `OpenOptions` or a `DirBuilder` made in
+//! another function; and a process the roots do not link, such as the tray,
+//! which runs as the signed-in person.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -109,22 +116,50 @@ const FS_WRITES: &[&str] = &[
 
 /// A type's or a crate's calls that open, make or place an entry by its path:
 /// `std`'s, `tempfile`'s, and `tracing_appender`'s rolling log, which opens
-/// each of its files by path.
+/// each of its files by path. A builder whose last call takes the path
+/// (`OpenOptions`, `DirBuilder`) counts where it is made.
 const TYPE_WRITES: &[(&str, &str)] = &[
     ("File", "create"),
     ("File", "create_new"),
     ("File", "options"),
     ("OpenOptions", "new"),
+    ("DirBuilder", "new"),
+    ("DirBuilder", "create"),
     ("NamedTempFile", "new_in"),
+    ("NamedTempFile", "with_prefix_in"),
+    ("NamedTempFile", "with_suffix_in"),
+    ("NamedTempFile", "persist"),
+    ("NamedTempFile", "persist_noclobber"),
+    ("TempPath", "persist"),
+    ("TempPath", "persist_noclobber"),
     ("TempDir", "new_in"),
+    ("TempDir", "with_prefix_in"),
+    ("TempDir", "with_suffix_in"),
+    ("SpooledTempFile", "new_in"),
+    ("Builder", "tempfile_in"),
+    ("Builder", "tempdir_in"),
+    ("Builder", "make_in"),
     ("tempfile", "tempfile_in"),
     ("tempfile", "tempdir_in"),
+    ("tempfile", "spooled_tempfile_in"),
     ("RollingFileAppender", "builder"),
     ("RollingFileAppender", "new"),
     ("rolling", "daily"),
     ("rolling", "hourly"),
     ("rolling", "minutely"),
     ("rolling", "never"),
+];
+
+/// `tempfile`'s methods that make or place an entry by a path they are
+/// given: its `Builder`'s, and the `persist` of a `NamedTempFile` or a
+/// `TempPath`. A parser does not know a receiver's type, so a method of one
+/// of these names is one, named `.<name>`.
+const METHOD_WRITES: &[&str] = &[
+    "tempfile_in",
+    "tempdir_in",
+    "make_in",
+    "persist",
+    "persist_noclobber",
 ];
 
 /// The Win32 calls that create, open to write, rename, copy, remove, link or
@@ -700,14 +735,16 @@ struct Item {
     writes: Vec<(String, String)>,
 }
 
-/// What a file's `use` items rename, and what they bring in from a module
-/// named `fs`.
+/// What a file's `use` items rename, and the modules the names they bring in
+/// come from.
 #[derive(Default)]
 struct Imports {
     /// `alias → name`, for each `use … as alias`.
     renamed: BTreeMap<String, String>,
-    /// The names (as the file writes them) imported from a module `fs`.
-    from_fs: BTreeSet<String>,
+    /// `name → modules`: the modules a name (as the file writes it) is
+    /// imported from, so `fs`'s `write` or `tempfile`'s `tempfile_in`,
+    /// imported by name, is the write it names.
+    from: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Imports {
@@ -724,7 +761,6 @@ impl Imports {
     }
 
     fn tree(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
-        let from_fs = prefix.last().is_some_and(|m| m == "fs");
         match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
@@ -732,19 +768,20 @@ impl Imports {
                 prefix.pop();
             }
             syn::UseTree::Group(g) => g.items.iter().for_each(|t| self.tree(t, prefix)),
-            syn::UseTree::Name(n) => {
-                if from_fs {
-                    self.from_fs.insert(n.ident.to_string());
-                }
-            }
+            syn::UseTree::Name(n) => self.imported(n.ident.to_string(), prefix),
             syn::UseTree::Rename(r) => {
                 let alias = r.rename.to_string();
-                if from_fs {
-                    self.from_fs.insert(alias.clone());
-                }
+                self.imported(alias.clone(), prefix);
                 self.renamed.insert(alias, r.ident.to_string());
             }
             syn::UseTree::Glob(_) => {}
+        }
+    }
+
+    /// `name`, as the file writes it, comes from the module `prefix` ends in.
+    fn imported(&mut self, name: String, prefix: &[String]) {
+        if let Some(module) = prefix.last() {
+            self.from.entry(name).or_default().insert(module.clone());
         }
     }
 
@@ -765,8 +802,14 @@ impl Imports {
         match resolved.as_slice() {
             [] => None,
             [one] => {
-                if self.from_fs.contains(&path[0]) && FS_WRITES.contains(&one.as_str()) {
-                    Some(format!("fs::{one}"))
+                let module = self.from.get(&path[0]).and_then(|modules| {
+                    modules.iter().find(|module| {
+                        module.as_str() == "fs" && FS_WRITES.contains(&one.as_str())
+                            || TYPE_WRITES.contains(&(module.as_str(), one.as_str()))
+                    })
+                });
+                if let Some(module) = module {
+                    Some(format!("{module}::{one}"))
                 } else if OS_WRITES.contains(&one.as_str()) || one == CREATE_FRESH {
                     Some(one.clone())
                 } else {
@@ -884,6 +927,13 @@ impl Body<'_> {
         }
     }
 
+    /// A call of the method `name`: one of [`METHOD_WRITES`] is a write.
+    fn method(&mut self, name: &str) {
+        if METHOD_WRITES.contains(&name) {
+            self.writes.push((format!(".{name}"), name.to_owned()));
+        }
+    }
+
     fn literal(&mut self, lit: &syn::Lit) {
         if let syn::Lit::Str(text) = lit
             && self.names.is_none()
@@ -893,8 +943,8 @@ impl Body<'_> {
         }
     }
 
-    /// A macro's tokens, which the parser leaves unparsed: every literal, and
-    /// every path not after a `.`.
+    /// A macro's tokens, which the parser leaves unparsed: every literal,
+    /// every path not after a `.`, and every method called.
     fn tokens(&mut self, tokens: TokenStream) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut at = 0;
@@ -919,10 +969,14 @@ impl Body<'_> {
                         }
                         at += 3;
                     }
+                    let called = matches!(tokens.get(at + 1), Some(TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
                     if !method {
-                        let called = matches!(tokens.get(at + 1), Some(TokenTree::Group(g))
-                            if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
                         self.path(&path, called);
+                    } else if let [name] = path.as_slice()
+                        && called
+                    {
+                        self.method(name);
                     }
                 }
             }
@@ -973,6 +1027,7 @@ impl<'ast> Visit<'ast> for Body<'_> {
     }
     fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
         if product(&i.attrs) {
+            self.method(&i.method.to_string());
             visit::visit_expr_method_call(self, i);
         }
     }
@@ -1564,6 +1619,123 @@ fn the_gate_sees_each_write_by_path_in_the_machine_folder() {
             "fs::write",
             "b::w",
         ),
+        // `std::fs::DirBuilder`, made and used in one chain, and its
+        // `create` called by its type.
+        (
+            "fn f() {\n    let d = machine_global_dir();\n    std::fs::DirBuilder::new().recursive(true).create(d);\n}\n",
+            3,
+            "DirBuilder::new",
+            "f",
+        ),
+        (
+            "use std::fs::DirBuilder;\nfn f(b: &DirBuilder) {\n    let d = machine_global_dir();\n    DirBuilder::create(b, d);\n}\n",
+            4,
+            "DirBuilder::create",
+            "f",
+        ),
+        // `tempfile`'s: its `Builder`'s calls in a chain, on a variable and
+        // by its type; a `NamedTempFile` or a `TempPath` persisted, by a
+        // method and by its type; one made in a folder with a prefix or a
+        // suffix; a function of it imported by name; a spooled one; a method
+        // in a macro's arguments.
+        (
+            "fn f() {\n    let d = machine_global_dir();\n    tempfile::Builder::new().prefix(\"x\").tempdir_in(d);\n}\n",
+            3,
+            ".tempdir_in",
+            "f",
+        ),
+        (
+            "fn f() {\n    let b = tempfile::Builder::new();\n    b.tempfile_in(service_log_dir());\n}\n",
+            3,
+            ".tempfile_in",
+            "f",
+        ),
+        (
+            "fn f(b: &Builder) {\n    let d = machine_global_dir();\n    b.make_in(d, |p| File::open(p));\n}\n",
+            3,
+            ".make_in",
+            "f",
+        ),
+        (
+            "fn f(b: &tempfile::Builder) {\n    tempfile::Builder::tempdir_in(b, machine_global_dir());\n}\n",
+            2,
+            "Builder::tempdir_in",
+            "f",
+        ),
+        (
+            "fn f(t: NamedTempFile) {\n    t.persist(machine_global_dir().join(\"x\"));\n}\n",
+            2,
+            ".persist",
+            "f",
+        ),
+        (
+            "fn f(t: TempPath) {\n    t.persist_noclobber(machine_global_dir().join(\"x\"));\n}\n",
+            2,
+            ".persist_noclobber",
+            "f",
+        ),
+        (
+            "fn f(t: NamedTempFile) {\n    tempfile::NamedTempFile::persist(t, machine_global_dir());\n}\n",
+            2,
+            "NamedTempFile::persist",
+            "f",
+        ),
+        (
+            "fn f(t: TempPath) {\n    TempPath::persist_noclobber(t, machine_global_dir());\n}\n",
+            2,
+            "TempPath::persist_noclobber",
+            "f",
+        ),
+        (
+            "fn f() {\n    tempfile::NamedTempFile::with_prefix_in(\"x\", machine_global_dir());\n}\n",
+            2,
+            "NamedTempFile::with_prefix_in",
+            "f",
+        ),
+        (
+            "fn f() {\n    TempDir::with_suffix_in(\"x\", machine_global_dir());\n}\n",
+            2,
+            "TempDir::with_suffix_in",
+            "f",
+        ),
+        (
+            "use tempfile::tempfile_in;\nfn f() {\n    tempfile_in(machine_global_dir());\n}\n",
+            3,
+            "tempfile::tempfile_in",
+            "f",
+        ),
+        (
+            "fn f() {\n    tempfile::spooled_tempfile_in(1024, machine_global_dir());\n}\n",
+            2,
+            "tempfile::spooled_tempfile_in",
+            "f",
+        ),
+        (
+            "fn f() {\n    SpooledTempFile::new_in(1024, service_log_dir());\n}\n",
+            2,
+            "SpooledTempFile::new_in",
+            "f",
+        ),
+        (
+            "fn f(t: NamedTempFile) {\n    let d = machine_global_dir();\n    tracing::warn!(\"{:?}\", t.persist(d));\n}\n",
+            3,
+            ".persist",
+            "f",
+        ),
+        // A `cfg` the gate cannot read is taken as compiled: on the item, and
+        // inside one that a Windows build compiles.
+        (
+            "#[cfg(any(1))]\nfn f() {\n    std::fs::write(machine_global_dir(), b\"\");\n}\n",
+            3,
+            "fs::write",
+            "f",
+        ),
+        (
+            "fn f() {\n    let d = machine_global_dir();\n    #[cfg(all(windows, any(1)))]\n    std::fs::write(d, b\"\");\n}\n",
+            4,
+            "fs::write",
+            "f",
+        ),
     ] {
         let want = format!("m.rs:{line}: {write} in {item}, which acts on the machine folder");
         let lines = gate_on("m.rs", source, &[]);
@@ -1577,6 +1749,8 @@ fn the_gate_sees_each_write_by_path_in_the_machine_folder() {
         "#[cfg(unix)]\nfn f() {\n    std::fs::write(machine_global_dir(), b\"\");\n}\n",
         "#[cfg(any(test, feature = \"test-fixtures\"))]\nfn f() {\n    std::fs::write(machine_global_dir(), b\"\");\n}\n",
         "fn f() {\n    #[cfg(not(windows))]\n    std::fs::write(machine_global_dir(), b\"\");\n}\n",
+        // An empty `any()`, which holds on no build.
+        "#[cfg(any())]\nfn f() {\n    std::fs::write(machine_global_dir(), b\"\");\n}\n",
         // A read, a method, a function that is not a write.
         "fn f() {\n    std::fs::read(machine_global_dir());\n}\n",
         "fn f() {\n    let d = machine_global_dir();\n    x.write(d);\n}\n",
