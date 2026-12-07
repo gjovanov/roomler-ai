@@ -2962,7 +2962,7 @@ from the top. A proven rate stays proven.
 ([`gate.rs:115`](../agents/roomlerd/src/capture/gate.rs#L115)), without which
 every Windows session ran at about 58 fps. An NVENC session holds the GPU clock
 pin, graphics and memory, from the moment the grant wants the rate
-([`gpu_clock.rs:523`](../agents/roomlerd/src/gpu_clock.rs#L523),
+([`gpu_clock.rs:534`](../agents/roomlerd/src/gpu_clock.rs#L534),
 [`peer.rs:8996`](../agents/roomlerd/src/peer.rs#L8996)). Under an encoder-only
 load the driver otherwise drops the memory clock, and NVENC's time per frame
 doubles.
@@ -4740,7 +4740,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
 - **Any other config an elevated or SYSTEM daemon runs, it seals itself.** On Windows, a daemon that runs
   elevated or as SYSTEM with a config outside the machine folder keeps `peer-auth\` sealed to SYSTEM and
   Administrators: owner Administrators, protected, nothing inherited, and every file read and written by handle
-  ([`seal`, `peer_auth.rs:1402`](../agents/roomlerd/src/peer_auth.rs#L1402)).
+  ([`seal`, `peer_auth.rs:1403`](../agents/roomlerd/src/peer_auth.rs#L1403)).
 
   | Who decides | Rule |
   |---|---|
