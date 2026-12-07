@@ -1221,6 +1221,7 @@ mod machine {
 mod sealed {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use roomler_node_core::machine_tree::{
@@ -1428,10 +1429,14 @@ mod sealed {
     /// refusal is a failure, so no key is written there by path. With
     /// `ROOMLERD_MACHINE_TREE_HELD=0`, and for any other folder (a person's
     /// own config folder), the folder is made by path when it is not there,
-    /// as before.
+    /// as before: with the switch at 0, the machine folder's make by path is
+    /// said in one WARN ([`made_by_path`]). `peer-auth` and its files are
+    /// sealed and written by handle either way.
     pub(super) fn seal_in(machine: Option<&Path>, base_path: &Path) -> Result<HeldPath, Failure> {
+        // FR-145's switch, read for the machine folder alone.
+        let switched_off = machine.and_then(|_| machine_tree::held_switch_turned_off_by());
         let held = match machine {
-            Some(program_data) if machine_tree::held_switch_on("key folder") => Some(
+            Some(program_data) if switched_off.is_none() => Some(
                 HeldPath::machine_owned(program_data, base_path, Seal::Private)
                     .map_err(|r| Failure::Failed(r.to_string()))?,
             ),
@@ -1446,6 +1451,9 @@ mod sealed {
                     std::fs::create_dir_all(base_path).map_err(|e| {
                         Failure::Failed(format!("making {}: {e}", base_path.display()))
                     })?;
+                    if let Some(by) = &switched_off {
+                        made_by_path(by, base_path);
+                    }
                 }
                 HeldPath::base(base_path).map_err(|r| match r.why {
                     // Reached through a link, on a share, or not a folder: no
@@ -1542,6 +1550,21 @@ mod sealed {
             );
         }
         Ok(held)
+    }
+
+    /// FR-145's switch at 0 (`by` names the variable that turned it off, and
+    /// its value): [`seal_in`] made the machine folder, the config's, by path,
+    /// as it was not there. Said in one WARN a process. Only that folder:
+    /// `peer-auth` and its files are still sealed and written by handle.
+    fn made_by_path(by: &str, base_path: &Path) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                path = %base_path.display(),
+                "key folder: {by}: the config's folder was not there, so it was made by path, \
+                 not by handle; peer-auth and its files are still sealed and written by handle"
+            );
+        }
     }
 
     /// One key or browser-key file of a folder [`seal`] holds: kept and
@@ -3157,6 +3180,76 @@ mod tests {
                 0,
                 "nothing made where it leads"
             );
+        }
+
+        /// FR-145 P3b-2 — with the switch at 0, the key folder's seal makes
+        /// only the config's folder by path, and only when it is not there:
+        /// its one WARN comes with that make, names the variable that turned
+        /// the switch off, and says that `peer-auth` and its files are still
+        /// sealed and written by handle. A seal that finds the folder there
+        /// says nothing. In a child (the WARN is said once a process).
+        #[test]
+        fn with_the_switch_off_the_key_folders_warn_comes_only_with_its_make_by_path() {
+            const CASE: &str =
+                "with_the_switch_off_the_key_folders_warn_comes_only_with_its_make_by_path";
+            const CHILD: &str = "ROOMLERD_TEST_KEY_FOLDER_SWITCH_WARN";
+            const CHECKED: &str = "key folder warn case: checked";
+            if let Some(root) = std::env::var_os(CHILD) {
+                let root = PathBuf::from(root);
+                let (_, text) = logged(|| {
+                    // The machine folder there: nothing made, nothing said.
+                    let program_data = root.join("there").join("ProgramData");
+                    let folder = program_data.join("roomler").join("roomler");
+                    std::fs::create_dir_all(&folder).unwrap();
+                    assert!(sealed::seal_in(Some(&program_data), &folder).is_ok());
+                    assert_sealed(&folder.join(DIR_NAME), true);
+                    // Not there, twice: made by path each time, said once.
+                    for absent in ["absent", "absent-again"] {
+                        let program_data = root.join(absent).join("ProgramData");
+                        let folder = program_data.join("roomler").join("roomler");
+                        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+                        assert!(sealed::seal_in(Some(&program_data), &folder).is_ok());
+                        assert!(folder.is_dir(), "made by path");
+                        assert_sealed(&folder.join(DIR_NAME), true);
+                    }
+                });
+                let said: Vec<&str> = text.lines().filter(|l| l.contains("key folder")).collect();
+                assert!(
+                    matches!(said[..], [line] if line.contains("ROOMLERD_MACHINE_TREE_HELD=0")
+                        && line.contains("made by path")
+                        && line.contains(
+                            "peer-auth and its files are still sealed and written by handle"
+                        )
+                        && line.contains("absent")
+                        && !line.contains("absent-again")),
+                    "{text}"
+                );
+                println!("{CHECKED}");
+                return;
+            }
+            if !ts::elevated_or_skip(CASE) {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let module = module_path!();
+            let test = format!(
+                "{}::{CASE}",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, root.path())
+                .env("ROOMLERD_MACHINE_TREE_HELD", "0")
+                .env_remove("ROOMLER_NODE_MACHINE_TREE_HELD")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
         }
     }
 }
