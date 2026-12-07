@@ -2909,12 +2909,12 @@ Measured on the released 0.4.142 with S3 in the lab: 48 s that named no reason,
 the last 19 of them after the wake.
 
 Now the viewer keeps a `host_sleep` notice through the redial
-(`waitKeptAcrossReconnect`, `ui/src/composables/useRemoteControl.ts:1149`). Its
+(`waitKeptAcrossReconnect`, `ui/src/composables/useRemoteControl.ts:1171`). Its
 deadline is spent, so the stall watchdog is not held: a new session that stays
 silent is still re-created on the usual clock. The stage shows the notice in
 every redial phase, with that phase's own words beneath it
 (`RemoteControl.vue:1106`). A session that connects ends it
-(`isKeptSleepNotice`, `:872`), and the new session's own report or first frame
+(`isKeptSleepNotice`, `useRemoteControl.ts:1186`), and the new session's own report or first frame
 replaces it.
 
 | the same released 0.4.142 agent, per-user, S3 | the suspend | the wake |

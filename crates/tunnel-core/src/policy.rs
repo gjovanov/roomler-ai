@@ -200,9 +200,17 @@ impl GateResult {
     }
 }
 
+/// The longest destination host a forward may name, in bytes. No name a
+/// resolver can resolve is longer, so [`check_forward_request`] refuses a
+/// longer host, and every flow it admits fits the server's flow table, which
+/// records a host of at most this many bytes.
+pub const MAX_HOST_BYTES: usize = 255;
+
 /// The full server-side gate that runs on every `TcpForwardRequest`.
 /// Pure function — caller pre-fetches the agent row + the active
-/// policies for the agent's tenant.
+/// policies for the agent's tenant. FR-163's access pass runs it again on
+/// each live flow it decides, so each rule here holds for a new forward
+/// and a live flow alike.
 ///
 /// Sequence:
 /// 1. **Cross-tenant gate** (plan §"Multi-tenancy gotcha") —
@@ -214,7 +222,9 @@ impl GateResult {
 ///    or quarantined. (Status reads as `Offline` are still allowed —
 ///    the WS may simply not be live; the request will fail at the
 ///    relay step with a connection-refused.)
-/// 3. **ACL eval** — see [`evaluate`].
+/// 3. **Destination host** — refuse a host longer than
+///    [`MAX_HOST_BYTES`]: no name a resolver can resolve is that long.
+/// 4. **ACL eval** — see [`evaluate`].
 ///
 /// Locked by the `cross_tenant_gate_blocks_*` tests below.
 pub fn check_forward_request(
@@ -249,7 +259,6 @@ pub fn check_forward_request(
             reason: "device is quarantined".into(),
         };
     }
-    // 3. ACL eval
     let agent_id = match agent.id {
         Some(id) => id,
         None => {
@@ -259,6 +268,14 @@ pub fn check_forward_request(
             };
         }
     };
+    // 3. Destination host
+    if dst_host.len() > MAX_HOST_BYTES {
+        return GateResult::Reject {
+            kind: RejectKind::AclDenied,
+            reason: format!("destination host longer than {MAX_HOST_BYTES} bytes"),
+        };
+    }
+    // 4. ACL eval
     match evaluate(policies, subject, agent_id, dst_host, dst_port, proto) {
         Decision::Allow {
             policy_id,
@@ -1492,6 +1509,133 @@ mod tests {
         ) {
             GateResult::Reject { kind, .. } => assert_eq!(kind, RejectKind::AclDenied),
             r => panic!("expected AclDenied, got {r:?}"),
+        }
+    }
+
+    /// The gate refuses a destination host longer than [`MAX_HOST_BYTES`],
+    /// for TCP and for UDP, `AclDenied`, even where a live policy names that
+    /// very host, exactly or by a wildcard. A host of exactly the bound is
+    /// decided as before: the policy that names it admits it, and with no
+    /// policy it is refused `no policy matches`. The gate's earlier refusals
+    /// keep their place whatever the host: another org's device is
+    /// `CrossTenant`, a deleted or quarantined one `AgentError`. The reason
+    /// reaches a person as the gate's others do: it says no "agent", and holds
+    /// none of the words a client reads as its session's death.
+    #[test]
+    fn a_host_longer_than_the_bound_is_refused_and_one_of_the_bound_is_decided_as_before() {
+        use roomler_ai_remote_control::signaling::{
+            REJECT_REASON_NO_SESSION, REJECT_REASON_SESSION_GONE, REJECT_REASON_SESSION_MISMATCH,
+        };
+        let tenant = ObjectId::new();
+        let online = agent_for(tenant, AgentStatus::Online, false);
+        let why = format!("destination host longer than {MAX_HOST_BYTES} bytes");
+        let too_long = GateResult::Reject {
+            kind: RejectKind::AclDenied,
+            reason: why.clone(),
+        };
+        // A host of `len` bytes that the exact rule and the wildcard both name.
+        let host = |len: usize| format!("{}.example", "h".repeat(len - ".example".len()));
+        for proto in [ProtocolKind::Tcp, ProtocolKind::Udp] {
+            for len in [MAX_HOST_BYTES, MAX_HOST_BYTES + 1, 64 * 1024] {
+                let dst = host(len);
+                assert_eq!(dst.len(), len);
+                let at_the_bound = len <= MAX_HOST_BYTES;
+                let check = |agent: &Agent, client_tenant: ObjectId, policies: &[TunnelPolicy]| {
+                    check_forward_request(
+                        client_tenant,
+                        agent,
+                        policies,
+                        &subject(ObjectId::new()),
+                        &dst,
+                        5432,
+                        proto,
+                    )
+                };
+
+                for pattern in [
+                    HostPattern::Exact(dst.clone()),
+                    HostPattern::Wildcard("*.example".into()),
+                ] {
+                    let mut p = allow_all_policy_for(tenant);
+                    p.allowlist = vec![rule(pattern, 5432, 5432)];
+                    let want = if at_the_bound {
+                        GateResult::Allow {
+                            policy_id: p.id.unwrap(),
+                            rule: p.allowlist[0].clone(),
+                            max_concurrent_flows: None,
+                            max_bytes_per_session: None,
+                        }
+                    } else {
+                        too_long.clone()
+                    };
+                    assert_eq!(
+                        check(&online, tenant, std::slice::from_ref(&p)),
+                        want,
+                        "{proto:?}, {len} bytes, {:?}",
+                        p.allowlist[0].host_pattern
+                    );
+                }
+
+                let want = if at_the_bound {
+                    GateResult::Reject {
+                        kind: RejectKind::AclDenied,
+                        reason: "no policy matches".into(),
+                    }
+                } else {
+                    too_long.clone()
+                };
+                assert_eq!(
+                    check(&online, tenant, &[]),
+                    want,
+                    "{proto:?}, {len} bytes, no policy"
+                );
+
+                let grant = [allow_all_policy_for(tenant)];
+                assert!(
+                    matches!(
+                        check(&online, ObjectId::new(), &grant),
+                        GateResult::Reject {
+                            kind: RejectKind::CrossTenant,
+                            ..
+                        }
+                    ),
+                    "{proto:?}, {len} bytes: another org's device"
+                );
+                for (device, reason) in [
+                    (
+                        agent_for(tenant, AgentStatus::Online, true),
+                        "device has been deleted",
+                    ),
+                    (
+                        agent_for(tenant, AgentStatus::Quarantined, false),
+                        "device is quarantined",
+                    ),
+                ] {
+                    assert_eq!(
+                        check(&device, tenant, &grant),
+                        GateResult::Reject {
+                            kind: RejectKind::AgentError,
+                            reason: reason.into(),
+                        },
+                        "{proto:?}, {len} bytes"
+                    );
+                }
+            }
+        }
+
+        assert!(
+            !why.to_ascii_lowercase().contains("agent"),
+            "{why:?} says agent"
+        );
+        for phrase in [
+            REJECT_REASON_SESSION_GONE,
+            REJECT_REASON_NO_SESSION,
+            REJECT_REASON_SESSION_MISMATCH,
+        ] {
+            assert!(
+                !why.contains(phrase),
+                "{why:?} reads as session death ({phrase:?})"
+            );
         }
     }
 

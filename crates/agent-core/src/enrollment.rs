@@ -28,13 +28,13 @@ use crate::http::{Bound, RanOut};
 /// that accepted the connection and never answered left `roomlerd enroll` with
 /// no message, an org join with no end and the companion on its spinner.
 ///
-/// The setup wizard's bound for the same request (#4815, `ENROLL` in
-/// `agents/roomler-setup/src/enroll_step.rs`), from the same measurement: when
-/// it was chosen, the slowest successful enroll step the wizard's opt-in
-/// diagnostics had recorded took 5.7 s, and the server's own log held no
-/// enroll answer that took a second or more. The daemon and the companion send
-/// the same request to the same route, so nothing here calls for another
-/// bound: ten times the slowest, with room for a slow corporate proxy.
+/// The setup wizard's bound for the same request (#4815, `ENROLL`
+/// in `agents/roomler-setup/src/enroll_step.rs`), from the same
+/// measurement: when it was chosen, the slowest successful enroll
+/// step the wizard's opt-in diagnostics had recorded took 5.7 s.
+/// The daemon and the companion send the same request to the same
+/// route, so nothing here calls for another bound: ten times the
+/// slowest, with room for a slow corporate proxy.
 pub const ENROLL: Bound = Bound::new(Duration::from_secs(60), Duration::from_secs(30));
 
 /// #4865 — the bound of [`self_unenroll`]: 3 seconds for the whole request,

@@ -2,7 +2,7 @@
 
 **Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status:** claimed 2026-12-03. P1 is merged
 (#4839). P2 is three PRs in order (D9): PR-1, exec, is merged (#4855); PR-2, SSH, is merged (#4868); PR-3,
-forwards, is being built on `fix/fr163-p2-forwards-access-ends`.
+forwards, is merged (#4881).
 
 ## Goal
 
@@ -67,7 +67,7 @@ The rule this FR guarantees, and the paths it covers:
   that fails refuses the claim (`crates/modules/network/src/tunnel_resume.rs:2006`).
 - **Overlay rules.** A `UserId` selector matches a node through its owner only while that owner is a member of the
   compile's org, and `RoleId` selectors see only the roles held there (`counted`,
-  `crates/modules/network/src/overlay.rs:3734`; the selector, `crates/tunnel-core/src/policy.rs:378`). The
+  `crates/modules/network/src/overlay.rs:3734`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
   membership comes from the read each compile already makes per node for its roles (`member_roles`,
   `overlay.rs:2792`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:920`, which
   answers `None` for a non-member), so the rule adds no read. Both source builders apply it. The strict one,
@@ -237,6 +237,10 @@ flowchart LR
   waiting on the device's person has no switch.
 - **The deadline.** A granted session's deadline runs from the moment it authenticates (`auth_succeeded`,
   `agents/roomlerd/src/ssh.rs:1971`).
+- **The host bound.** The forward gate refuses a destination host longer than 255 bytes, for TCP and UDP and from
+  every origin, and a pass applies the same rule (`MAX_HOST_BYTES`, `crates/tunnel-core/src/policy.rs:207`, in
+  `check_forward_request`, `:272`): no name a resolver can resolve is that long, so each flow the gate
+  admits fits the table.
 
 #### P2 tests
 

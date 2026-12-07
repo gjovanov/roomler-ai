@@ -247,14 +247,14 @@ the pairing's start and poll (`REQUEST_BOUND`, 20 s,
 `crates/agent-core/src/pairing.rs:53`) and the removal of a refused ephemeral
 row (`UNENROLL`, 3 s, `crates/agent-core/src/enrollment.rs:44`).
 
-**The enroll's 60 s comes from a measurement.** When it was chosen, the slowest
-successful enroll step the wizard's opt-in diagnostics had recorded over 90 days
-took 5.7 s (on Windows, where the step also holds the wait for a reinstalled
-daemon), a refused one was answered in about 1 to 1.5 s, none had ended without
-an answer, and the server's own log, over the hours it held, had no enroll
-answer that took a second or more. The sample is small and Windows only, so the
-bound is ten times its slowest, with room for a slow corporate proxy, and the
-connect phase has half of it.
+**The enroll's 60 s comes from a measurement.** When it was chosen,
+the slowest successful enroll step the wizard's opt-in diagnostics
+had recorded over 90 days took 5.7 s (on Windows, where the step
+also holds the wait for a reinstalled daemon), a refused one was
+answered in about 1 to 1.5 s, and none had ended without an answer.
+The sample is small and Windows only, so the bound is ten times its
+slowest, with room for a slow corporate proxy, and the connect
+phase has half of it.
 
 ```mermaid
 flowchart LR

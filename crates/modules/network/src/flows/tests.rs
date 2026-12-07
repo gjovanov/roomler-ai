@@ -472,9 +472,9 @@ fn host(len: usize) -> String {
     "h".repeat(len)
 }
 
-/// A flow the gate admitted whose host is longer than [`MAX_HOST_BYTES`] is
-/// not recorded, and nothing of it is kept, while a host of exactly the bound
-/// is recorded. The bound is said once a minute.
+/// The table looks at the gate's host bound as well: a flow whose host is
+/// longer than [`MAX_HOST_BYTES`] is not recorded, and nothing of it is kept,
+/// while a host of exactly the bound is recorded. The bound is said once a minute.
 #[test]
 fn a_flow_with_an_overlong_host_is_not_recorded() {
     let s = Org::new().device_session();
@@ -1854,4 +1854,85 @@ fn a_passs_lines_of_failed_reads_are_bounded() {
         lines[2].contains("reads=3") && lines[2].contains("flows=12"),
         "{text}"
     );
+}
+
+/// FR-163 — the gate and a pass decide a destination host alike, by one rule
+/// ([`check_forward_request`]): a host longer than [`MAX_HOST_BYTES`] is
+/// refused by the gate and ends in a pass, for TCP and for UDP, with the same
+/// reason, even under a policy that names that very host; a host of exactly
+/// the bound is admitted by both, as before.
+#[tokio::test]
+async fn the_gate_and_a_pass_refuse_a_host_longer_than_the_bound_alike() {
+    let org = Org::new();
+    let session = org.device_session();
+    let exit = device(org.exit, org.tenant, "online");
+    for udp in [false, true] {
+        let proto = if udp {
+            ProtocolKind::Udp
+        } else {
+            ProtocolKind::Tcp
+        };
+        for len in [MAX_HOST_BYTES, MAX_HOST_BYTES + 1] {
+            let dst = host(len);
+            let mut grant = all_users(org);
+            grant.allowlist[0].host_pattern = HostPattern::Exact(dst.clone());
+            let policies = std::slice::from_ref(&grant);
+            let reader = org.reader(policies.to_vec());
+
+            // The gate: the subject its own builder makes, then its decision,
+            // each as `handle_forward_request` asks it.
+            let subject = crate::tunnel::forward_subject(
+                &mut GateLike(&reader),
+                policies,
+                session.policy_tenant,
+                session.owner,
+                session.principal,
+            )
+            .await
+            .expect("the gate's subject");
+            let gate = check_forward_request(
+                session.origin_tenant,
+                &exit,
+                policies,
+                &subject,
+                &dst,
+                PORT,
+                proto,
+            );
+
+            // A pass, on the flow as the table would hold it.
+            let flow = FlowRow {
+                dst_host: dst.clone(),
+                ..row(session, 1, udp)
+            };
+            let pass = decide_one(&flow, &reader, true).await;
+
+            if len <= MAX_HOST_BYTES {
+                assert!(
+                    gate.is_allow(),
+                    "{proto:?}, {len} bytes: the gate admits a host of the bound, as before: {gate:?}"
+                );
+                assert_eq!(
+                    pass,
+                    FlowDecision::Keep,
+                    "{proto:?}, {len} bytes: a pass keeps it, as before"
+                );
+            } else {
+                let why = format!("destination host longer than {MAX_HOST_BYTES} bytes");
+                assert_eq!(
+                    gate,
+                    GateResult::Reject {
+                        kind: tunnel_core::policy::RejectKind::AclDenied,
+                        reason: why.clone(),
+                    },
+                    "{proto:?}, {len} bytes: the gate"
+                );
+                assert_eq!(
+                    pass,
+                    FlowDecision::End(why),
+                    "{proto:?}, {len} bytes: a pass"
+                );
+            }
+        }
+    }
 }
