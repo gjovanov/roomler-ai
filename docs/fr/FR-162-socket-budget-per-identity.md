@@ -14,7 +14,10 @@ budget ended no socket, and FR-22's hand-over still passes in the lab at `act` (
 through the fourth and fifth rolls at `act` (2026-12-04 and 2026-12-05). The other roles have no number set, so the
 budget ends none of their sockets. Their week was read on 2026-12-06, over 166 hours. No socket of any role would
 have ended. A person held at most 6 sockets and 6 seats, a tunnel client 1, and the relay 4, with at most 1 that
-had no work yet. Their numbers are the operator's, from those peaks (D1, D3, D6, D7).
+had no work yet. On 2026-12-07 the operator ruled that those 166 hours are the week, so AC1 and AC2 are met, and
+set the other roles' numbers from those peaks by D1's rule: a person 12 seats, a tunnel client 8, the relay's
+waiting sockets 4, and a wait of 30 s for each of the last two (D1, D3, D6, D7). A tunnel client's and the relay's
+settings go on production after AC7's lab read, and a person's ahead of AC6's day at `act`.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -633,7 +636,7 @@ As above, this section names each item and its file, and the line numbers are in
 
 ## Acceptance criteria
 
-- [ ] **AC1 (P0).** Production counts are in the field log. For each role: how many identities peaked at each
+- [x] **AC1 (P0).** Production counts are in the field log. For each role: how many identities peaked at each
   count, and the largest peak. For devices, the same for `waiting` sockets. How long a role is counted:
   - **Devices: a day.** It holds a weekday's working hours, which is when the corporate laptops behind a
     full-tunnel VPN are online, and at least one roll, and `would_end_then_worked` reads 0 in it. The field log
@@ -645,9 +648,16 @@ As above, this section names each item and its file, and the line numbers are in
   - **Persons, tunnel clients and the relay: a week** that spans at least one roll. Their peaks follow what
     people do in a week, and no budget acts on them before P2. *(Read 2026-12-06 over the 166 hours from
     2026-11-29 23:00Z to 2026-12-06 21:00Z. That is every day of a week, and every roll since P0's. The last two
-    hours of the 168 had not been written when the read ran. The field log has the counts.)*
-- [ ] **AC2 (P0).** At `off` an upgrade takes no permit, and at `shadow` no socket is ended. Both hold in tests, and
-  AC1's reads show no socket ended by the budget.
+    hours of the 168 had not been written when the read ran. The field log has the counts. Met 2026-12-07: the
+    operator ruled that these 166 hours are the week.)*
+- [x] **AC2 (P0).** At `off` an upgrade takes no permit, and at `shadow` no socket is ended. Both hold in tests, and
+  AC1's reads show no socket ended by the budget. *(Met 2026-12-07. The cells, `ok` on master `b4b103eda`: in
+  `crates/core/src/ws/budget.rs`, `at_off_no_permit_exists_and_nothing_is_counted`,
+  `at_off_a_person_is_let_in_with_no_permit` and
+  `at_shadow_nothing_is_ended_and_the_count_says_what_act_would_have_done` (CI run 47931642701); through the real
+  server, `with_the_budget_off_a_real_socket_takes_no_permit` and
+  `with_the_budget_off_no_socket_is_counted_and_nothing_is_written` (integration run 47931642671). AC1's two reads,
+  the devices' day and the other roles' week, count 0 ended for every role.)*
 - [x] **AC3 (P1).** Through the real server, a device identity over its budget holds the budget at most, its newest
   socket is one that stays, and a hello on it registers. The test is RED before P1. *(The cell
   `at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_registers`: RED on master with P1's
@@ -705,7 +715,11 @@ As above, this section names each item and its file, and the line numbers are in
   real device shows in AC1's day, and never under 4. Four is one reconnect in flight, FR-22's replacement, and two
   attempts the daemon gave up that the server still holds. **Answered for devices on 2026-12-01: 4.** In AC1's day
   the largest `waiting` peak of a device was 1, and twice that is under the floor. The operator's go of 2026-12-01
-  covers this rule. The other roles' numbers wait for their week.
+  covers this rule. **Answered for the other roles on 2026-12-07**, by the operator, by the same rule over their
+  week (AC1): a person's seats 12, twice the most seen (6), above the code's floor of 8; a tunnel client 8, since
+  twice its most (1) is under the floor of 4, and the code reads any number under 8 as 8
+  (`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`); the relay's waiting sockets 4, since twice their most (1) is under
+  the floor.
 - **D2: where P0's hourly record is kept.** Recommended: a small collection of its own with an expiry, written
   once an hour the way the relay's usage is flushed (`spawn_derp_usage_flush`,
   `crates/modules/network/src/derp.rs:187`), and read through the bounded reader
@@ -729,8 +743,8 @@ As above, this section names each item and its file, and the line numbers are in
     or a remote-control session.
 
   Ending the page that has been out of view the longest needs every page to tell the server what is in view. It
-  can be added to (a) if the field shows a page in view being the one told. The ceiling's number waits for P0's
-  week.
+  can be added to (a) if the field shows a page in view being the one told. The ceiling's number is 12, answered
+  on 2026-12-07 with the other roles' numbers (D1).
 - **D4: who builds it. Answered 2026-11-29** by the lane whose queue holds the sockets' files: the lane that claimed
   this FR builds P0 and P1. P0 merges after #4672 and the fix for #4675 are on master, and P1 after the fix for
   #4685 is. Each of those changes the socket code a permit goes into, so one hand works there at a time.
@@ -738,13 +752,17 @@ As above, this section names each item and its file, and the line numbers are in
 - **D6: a tunnel client's number, or its wait alone.** A wait for the session ends a waiting socket in time. A number
   ends the oldest waiting one sooner, and it must be at least the count of one client's processes, which only P0's
   week can say. Recommended: build both, and leave the number unset until that count is read. The wait ends no
-  socket that joined the overlay, which carries work with no session.
+  socket that joined the overlay, which carries work with no session. **Answered 2026-12-07 by the operator, as
+  recommended:** both are set, the number at 8 (D1) and the wait at 30 s. Unset, the wait counts at 30 s, and over
+  the week no socket waited that long (AC1), so 30 s would have ended none. The floor is 15 s.
 - **D7: the relay's waiting socket, and its replaced one.** Recommended: a wait for the registration frame, as a
   device's hello has one, and the budget on waiting sockets only. A released daemon sends its registration at once,
   so its socket waits only for the pod's own reads: the wait does most of the work, and the number bounds what is
   left. A socket whose registration was replaced is not ended by the budget. Whether the relay ends one that has
   also stopped answering is a rule of the relay's own. It has to hold for a daemon older than
   `agent-v0.3.0-rc.293` (2026-08-02), which sends the relay no ping of its own and only answers the relay's.
+  **Answered 2026-12-07 by the operator, as recommended:** the wait at 30 s, which the week shows would have ended
+  no socket (AC1), and the number on waiting sockets at 4 (D1).
 
 ## Out of scope
 
@@ -777,3 +795,4 @@ As above, this section names each item and its file, and the line numbers are in
 | 2026-12-03 | lab | **AC5's lab clause: FR-22's hand-over against production at `act`, with a released client.** One Linux lab guest on the agent the served script installs (0.4.243), with its own hand-over key at `act`. Its way out was moved and moved back 130 s apart, and what the old socket sent after each move was dropped with no reset. Both cells are GREEN: each new socket's hello came 2002 ms after the daemon saw the change, the record reads `does=act handover=true acted=true wrong=false exit=handover`, and the pod ended each old socket `by=replaced` at that hello. The budget ended no socket. Each pod's totals after the cells equal those before them (device would end 0, ended 0, waited out 0, the most sockets one device holds 1), and the logs hold 0 budget lines, 0 errors and 0 panics. With roll 2 and the two promotes, all three of AC5's clauses hold ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7376551317)) |
 | 2026-12-04, 2026-12-05 | production | **The fourth and fifth rolls at `act`, and `0.4.245`'s agent push.** The promotes of `hosted-20261204-12242e2` (pods new at 18:06:14Z and 18:06:26Z on 2026-12-04) and `hosted-20261205-43debf4` (22:01:37Z and 22:01:50Z on 2026-12-05). Each pod's own totals were read before and after each roll, and three more times around the agent push of 2026-12-05 (20:54Z to 21:16Z). Every would-end, ended and waited-out total was 0 in every read, for every role, and after each roll both pods were new processes, at `act`. Device sockets were 23 before and after the fourth roll. Around the push they were 22, 23 and 23, and 24 and 23 ahead of the fifth roll, and 22 after it. The one fewer is a device that came back on the new pods at 22:01:39Z and went to sleep at 22:04:03Z, by its own last-seen time (the reads: [the fourth roll](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7465760122), [the push and the fifth roll](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7465704274)) |
 | 2026-12-06 | production | **The week of persons, tunnel clients and the relay** (AC1), read at 21:50Z. It covers the 166 hours from 2026-11-29 23:00Z, P0's first hour, to 2026-12-06 21:00Z: every day of a week, and every roll since P0's. 358 records from 2 pods and 29 processes, with 166 of 166 hours on each pod and none missing. 158 records are at `shadow`, and 200 at `act` for devices. No other role has a number in force. Identity-hours by the most sockets held at once (1, 2, 3 to 4, 5 to 8, 9 to 16, over 16): device 4,701 (4,458, 240, 3, 0, 0, 0), the most 3; with no work yet the most 2, in 3 identity-hours. Person 416 (229, 19, 147, 21, 0, 0), the most 6; a person's sockets carry work from their first frame. Tunnel client 4 (4, 0, 0, 0, 0, 0), the most 1, and 1 with no work yet. Relay 3,771 (3,677, 87, 7, 0, 0, 0), the most 4; with no work yet the most 1, in 671 identity-hours. A person's seats were counted in 198 of 220 records: 206, 16, 130 and 16 person-hours in the first four buckets, the most 6, and 16 person-hours over a ceiling of 4 seats and none over 8. One socket named no page. None was held past its time or its count, nobody was told and nobody was answered at the ceiling. Would end 0 and ended 0 for every role, and the wait's three counts are 0 in every record that carries them ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7465704274)) |
+| 2026-12-07 | the operator's ruling on the week of 2026-12-06; CI | **AC1 and AC2 are met, and every role has its number.** The operator ruled that the 166 hours read on 2026-12-06 are the other roles' week, and set their numbers by D1's rule: a person's seats 12, a tunnel client 8 (the code's floor, above twice its most), the relay's waiting sockets 4, and a wait of 30 s for a tunnel client's socket and for a relay socket (D1, D3, D6, D7). AC2's cells read `ok` on master `b4b103eda` (CI run 47931642701, integration run 47931642671). Production is unchanged: devices at `act` with their number, and the other roles still counted only until their settings are rolled |
