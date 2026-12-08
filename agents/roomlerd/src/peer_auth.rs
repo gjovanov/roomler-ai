@@ -1430,8 +1430,8 @@ mod sealed {
     /// `ROOMLERD_MACHINE_TREE_HELD=0`, and for any other folder (a person's
     /// own config folder), the folder is made by path when it is not there,
     /// as before: with the switch at 0, the machine folder's make by path is
-    /// said in one WARN ([`made_by_path`]). `peer-auth` and its files are
-    /// sealed and written by handle either way.
+    /// said in one WARN once the folder it made is held ([`made_by_path`]).
+    /// `peer-auth` and its files are sealed and written by handle either way.
     pub(super) fn seal_in(machine: Option<&Path>, base_path: &Path) -> Result<HeldPath, Failure> {
         // FR-145's switch, read for the machine folder alone.
         let switched_off = machine.and_then(|_| machine_tree::held_switch_turned_off_by());
@@ -1447,22 +1447,26 @@ mod sealed {
             None => {
                 // The config's folder, made as before when it is not there
                 // yet: the plain writer made it the same way.
-                if !base_path.exists() {
+                let made = !base_path.exists();
+                if made {
                     std::fs::create_dir_all(base_path).map_err(|e| {
                         Failure::Failed(format!("making {}: {e}", base_path.display()))
                     })?;
-                    if let Some(by) = &switched_off {
-                        made_by_path(by, base_path);
-                    }
                 }
-                HeldPath::base(base_path).map_err(|r| match r.why {
+                let base = HeldPath::base(base_path).map_err(|r| match r.why {
                     // Reached through a link, on a share, or not a folder: no
                     // seal made here could hold.
                     Why::Elsewhere { .. } | Why::Link | Why::NotFolder => {
                         Failure::Unsealable(r.to_string())
                     }
                     _ => Failure::Failed(r.to_string()),
-                })?
+                })?;
+                // Said once the folder it made is held: a folder the seal
+                // refuses takes the unsealable branch, which says its own.
+                if made && let Some(by) = &switched_off {
+                    made_by_path(by, base_path);
+                }
+                base
             }
         };
         let dir = base_path.join(DIR_NAME);
@@ -1554,8 +1558,9 @@ mod sealed {
 
     /// FR-145's switch at 0 (`by` names the variable that turned it off, and
     /// its value): [`seal_in`] made the machine folder, the config's, by path,
-    /// as it was not there. Said in one WARN a process. Only that folder:
-    /// `peer-auth` and its files are still sealed and written by handle.
+    /// as it was not there, and now holds it. Said in one WARN a process. Only
+    /// that folder: `peer-auth` and its files are still sealed and written by
+    /// handle.
     fn made_by_path(by: &str, base_path: &Path) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -3187,7 +3192,9 @@ mod tests {
         /// its one WARN comes with that make, names the variable that turned
         /// the switch off, and says that `peer-auth` and its files are still
         /// sealed and written by handle. A seal that finds the folder there
-        /// says nothing. In a child (the WARN is said once a process).
+        /// says nothing, and so does one that makes it through a junction
+        /// and then refuses it: the WARN comes once the seal holds the folder
+        /// it made. In a child (the WARN is said once a process).
         #[test]
         fn with_the_switch_off_the_key_folders_warn_comes_only_with_its_make_by_path() {
             const CASE: &str =
@@ -3203,6 +3210,20 @@ mod tests {
                     std::fs::create_dir_all(&folder).unwrap();
                     assert!(sealed::seal_in(Some(&program_data), &folder).is_ok());
                     assert_sealed(&folder.join(DIR_NAME), true);
+                    // Not there, below a junction: made by path where the
+                    // junction leads, then refused, as no seal made there
+                    // could hold. Nothing said.
+                    let program_data = root.join("through").join("ProgramData");
+                    std::fs::create_dir_all(&program_data).unwrap();
+                    let elsewhere = root.join("through-elsewhere");
+                    std::fs::create_dir(&elsewhere).unwrap();
+                    ts::junction(&program_data.join("roomler"), &elsewhere);
+                    let folder = program_data.join("roomler").join("roomler");
+                    assert!(matches!(
+                        sealed::seal_in(Some(&program_data), &folder),
+                        Err(sealed::Failure::Unsealable(_))
+                    ));
+                    assert!(elsewhere.join("roomler").is_dir(), "made where it leads");
                     // Not there, twice: made by path each time, said once.
                     for absent in ["absent", "absent-again"] {
                         let program_data = root.join(absent).join("ProgramData");
@@ -3214,6 +3235,10 @@ mod tests {
                     }
                 });
                 let said: Vec<&str> = text.lines().filter(|l| l.contains("key folder")).collect();
+                assert!(
+                    !said.iter().any(|line| line.contains("through")),
+                    "said for a folder the seal then refused: {text}"
+                );
                 assert!(
                     matches!(said[..], [line] if line.contains("ROOMLERD_MACHINE_TREE_HELD=0")
                         && line.contains("made by path")
