@@ -1083,6 +1083,9 @@ struct Shape {
     /// The pacer's tokens: each padding message leaves this long after its
     /// write at the earliest ([`model::Link::held`]); zero is none.
     hold: Duration,
+    /// FR-148 D97 (R14) — the path's noise the probe is given, N
+    /// ([`Given::noise`]); `None` is none, as the line's `noise=none`.
+    noise: Option<Duration>,
 }
 
 impl Shape {
@@ -1100,6 +1103,7 @@ impl Shape {
             event_at: None,
             tick: 1,
             hold: Duration::ZERO,
+            noise: None,
         }
     }
 
@@ -1121,12 +1125,18 @@ fn payload_bps(bps: u64) -> u64 {
 }
 
 /// One closed round as the probe kept it: its target, what the association
-/// offered in it, and how long it ran.
+/// offered in it, and how long it ran; FR-148 D97 (R14): its delivery, the
+/// pipe at its close, and the full-pipe rule's stalls and full judgements
+/// then.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     target: u64,
     offered: u64,
     span: Duration,
+    delivered: u64,
+    pipe: u64,
+    stalled: u32,
+    fulls: u32,
 }
 
 #[derive(Debug)]
@@ -1180,7 +1190,7 @@ fn run(shape: &Shape) -> Outcome {
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
         delivered: (delivered, Duration::from_secs(1)),
-        noise: None,
+        noise: shape.noise,
     };
     let mut b = Beside::new(1_200, given);
     let budget = b.budget();
@@ -1219,6 +1229,10 @@ fn run(shape: &Shape) -> Outcome {
                     target: before.1,
                     offered: b.round_offered - before.2,
                     span: b.train.round.at - before.3,
+                    delivered: b.train.last_round,
+                    pipe: b.pipe,
+                    stalled: b.stalled,
+                    fulls: b.fulls,
                 });
             }
             match step {
@@ -1477,13 +1491,57 @@ fn a_shallow_queue_ends_it_by_its_first_loss() {
 /// and the target, which grows from what was offered, stayed under the link
 /// until the budget ran out (the real-time cell at 8 Mbit/s and 80 ms read
 /// 0.80 of the link on a floor).
+///
+/// FR-148 D97's cost: a clean sample comes in every round here (the
+/// rounds' least stood 0.23 ms over the least at most), so under the
+/// slack's message at the shown delivery two full judgements never come in
+/// a row, and the probe spends its padding budget at the link, after 15
+/// rounds and 523,200 B, its low edge 0.99 C, where master plateaued. It
+/// still reads the link, which is what this cell is for: a push-back, or a
+/// floor at 0.95 C or over (D96's bar for a budget end).
 #[test]
 fn a_step_longer_than_a_message_of_the_target_still_tops_up_to_it() {
     let o = assert_shape(Shape {
         tick: 2,
         ..Shape::grid(8_000_000, 80)
     });
-    assert!(o.probed.ended.is_push_back(), "{:?}", o.probed.ended);
+    let c = payload_bps(8_000_000);
+    assert!(
+        o.probed.ended.is_push_back() || o.probed.low_bps * 100 >= c * 95,
+        "{:?}",
+        o.probed
+    );
+}
+
+/// FR-148 D97: a least shorter than the stream's frame interval, a LAN or a
+/// same-city path: 8 Mbit/s at 20 ms, the stream 30 frames a second at 0.7
+/// of the link. A round can then hold no frame, and its offer reads the
+/// stream as nothing, while the full-pipe rule asks the round before a
+/// stall to have offered the delivery at the last growth. Before the
+/// deadline the probe reaches a plateau at the link (a high edge at 0.95 C
+/// or over) or ends on a floor at 0.95 C or over; never a plateau under
+/// 0.95 C. Here the rounds' offer swings from 0.90 to 1.19 C with the frames
+/// they hold. The rule's first reading, the delivery over the second and
+/// third rounds, is 0.96 C; over the third and fourth it is 1.005 C, where
+/// the pipe the rounds answer grew 11 % (at 20 ms F is up to [`GROWTH`]),
+/// and over the fourth and fifth 1.01 C against 24 %: two stalls, and the
+/// plateau comes in the sixth round, 191 ms in, its low edge 0.99 C and its
+/// high 1.42 C. The fourth round's raw delivery read 1.017 C, and showed
+/// 0.947 C.
+#[test]
+fn a_least_shorter_than_the_frame_interval_still_reads_the_link() {
+    let c = payload_bps(8_000_000);
+    let o = assert_shape(Shape {
+        stream_bps: c * 7 / 10,
+        ..Shape::grid(8_000_000, 20)
+    });
+    let p = &o.probed;
+    assert_ne!(p.ended, Ended::Stop(Stop::Deadline), "{p:?}");
+    if p.ended == Ended::Stop(Stop::Plateau) {
+        assert!(p.high_bps.is_some_and(|h| h * 100 >= c * 95), "{p:?}");
+    } else {
+        assert!(p.floor_only && p.low_bps * 100 >= c * 95, "{p:?}");
+    }
 }
 
 /// P-g beside a stream: an event 0.3 s in ends it with a floor, whatever it
@@ -1617,7 +1675,7 @@ fn explore(shape: &Shape, rate_bps: Option<u64>) -> Explored {
         least: least.expect("the stream's samples"),
         top_bps: shape.top_bps,
         delivered: (delivered, Duration::from_secs(1)),
-        noise: None,
+        noise: shape.noise,
     };
     let room = bytes_in(
         payload_bps(shape.bps) / 8,
@@ -1948,13 +2006,16 @@ fn r1_numbers() {
     }
 }
 
-/// FR-148 D96 — a probe given `noise` at 8 Mbit/s of stream: its slack
-/// before any estimate is one message at 1,000,000 B/s, 1.2 ms.
+/// FR-148 D96 — a probe given `noise` at 8 Mbit/s of stream, which the
+/// stream delivered over the clock's last second (less the two messages of
+/// [`start_pipe`]'s bound): its slack at the start is one message at
+/// 1,000,000 B/s, 1.2 ms.
 fn noisy(noise: Option<Duration>) -> Beside {
     Beside::new(
         1_200,
         Given {
             rate_bps: 8_000_000,
+            delivered: (1_002_400, Duration::from_secs(1)),
             noise,
             ..given()
         },
@@ -2030,4 +2091,573 @@ fn noise_over_half_of_standing_takes_the_cap_and_the_line_says_capped() {
     let mut b = noisy(Some(STANDING));
     let p = over_the_least(&mut b, NOISE_CAP + Duration::from_micros(500), 400).expect("a stop");
     assert_eq!(p.ended, Ended::Stop(Stop::Plateau), "{p:?}");
+}
+
+/// FR-148 D97 (red first): the slack holds one message at the link's rate,
+/// whatever the estimate reads. Beside a stream the estimate is the most,
+/// over the probe, of the rate over the newest 4 SACKs and 10 ms
+/// (`Train::disperse`): an upper bound by design, which one bunch of SACKs
+/// lifts over the link (on the harness, 4 SACKs in 13.1 to 16.1 ms where
+/// their bytes take 18.2 to 19.7 ms at C, and the estimate ends at 1.19 to
+/// 1.39 C). Timed at it, the slack's message is short of one at the link,
+/// so where N is under a message a sample that waited behind one message of
+/// the stream's, at the link's own rate, reads over the slack and counts
+/// toward the plateau. Here the link is the rate the probe is given and the
+/// stream delivered, 1,000,000 B/s, a message 1.2 ms, and N 0.8 ms; a frame
+/// of 48 messages left at once and its 24 SACKs come a message pair at a
+/// time, 2.4 ms apart, or with seven of them 1.8 ms apart and the next late
+/// by what they saved. Then samples 1.1 ms over the least, within one
+/// message at the link, every 15 ms.
+#[test]
+fn the_slack_holds_one_message_at_the_link_whatever_the_estimate_reads() {
+    let message = Duration::from_micros(1_200);
+    let run = |bunched: bool| {
+        let mut b = noisy(Some(Duration::from_micros(800)));
+        b.step(ms(0), &acked(0), &gauges(48 * MSG, 0), quiet(4_000));
+        let mut gaps = [2_400u64; 24];
+        if bunched {
+            gaps[5..12].fill(1_800);
+            gaps[12] = 2_400 + 7 * 600;
+        }
+        let (mut t, mut a) = (0, 0);
+        for gap in gaps {
+            t += gap;
+            a += 2 * MSG;
+            let g = gauges(48 * MSG - a, 0);
+            let step = b.step(Duration::from_micros(t), &acked(a), &g, quiet(4_000));
+            assert!(matches!(step, BesideStep::Write(_)), "{step:?}");
+        }
+        let (estimate, slack) = (b.train.estimate(), b.slack());
+        let mut stop = None;
+        for _ in 0..27 {
+            t += 15_000;
+            a += 2 * MSG;
+            let g = sampled(10_000, ms(60) + Duration::from_micros(1_100));
+            if let BesideStep::Stopped(p) =
+                b.step(Duration::from_micros(t), &acked(a), &g, quiet(4_000))
+            {
+                stop = Some(p);
+                break;
+            }
+        }
+        let plateau = stop
+            .as_ref()
+            .is_some_and(|p| p.ended == Ended::Stop(Stop::Plateau));
+        (estimate, slack, plateau, stop)
+    };
+    // Evenly spaced: the estimate is the link's, the slack one message at
+    // it, and the samples within it read clean.
+    let (estimate, slack, plateau, stop) = run(false);
+    assert_eq!((estimate, slack), (1_000_000, message));
+    assert!(!plateau, "{stop:?}");
+    // Bunched: the estimate reads a third over the link, by design. The
+    // slack must still hold one message at the link, and the same samples
+    // must not plateau.
+    let (estimate, slack, plateau, stop) = run(true);
+    assert_eq!(estimate, 1_333_333);
+    assert!(
+        slack >= message && !plateau,
+        "the slack {slack:?} under one message at the link ({message:?}), the estimate at \
+         {estimate} B/s over the link's 1,000,000; the samples 1.1 ms over the least: {stop:?}"
+    );
+}
+
+/// FR-148 D97: the slack's message is timed at the path's shown delivery,
+/// what the stream delivered over the clock's newest window and then the
+/// best closed round's, each less [`start_pipe`]'s two messages: never the
+/// held rate the probe starts from, which no delivery showed. Given
+/// 8 Mbit/s held where the stream delivered 250,000 B over a second, the
+/// message is 1,200 B at 247,600 B/s, 4,846 µs (at the held rate it read
+/// 1.2 ms); a round that delivers 24,000 B in 50 ms (480,000 B/s) shows
+/// 21,600 B over it, 432,000 B/s, a message of 2,777 µs; a round that
+/// delivers less after it lowers nothing.
+#[test]
+fn the_slack_s_message_is_timed_at_the_path_s_shown_delivery() {
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 8_000_000,
+            ..given()
+        },
+    );
+    assert_eq!(b.start_rate, 1_000_000);
+    assert_eq!(b.slack(), Duration::from_micros(4_846));
+    b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
+    b.step(ms(50), &acked(24_000), &gauges(10_000, 0), quiet(4_000));
+    assert_eq!(
+        (b.train.rounds, b.train.last_round, b.shown),
+        (1, 480_000, 432_000)
+    );
+    assert_eq!(b.slack(), Duration::from_micros(2_777));
+    b.step(ms(100), &acked(36_000), &gauges(10_000, 0), quiet(4_000));
+    assert_eq!((b.train.rounds, b.shown), (2, 432_000));
+    assert_eq!(b.slack(), Duration::from_micros(2_777));
+}
+
+/// FR-148 D97: a closed round shows the link at most. Its delivery is read
+/// between two SACKs, so its bytes hold the message the bottleneck began
+/// before the first and the one the receiver held at the last, and at a
+/// short least its raw figure reads over the link; what it shows is less
+/// those two messages over its span, as the stream's figure is
+/// ([`start_pipe`]). On a link of 1,000,000 B/s, rounds of 20 ms whose SACKs
+/// acknowledge 22,400 B, the link's 20,000 B and the two messages, read
+/// 1,120,000 B/s raw, 1.12 C: `shown` stays at the link, and the slack one
+/// message at it, 1.2 ms (at the raw figure, 1,071 µs).
+#[test]
+fn a_round_read_over_the_link_shows_the_link_at_most() {
+    let mut b = Beside::new(1_200, given());
+    assert_eq!(b.shown, 247_600);
+    b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
+    for k in 1..=3_u32 {
+        let t = u64::from(k);
+        b.step(
+            ms(20 * t),
+            &acked(22_400 * t),
+            &gauges(20_000, 0),
+            quiet(4_000),
+        );
+        assert_eq!((b.train.rounds, b.train.last_round), (k, 1_120_000));
+        assert_eq!(b.shown, 1_000_000);
+    }
+    assert_eq!(b.slack(), Duration::from_micros(1_200));
+}
+
+/// FR-148 D97: with nothing shown, the slack's message is timed at 1 B/s,
+/// so no sample judges full before a round closes and shows a delivery;
+/// after it, the plateau still comes. A probe beside a still screen, whose
+/// stream delivered two messages over the clock's last second, with
+/// 20,000 B in flight at the start; samples 2.5 ms over the least of 60 ms,
+/// of packets within the pipe, every 20 ms. Over 160 ms, while the bytes in
+/// flight at the start are acknowledged 2,400 B a step and the first round
+/// stays open, none counts, where on a probe whose stream showed
+/// 1,000,000 B/s the same samples make two full judgements. At 180 ms the
+/// round closes on 43,200 B over 180 ms and shows 226,666 B/s, a slack of
+/// 5.29 ms; rounds of 24,000 B in 20 ms then show 1,080,000 B/s, a slack of
+/// 1.11 ms, and stall from the fourth (the rule's first reading is over the
+/// second and third): the plateau at 340 ms.
+#[test]
+fn with_nothing_shown_no_sample_judges_full_until_a_round_shows_a_delivery() {
+    let sample = || sampled(3_600, ms(60) + Duration::from_micros(2_500));
+    let early = |b: &mut Beside| {
+        b.step(ms(0), &acked(0), &gauges(20_000, 0), quiet(4_000));
+        for t in 1..=8 {
+            let step = b.step(ms(20 * t), &acked(2_400 * t), &sample(), quiet(4_000));
+            assert!(matches!(step, BesideStep::Write(_)), "{step:?}");
+        }
+        (b.train.rounds, b.fulls)
+    };
+    assert_eq!(early(&mut noisy(None)), (0, 2));
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 19_200,
+            delivered: (2_400, Duration::from_secs(1)),
+            ..given()
+        },
+    );
+    assert_eq!((b.shown, b.slack()), (0, Duration::from_secs(1_200)));
+    assert_eq!(early(&mut b), (0, 0));
+    assert_eq!(b.full, None);
+    let (mut a, mut stop) = (19_200, None);
+    for t in 9..=30 {
+        a += 24_000;
+        if let BesideStep::Stopped(p) = b.step(ms(20 * t), &acked(a), &sample(), quiet(4_000)) {
+            stop = Some((20 * t, p));
+            break;
+        }
+        if t == 9 {
+            assert_eq!((b.train.rounds, b.shown, b.fulls), (1, 226_666, 0));
+            assert_eq!(b.slack(), Duration::from_micros(5_294));
+        }
+    }
+    let (t, p) = stop.expect("a stop");
+    assert_eq!((t, p.ended, p.rounds), (340, Ended::Stop(Stop::Plateau), 9));
+    assert_eq!(b.shown, 1_080_000);
+}
+
+/// FR-148 D97 — a probe at 8 Mbit/s of stream that delivered it (a message
+/// at 1,000,000 B/s, 1.2 ms), stepped every 20 ms with a sample 2.5 ms over
+/// the least of 60 ms, over the slack at every delivery here, of a packet
+/// within the pipe: every four over half the least are a full judgement.
+/// `round(k)` is what the k-th step acknowledges and what is in flight
+/// after it; each step acknowledges more than was in flight at the step
+/// before, so each closes a round of 20 ms. Its stop and when, if any.
+fn rounds(round: impl Fn(u64) -> (u64, u64), upto: u64) -> (Beside, Option<(u64, Probed)>) {
+    let mut b = noisy(None);
+    b.step(ms(0), &acked(0), &gauges(round(0).1, 0), quiet(4_000));
+    let (mut t, mut a) = (0, 0);
+    while t < upto {
+        t += 20;
+        let (step, inflight) = round(t / 20);
+        a += step;
+        let g = sampled(inflight, ms(60) + Duration::from_micros(2_500));
+        if let BesideStep::Stopped(p) = b.step(ms(t), &acked(a), &g, quiet(4_000)) {
+            return (b, Some((t, p)));
+        }
+    }
+    (b, None)
+}
+
+/// 24,000 bytes grown 5 % a step for `growing` steps, then held.
+fn grown(k: u64, growing: u64) -> u64 {
+    (24_000.0 * 1.05_f64.powi(k.min(growing) as i32)) as u64
+}
+
+/// FR-148 D97: no plateau while the delivery grows. Every sample stands
+/// over the slack and the full judgements come every 80 ms, which made the
+/// plateau at 160 ms; each round delivers 5 % more than the one before, so
+/// the link was never shown full (the pipe here never grows, its samples'
+/// packets having left well within it, so E stays 1: each reading is 5 %
+/// over D, a growth past the grain, and past D·E·(1 + g), so D takes it).
+/// And none where the delivery stops growing while the two rounds it
+/// answers offered less than it by more than the grain: 72,000 B
+/// acknowledged a step and what is in flight falling 3,000 B a step,
+/// 3.45 MB/s offered and 3.6 MB/s delivered, a stream short of offer (BBR's
+/// app-limited round).
+#[test]
+fn a_plateau_waits_for_the_delivery_to_stop_growing() {
+    let (b, stop) = rounds(|k| (grown(k, u64::MAX), 10_000), 400);
+    assert!(stop.is_none(), "{stop:?}");
+    assert!(b.fulls >= 4, "{}", b.fulls);
+    assert_eq!((b.train.rounds, b.stalled), (20, 0));
+    let (b, stop) = rounds(|k| (72_000, 70_000 - 3_000 * k), 400);
+    assert!(stop.is_none(), "{stop:?}");
+    assert!(b.fulls >= 4, "{}", b.fulls);
+    assert_eq!((b.train.rounds, b.followed, b.stalled), (20, 3_600_000, 0));
+}
+
+/// FR-148 D97: a true plateau is still reached. Where the delivery never
+/// grows past its first round, the rule's first reading is over rounds 2
+/// and 3, rounds 4 and 5 stall by 100 ms, and the plateau comes at the
+/// second full judgement, at 160 ms, as before D97. Where it grows 5 % a
+/// round for eight rounds and then holds, the delivery over rounds 8 and 9
+/// is 2.4 % over the one over rounds 7 and 8, under the grain: rounds 9 and
+/// 10 stall by 200 ms, the full judgements made at 80 and 160 ms wait, and
+/// the plateau comes at the third, at 240 ms, with its edges. Those rounds
+/// deliver 12,000 B grown to 17,729 B, showing 766,450 B/s at most, under
+/// the full pipe's offer, 1,163,398 B/s, which its full judgements say the
+/// link did not carry. Rounds of twice as much showed 1,652,900 B/s, a link
+/// that carried more than that offer, and since the low edge reads what the
+/// rounds showed (FR-148 D97, R16), the bracket closed on it.
+#[test]
+fn a_plateau_comes_once_the_delivery_stops_growing() {
+    let (_, stop) = rounds(|_| (24_000, 10_000), 400);
+    let (t, p) = stop.expect("a stop");
+    assert_eq!((t, p.ended, p.rounds), (160, Ended::Stop(Stop::Plateau), 8));
+    let (b, stop) = rounds(|k| (grown(k, 8) / 2, 10_000), 400);
+    let (t, p) = stop.expect("a stop");
+    assert_eq!(
+        (t, p.ended, p.rounds),
+        (240, Ended::Stop(Stop::Plateau), 12)
+    );
+    assert_eq!((b.fulls, b.stalled), (3, 4));
+    assert!(p.high_bps.is_some_and(|h| h > p.low_bps), "{p:?}");
+}
+
+/// FR-148 D97 (O33): one carried rate a sample serves, the low edge's and
+/// the pipe's growth's, J/(s + N). A sample 2 ms over the least of 60 ms
+/// whose packet left with 40,000 B in flight: J is 37,600 B. With N at
+/// 2 ms it carried 37,600 B over 64 ms, 587,500 B/s, and the pipe grows to
+/// a message and 37,600 × 70/64, 42,325 B. With no N (`noise=none`) it is
+/// J/s: 606,451 B/s, and the pipe 43,651 B. N over the cap counts the cap,
+/// 5 ms: 561,194 B/s and 40,483 B.
+#[test]
+fn a_sample_s_carried_rate_counts_the_path_s_noise() {
+    let read = |noise: Option<Duration>| {
+        let mut b = Beside::new(1_200, Given { noise, ..given() });
+        b.step(ms(0), &acked(0), &gauges(10_000, 0), quiet(4_000));
+        b.step(
+            ms(20),
+            &acked(24_000),
+            &sampled(40_000, ms(62)),
+            quiet(4_000),
+        );
+        (b.judged, b.pipe)
+    };
+    assert_eq!(read(Some(ms(2))), (Some(587_500), 42_325));
+    assert_eq!(read(None), (Some(606_451), 43_651));
+    assert_eq!(read(Some(ms(8))), (Some(561_194), 40_483));
+    assert_eq!(Noise::of(None).to_string(), "none");
+}
+
+/// FR-148 D97 (R14) — the model's paths with noise, each on a 4 Mbit/s
+/// link: the round trip, ms, and the path's noise N the probe is given.
+/// Near the link the pipe grows F_max = (least + STANDING)/(least + N) a
+/// round at most, N up to NOISE_CAP, and a delivery the pipe holds grows no
+/// faster: 4.5 % at 150 ms with N 3 ms, 3.2 % with N 6 ms (the cap's 5 ms),
+/// 4.0 % at 250 ms with none and 2.7 % with N 3 ms.
+const NOISY_PATHS: [(u64, Option<u64>); 4] =
+    [(150, Some(3)), (150, Some(6)), (250, None), (250, Some(3))];
+
+/// A noisy path's cell, the stream at `share` % of the link.
+fn on_a_noisy_path(rtt: u64, noise: Option<u64>, share: u64) -> Shape {
+    Shape {
+        stream_bps: payload_bps(4_000_000) * share / 100,
+        noise: noise.map(ms),
+        ..Shape::grid(4_000_000, rtt)
+    }
+}
+
+/// The probe's line, and its closed rounds as it kept them: each one's
+/// delivery over the link's, the pipe's growth at its close, and the
+/// full-pipe rule's stalls and the full judgements in a row then.
+fn noisy_line(shape: &Shape, o: &Outcome) -> String {
+    let c = payload_bps(shape.bps) / 8;
+    let mut before: Option<u64> = None;
+    let rounds: Vec<String> = o
+        .rounds
+        .iter()
+        .enumerate()
+        .map(|(k, r)| {
+            let grew = before.map_or("-".to_owned(), |p| {
+                format!("{:+.1} %", (r.pipe as f64 / p as f64 - 1.0) * 100.0)
+            });
+            before = Some(r.pipe);
+            format!(
+                "{}: {:.3} C pipe {grew} stalled {} fulls {}",
+                k + 1,
+                r.delivered as f64 / c as f64,
+                r.stalled,
+                r.fulls
+            )
+        })
+        .collect();
+    format!(
+        "{} N {:?}: {} | {}",
+        describe(shape, o),
+        shape.noise,
+        o.probed
+            .high_bps
+            .map_or("no high edge".to_owned(), |h| format!(
+                "high {:.3} C",
+                h as f64 / 8.0 / c as f64
+            )),
+        rounds.join("; ")
+    )
+}
+
+/// FR-148 D97 (R14 item 3) — a link with room is never shown full while its
+/// pipe grows. Beside a stream at half the link and at 0.7 of it, on the
+/// noisy paths, the pipe holds the delivery and grows it at the pipe's F,
+/// F_max at most, round over round to the deadline: no closed round whose
+/// delivery is under 0.95 C shows the link full (the full-pipe rule's
+/// stalls at [`FULL_ROUNDS`]), and the probe never ends on a plateau under
+/// 0.95 C. The model's queue stands over the slack at no judgement with
+/// room, so no full judgement comes there and only the rule is read; on the
+/// harness the full judgements came with room, of frames queued behind
+/// themselves, and the rule alone refused them. With a fixed grain of 4 %
+/// the rule read that growth as stalls wherever it ran under the grain, and
+/// showed the link full at 0.83 C (150 ms, N 3 ms, round 4), at 0.83, 0.89
+/// and 0.93 C (N 6 ms, rounds 4, 7 and 10) and at 0.89 C (250 ms, N 3 ms,
+/// round 8). Read against the pipe's own growth ([`Beside::note_round`]),
+/// no round under 0.95 C here stalls twice in a row.
+#[test]
+fn a_link_with_room_is_never_shown_full_while_its_pipe_grows() {
+    let mut broken = Vec::new();
+    for (rtt, noise) in NOISY_PATHS {
+        for share in [50, 70] {
+            let shape = on_a_noisy_path(rtt, noise, share);
+            let o = run(&shape);
+            let line = noisy_line(&shape, &o);
+            println!("{line}");
+            let c = payload_bps(shape.bps) / 8;
+            let shown_full = o
+                .rounds
+                .iter()
+                .any(|r| r.delivered < c * 95 / 100 && r.stalled >= FULL_ROUNDS);
+            let p = &o.probed;
+            let under = p.ended == Ended::Stop(Stop::Plateau)
+                && p.high_bps.is_none_or(|h| h < 8 * c * 95 / 100);
+            if shown_full || under {
+                broken.push(line);
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// FR-148 D97 (R14 item 3) — a full link is shown full within three rounds
+/// of its pipe's stop, and the probe reads it. Beside a stream at 0.8 and
+/// 0.9 of the link, on the noisy paths: the pipe's stop is the round after
+/// the last that grew the pipe 2 % or more (under F_max − 1 on every path,
+/// 2.7 % at the least); from the third round after it every closed round
+/// shows the link full, so the plateau waits for its full judgements alone;
+/// and the probe ends at the link, on a plateau whose edges are 0.95 C or
+/// over, or on a floor there. With a fixed grain of 4 %, at 250 ms with no N
+/// and the stream at 0.9 of the link, the pipe stopped at round 4, and the
+/// rule, its delivery at the last growth left at round 2's 0.958 C, read
+/// round 6's 0.998 C as a growth: shown full from round 4, then not at
+/// rounds 6 and 7, and the plateau came at round 8. Read against the pipe's
+/// own growth ([`Beside::note_round`]), the plateau comes there at round 6,
+/// and at 7 with N 3 ms (6 with the fixed grain); at 150 ms with N 3 ms at
+/// round 10 and 5 (8 and 4), the first reading being over the second and
+/// third rounds. With N at the cap the full pipe's queue stands at the slack,
+/// so at 0.9 of the link no full judgement comes and the probe ends on its
+/// deadline at the link, with no high edge, under either rule.
+#[test]
+fn a_full_link_is_shown_full_within_three_rounds_of_its_pipe_s_stop() {
+    let mut broken = Vec::new();
+    for (rtt, noise) in NOISY_PATHS {
+        for share in [80, 90] {
+            let shape = on_a_noisy_path(rtt, noise, share);
+            let o = run(&shape);
+            let line = noisy_line(&shape, &o);
+            println!("{line}");
+            let c = payload_bps(shape.bps) / 8;
+            // The index of the stop's round: the one after the last that
+            // grew the pipe 2 % or more since the round before it.
+            let stop = o
+                .rounds
+                .windows(2)
+                .rposition(|w| w[1].pipe * 50 >= w[0].pipe * 51)
+                .map_or(1, |i| i + 2);
+            let late = o
+                .rounds
+                .iter()
+                .skip(stop + 3)
+                .any(|r| r.stalled < FULL_ROUNDS);
+            let p = &o.probed;
+            let reads_the_link = p.low_bps >= 8 * c * 95 / 100
+                && match p.ended {
+                    Ended::Stop(Stop::Plateau) => p.high_bps.is_some_and(|h| h >= 8 * c * 95 / 100),
+                    Ended::Stop(Stop::Deadline | Stop::Budget) => p.floor_only,
+                    _ => false,
+                };
+            if late || !reads_the_link {
+                broken.push(format!("stop at round {}: {line}", stop + 1));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// FR-148 D97 (R16) — a probe on the link of
+/// [`a_probe_s_low_edge_is_the_best_proof_it_holds_at_every_end`],
+/// 1,000,000 B/s, whose stream delivered `shown` and two messages over the
+/// clock's last second. Every 20 ms a step acknowledges `round` bytes and
+/// leaves 10,000 B in flight, so each closes a round of 20 ms, and carries
+/// `sample` where there is one: the bytes in flight its packet left with,
+/// and its delay. It runs until it ends as `end`: on its budget, the padding
+/// written at each step; on its deadline or a stall, a pending byte holding
+/// the padding, and for the stall nothing acknowledged from the sixth step;
+/// on the viewer or a loss at the sixth step; on `delay` and `plateau` as
+/// its samples end it.
+fn ended_as(
+    shown: u64,
+    round: u64,
+    sample: Option<(u64, Duration)>,
+    end: Ended,
+) -> (Beside, Probed) {
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 8_000_000,
+            delivered: (shown + 2 * MSG, Duration::from_secs(1)),
+            ..given()
+        },
+    );
+    b.step(ms(0), &acked(0), &gauges(10_000, 0), quiet(4_000));
+    let held = u64::from(matches!(end, Ended::Stop(Stop::Deadline | Stop::Stall)));
+    let (mut t, mut a) = (0, 0);
+    loop {
+        t += 20;
+        let sixth = t >= 120;
+        if !(sixth && end == Ended::Stop(Stop::Stall)) {
+            a += round;
+        }
+        let mut g = Gauges {
+            ack_delay_min: sample.map(|(_, delay)| delay),
+            ack_sample_min: sample.map(|(inflight, delay)| AckSample { delay, inflight }),
+            ..gauges(10_000, held)
+        };
+        let mut seen = quiet(4_000);
+        if sixth && end == Ended::Event(Event::Viewer) {
+            seen.events.viewer = true;
+        }
+        if sixth && end == Ended::Stop(Stop::Loss) {
+            g.fast_retransmits = 1;
+        }
+        if let BesideStep::Stopped(p) = b.step(ms(t), &acked(a), &g, seen) {
+            return (b, p);
+        }
+        assert!(t < 3_000, "{end:?}: no end by {t} ms");
+    }
+}
+
+/// FR-148 D97 (R16, red first) — a probe's low edge is the best proof it
+/// holds, at every end: the most of J/(s + N)'s best sample
+/// ([`Beside::judge`]) and what the path was shown to deliver, the stream
+/// over the clock's newest window or the best closed round over its span,
+/// each less two messages ([`Beside::note_round`]). Never `Train::best`, the
+/// best round's raw delivery: its bytes hold the message the bottleneck
+/// began before the round's first SACK and the one the receiver held at its
+/// last, so it is no proof either way. On the harness a budget end's low
+/// edge read it at 1.003 C under D96, over the link; near C, under D97
+/// before this, at 0.943 to 0.966 C, where the same probes' J/(s + N) read
+/// 0.961 to 0.970 C. Here the link is 1,000,000 B/s, C, and its rounds of
+/// 20 ms acknowledge 22,400 B, the link's 20,000 B and the two messages:
+/// 1,120,000 B/s raw (1.12 C), showing C. A probe that ends on its budget,
+/// its deadline, a stall, the viewer, a loss or the delay stop read 1.12 C
+/// as its low edge, over the link; one that plateaus read its samples' J/s
+/// alone, 121,600 B/s for packets that left with 10,000 B in flight, under
+/// what the rounds showed. With rounds of 21,000 B (1.05 C raw), a stream
+/// and rounds that showed 930,000 B/s, and clean samples of packets that
+/// left with 60,000 B in flight 61 ms before their SACK came, J/s
+/// 944,262 B/s, the floors' low edge is the samples'. J ≤ C·s, so neither
+/// proof passes C.
+#[test]
+fn a_probe_s_low_edge_is_the_best_proof_it_holds_at_every_end() {
+    const C: u64 = 1_000_000;
+    let over_the_slack = Duration::from_micros(62_500);
+    let mut cases = Vec::new();
+    for end in [
+        Ended::Stop(Stop::Budget),
+        Ended::Stop(Stop::Deadline),
+        Ended::Stop(Stop::Stall),
+        Ended::Event(Event::Viewer),
+        Ended::Stop(Stop::Loss),
+    ] {
+        cases.push((C, 22_400, None, end));
+        cases.push((930_000, 21_000, Some((60_000, ms(61))), end));
+    }
+    for (sample, end) in [
+        (Some((10_000, ms(85))), Ended::Stop(Stop::Delay)),
+        (Some((10_000, over_the_slack)), Ended::Stop(Stop::Plateau)),
+    ] {
+        cases.push((C, 22_400, sample, end));
+    }
+    for (sample, end) in [
+        (Some((60_000, ms(85))), Ended::Stop(Stop::Delay)),
+        (Some((62_000, over_the_slack)), Ended::Stop(Stop::Plateau)),
+    ] {
+        cases.push((930_000, 21_000, sample, end));
+    }
+    let mut broken = Vec::new();
+    for (shown, round, sample, end) in cases {
+        let (b, p) = ended_as(shown, round, sample, end);
+        let proof = b.judged.unwrap_or(0).max(b.shown);
+        let line = format!(
+            "{} after {} rounds: low {} B/s, the raw round (Train::best) {} B/s, judged {:?}, \
+             shown {} B/s, the proof {} B/s, high {:?}",
+            p.ended.as_str(),
+            p.rounds,
+            p.low_bps / 8,
+            b.train.best,
+            b.judged,
+            b.shown,
+            proof,
+            p.high_bps.map(|h| h / 8),
+        );
+        println!("{line}");
+        assert_eq!(p.ended, end, "{line}");
+        assert_eq!(
+            (b.shown, b.train.best),
+            (shown, rate(round, ms(20))),
+            "{line}"
+        );
+        if p.low_bps != 8 * proof || p.low_bps > 8 * C {
+            broken.push(line);
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
 }
