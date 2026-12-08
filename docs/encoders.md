@@ -293,15 +293,24 @@ fail. Everything the viewer knows about cells goes through ONE derivation,
 `ui/src/composables/videoCells.ts` — the codec picker and the admin codec chips
 read the same functions.
 
+⚠️ **Since FR-135 R13** the picker's verdicts and connect's pick come from one rank
+over these cells and one table of what the browser decodes (`rankRows`,
+`ui/src/composables/videoCells.ts:916`), described in
+[remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
+The diagram and the auto-rank below are the rank before it (`cellAvailability` and its
+probes, `pickAutoTransport`), which `roomler-rc-rank-legacy=1` brings back for one
+browser until R13's second PR deletes them. The stored choice (#3651) below is read
+by both.
+
 A stored pick is held to the device again at connect, because the picker only greys
 what a person is about to choose. A choice also becomes this browser's default for
 every other device, and a per-device override outlives an agent losing a cell. The
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
 and telling nobody (`agents/roomlerd/src/signaling.rs:5253`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:10636`). The session reads connected, with a
+(`ui/src/composables/useRemoteControl.ts:10809`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
-watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:446`)
+watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:474`)
 runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
 its own fallback to the RTP track, which is safe only because that pick also forces
 `preferredCodec: 'h264'`. HEVC, AV1 and VP9 carry no codec, so their RTP track would
@@ -348,12 +357,12 @@ mistaken for the cell that was asked for.
 ### The stored choice: one value per pair (#3651)
 
 The two dropdowns are two axes, and the page stores one flat value for them, from
-one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2460`). The
+one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2482`). The
 type `RcCodecChoice` and the per-device allow-list both derive from it. Every pair the
 picker offers has a value of its own there, so a pair keeps its chroma through
 storage and a reload, except on AV1, which has one chroma in a session.
-`choiceFromPicker` and `pickerFromChoice` (`ui/src/composables/videoCells.ts:161`,
-`:181`) map the axes to the value and back. Their switches, and
+`choiceFromPicker` and `pickerFromChoice` (`ui/src/composables/videoCells.ts:184`,
+`:204`) map the axes to the value and back. Their switches, and
 `codecChoiceToSettings`'s, have no `default`, so a codec or a value added to its list
 without a case fails the type check. The unit test asserts the round trip as a
 property over `PICKER_CODECS` × `PICKER_CHROMAS`
@@ -361,7 +370,7 @@ property over `PICKER_CODECS` × `PICKER_CHROMAS`
 
 ⚠️ Until #3651, HEVC and H.264 had no 4:2:0 value. "Standard (4:2:0)" was stored as
 plain `hevc` / `h264`, which follows the Priority dial: the dropdown snapped back to
-"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3884`), a pair that can
+"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3906`), a pair that can
 do 4:4:4 opened in 4:4:4. A plain `hevc` / `h264` stored before still means chroma
 Auto and still follows the dial.
 
@@ -376,7 +385,7 @@ flowchart LR
     ST -->|"connect: resolveChroma(chroma, dial, pairCan444)"| RQ["rc:session.request<br/>preferred_transport · chroma_pref"]
 ```
 
-| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3953`) | What the request carries |
+| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3975`) | What the request carries |
 |---|---|---|---|
 | HEVC × Auto | `hevc` | `data-channel-hevc` · `auto` | `chroma_pref: yuv444` on Sharper when both ends do HEVC 4:4:4, else none (4:2:0) |
 | HEVC × Standard (4:2:0) | `hevc-420` | `data-channel-hevc` · `yuv420` | no `chroma_pref` (4:2:0), whatever the dial: the request HEVC × Auto sends on Balanced |
@@ -385,29 +394,29 @@ flowchart LR
 | H.264 × Standard (4:2:0) | `h264-420` | `data-channel-h264` · `yuv420` | no `chroma_pref`: the 4:2:0 cell, which the browser decodes in hardware |
 | H.264 × Crisp text (4:4:4) | `h264-444` | `data-channel-h264` · `yuv444` | `chroma_pref: yuv444` when both ends do it |
 | VP9 × Auto / 4:2:0 / 4:4:4 | `vp9` / `vp9-420` / `vp9-444` | `data-channel-vp9-444` · `auto` / `yuv420` / `yuv444` | Auto follows the dial; an explicit chroma is sent as `chroma_pref` |
-| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the auto rank; an explicit chroma pins it (`pickAutoTransport`, `useRemoteControl.ts:3759`) |
+| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the auto rank; an explicit chroma pins it (`pickAutoTransport`, `useRemoteControl.ts:3781`) |
 | AV1 × any | `av1` | `data-channel-av1` · `auto` | none: AV1 has one chroma in a session |
 
-With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3028`), `h264` and
+With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3050`), `h264` and
 `h264-420` take the RTP track and `<video>` (`webrtc` · `auto` / `yuv420`). That track
 is 4:2:0 only, so both send the same request. `h264-444` ignores the flag, because the
 RTP track cannot carry 4:4:4.
 
 A choice that cannot run on the device keeps its chroma through the fallback:
 `hevc-420` on a device without HEVC runs the auto rank pinned to 4:2:0
-(`transportForSession`, `ui/src/composables/videoCells.ts:446`), software HEVC decode
+(`transportForSession`, `ui/src/composables/videoCells.ts:474`), software HEVC decode
 falls back to VP9 4:2:0, and H.264 without its data channel takes the RTP track.
 
 Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2507`; `persistCodecChoice`, `:2491`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2479`; `applyCodecChoiceSettings`, `:8444`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8426`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4034`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2529`; `persistCodecChoice`, `:2513`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2501`; `applyCodecChoiceSettings`, `:8609`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8581`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4056`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
-(`ui/src/composables/useRemoteControl.ts:3139`), checks the stored value against the one
-list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3096`).
+(`ui/src/composables/useRemoteControl.ts:3161`), checks the stored value against the one
+list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3118`).
 The type `RcVideoTransport` derives from that list, as `RcCodecChoice` derives from
 `RC_CODEC_CHOICES`, so a transport added to the list is read back after a reload with
 no second edit. A value not in the list, or a page whose storage the browser refuses,
@@ -421,14 +430,14 @@ as transport `auto` on a device with no override of its own: the chroma, a key o
 own, survived, and the codec did not. #4101 stores nothing new. A stored
 `data-channel-h264` is the value every H.264 pick has written, and it now reads as
 itself, so after the upgrade such a device opens on H.264 instead of the auto rank. The
-key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3110`),
+key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3132`),
 because a new key would reset every stored pick.
 
 A page from before #3651 that reads what a newer page stored (a tab in a session does
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
 page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:11909` for HEVC, `:11805` for H.264),
+reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12131` for HEVC, `:12027` for H.264),
 and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 
@@ -998,7 +1007,7 @@ something holds its pipe is a unit test with a real process on each OS.
   session on that host would run the same vendor's code in-process. With `h264` chosen it
   takes OpenH264 instead. With `av1` chosen it gets no video until #3279 lands: `av1_mf` is
   denied, an FFmpeg AV1 cell that opened still puts `av1` in `codecs`,
-  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5198) puts it first, and
+  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5205) puts it first, and
   `MfEncoder::new_av1` refuses. A report that came before the stuck child stops offering those
   cells, so the hello does not promise what a session is refused. Only a kill that landed
   within its bound keeps Media Foundation: a later kill on a thrashing host reads as "would
@@ -1142,7 +1151,7 @@ nothing has produced a stuck child in the field.
   child. It is a level, so a child that came back first costs nothing. When the cells go, the answer
   in force stops offering them, as for a fault. A session starting beside a live one, or within that
   minute, can still open them.
-- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5219)). A session picks its codec and transport
+- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5226)). A session picks its codec and transport
   at its request, before consent, and a person can take longer than that minute (`prompt_then_email`
   waits minutes). So its offer reads both against the answer in force (`answer_now`, which never
   waits for a probe, #3439): what has gone is picked again by the
@@ -1178,10 +1187,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L8968)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9035)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9084)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9151)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9121)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9238)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -1189,7 +1198,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9098)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9215)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session

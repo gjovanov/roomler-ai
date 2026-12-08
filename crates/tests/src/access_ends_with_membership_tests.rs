@@ -127,7 +127,12 @@ async fn put_device_answered(
 }
 
 /// The owner hands the device to `owner`.
-async fn hand_device(app: &TestApp, seeded: &SeededTenant, agent_id: ObjectId, owner: &str) {
+pub(crate) async fn hand_device(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    agent_id: ObjectId,
+    owner: &str,
+) {
     put_device(app, seeded, agent_id, json!({ "owner_user_id": owner })).await;
 }
 

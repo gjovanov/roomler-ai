@@ -3,9 +3,13 @@
 **Issue:** [#4511](https://github.com/gjovanov/roomler-ai/issues/4511) · **Status:** claimed 2026-11-27, from
 [#4479](https://github.com/gjovanov/roomler-ai/issues/4479). P1, the server, is built
 ([#4522](https://github.com/gjovanov/roomler-ai/pull/4522)) and live in production since 2026-11-27; its switch is
-on. P2, the clients, is built and in review: no released client sends an `instance_id` yet. P0's reads are done;
-P3 and P4 are not started. D1–D5 were ruled on #4511 on 2026-11-27, as recommended, and D6 on 2026-12-03
-(§ Where the id is kept).
+on. P2, the clients, merged on 2026-12-04 ([#4838](https://github.com/gjovanov/roomler-ai/pull/4838)) and shipped on
+2026-12-05 in 0.4.245 of all three lanes, from one commit: the setup wizard at 13:30Z, the agent at 13:58Z and the
+tunnel client at 22:44Z. A wizard run on Windows in the hours between installs a tunnel client that does not find
+the config it wrote ([#4884](https://github.com/gjovanov/roomler-ai/issues/4884), read from the code; § Phases).
+P3, the field reads, is started: its plan was ruled on 2026-12-05, and none of its cells has been read on P2's
+clients yet. P0's reads are done; P4 is not started. D1–D5 were ruled on #4511 on 2026-11-27, as recommended, and D6
+on 2026-12-03 (§ Where the id is kept).
 **Builds on:** [#3328](https://github.com/gjovanov/roomler-ai/issues/3328) (a known machine id re-enrolls only for its
 owner or for a device manager), [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation a
 removal advances)
@@ -535,14 +539,37 @@ later decides D5.
 Ship order: P0, then P1 (a server that reads an absent field as today can go before any client sends one), then P2 in
 the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own docs; P4 checks that they are whole.
 P2's setup wizard must be live no later than the first agent or tunnel release that carries P2's client: a wizard from
-before P2 that enrolls after the move writes the old place, where the moved client does not use it.
+before P2 that enrolls after the move writes the old place, where the moved client does not use it. The converse holds
+too (anchors at `519edf436`, the commit of the three 0.4.245 tags, unless another tag is named): the tunnel lane must
+carry P2 no later than the wizard, because the wizard installs the newest tunnel release, whatever its own version.
+Its tunnel role asks the server for the asset `latest` (`agents/roomler-setup/src/orchestrator_tunnel.rs:150-153`),
+and the server answers with the newest stable `tunnel-v*` release (`pick_release`,
+`crates/modules/fleet/src/tunnel_release.rs:204-213`). So the wizard and the tunnel client ship together, from one
+commit. What a person gets while one of the two lanes is behind:
+
+| the lane behind | Windows | Linux and macOS |
+|---|---|---|
+| setup: a wizard from before P2, beside P2's client | the wizard writes the roaming folder. On a new install the client moves that config at its first start and uses it; over a config the client has moved, the wizard's fresh enrollment lands where the client does not use it (§ Where the id is kept, writers from before P2) | the two read one config file, so the client uses what the wizard wrote. The wizard sends no `instance_id` (below) |
+| tunnel: P2's wizard installs a client from before P2 | the wizard writes the config in the local folder and moves a roaming one there (`settled_config`, `orchestrator_tunnel.rs:318`; `default_config_path`, `agents/roomler-cli/src/config.rs:102-116`), and the client reads only the roaming folder (`config.rs:83-91` at `tunnel-v0.4.215`): it finds no config at all | the two read one config file: `config_dir()` on macOS in both versions, and on Linux a person's own config folder, so the client works. Its own `roomler enroll` sends no `instance_id` (below) |
+
+**Through the id, on every OS.** An enrollment without an `instance_id`, from an older wizard or from an older
+`roomler enroll`, is read as an older client's (§ Old and new together). A row the newer side claimed keeps today's
+hash and is found by it as before; a row the newer side made has the id as its `machine_id` (§ What the server
+stores), which no older binary sends, so that enrollment makes a second row for the machine. The id file outlives it,
+since no older binary knows the file (§ Where the id is kept): the next enrollment with P2 goes back to the id's row,
+and the second row stays in the organization's list, offline, until someone removes it.
+
+**When the two did not ship together:** `setup-v0.4.245` was published on 2026-12-05 at 13:30Z and `tunnel-v0.4.245`
+at 22:44Z, both from `519edf436`; until then the newest tunnel release was `tunnel-v0.4.215`. A wizard 0.4.245 run on
+Windows in those hours installs 0.4.215, the second row of the table:
+[#4884](https://github.com/gjovanov/roomler-ai/issues/4884), read from the code at the tags.
 
 | phase | what | kill switch | status |
 |---|---|---|---|
 | P0 | the RED reads of F1 and F2 on the current release and server, F4's pair left enrolled; the coordinator's R0–R3 | none: it reads and changes nothing | done: R0–R3 (AC1), F2 and F1 (AC2) read on 2026-11-27 (the field log); F1's pair is kept for F4 |
 | P1 | the server: `instance_id` on the request and the row, the order of the lookups, the claim, the index, `keyed_by`, the 400, the 409 sentence for an instance match; the baseline re-recorded | `ROOMLER__RC__TUNNEL_INSTANCE_ID`, default on | done: built in #4522 (AC3, AC4, AC6), live in production since 2026-11-27 (the field log); AC5's client half is P2's |
-| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone; D6: on Windows the config and the id in the local app-data folder, a config in the old place moved there once, and an uninstall that keeps them | `ROOMLER_TUNNEL_INSTANCE_ID=0`; `ROOMLER_TUNNEL_CONFIG_MOVE=0`, which turns the move off; and fail-open (a config that cannot be moved is used where it is) | built in [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), in review: CI green on 2026-12-03 (run 47132891670), with AC5's client half and AC7 in its unit tests. No released client carries it yet, so its field reads are P3's |
-| P3 | the field reads F1–F5 on P1's server and P2's clients | P1's switch | not started |
+| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone; D6: on Windows the config and the id in the local app-data folder, a config in the old place moved there once, and an uninstall that keeps them | `ROOMLER_TUNNEL_INSTANCE_ID=0`; `ROOMLER_TUNNEL_CONFIG_MOVE=0`, which turns the move off; and fail-open (a config that cannot be moved is used where it is) | shipped: merged on 2026-12-04 as `9387079d3` ([#4838](https://github.com/gjovanov/roomler-ai/pull/4838)), CI green on its last head (run 47254228189), with AC5's client half and AC7 in its unit tests. Released on 2026-12-05 in [`setup-v0.4.245`](https://github.com/gjovanov/roomler-ai/releases/tag/setup-v0.4.245) (13:30Z), [`agent-v0.4.245`](https://github.com/gjovanov/roomler-ai/releases/tag/agent-v0.4.245) (13:58Z) and [`tunnel-v0.4.245`](https://github.com/gjovanov/roomler-ai/releases/tag/tunnel-v0.4.245) (22:44Z), all three from `519edf436`; the hours between are [#4884](https://github.com/gjovanov/roomler-ai/issues/4884) (the ship order above). Its field reads are P3's |
+| P3 | the field reads F1–F5 on P1's server and P2's clients | P1's switch | in progress: its plan was ruled on 2026-12-05; no cell has been read on P2's clients yet. Its Windows cell F5 also reads #4884's fix: after the wizard's tunnel role, the installed client finds its config and reaches the server |
 | P4 | the docs: tunnel-client enrollment in `docs/tunnels.md` (the id, its file, the claim and the split, the 409s, with a diagram), the field and the index in `docs/data-model.md`, and the `docs/README.md` rows | none: docs | not started |
 
 ## Acceptance criteria
@@ -552,7 +579,7 @@ before P2 that enrolls after the move writes the old place, where the moved clie
 - [x] **AC3** (P1): the integration tests above, each shown RED on master first, and #3328's tests unchanged and green.
 - [x] **AC4** (P1): the decision function's table test covers every row of the outcome table, and the owner scope, the
   cap before the spend and the token's single use hold on every path.
-- [ ] **AC5** (old and new together; P1 for the server, P2 for the client unit test): a request without `instance_id` is answered exactly as today; a newer client
+- [x] **AC5** (old and new together; P1 for the server, P2 for the client unit test): a request without `instance_id` is answered exactly as today; a newer client
   reads an answer without `keyed_by` as keyed the old way (a client unit test).
 - [x] **AC6** (P1): the index is in network's `index_plan`; the composition baseline is re-recorded in P1's PR with a
   message that names the index; no route, method or wire name moves.
@@ -613,6 +640,12 @@ before P2 that enrolls after the move writes the old place, where the moved clie
 - Later work, from P2's review: the wizard keeps the move's result for its run (the `OnceLock` in `settled_config`,
   § Where the id is kept (D6)). When its own move could not be made and another process moves the config during the
   wizard's enrollment round trip, the wizard's fresh config lands in the old place, where it is not used.
+- Later work, from P2's pull request (#4838): on a physical Mac whose two `sysctl` reads both fail, the hardware read
+  counts the Mac as virtual (`unwrap_or(true)` in `read_mac_hardware`,
+  `crates/agent-core/src/machine.rs:421` on master `c663575dc`), so that enrollment hashes its `en0` address and
+  makes a new id, and the next normal read makes another. The line came with FR-129 B2 (#3077), before FR-159, and
+  the setup wizard's macOS root half takes its id from the same read, so P2 left it as it is. No test reaches it: it
+  needs `ioreg` to answer while both `sysctl` reads fail.
 
 ## Field log
 
@@ -623,3 +656,4 @@ before P2 that enrolls after the move writes the old place, where the moved clie
 | 2026-11-27 19:40Z | P0: F2 on a fresh Linux lab guest, in a throwaway organization, with the tunnel client a person installs today (`tunnel-v0.4.215`, the newest tunnel release, whose enroll path is byte-identical to `agent-v0.4.239`'s), on the server before P1 (`hosted-20261127-07485f5`). | Enrolled with `HOSTNAME` set, then again with it not set, each time with a new token: **two rows**, the first derived from the host name and the second from `unknown`. 🔴 RED, as the spec says. The organization was archived after the read. |
 | 2026-11-27 19:55Z | P1 live: `hosted-20261127-0c3d452` (master `0c3d45211`) on both app pods since 19:49Z. The coordinator's read: index specs and counts only, from outside the database pod. | `tunnel_clients` holds `{tenant_id: 1, instance_id: 1}`, unique, partial on `{instance_id: {$type: "string"}}`, so the boot built it, and 0 rows hold an `instance_id`, as expected before P2. The database pod's restart count and memory were the same before and after. |
 | 2026-11-27 22:37Z | P0: F1 on two fresh Linux lab guests, each with its own host name, in a throwaway organization, with `tunnel-v0.4.215`, on P1's server (`hosted-20261127-0c3d452`). | Both enrolled under one name with `HOSTNAME` not set, each with a new token from the same person: **one row**, keyed by the hash of `unknown`, and both guests' tokens name it. The server accepts both: each guest's roster read answered 200, and the first guest's token still worked after the second had enrolled. That route applies the check the tunnel socket applies at connect; no forward was opened, since the organization has no device. As a negative control, the first guest's token from F2's organization, archived by then, was refused 401. 🔴 RED, as the spec says. Both guests are shut down with their disks, and the organization is kept with its one row, for F4 in P3. 🟢 **AC2**, with F2. |
+| 2026-12-05 22:44Z | P2 shipped: [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), merged on 2026-12-04 at 03:25Z as `9387079d3`, is in [`setup-v0.4.245`](https://github.com/gjovanov/roomler-ai/releases/tag/setup-v0.4.245) (published 13:30Z), [`agent-v0.4.245`](https://github.com/gjovanov/roomler-ai/releases/tag/agent-v0.4.245) (13:58Z) and [`tunnel-v0.4.245`](https://github.com/gjovanov/roomler-ai/releases/tag/tunnel-v0.4.245) (22:44Z), all three tags on `519edf436`. Read from the releases' publish times and the tags' commits; no earlier release of any lane carries the merge. | Until 22:44Z the newest tunnel release was `tunnel-v0.4.215`, from before P2, so a wizard 0.4.245 run on Windows in those hours installs a client that does not find the config the wizard wrote: [#4884](https://github.com/gjovanov/roomler-ai/issues/4884), read from the code at the tags, not seen on a machine. From then on the wizard installs 0.4.245: every platform's installer health named it by 22:47Z ([#4884's comment](https://github.com/gjovanov/roomler-ai/issues/4884#issuecomment-7447057373)). No field cell has been read on these releases: F1–F5 are P3's. |

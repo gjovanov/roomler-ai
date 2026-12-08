@@ -16,8 +16,10 @@
 //! CONNECT forward, then pumped over the negotiated transport: the
 //! WebRTC DataChannel pool (one `mux`-framed message per datagram) or a
 //! per-flow QUIC bidi stream (`[u16 len | datagram]`). No half-close —
-//! UDP flows idle-close ([`tunnel_core::forward::UDP_FLOW_IDLE_TIMEOUT`])
-//! or die with the association.
+//! UDP flows idle-close ([`tunnel_core::forward::UDP_FLOW_IDLE_TIMEOUT`]),
+//! die with the association, or end alone at the server's word (FR-163 P2,
+//! [`crate::live_flows`]), which a DC flow passes on to the exit with the
+//! flow's in-band end marker and a QUIC flow with its stream's finish.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,8 +36,11 @@ use tracing::{debug, info, warn};
 
 use crate::forward::{
     FlowDemux, FlowGauge, MAX_UDP_DATAGRAM, SessionThroughput, UDP_FLOW_IDLE_TIMEOUT,
-    deframe_udp_datagram, quic_read_datagram, quic_write_datagram, send_udp_datagram_dc,
+    deframe_udp_datagram, quic_read_datagram, quic_write_datagram, send_half_close,
+    send_udp_datagram_dc,
 };
+use crate::live_flows::{FlowSide, LiveFlow, live_flows};
+use crate::policy::ProtocolKind;
 use crate::signaling_link::TunnelSignalingSink;
 use crate::transport::quic::{self, QuicConnection};
 
@@ -240,6 +245,19 @@ async fn open_udp_flow(
     }
 }
 
+/// FR-163 P2 — hold one UDP flow this client originates in the process's
+/// live flows ([`crate::live_flows`]), so the server's end for it finds it.
+fn origin_flow(session_id: ObjectId, flow_id: u32, host: &str, port: u16) -> LiveFlow {
+    live_flows().register(
+        session_id,
+        flow_id,
+        FlowSide::Origin,
+        ProtocolKind::Udp,
+        host,
+        port,
+    )
+}
+
 /// One UDP flow over the WebRTC-DC pool. Datagrams from the app
 /// (`outbound_rx`) are framed + sent on the DC; datagrams off the DC are
 /// re-framed with the target as source and delivered to the app.
@@ -257,6 +275,9 @@ async fn run_flow_dc(
     sink: Arc<dyn TunnelSignalingSink>,
     session: Arc<SessionThroughput>,
 ) {
+    // FR-163 P2 — the flow's own end, held before the request leaves so an end
+    // that follows the server's answer finds it.
+    let live = origin_flow(session_id, flow_id, &host, port);
     let dc_index =
         match open_udp_flow(session_id, flow_id, &host, port, &reply_registry, &sink).await {
             Ok(i) => i,
@@ -277,34 +298,46 @@ async fn run_flow_dc(
     // reports UDP throughput. Datagram bytes (not framed) = the true payload.
     let _gauge = FlowGauge::new(session.clone());
 
-    let reason = loop {
-        tokio::select! {
-            out = outbound_rx.recv() => match out {
-                Some(dg) => {
-                    if let Err(e) = send_udp_datagram_dc(&dc, flow_id, &dg).await {
-                        debug!(%session_id, flow_id, %e, "udp flow DC send failed");
-                        break CloseReason::IoError;
+    let reason = {
+        // The flow's end, taken once for the whole loop; it latches, so an
+        // end that fired before the loop or between two turns still breaks it.
+        let ended = live.end().ended();
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                out = outbound_rx.recv() => match out {
+                    Some(dg) => {
+                        if let Err(e) = send_udp_datagram_dc(&dc, flow_id, &dg).await {
+                            debug!(%session_id, flow_id, %e, "udp flow DC send failed");
+                            break CloseReason::IoError;
+                        }
+                        session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
                     }
-                    session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                }
-                None => break CloseReason::ClientShutdown,
-            },
-            inb = from_dc.recv() => match inb {
-                Some(bytes) => {
-                    if let Some(dg) = deframe_udp_datagram(&bytes) {
-                        session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                        let framed = crate::socks5::encode_udp_datagram(&host, port, dg);
-                        if let Err(e) = relay.send_to(&framed, app_src).await {
-                            debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
+                    None => break CloseReason::ClientShutdown,
+                },
+                inb = from_dc.recv() => match inb {
+                    Some(bytes) => {
+                        if let Some(dg) = deframe_udp_datagram(&bytes) {
+                            session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
+                            let framed = crate::socks5::encode_udp_datagram(&host, port, dg);
+                            if let Err(e) = relay.send_to(&framed, app_src).await {
+                                debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
+                            }
                         }
                     }
-                }
-                None => break CloseReason::Eof,
-            },
-            _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+                    None => break CloseReason::Eof,
+                },
+                () = &mut ended => break CloseReason::ServerTerminated,
+                _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+            }
         }
     };
 
+    if live.end().is_ended() {
+        // The flow ended alone: the exit hears it on the data path.
+        send_half_close(&dc, flow_id).await;
+    }
+    drop(live);
     demux.unregister(flow_id).await;
     debug!(%session_id, flow_id, ?reason, "udp flow ended (dc)");
     let _ = sink
@@ -331,6 +364,8 @@ async fn run_flow_quic(
     sink: Arc<dyn TunnelSignalingSink>,
     session: Arc<SessionThroughput>,
 ) {
+    // FR-163 P2 — as in `run_flow_dc`.
+    let live = origin_flow(session_id, flow_id, &host, port);
     if let Err(e) = open_udp_flow(session_id, flow_id, &host, port, &reply_registry, &sink).await {
         warn!(%session_id, flow_id, %host, port, %e, "udp flow open failed");
         return;
@@ -346,35 +381,44 @@ async fn run_flow_quic(
     // P3b-4: active_flows gauge + per-datagram byte accounting (see run_flow_dc).
     let _gauge = FlowGauge::new(session.clone());
 
-    let reason = loop {
-        tokio::select! {
-            out = outbound_rx.recv() => match out {
-                Some(dg) => {
-                    if let Err(e) = quic_write_datagram(&mut send, &dg).await {
-                        debug!(%session_id, flow_id, %e, "udp flow quic write failed");
+    let reason = {
+        // As in `run_flow_dc`: the flow's end, taken once for the whole loop.
+        let ended = live.end().ended();
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                out = outbound_rx.recv() => match out {
+                    Some(dg) => {
+                        if let Err(e) = quic_write_datagram(&mut send, &dg).await {
+                            debug!(%session_id, flow_id, %e, "udp flow quic write failed");
+                            break CloseReason::IoError;
+                        }
+                        session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
+                    }
+                    None => break CloseReason::ClientShutdown,
+                },
+                inb = quic_read_datagram(&mut recv) => match inb {
+                    Ok(Some(dg)) => {
+                        session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
+                        let framed = crate::socks5::encode_udp_datagram(&host, port, &dg);
+                        if let Err(e) = relay.send_to(&framed, app_src).await {
+                            debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
+                        }
+                    }
+                    Ok(None) => break CloseReason::Eof,
+                    Err(e) => {
+                        debug!(%session_id, flow_id, %e, "udp flow quic read failed");
                         break CloseReason::IoError;
                     }
-                    session.bytes_out.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                }
-                None => break CloseReason::ClientShutdown,
-            },
-            inb = quic_read_datagram(&mut recv) => match inb {
-                Ok(Some(dg)) => {
-                    session.bytes_in.fetch_add(dg.len() as u64, Ordering::Relaxed);
-                    let framed = crate::socks5::encode_udp_datagram(&host, port, &dg);
-                    if let Err(e) = relay.send_to(&framed, app_src).await {
-                        debug!(%session_id, flow_id, %e, "udp flow relay send_to app failed");
-                    }
-                }
-                Ok(None) => break CloseReason::Eof,
-                Err(e) => {
-                    debug!(%session_id, flow_id, %e, "udp flow quic read failed");
-                    break CloseReason::IoError;
-                }
-            },
-            _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+                },
+                // The stream's halves drop with this function: the exit reads
+                // the end as the stream's finish.
+                () = &mut ended => break CloseReason::ServerTerminated,
+                _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => break CloseReason::IdleTimeout,
+            }
         }
     };
+    drop(live);
 
     debug!(%session_id, flow_id, ?reason, "udp flow ended (quic)");
     let _ = sink
@@ -438,41 +482,7 @@ mod tests {
         });
 
         // WebRTC-DC peer pair: offerer = client, answerer = agent.
-        let offerer = TunnelPeer::new(vec![]).await.unwrap();
-        let answerer = TunnelPeer::new(vec![]).await.unwrap();
-        let answerer_pc = answerer.peer_connection();
-        offerer.on_local_ice_candidate(move |c| {
-            let pc = Arc::clone(&answerer_pc);
-            Box::pin(async move {
-                if let Some(c) = c
-                    && let Ok(init) = c.to_json()
-                {
-                    let _ = pc.add_ice_candidate(init).await;
-                }
-            })
-        });
-        let offerer_pc = offerer.peer_connection();
-        answerer.on_local_ice_candidate(move |c| {
-            let pc = Arc::clone(&offerer_pc);
-            Box::pin(async move {
-                if let Some(c) = c
-                    && let Ok(init) = c.to_json()
-                {
-                    let _ = pc.add_ice_candidate(init).await;
-                }
-            })
-        });
-        let offer = offerer.create_offer().await.unwrap();
-        let answer = answerer.accept_offer(&offer.sdp).await.unwrap();
-        offerer.accept_answer(&answer.sdp).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(30), offerer.wait_pool_open())
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), answerer.wait_pool_open())
-            .await
-            .unwrap()
-            .unwrap();
+        let (offerer, answerer) = dc_pair().await;
 
         let flow_id = 7u32;
         // Agent side: run_flow_udp_dc echoes datagrams to the echo target.
@@ -498,21 +508,7 @@ mod tests {
         let reply_registry: ReplyRegistry = Arc::new(Mutex::new(HashMap::new()));
         let sink: Arc<dyn TunnelSignalingSink> = Arc::new(NoopSink);
         let session = Arc::new(SessionThroughput::default());
-
-        // Stand in for the server's UdpForwardAccept: the session dispatch loop
-        // would route it into `reply_registry` by flow_id; here a task does.
-        {
-            let reg = Arc::clone(&reply_registry);
-            tokio::spawn(async move {
-                for _ in 0..300 {
-                    if let Some(tx) = reg.lock().await.remove(&flow_id) {
-                        let _ = tx.send(ForwardReply::Accept { dc_index: 0 });
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            });
-        }
+        accept_when_asked(&reply_registry, flow_id);
 
         let client_pump = tokio::spawn(run_flow_dc(
             ObjectId::new(),
@@ -575,6 +571,204 @@ mod tests {
         assert!(
             settled,
             "active_flows returns to 0 after the flow's pump ends"
+        );
+        drop(out_tx);
+    }
+
+    /// A sink that keeps the reason of every `UdpClosed` the pump sends.
+    #[derive(Default)]
+    struct ClosedSink(std::sync::Mutex<Vec<(u32, CloseReason)>>);
+    #[async_trait::async_trait]
+    impl TunnelSignalingSink for ClosedSink {
+        async fn send(&self, msg: ClientMsg) -> anyhow::Result<()> {
+            if let ClientMsg::UdpClosed {
+                flow_id, reason, ..
+            } = msg
+            {
+                self.0.lock().unwrap().push((flow_id, reason));
+            }
+            Ok(())
+        }
+    }
+
+    /// A WebRTC-DC peer pair over loopback ICE, both pools open: the offerer
+    /// is the client, the answerer the agent.
+    async fn dc_pair() -> (TunnelPeer, TunnelPeer) {
+        let offerer = TunnelPeer::new(vec![]).await.unwrap();
+        let answerer = TunnelPeer::new(vec![]).await.unwrap();
+        let answerer_pc = answerer.peer_connection();
+        offerer.on_local_ice_candidate(move |c| {
+            let pc = Arc::clone(&answerer_pc);
+            Box::pin(async move {
+                if let Some(c) = c
+                    && let Ok(init) = c.to_json()
+                {
+                    let _ = pc.add_ice_candidate(init).await;
+                }
+            })
+        });
+        let offerer_pc = offerer.peer_connection();
+        answerer.on_local_ice_candidate(move |c| {
+            let pc = Arc::clone(&offerer_pc);
+            Box::pin(async move {
+                if let Some(c) = c
+                    && let Ok(init) = c.to_json()
+                {
+                    let _ = pc.add_ice_candidate(init).await;
+                }
+            })
+        });
+        let offer = offerer.create_offer().await.unwrap();
+        let answer = answerer.accept_offer(&offer.sdp).await.unwrap();
+        offerer.accept_answer(&answer.sdp).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), offerer.wait_pool_open())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), answerer.wait_pool_open())
+            .await
+            .unwrap()
+            .unwrap();
+        (offerer, answerer)
+    }
+
+    /// Stand in for the server's UdpForwardAccept: the session dispatch loop
+    /// would route it into `reply_registry` by flow_id; here a task does.
+    fn accept_when_asked(reply_registry: &ReplyRegistry, flow_id: u32) {
+        let reg = Arc::clone(reply_registry);
+        tokio::spawn(async move {
+            for _ in 0..300 {
+                if let Some(tx) = reg.lock().await.remove(&flow_id) {
+                    let _ = tx.send(ForwardReply::Accept { dc_index: 0 });
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    /// The bound an ended origin flow's pump stops within, far under its
+    /// idle timeout ([`UDP_FLOW_IDLE_TIMEOUT`], 60 s).
+    const ENDS_WITHIN: Duration = Duration::from_secs(5);
+
+    /// FR-163 P2 — `flow_id` of `session_id` is ended the way the server's
+    /// `rc:tunnel.udp.end` ends it, through the process's live flows, while
+    /// `pump` runs it: the end names the one flow this process carries, and
+    /// the pump stops within [`ENDS_WITHIN`] and reports the flow closed as
+    /// `ServerTerminated`.
+    async fn the_servers_end_stops(
+        session_id: ObjectId,
+        flow_id: u32,
+        pump: tokio::task::JoinHandle<()>,
+        sink: &ClosedSink,
+    ) {
+        assert_eq!(
+            live_flows().end(session_id, flow_id, ProtocolKind::Udp),
+            1,
+            "the end finds the origin's flow"
+        );
+        tokio::time::timeout(ENDS_WITHIN, pump)
+            .await
+            .expect("the pump stops at the server's end")
+            .unwrap();
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [(flow_id, CloseReason::ServerTerminated)],
+            "the flow is reported closed by the server's end"
+        );
+    }
+
+    /// FR-163 P2 — an origin's UDP flow over webrtc-dc-v1 ends at the
+    /// server's end for it, once its first datagram has reached the exit's
+    /// side of the DC.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_origins_dc_udp_flow_ends_at_the_servers_end() {
+        let (offerer, answerer) = dc_pair().await;
+        let (session_id, flow_id) = (ObjectId::new(), 11u32);
+        let exit_demux = FlowDemux::install(answerer.dc(0).unwrap(), None).await;
+        let (mut at_exit, _exit_stats) = exit_demux.register(flow_id).await;
+        let client_demux = FlowDemux::install(offerer.dc(0).unwrap(), None).await;
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app_src = relay.local_addr().unwrap();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(16);
+        let reply_registry: ReplyRegistry = Arc::new(Mutex::new(HashMap::new()));
+        accept_when_asked(&reply_registry, flow_id);
+        let sink = Arc::new(ClosedSink::default());
+        let pump = tokio::spawn(run_flow_dc(
+            session_id,
+            flow_id,
+            "127.0.0.1".to_string(),
+            53,
+            Arc::new(vec![client_demux]),
+            relay,
+            app_src,
+            out_rx,
+            reply_registry,
+            sink.clone(),
+            Arc::new(SessionThroughput::default()),
+        ));
+
+        out_tx.send(b"first".to_vec()).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), at_exit.recv())
+            .await
+            .expect("the flow's first datagram reaches the exit's side")
+            .expect("the exit's side of the flow is open");
+        assert_eq!(deframe_udp_datagram(&first), Some(&b"first"[..]));
+
+        the_servers_end_stops(session_id, flow_id, pump, &sink).await;
+        drop(out_tx);
+        offerer.close().await;
+        answerer.close().await;
+    }
+
+    /// FR-163 P2 — an origin's UDP flow over quic-v1 ends at the server's end
+    /// for it, once its first datagram has reached the exit's stream; the
+    /// exit then reads the stream's end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_origins_quic_udp_flow_ends_at_the_servers_end() {
+        let (client_conn, exit_conn, _endpoints) = crate::forward::tests::quic_pair().await;
+        let (session_id, flow_id) = (ObjectId::new(), 12u32);
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app_src = relay.local_addr().unwrap();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(16);
+        let reply_registry: ReplyRegistry = Arc::new(Mutex::new(HashMap::new()));
+        accept_when_asked(&reply_registry, flow_id);
+        let sink = Arc::new(ClosedSink::default());
+        let pump = tokio::spawn(run_flow_quic(
+            session_id,
+            flow_id,
+            "127.0.0.1".to_string(),
+            53,
+            Arc::new(client_conn),
+            relay,
+            app_src,
+            out_rx,
+            reply_registry,
+            sink.clone(),
+            Arc::new(SessionThroughput::default()),
+        ));
+
+        out_tx.send(b"first".to_vec()).await.unwrap();
+        let (at_exit, _exit_send, mut exit_recv) =
+            tokio::time::timeout(Duration::from_secs(10), quic::accept_flow(&exit_conn))
+                .await
+                .expect("the exit is offered the flow's stream")
+                .unwrap();
+        assert_eq!(at_exit, flow_id);
+        let first =
+            tokio::time::timeout(Duration::from_secs(10), quic_read_datagram(&mut exit_recv))
+                .await
+                .expect("the flow's first datagram reaches the exit")
+                .unwrap();
+        assert_eq!(first.as_deref(), Some(&b"first"[..]));
+
+        the_servers_end_stops(session_id, flow_id, pump, &sink).await;
+        let after = tokio::time::timeout(ENDS_WITHIN, quic_read_datagram(&mut exit_recv))
+            .await
+            .expect("the exit reads the stream's end");
+        assert!(
+            !matches!(after, Ok(Some(_))),
+            "no datagram follows the end: {after:?}"
         );
         drop(out_tx);
     }

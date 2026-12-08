@@ -2236,6 +2236,25 @@ jobs:
           ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
           grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
 
+      # #4858 — the desktop-handle cells (`handle_cell` in
+      # system_context/desktop_rebind.rs) count only where this test's user
+      # opens the input desktop. Elsewhere each prints a `skipped:` line and
+      # passes. Each counts in a process of its own and echoes that process's
+      # output, which libtest keeps unless the run has `--nocapture`, so their
+      # `ok` in the whole-suite step says that they built and did not fail, not
+      # that they counted. Here the four that the suite builds run again, from
+      # its test binary (its features: nothing builds), with their output, and
+      # scripts/handle-cells-measured.sh fails the step on a skip or on a label
+      # without its count. A leak stays each cell's own assert's to fail. After
+      # the clipboard step and with `!cancelled()`, so a red in one never hides
+      # another's evidence. The layout thread's cell needs `enigo-input`, so it
+      # runs in windows-recorder.
+      - name: The desktop-handle cells measured, none skipped (#4858)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context -- system_context::desktop_rebind::tests::a_desktop_thread_leaves_no_handle_behind system_context::desktop_rebind::tests::winsta0_is_opened_once_a_process system_context::capture_pump::tests::a_capture_thread_closes_its_desktop_handle_as_it_ends system_context::cursor_follow::tests::a_following_thread_closes_its_desktop_handle_as_it_ends --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/handle-cells.log"
+          bash scripts/handle-cells-measured.sh "$RUNNER_TEMP/handle-cells.log" 'desktop threads' 'WinSta0 attaches' 'capture threads' 'cursor threads'
+
       # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
       # bind audit, as the agent's suite above runs (docs/testing.md, "How tests
       # bind"). No other lane runs them on Windows: windows-overlay-clippy only
@@ -2334,6 +2353,15 @@ jobs:
       - name: The installer's SystemContext record — unit tests (#1727)
         if: ${{ !cancelled() }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- win_service::system_context_attempt --nocapture
+      # FR-145 P3b — the unattended recording folder in the machine folder,
+      # made and sealed by handle (`recording::folder::tests::in_the_machine_folder`):
+      # an owner set to another account, a junction. The `recording` module is
+      # compiled in this lane alone on Windows; the same test binary as the
+      # steps above. (The restart record's cases run in the daemon's whole
+      # --lib step, which requires elevation too.)
+      - name: The unattended recording folder by handle (FR-145)
+        if: ${{ !cancelled() }}
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::folder::tests::in_the_machine_folder --nocapture
       # #3609 — the machine tree's repair and check (`machine_tree::`, which
       # replaced the config save's `icacls` hardening) on real NTFS trees: an
       # owner set to another account, a junction, a tree someone else owns
@@ -2369,6 +2397,19 @@ jobs:
       - name: Keep busy's Windows host — its units, built with enigo-input (#4870)
         if: ${{ !cancelled() }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- keep_busy::host_win
+      # #4858 — the layout thread's desktop-handle cell (`input::layout`) builds
+      # only with `enigo-input` and `system-context`: of the Windows test lanes,
+      # only the build above has both. It runs from that build's test binary
+      # (the same features: nothing builds), with its output, under the check
+      # windows-agent-sessions runs on the other four cells
+      # (scripts/handle-cells-measured.sh): a skip, or no count, fails it. A
+      # step of its own, so a red here and one in keep busy's host each name
+      # what failed, and neither hides the other.
+      - name: The layout thread's desktop-handle cell measured, not skipped (#4858)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- input::layout::tests::a_layout_thread_closes_its_desktop_handle_as_it_ends --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/handle-cells-layout.log"
+          bash scripts/handle-cells-measured.sh "$RUNNER_TEMP/handle-cells-layout.log" 'layout threads'
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.

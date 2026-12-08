@@ -174,7 +174,7 @@ async fn told(ws: &mut AgentWs, grants: &[String], what: &str) {
 
 /// The text frames `ws` is sent until it has been quiet for `quiet`, within
 /// FR-163's bound.
-async fn frames(ws: &mut AgentWs, quiet: Duration) -> Vec<Value> {
+pub(crate) async fn frames(ws: &mut AgentWs, quiet: Duration) -> Vec<Value> {
     let deadline = Instant::now() + ENDS_WITHIN;
     let mut read = Vec::new();
     while Instant::now() < deadline {
@@ -192,7 +192,7 @@ async fn frames(ws: &mut AgentWs, quiet: Duration) -> Vec<Value> {
 }
 
 /// Waits, within FR-163's bound, until `read` reaches `at_least`.
-async fn reaches(read: impl Fn() -> u64, at_least: u64, what: &str) {
+pub(crate) async fn reaches(read: impl Fn() -> u64, at_least: u64, what: &str) {
     let deadline = Instant::now() + ENDS_WITHIN;
     loop {
         let now = read();

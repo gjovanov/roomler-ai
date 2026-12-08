@@ -1308,11 +1308,15 @@ pub async fn update_tunnel_policy(
 }
 
 /// DELETE /api/tenant/{tenant_id}/tunnel-policy/{policy_id} —
-/// soft-delete. Existing flows on live sessions are not killed; new
-/// `TcpForwardRequest`s using only this policy will start being
-/// denied at the next policy fetch (every request — there's no
-/// cache, see `list_active_for_tenant`). `MANAGE_AGENTS`, decided before
-/// the id is looked up ([`tunnel_policy_manager`]).
+/// soft-delete. A new `TcpForwardRequest` or `UdpForwardRequest` that only
+/// this policy admitted is denied from the next policy fetch on (every
+/// request — there's no cache, see `list_active_for_tenant`). FR-163 P2 — for
+/// a live flow that only this policy admitted, its pod's next re-check
+/// (`rc.access_recheck_secs`) sends its exit, when the exit advertises
+/// `tunnel-flow-end`, the frame that ends it ([`crate::flows`]); the delete
+/// itself starts no pass.
+/// `MANAGE_AGENTS`, decided before the id is looked up
+/// ([`tunnel_policy_manager`]).
 pub async fn delete_tunnel_policy(
     State(state): State<NetworkState>,
     auth: AuthUser,

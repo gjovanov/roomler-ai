@@ -67,13 +67,13 @@ use crate::orchestrator_agent::AdvancedOptions;
 /// accepted the connection and never answered left the step waiting, with no
 /// words and no Retry.
 ///
-/// Chosen from a measurement, with room for a slow corporate proxy. When it
-/// was, the slowest successful enroll step the wizard's opt-in diagnostics had
-/// recorded took 5.7 s (on Windows, where the step also holds the wait for a
-/// reinstalled daemon), a refused one was answered in about 1.5 s, none had
-/// ended without an answer, and the server's own log held no enroll answer
-/// that took a second or more. A small sample, and Windows only: the bound is
-/// ten times its slowest.
+/// Chosen from a measurement, with room for a slow corporate proxy.
+/// When it was, the slowest successful enroll step the wizard's
+/// opt-in diagnostics had recorded took 5.7 s (on Windows, where
+/// the step also holds the wait for a reinstalled daemon), a
+/// refused one was answered in about 1.5 s, and none had ended
+/// without an answer. A small sample, and Windows only: the bound
+/// is ten times its slowest.
 pub const ENROLL: Bound = Bound::new(Duration::from_secs(60), Duration::from_secs(30));
 
 /// A folded enrollment: the config to save, and what the fold did.

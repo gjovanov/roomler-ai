@@ -553,4 +553,31 @@ mod tests {
             check.selection_criteria()
         );
     }
+
+    /// FR-163 P2 — an access pass reads a forward's tunnel client row on the
+    /// primary, whatever the connection string prefers, while the forward
+    /// gate's read of it keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_forwards_tunnel_client_on_the_primary() {
+        let (db, count) = crate::dao::base::read_probe::database("tunnel_client_reads");
+        let clients = TunnelClientDao::new(&db);
+        let (tenant, client) = (ObjectId::new(), ObjectId::new());
+
+        let read = clients
+            .find_any_in_tenant_on_the_primary(tenant, client)
+            .await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            crate::dao::base::read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: the gate's read goes by it.
+        assert!(clients.find_any_in_tenant(tenant, client).await.is_err());
+        assert!(
+            crate::dao::base::read_probe::asked(&count) > 0,
+            "the probe saw no read"
+        );
+    }
 }

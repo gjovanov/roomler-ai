@@ -485,7 +485,7 @@ what would capture it. An exec sweep cannot answer "how many hosts are Wayland,
 and which arm serves each": a sweep reaches only the devices that are online.
 The server can, because every device says it in its hello.
 
-The hello's caps carry `desktop` (`crates/remote_control/src/models.rs:1514`),
+The hello's caps carry `desktop` (`crates/remote_control/src/models.rs:1524`),
 all strings, so a newer agent's word reaches an older server as a word:
 
 | field | values | from |
@@ -531,7 +531,7 @@ the portal every minute would start it on every host that does not run it.
 ⚠️ **logind never runs on the signalling path.** `loginctl` is a subprocess, and
 a wedged logind must not stall the hello. A `desktop-brief` thread
 (`desktop_brief.rs:130`) reads it every 60 s into a cache. The hello and the
-heartbeat only read that cache (`agents/roomlerd/src/signaling.rs:8994`). A changed brief (a login, a
+heartbeat only read that cache (`agents/roomlerd/src/signaling.rs:9110`). A changed brief (a login, a
 logout, the greeter) re-announces the caps on the next heartbeat (`:3509`).
 Until the first read lands, which is milliseconds after start, the hello
 carries none.
@@ -2909,12 +2909,12 @@ Measured on the released 0.4.142 with S3 in the lab: 48 s that named no reason,
 the last 19 of them after the wake.
 
 Now the viewer keeps a `host_sleep` notice through the redial
-(`waitKeptAcrossReconnect`, `ui/src/composables/useRemoteControl.ts:1149`). Its
+(`waitKeptAcrossReconnect`, `ui/src/composables/useRemoteControl.ts:1171`). Its
 deadline is spent, so the stall watchdog is not held: a new session that stays
 silent is still re-created on the usual clock. The stage shows the notice in
 every redial phase, with that phase's own words beneath it
 (`RemoteControl.vue:1106`). A session that connects ends it
-(`isKeptSleepNotice`, `:872`), and the new session's own report or first frame
+(`isKeptSleepNotice`, `useRemoteControl.ts:1186`), and the new session's own report or first frame
 replaces it.
 
 | the same released 0.4.142 agent, per-user, S3 | the suspend | the wake |

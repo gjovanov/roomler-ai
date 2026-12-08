@@ -289,7 +289,7 @@ On Windows, when the device service is registered machine-wide (`scmService`), t
 uses the machine config only when this process judged it the machine's as found, by the rule
 `roomlerd re-enroll` and `roomlerd org` load it with (#3666,
 [`security-baseline.md`](security-baseline.md)), through the one open it reads it by
-(`config::read_machine_config`, `crates/agent-core/src/config.rs:5351`; `active_config_in`,
+(`config::read_machine_config`, `crates/agent-core/src/config.rs:5407`; `active_config_in`,
 `agents/roomler-desktop/src/commands.rs:461`), with the check always on, whatever
 `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's). Choosing and reading the
 machine config repairs nothing, reads no copy and writes nothing in the machine folder. A
@@ -1160,12 +1160,12 @@ sequenceDiagram
   `agents/roomlerd/src/files.rs:3276`): the copy is one step that cannot stop, and its staging is
   what it reads, so the cancel neither stops it nor removes the staging; the end answers once. The
   channel logs `files: cancel requested` with `ending=true`. Today's viewer sends no cancel for an
-  upload (`cancelUpload`, `ui/src/composables/useRemoteControl.ts:14328`, settles the row locally),
+  upload (`cancelUpload`, `ui/src/composables/useRemoteControl.ts:14563`, settles the row locally),
   so a row cancelled at 100% still lands its file. A download's cancel acts at once.
 - **A begin during a placement is taken at once.** Its chunks are written as they come, and its own
   end waits in the lane for the earlier placement. The viewer sends its next begin as soon as a row
   settles, which a local cancel of a row at 100% does at once (`cancelUpload`,
-  `ui/src/composables/useRemoteControl.ts:14328`; the queue's next turn, `:14011`), so the viewer
+  `ui/src/composables/useRemoteControl.ts:14563`; the queue's next turn, `:14246`), so the viewer
   reaches this case. A begin into the same folder makes its `<id>` there twice at most: a placement
   beside it removes the empty `.roomler-partial` folder, and can do so between the begin's make of
   that folder and its make of the `<id>`. `staging::stage` already did so on Linux, and the other
@@ -1174,7 +1174,7 @@ sequenceDiagram
   the mark is process-wide: "files:resume `<id>` but its end is placing the file now"
   (`resume_upload`, `agents/roomlerd/src/files.rs:3421`). It is refused before anything is looked
   up, so it never truncates the staging the copy reads. Today's viewer sends none: `files:end` is the
-  last thing its upload sends (`ui/src/composables/useRemoteControl.ts:13639`).
+  last thing its upload sends (`ui/src/composables/useRemoteControl.ts:13874`).
 - **A channel that closes, or a session that ends, during a placement** leaves the placement to run
   on: its file lands whole, and its staging and registry entry go, as when the read loop ran it.
   Only its answer is dropped, with one debug line ("files: the end's answer is not sent: its channel
@@ -1791,8 +1791,8 @@ sequenceDiagram
 
 | Piece | Where | What |
 |---|---|---|
-| the start | `notification_for_rc`, [`signaling.rs:9712`](../agents/roomlerd/src/signaling.rs#L9712); `ViewerIndicator::start_notification_prompt`, [`indicator/mod.rs:295`](../agents/roomlerd/src/indicator/mod.rs#L295) | only where the tray cannot show the question, in FR-27's order. It STARTS the show and returns: the show runs on the blocking pool as it always did, and nothing waits for it there. The loop started it until #3888; the consent task starts it now, once the tray's verdict is in (§10.5) |
-| the consent task | `rc_surfaces_up`, [`signaling.rs:9643`](../agents/roomlerd/src/signaling.rs#L9643); `notification_shown`, [`:9727`](../agents/roomlerd/src/signaling.rs#L9727) | waits for the show's verdict. Since #4000 it does so on a task of its own beside the prompt's window, which runs from the request (#3888 had the window start after the show, see §10.5). Then it writes the marker's `Notification` and logs `consent prompt surface` (`native`, `companion` since #3888, `notified`, `have_surface`), as the loop did |
+| the start | `notification_for_rc`, [`signaling.rs:9829`](../agents/roomlerd/src/signaling.rs#L9829); `ViewerIndicator::start_notification_prompt`, [`indicator/mod.rs:295`](../agents/roomlerd/src/indicator/mod.rs#L295) | only where the tray cannot show the question, in FR-27's order. It STARTS the show and returns: the show runs on the blocking pool as it always did, and nothing waits for it there. The loop started it until #3888; the consent task starts it now, once the tray's verdict is in (§10.5) |
+| the consent task | `rc_surfaces_up`, [`signaling.rs:9760`](../agents/roomlerd/src/signaling.rs#L9760); `notification_shown`, [`:9844`](../agents/roomlerd/src/signaling.rs#L9844) | waits for the show's verdict. Since #4000 it does so on a task of its own beside the prompt's window, which runs from the request (#3888 had the window start after the show, see §10.5). Then it writes the marker's `Notification` and logs `consent prompt surface` (`native`, `companion` since #3888, `notified`, `have_surface`), as the loop did |
 | the session walk | `graphical_session_within`, [`companion.rs:9234`](../agents/roomlerd/src/companion.rs#L9234); `SESSION_WALKS`, [`:9262`](../agents/roomlerd/src/companion.rs#L9262) | one walk in flight per kind of ask (the uid asked for, and whether only a person's session will do), on a thread named `session-walk`. Each caller waits `SESSION_WALK_WAIT`, 1.5 s ([`:9218`](../agents/roomlerd/src/companion.rs#L9218)), the seat and account lookups' wait. No answer in time is "not known" with its reason (`walked_in_time`, [`:9275`](../agents/roomlerd/src/companion.rs#L9275)), never "nobody at the screen" |
 | a question that ends on the way | `Prompts::coming`, [`indicator/notify.rs:358`](../agents/roomlerd/src/indicator/notify.rs#L358); `launch`, [`:505`](../agents/roomlerd/src/indicator/notify.rs#L505) | the question is on the books as coming before its show starts. `hide_prompt` (a `Terminate`, an answer from another surface, the closed socket the consent task watches) takes it off, and the show then starts no helper, or drops the one it started, whose helper closes the notification and exits. Its verdict is `its question ended while the notification was being put up`, once |
 
@@ -2112,8 +2112,8 @@ window runs from the request").
 
 | Piece | Where | What |
 |---|---|---|
-| the loop's side | `start_for_prompt`, [`companion.rs:1403`](../agents/roomlerd/src/companion.rs#L1403); the hand-off, [`signaling.rs:5717`](../agents/roomlerd/src/signaling.rs#L5717) | starts `ensure_running` on a task of its own, 3 s at most, and returns its handle (`Starting`, [`companion.rs:1421`](../agents/roomlerd/src/companion.rs#L1421)) at once. The loop hands it to the consent task with the question, in `RcSurfaces` ([`signaling.rs:9613`](../agents/roomlerd/src/signaling.rs#L9613)) |
-| the consent task's side | `rc_surfaces_up`, [`signaling.rs:9643`](../agents/roomlerd/src/signaling.rs#L9643), called at [`:9764`](../agents/roomlerd/src/signaling.rs#L9764) on the task `rc_consent_task` spawns ([`:9803`](../agents/roomlerd/src/signaling.rs#L9803)) | waits for the start's verdict, then for the notification where the tray cannot show the question. Since #4000 that is beside the prompt's window, and `rc_shown_by_now` ([`:9929`](../agents/roomlerd/src/signaling.rs#L9929)) reads it when the question ends; #3888 had it before the first look at the prompt started the window. `have_surface` is the native panel, or the marker with the tray up, or a notification that came up, so a start that failed or ran out of time is still `no_prompt_surface`, never a timeout |
+| the loop's side | `start_for_prompt`, [`companion.rs:1403`](../agents/roomlerd/src/companion.rs#L1403); the hand-off, [`signaling.rs:5717`](../agents/roomlerd/src/signaling.rs#L5717) | starts `ensure_running` on a task of its own, 3 s at most, and returns its handle (`Starting`, [`companion.rs:1421`](../agents/roomlerd/src/companion.rs#L1421)) at once. The loop hands it to the consent task with the question, in `RcSurfaces` ([`signaling.rs:9730`](../agents/roomlerd/src/signaling.rs#L9730)) |
+| the consent task's side | `rc_surfaces_up`, [`signaling.rs:9760`](../agents/roomlerd/src/signaling.rs#L9760), called at [`:9881`](../agents/roomlerd/src/signaling.rs#L9881) on the task `rc_consent_task` spawns ([`:9920`](../agents/roomlerd/src/signaling.rs#L9920)) | waits for the start's verdict, then for the notification where the tray cannot show the question. Since #4000 that is beside the prompt's window, and `rc_shown_by_now` ([`:10046`](../agents/roomlerd/src/signaling.rs#L10046)) reads it when the question ends; #3888 had it before the first look at the prompt started the window. `have_surface` is the native panel, or the marker with the tray up, or a notification that came up, so a start that failed or ran out of time is still `no_prompt_surface`, never a timeout |
 | a question that ends while the start runs | `ConsentBroker::is_asking`, [`consent.rs:853`](../agents/roomlerd/src/consent.rs#L853) | a `Terminate` the loop reads meanwhile takes the question off the broker's books and finds no notification to take down. The consent task starts none for a question off the books, or whose socket closed, and takes down one started just as it was withdrawn |
 
 - **The bound is as before:** the start's 2.5 s and the 3 s budget, on the start's own task and
@@ -2197,7 +2197,7 @@ flowchart TD
   package update stopped (`companion/package_sync.rs`).
 - **Every caller of the start is a question or a banner:** the remote-control prompt
   (`start_for_prompt`, `companion.rs:1403`, from `agents/roomlerd/src/signaling.rs:5717`), the exec prompt
-  (`exec_surfaces_up`, `agents/roomlerd/src/signaling.rs:9878`), a recording's and an SSH session's question
+  (`exec_surfaces_up`, `agents/roomlerd/src/signaling.rs:9995`), a recording's and an SSH session's question
   (`Companion::verdict`, `companion.rs:1472`, which a recording reads through `Companion::up`),
   and Linux's being-viewed banner (`indicator/notify.rs:747`). The other callers are
   `tray_start_tests`' own.

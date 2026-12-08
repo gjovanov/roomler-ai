@@ -42,6 +42,10 @@
 //!   and every `rc.access_recheck_secs` each pod decides the grants of every
 //!   device it holds ([`spawn_recheck`]).
 //!
+//! Each of these passes then decides a forward's live flows in the same scope
+//! ([`crate::flows`]), so the SSH and the forwards ends share one queue and
+//! one bus class.
+//!
 //! `rc.device_access_ends` is the kill switch of these ends. Who a new
 //! request admits does not depend on it.
 
@@ -391,6 +395,8 @@ pub(crate) fn ssh_member_removed(state: &NetworkState, tenant: ObjectId, user: O
         let state = state.clone();
         async move {
             pass_here(&state, Scope::Person(tenant, user), Cause::MemberRemoved).await;
+            crate::flows::pass_here(&state, Scope::Person(tenant, user), Cause::MemberRemoved)
+                .await;
             state
                 .ssh_access
                 .passes
@@ -423,6 +429,7 @@ pub(crate) fn ssh_roles_changed(state: &NetworkState, tenant: ObjectId) {
         let state = state.clone();
         async move {
             pass_here(&state, Scope::Org(tenant), Cause::RightRemoved).await;
+            crate::flows::pass_here(&state, Scope::Org(tenant), Cause::RightRemoved).await;
             state.ssh_access.passes.org.fetch_add(1, Ordering::SeqCst);
             ask_other_pods(
                 &state.fleet,
@@ -468,6 +475,7 @@ pub(crate) fn wire_recheck(state: &NetworkState) {
                         None => Scope::Org(tenant),
                     };
                     pass_here(&state, scope, cause).await;
+                    crate::flows::pass_here(&state, scope, cause).await;
                     state.ssh_access.passes.asked.fetch_add(1, Ordering::SeqCst);
                 }
             });
@@ -490,6 +498,7 @@ pub(crate) fn spawn_recheck(state: &NetworkState) {
         loop {
             tokio::time::sleep(every).await;
             pass_here(&state, Scope::Held, Cause::Recheck).await;
+            crate::flows::recheck_here(&state).await;
             state
                 .ssh_access
                 .passes
@@ -547,10 +556,11 @@ impl SshAccess {
     }
 }
 
-/// FR-163 P2 — the SSH passes this pod has finished, by kind, each counted as
-/// it ends, and the grants it told. The integration tests' counting seam: a
-/// cell asserts after a whole pass rather than after a fixed wait. Nothing
-/// reads it in production.
+/// FR-163 P2 — the passes this pod has finished, by kind, each counted as it
+/// ends (a pass decides the SSH grants, then a forward's flows,
+/// [`crate::flows`]), and the grants and flows it told. The integration
+/// tests' counting seam: a cell asserts after a whole pass rather than after
+/// a fixed wait. Nothing reads it in production.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct SshAccessPasses {
@@ -566,6 +576,12 @@ pub struct SshAccessPasses {
     /// The grants this pod's passes told a device to end, each counted at
     /// every pass that tells it.
     pub told: AtomicU64,
+    /// The flow ends this pod's passes sent, one per connection told.
+    pub flows_told: AtomicU64,
+    /// The refused flows a pass sent nothing for, because the device does
+    /// not advertise `tunnel-flow-end`: one per refused flow and device, at
+    /// every pass that refuses the flow.
+    pub flows_unsent: AtomicU64,
 }
 
 #[cfg(test)]
