@@ -21,7 +21,7 @@ the user's Claude skills folder, with a source history of its own. Its files are
 section name (`SKILL.md §Signals`), never by line.
 *As of Claude Code 2.1.322, the hub skill of 2026-11-23, `hub-view` 0.4.1 and `hub-guard` 0.6.0;
 §12.3 to §12.6 as of Claude Code 2.1.332, the hub skill of 2026-11-28, `hub-guard` 0.7.2 and
-Cache Keeper 0.5.2.*
+Cache Keeper 0.5.5.*
 
 ## 1. What it is, and why sessions
 
@@ -1086,7 +1086,7 @@ new login.
 
 | Tool | Live since | Its part |
 |---|---|---|
-| Cache Keeper 0.5.2 | 2026-11-28; 0.5.2 on 11-30 | the login in the warmth rule (P1); the gate for normal sessions, its replay and Pack & Clear's queue, and the guard's held text that is no draft (P2) |
+| Cache Keeper 0.5.5 | 2026-11-28; 0.5.2 on 11-30, 0.5.3 on 12-02, 0.5.5 on 12-05 | the login in the warmth rule (P1); the gate for normal sessions, its replay and Pack & Clear's queue, and the guard's held text that is no draft (P2); since 0.5.3 the transcript's clock beside the snapshot's, and since 0.5.5 a clear a person asks for stops while an agent's transcript is on screen, and a pointer waits for the main conversation (0.5.4, of 12-03, is FR-154's: it tells when the status line stops) |
 | acct-sync | 2026-11-28 | the pack, with no model call; a cold restore routed to it (P2); the browser tools named in it (P8) |
 | crestore | 2026-11-28 | `-From auto` as the default: a cold session of 150k or more comes back from its pack (P2) |
 | hub-guard 0.7.2 | 2026-11-30; 0.7.1 and 0.7.2 on 12-01 | condition 4 and the idle handoff by the login, the idle handoff's re-check, a cold worker's mail, and since 0.7.2 a coordinator context's first tick and a line for every let-through it cannot read (P3); a message to a cold agent (P4), read since 0.7.1 by the last request the API served |
@@ -1112,6 +1112,12 @@ snapshot of each session holds the three readings, `cache.lastAt`, `cache.ttl` a
   lands on the cheap side, and for the same reason hub-guard reads an unknown TTL as an hour.
 - **The clock is named first** when both hold, and a context with no request yet is warm: it has no
   cache to lose.
+- **The transcript's clock (Cache Keeper 0.5.3).** The status line writes the snapshot, so a status
+  line that stops leaves an old `lastAt` behind. On 2026-12-01 the gate cleared a 320k context whose
+  last request, 8.6 minutes before, had read 99.8 % from the cache. Since 0.5.3 Cache Keeper's clock
+  is the later of the snapshot's `lastAt` and the last request the API served in the session's
+  transcript. A snapshot older than the session's last turn whose transcript gives no clock counts as
+  warm: the strip says `cache warm? (snapshot stale)`, and nothing is held or cleared on it.
 - **The wall clock.** hub-guard takes the later of the host's clock and the mtime of a probe file it
   writes, which the file system stamps from the wall clock. A host that has just woken can read a
   clock that has not counted the sleep, and an earlier time can only make a cold cache look warm.
@@ -1198,6 +1204,15 @@ keeps the prompts that come while it is armed or running:
   plugin's command that arrives is kept after them: `kept`, `replay-pending`.
 - **The replay goes in order.** The pointer to the pack goes in first, then each kept prompt once the
   turn before it has ended, under its line.
+- **Not over an agent's transcript (Cache Keeper 0.5.5).** A pointer that a person's clear fills into
+  the prompt box lands in the box on screen, and while an agent's transcript is on screen that box is the
+  agent's. Four times on 2026-12-04 and 12-05 a person's Enter sent the pointer to an agent, which
+  re-read its context cold (325k and 156k in two of them), and the fresh main conversation got nothing
+  ([#4877](https://github.com/gjovanov/roomler-ai/issues/4877)). Since 0.5.5 a Pack & Clear, Handoff &
+  Clear or Use Latest Handoff that a person asks for, pressed or typed, while an agent's transcript is
+  on screen stops before anything is done (`clear-end` `called-off`, `why` `agent-view`), and a
+  pointer still to be filled waits for the main conversation (`view-wait`). A sent prompt, the gate's
+  own pointer included, always goes to the main conversation, so the gate was never misrouted.
 - **A kept prompt is never lost.** If the clear does not come (acct-sync fails, or the clear is
   called off or gives up), the kept prompts go back into their own session in order (`replay`
   `returned`). A replay step that fails is tried again at the next two turn ends, then after 1, 5
@@ -1229,6 +1244,17 @@ nothing was re-read. The gate knew a coordinator only by the hub its context had
 of, and this context, which crestore had started from a pack, met its first tick only at the wake.
 hub-guard 0.7.2, live since 2026-12-01 at 21:59Z, also counts the hub of the prompt itself, and a
 let-through whose input it cannot read, or that an error caused, writes its line.
+
+From 2026-12-02 to 12-08, the transcript's clock held AC4 again: the gate's 96 clears all met
+contexts 60 minutes to 121 hours after their last served request. In hub-guard 0.7.2's first week,
+19 cold coordinator prompts of 150k or more each got their line: 17 rotations, a tick dropped during
+a rotation, and one let-through at condition 6. Seven login changes came, each after the old
+account had hit its weekly limit, so none could show a change made while contexts were warm (AC1).
+Three kinds of prompt of 150k or more got past the tools: condition 6's tick, Cache Keeper's pointer
+sent into an agent's transcript (fixed in 0.5.5), and a kept command replayed 19 hours late. The
+first and the last are known limits below. The agents' own waits cost $22.79 a week at D+7, under AC12's
+bar. P8's line reached all 19 fresh contexts whose source had used the browser tools, though AC11's
+95k reading is not met as written.
 
 **The main thread's hour, in overage too (P7).** Claude Code 2.1.332 gives a subscriber's main
 conversation a 1-hour cache within the usage limits and a 5-minute one in overage, and a change of
@@ -1300,6 +1326,13 @@ thresholds.
 - **A re-read** is an answered request of 100k tokens or more that read under 20 % of it from the
   cache. The report lists those of 150k or more, with the 100k to 150k band beside them, and prices
   each against a pack: 85k written once.
+- **What the 20 % rule misses.** The shared system prompt and tools, about 31k to 33k in a main
+  thread and 20k in an agent, stay in the cache across sessions. A cold context whose only read from
+  the cache is that prefix reads over 20 % of itself up to about five times the prefix, so the rule
+  does not count it. A scan of 2026-11-28 to 12-04 found 358 such requests: all but one in the 100k
+  to 150k band, and that one, of 157k, a tools break inside a turn. So every reading of 150k or more
+  stands, and the band is undercounted. Counting a request whose read is no more than the prefix
+  would fix it, and is not built.
 - **One start rule (1.2.1).** A request starts at its `api-request` record's time. Where there is
   none, it starts at the latest input since the previous answer's last block, and a time after the
   request's own answer ended is no start. The cold rule, the split below, the what-if and FR-152's
@@ -1331,6 +1364,9 @@ others.
 | `queue` | keeping prompts while a clear is armed or runs, and while kept prompts are replayed |
 | `warm` | Pack & Clear's refusal of a warm, young context |
 | `held` (`queue` turns it off too) | the keep behind the guard's held text: a prompt nobody typed that meets it goes in as a `draft`, as in 0.5.1 |
+| `clock` | the transcript's clock: the snapshot's clock alone, and a stale snapshot counts as its own clock says, as in 0.5.2 |
+| `stale` | FR-154's notice that the status line stopped, and the transcript's figure on a line where it stopped (0.5.4) |
+| `view` | the stop over an agent's transcript: a clear runs there, and its pointer goes in the box at once, as in 0.5.4 |
 | `/cache-keeper hold off` | the cold-send guard: a person's message on a cold cache is sent as typed |
 | `login` in `~/.claude/hub-guard/off` (re-read every minute), or `HUB_GUARD=off:login` for one session | hub-guard's login: condition 4, the idle handoff, the re-check, the cold mail and the agent check read the clock alone |
 | `recheck` | the re-check at the idle handoff's first step, and the probe file's clock |
@@ -1350,7 +1386,7 @@ git checkouts, so a rollback is the previous commit; acct-sync and crestore keep
 folder beside the live copy. A running session loads a reinstalled plugin on `/reload-plugins` or in
 a fresh process, never on `/clear` (§12.1).
 
-**Known limits.** From the code, and from the journal of 2026-11-29 to 12-01.
+**Known limits.** From the code, and from the journals of 2026-11-29 to 12-08.
 
 Cache Keeper 0.5.2 closed two limits that this table listed before:
 
@@ -1374,6 +1410,10 @@ Cache Keeper 0.5.2 closed two limits that this table listed before:
 | An agent near the line | The agent check counts the context of the last answer the API served. A message's re-read also carries the message and what the run added after that answer, about 12k more in each of the two 2026-11-30 cases, so an agent just under 150k can re-read more than 150k. A run cut off in its retries before the engine wrote its error answer counts its last retry as the cache's last use, so a message in the 5 minutes after that retry goes. |
 | A login that cannot be told | It counts as the same login, so a change it hides costs one re-read, as before FR-161: an API key, a config that names no organization, or a request the status line first saw more than 30 minutes late. |
 | Origins | Only the origins that Claude Code 2.1.332 sets on prompts no person types are held. One the gate does not name, a newer Claude Code's included, goes in as before, and so does `unclassified`, which a typed prompt can carry too. |
+| A replay does not check warmth | A kept prompt waits for its turn in the replay, and the replay goes on at a turn end whatever the cache. On 2026-12-07 a plugin's command, handoff-guard's handoff for a usage limit, was kept behind a replay at 00:30Z. The account hit its weekly limit, and the plugin gave the handoff up at 00:57Z, but the command stayed queued. At 19:45Z the replay ran it into the cold 329k context: a 333k re-read. Five messages that came in the minute before were kept behind it with no gate check, and went in warm after it. Handing such a queue to a gate clear, and dropping a command its plugin gave up on, would fix it, and is not built. |
+| Condition 6 has no pack path | A coordinator's cold tick whose `hub-handoff.md` is older than the last person turn is let in at condition 6 (§12.5) and re-reads the whole context, though a pack built from the transcript would hold that turn. Seen once in 0.7.2's first week, on 2026-12-03, at 197k ([#4830](https://github.com/gjovanov/roomler-ai/issues/4830)). |
+| A press during hub-guard's rotation | hub-guard drops a cold tick, runs `/clear`, then sends `/hub resume <hub> cold`. A Pack & Clear pressed on the same terminal in those seconds runs a second clear, and its pointer reaches the newest context first, which resumes the hub from the pack. hub-guard's resume waits behind that turn and goes in as a second, warm resume, and its `cold: rotated` line comes when it returns. Seen once, on 2026-12-07: nothing was re-read, the second resume cost one warm turn, and the line came 221 s after the tick. |
+| A stop leaves the view on the agent | Over an agent's transcript, Cache Keeper 0.5.5 stops a clear and leaves the view where the person put it. A person who works in an agent's view meets a stop at every press, and the built-in `/clear` still clears the main conversation with no pack: twice on 2026-12-06 and 12-07, at 121k and 157k. Returning the view to the main conversation on a stopped press is not built. |
 
 ## 13. Field log
 
