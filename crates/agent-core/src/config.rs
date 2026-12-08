@@ -11090,6 +11090,60 @@ tenant_id = "tid2"
                 "no machine folder is made"
             );
         }
+
+        /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
+        /// the close of a hold of its own, leave the tree as the same takes
+        /// and seal leave it with nothing held: a machine folder another
+        /// account owned, inheriting, with an entry of its own for that account
+        /// that what it holds inherits, a file in it whose DACL is not
+        /// protected, and `peer-auth\` holding another such file. The take
+        /// writes the folder's DACL; the close then writes back nothing it held
+        /// over that, and derives below it what the folder now hands down
+        /// (`peer-auth\`, which it closed, and what that holds), as with
+        /// nothing held.
+        #[test]
+        fn setups_takes_and_seal_in_their_closes_end_as_with_nothing_held() {
+            if !elevated_or_skip("Setup's takes and seal in their closes, beside nothing held") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, mut entries_a) = waiting_with_staging(root_a.path());
+            let (b, mut entries_b) = waiting_with_staging(root_b.path());
+            let guests = format!("*{GUESTS}");
+            for (tree, entries) in [(&a, &mut entries_a), (&b, &mut entries_b)] {
+                std::fs::create_dir(tree.keys()).unwrap();
+                // A name no reader loads: nothing in `peer-auth\` is kept aside.
+                let note = tree.keys().join("notes.txt");
+                let file = tree.folder().join("held.txt");
+                for written in [&note, &file] {
+                    std::fs::write(written, b"x").unwrap();
+                }
+                entries.extend([tree.keys(), note, file]);
+                let entry = format!("{guests}:(OI)(CI)(F)");
+                assert!(icacls(tree.folder(), &["/grant", &entry]));
+                assert!(icacls(tree.folder(), &["/setowner", &guests]));
+            }
+            let before = sddls("P3b2-R8-Q2-before", &entries_a);
+            assert_eq!(owner(&before[1]), "BG", "Guests own it: {}", before[1]);
+            for found in &before[1..] {
+                assert!(!protected(found), "inheriting: {found}");
+                assert!(names(found, GUESTS), "an entry for Guests: {found}");
+            }
+            stand_in(&a);
+            assert_eq!(take_machine_parent(&a.config()), Ok(false));
+            assert_eq!(seal_machine_parent(&a.config()), Ok(()));
+            assert_eq!(take_existing_machine_folder(&a.config()), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_parent(&b), Ok(false));
+            assert_eq!(crate::machine_tree::seal_machine_parent(b.parent()), Ok(()));
+            assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
+            let held = sddls("P3b2-R8-Q2-held", &entries_a);
+            let alone = sddls("P3b2-R8-Q2-alone", &entries_b);
+            assert_eq!(owner(&held[1]), "BA", "{}", held[1]);
+            for found in &held[1..] {
+                assert!(!names(found, GUESTS), "no entry for Guests: {found}");
+            }
+            assert_eq!(held, alone, "the parent, the folder and what it holds");
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only
