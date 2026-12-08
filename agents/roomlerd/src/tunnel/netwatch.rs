@@ -10,10 +10,10 @@
 //! under tunnel-core's `overlay` feature, so this module owns the two-arm
 //! cfg so its consumers don't repeat it.
 //!
-//! Storm guard: netstate itself damps to ≤1 material Major per 120 s
-//! (`MAJOR_PUBLISH_COOLDOWN`), so a flapping network cannot pin retry
-//! ladders to their floor — the #506 lesson, inherited rather than
-//! re-implemented.
+//! Storm guard: netstate itself damps to ≤2 material Majors per 120 s, ≤1
+//! that moves the control path (`MAJOR_PUBLISH_COOLDOWN`), so a flapping
+//! network cannot pin retry ladders to their floor — the #506 lesson,
+//! inherited rather than re-implemented.
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub(crate) type NetRx = tokio::sync::broadcast::Receiver<tunnel_core::overlay::netstate::NetDelta>;

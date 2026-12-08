@@ -1,9 +1,10 @@
 # FR-165: A network change off the control path wakes no control-path lane and hides no real move
 
-**Issue:** [#4904](https://github.com/gjovanov/roomler-ai/issues/4904) · **Status:** claimed 2026-12-08. Nothing is
-built. The design below is read from master `8f2bbfbdc`, and every `file:line` in it is at that commit. P0's read on
-production comes first: it names what ends on the device that races, and each later phase is held to it. The
-evidence issue is [#4755](https://github.com/gjovanov/roomler-ai/issues/4755).
+**Issue:** [#4904](https://github.com/gjovanov/roomler-ai/issues/4904) · **Status:** claimed 2026-12-08. P0's line
+(`lost=`) and P1 are built, in review. P0's read on production is still owed, and no acceptance criterion is met. The
+design below is read from master `8f2bbfbdc`, and every `file:line` in it is at that commit. P0's read on production
+comes first: it names what ends on the device that races, and each later phase is held to it. The evidence issue is
+[#4755](https://github.com/gjovanov/roomler-ai/issues/4755).
 
 Paths: `netstate.rs`, `runtime.rs`, `lifecycle.rs`, `dns_probe.rs`, `dialer.rs`, `netcheck.rs`, `path.rs` and
 `tun.rs` are under `crates/tunnel-core/src/overlay/`, with `establish.rs` under its `runtime/`. `signaling.rs`,
@@ -223,8 +224,8 @@ Each switch is also shown to restore master's lines.
 
 | Phase | What | Kill switch (proposed names, D5) |
 |---|---|---|
-| P0 | the read on the current deploy, and `lost=` on the line | none: log text only |
-| P1 | the cooldown spends the real window only on a real move | `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` restores master's split |
+| P0 | the read on the current deploy, and `lost=` on the line. **The line is built, in review:** `diff`'s summary ends with the interfaces that `lost_ifaces` (`netstate.rs`) finds, two named and then a count, and `lost_on_control_path` reads the same list. **The read is still owed** | none: log text only |
+| P1 | the cooldown spends the real window only on a real move. **Built, in review:** `spends_real_window` decides it after `diff` and before the cooldown, and `major_demoted` damps a real Major by the last real one and any other by any recent one (`netstate.rs`). The pure cell, the inverted cell, the storm's and the switch's failed on master first, and the flapping default route's passes on both, as a guard. The cell the inverted one replaces keeps its name and FR-156 D6's point, with our own exit's capture as the move the cooldown demotes: a demoted move of the control path still stamps it | `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` restores master's split (`path_cooldown_enabled`; the suffix is `OVERLAY_NETMON_PATH_COOLDOWN` in `crates/tunnel-core/src/env.rs`). It is read from the process's environment, and a Windows service does not hand it on to its worker (D5) |
 | P2 | the control socket's own interface, and `control_known` | `ROOMLERD_OVERLAY_NETMON_CONTROL_IFACE=0` (also off with `ROOMLERD_UPDATE_SERVER_ROUTE=0`); off makes `control_known` false, which reverts P3 to P5's narrowing at once |
 | P3 | the control loop and its ladder read control-path Majors | `ROOMLERD_CONTROL_NETCHANGE_PATH=0` |
 | P4 | the overlay's DNS kick and Major fast lane | `ROOMLERD_OVERLAY_NETCHANGE_MAJOR_PATH=0` |
@@ -301,3 +302,4 @@ Each switch is also shown to restore master's lines.
 |---|---|---|
 | 2026-12-06 | production | FR-22's 7-day read: one Windows device made most of the Windows races, one every 6 to 9 minutes, each replacement socket closed unused 0.26 s after its upgrade while the old one stayed up (#4755) |
 | 2026-12-08 | — | Claimed. Nothing is built and nothing is measured |
+| 2026-12-08 | — | P0's line and P1 built, in review. The P0 cell and P1's pure, inverted, storm and switch cells failed on master's code, each on its own assertion (the pure and the switch cells through `spends_real_window` giving master's split), and pass with the change. The flapping default route's cell passes on both, as the guard it is. On no device yet, and P0's read is still owed |

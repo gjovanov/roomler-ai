@@ -318,6 +318,14 @@ pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 /// lookup and the uplink beneath an exit.
 pub const UPDATE_SERVER_ROUTE: &str = "UPDATE_SERVER_ROUTE";
 
+/// FR-165 P1's switch, by suffix: on (the default), netstate's flap cooldown
+/// spends the window a real move needs only on a Major that moved the control
+/// path and is not only our own exit's capture, so a container's, a pod's or
+/// a WSL adapter's end no longer demotes a full-tunnel VPN's connect after it
+/// (`netstate::spends_real_window`). `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0`
+/// spends it on every Major but our own exit's capture, as before.
+pub const OVERLAY_NETMON_PATH_COOLDOWN: &str = "OVERLAY_NETMON_PATH_COOLDOWN";
+
 /// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
 /// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], P2b1b's
 /// [`UPDATE_SERVER_ROUTE`], and P2-P4 add theirs here. Each is a default-ON

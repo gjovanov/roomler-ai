@@ -89,10 +89,14 @@ const SLOW_SAMPLE: Duration = Duration::from_secs(1);
 /// burst) — and every flip published a fresh MAJOR. Each Major fires the
 /// heavy lanes (WS probe, path-evidence reset, forced sweep), so the flap
 /// became a WS-cycling storm: reattach every 1-3 min, netmap/grant
-/// starvation, every pair "blocked". At most one material MAJOR is
-/// published per this window; flips inside it are demoted to Minor —
-/// subscribers still get the wake-up (route wave, snapshot refresh), but
-/// the heavy lanes fire once per real transition, not once per flap.
+/// starvation, every pair "blocked". At most one material MAJOR that moves
+/// the control path, other than our own exit's capture, is published per
+/// this window ([`spends_real_window`]); flips inside it are demoted to
+/// Minor — subscribers still get the wake-up (route wave, snapshot refresh),
+/// but the heavy lanes fire once per real transition, not once per flap. Any
+/// other Major, our own exit's capture or an interface ending off the control
+/// path, is published only with no Major at all in the window before it, so
+/// at most two are published per window ([`major_demoted`]).
 const MAJOR_PUBLISH_COOLDOWN: Duration = Duration::from_secs(120);
 
 /// Pure decision for the demotion above (unit-tested).
@@ -257,7 +261,7 @@ pub struct NetDelta {
     /// going: the lookup moved onto or off our adapter while the uplink beneath
     /// it stayed put, and no address was lost. Still a Major, as it always was,
     /// but one that must not spend the flap cooldown a real move after it
-    /// needs ([`major_demoted`]).
+    /// needs ([`spends_real_window`]).
     pub own_capture_only: bool,
     /// FR-156 D6 — the control path moved: the far lookup or the uplink beneath
     /// an exit moved, the route to the server moved (FR-156 P2b1b,
@@ -265,7 +269,8 @@ pub struct NetDelta {
     /// any of them leaves by ([`lost_on_control_path`]). The move the update
     /// gate waits out ([`last_control_path_move_within`]). Set before the flap
     /// cooldown, which never clears it. D6's causes are each a Major too; the
-    /// route to the server's move alone is not.
+    /// route to the server's move alone is not. FR-165 P1: only a Major that
+    /// sets it spends the window a real move needs ([`spends_real_window`]).
     pub control_path_moved: bool,
     /// FR-156 P2b1b — the route lookup toward an address a control connection
     /// is connected to moved, for an address both snapshots hold
@@ -277,7 +282,8 @@ pub struct NetDelta {
 
 /// Pure diff: `None` when nothing material changed and the route to the
 /// server did not move (a burst of self-inflicted route churn — our own
-/// re-assert waves — lands here).
+/// re-assert waves — lands here). A summary of a change that lost an address
+/// ends naming the interfaces that lost one (FR-165 P0, [`lost_suffix`]).
 pub(crate) fn diff(
     prev: &NetSnapshot,
     next: &NetSnapshot,
@@ -363,8 +369,11 @@ pub(crate) fn diff(
                 .unwrap_or("-")
         )
     };
+    // FR-165 P0 — which interfaces lost an address, last, so every word before
+    // it reads as it did.
+    let lost_note = lost_suffix(prev, next);
     let summary = format!(
-        "default_moved={default_route_moved} v4_default={}{uplink_note} addrs +{added}/-{removed} ifaces={} (was {}, addrs {}→{}){capture_note}{server_note}",
+        "default_moved={default_route_moved} v4_default={}{uplink_note} addrs +{added}/-{removed} ifaces={} (was {}, addrs {}→{}){capture_note}{server_note}{lost_note}",
         next.default_v4
             .as_ref()
             .map(|d| d.ifref.as_str())
@@ -391,12 +400,49 @@ pub(crate) fn diff(
     })
 }
 
+/// FR-165 P0 — the interfaces that lost an address between two snapshots, in
+/// name order. An interface that ended lost every address it held; one that
+/// stayed lost an IPv4 address, or some of its IPv6 ones.
+fn lost_ifaces<'a>(
+    prev: &'a NetSnapshot,
+    next: &'a NetSnapshot,
+) -> impl Iterator<Item = (&'a String, &'a IfaceSnap)> + 'a {
+    prev.ifaces
+        .iter()
+        .filter(move |(name, was)| match next.ifaces.get(*name) {
+            Some(now) => was.v4.iter().any(|a| !now.v4.contains(a)) || now.v6_count < was.v6_count,
+            None => !was.v4.is_empty() || was.v6_count > 0,
+        })
+}
+
+/// FR-165 P0 — how many of the interfaces that lost an address a summary
+/// names before it counts the rest.
+const LOST_NAMED: usize = 2;
+
+/// FR-165 P0 — the summary's ` lost=<iface>[,<iface>][,+n]`: the interfaces
+/// that lost an address ([`lost_ifaces`]), [`LOST_NAMED`] of them by name and
+/// then how many more. Empty when none did. Log text only: no verdict reads
+/// it, and a change that lost nothing logs exactly what it logged before.
+fn lost_suffix(prev: &NetSnapshot, next: &NetSnapshot) -> String {
+    let lost: Vec<&str> = lost_ifaces(prev, next)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if lost.is_empty() {
+        return String::new();
+    }
+    let named = lost[..lost.len().min(LOST_NAMED)].join(",");
+    match lost.len().saturating_sub(LOST_NAMED) {
+        0 => format!(" lost={named}"),
+        more => format!(" lost={named},+{more}"),
+    }
+}
+
 /// FR-156 D6 — was an address lost on an interface the control path leaves
 /// by: the far lookup's, the uplink's, for either family, or (FR-156 P2b1b)
 /// a route to the server's, before or after the change? An interface that
-/// ended lost every address it held. A container's, a pod's or a WSL
-/// adapter's interface carries none of them, so its end is a Major (any
-/// address lost) and no move of the control path.
+/// ended lost every address it held ([`lost_ifaces`]). A container's, a pod's
+/// or a WSL adapter's interface carries none of them, so its end is a Major
+/// (any address lost) and no move of the control path.
 fn lost_on_control_path(prev: &NetSnapshot, next: &NetSnapshot) -> bool {
     let path: Vec<&str> = [prev, next]
         .into_iter()
@@ -408,32 +454,48 @@ fn lost_on_control_path(prev: &NetSnapshot, next: &NetSnapshot) -> bool {
         .flatten()
         .map(|d| d.ifref.as_str())
         .collect();
-    prev.ifaces.iter().any(|(name, was)| {
-        let lost = match next.ifaces.get(name) {
-            Some(now) => was.v4.iter().any(|a| !now.v4.contains(a)) || now.v6_count < was.v6_count,
-            None => !was.v4.is_empty() || was.v6_count > 0,
-        };
-        lost && path.contains(&iface_ref(name, was.index).as_str())
-    })
+    lost_ifaces(prev, next).any(|(name, was)| path.contains(&iface_ref(name, was.index).as_str()))
 }
 
-/// FR-97 N14 — does the flap cooldown demote this Major? Our own exit's
-/// capture coming or going is damped by ANY recent Major, so an exit whose
-/// carrier flaps cannot fire the heavy lanes every few seconds. Any other
-/// Major is damped only by a recent Major that was not one. Before this, the
-/// exit's own activation spent the window: on the field's Linux client an
-/// uplink move 13 s later was demoted, and the control WS waited 59 s for its
-/// keepalive instead of being probed at once.
-fn major_demoted(
+/// FR-165 P1's switch, `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN` (default on).
+/// Off, the flap cooldown is split as it was before P1: every Major that is
+/// not only our own exit's capture spends the window a real move needs
+/// ([`spends_real_window`]).
+fn path_cooldown_enabled() -> bool {
+    crate::env::flag(crate::env::OVERLAY_NETMON_PATH_COOLDOWN, true)
+}
+
+/// FR-165 P1 — does this Major spend the window a real move needs? A real
+/// move does: one that moved the control path
+/// ([`NetDelta::control_path_moved`]) and was not only our own exit's capture
+/// ([`NetDelta::own_capture_only`]). An interface ending off the control path,
+/// a container's veth, a pod's or a WSL switch, is still a Major, but no move
+/// of the control path. Before P1 it spent the window all the same, and a
+/// full-tunnel VPN that connected in the next 120 s was demoted to a Minor,
+/// which the heavy lanes skip. With `path_cooldown` off
+/// ([`path_cooldown_enabled`]) every Major that is not only our own capture
+/// spends it, as before.
+fn spends_real_window(
     own_capture_only: bool,
-    since_any: Option<Duration>,
-    since_network: Option<Duration>,
+    control_path_moved: bool,
+    path_cooldown: bool,
 ) -> bool {
-    major_cooldown_active(if own_capture_only {
-        since_any
-    } else {
-        since_network
-    })
+    !own_capture_only && (control_path_moved || !path_cooldown)
+}
+
+/// FR-97 N14, FR-165 P1 — does the flap cooldown demote this Major? A real
+/// move ([`spends_real_window`]) is damped by the last real move alone, so a
+/// default route that flaps, every flip of it a real move, still publishes
+/// one Major per window. Every other Major, our own exit's capture coming or
+/// going and an interface ending off the control path alike, is damped by ANY
+/// recent Major and opens no window for a real move: a storm of them
+/// publishes one per window, and a real move after one is published. So at
+/// most two are published per window, the bound N14 already allowed. Before
+/// N14 the exit's own activation spent the window: on the field's Linux
+/// client an uplink move 13 s later was demoted, and the control WS waited
+/// 59 s for its keepalive instead of being probed at once.
+fn major_demoted(real: bool, since_any: Option<Duration>, since_real: Option<Duration>) -> bool {
+    major_cooldown_active(if real { since_real } else { since_any })
 }
 
 /// When netstate last saw each kind of move, in millis since [`mono_base`]; 0 =
@@ -792,8 +854,8 @@ async fn run_monitor_until(
 ) {
     let quiet = debounce();
     let mut last_major_pub: Option<tokio::time::Instant> = None;
-    // FR-97 N14 — the last Major that was not our own exit's capture.
-    let mut last_network_major_pub: Option<tokio::time::Instant> = None;
+    // FR-97 N14, FR-165 P1 — the last Major that spent the real window.
+    let mut last_real_major_pub: Option<tokio::time::Instant> = None;
     loop {
         let Some((first, _detail)) = raw_rx.recv().await else {
             feed_closed(*stop.borrow(), false);
@@ -882,14 +944,21 @@ async fn run_monitor_until(
         }
         match diff(&prev, &next, saw_addr, saw_iface) {
             Some(mut delta) => {
+                // FR-165 P1 — which window this Major spends, read after the
+                // diff and before the cooldown decides.
+                let real = spends_real_window(
+                    delta.own_capture_only,
+                    delta.control_path_moved,
+                    path_cooldown_enabled(),
+                );
                 // Flap damping — see MAJOR_PUBLISH_COOLDOWN. Demotion keeps
                 // the wake-up flowing; only the heavy lanes are spared.
                 if delta.material
                     && delta.severity == Severity::Major
                     && major_demoted(
-                        delta.own_capture_only,
+                        real,
                         last_major_pub.map(|t| t.elapsed()),
-                        last_network_major_pub.map(|t| t.elapsed()),
+                        last_real_major_pub.map(|t| t.elapsed()),
                     )
                 {
                     delta.severity = Severity::Minor;
@@ -923,14 +992,16 @@ async fn run_monitor_until(
                 if delta.material && delta.severity == Severity::Major {
                     let now = tokio::time::Instant::now();
                     last_major_pub = Some(now);
-                    if !delta.own_capture_only {
-                        last_network_major_pub = Some(now);
+                    if real {
+                        last_real_major_pub = Some(now);
                     }
                     Stamps::stamp(&stamps.major);
                 }
                 // FR-156 D6 — not damped. The cooldown spares the heavy lanes
                 // a storm of Majors; this stamp fires nothing, and damped, a
-                // container's Major would hide a move of the lookup behind it.
+                // move of the control path would hide behind a Major inside
+                // its window: a second move of the lookup, or our own exit's
+                // capture after a container's end (FR-165 P1).
                 // FR-156 P2b1b: nor does it ask for a material change, since a
                 // move of the route to the server alone is immaterial.
                 if delta.control_path_moved {
@@ -1904,19 +1975,83 @@ mod tests {
     #[test]
     fn our_exits_capture_does_not_spend_the_cooldown_a_real_move_needs() {
         let s = |n| Some(Duration::from_secs(n));
+        // Our own capture moves the lookup, and so the control path.
+        let own = spends_real_window(true, true, true);
+        let real = spends_real_window(false, true, true);
         // The field case: the exit came up 13 s before the uplink moved.
-        assert!(
-            !major_demoted(false, s(13), None),
-            "the real move publishes"
-        );
+        assert!(!major_demoted(real, s(13), None), "the real move publishes");
         // A real move 30 s after another real move is damped, as ever.
-        assert!(major_demoted(false, s(30), s(30)));
+        assert!(major_demoted(real, s(30), s(30)));
         // The exit's own capture flapping is damped by any recent Major.
-        assert!(major_demoted(true, s(13), None));
-        assert!(major_demoted(true, s(40), s(40)));
+        assert!(major_demoted(own, s(13), None));
+        assert!(major_demoted(own, s(40), s(40)));
         // The first Major of either kind publishes.
-        assert!(!major_demoted(true, None, None));
-        assert!(!major_demoted(false, None, None));
+        assert!(!major_demoted(own, None, None));
+        assert!(!major_demoted(real, None, None));
+    }
+
+    /// FR-165 P1 — an interface ending off the control path, a container's
+    /// veth, a pod's or a WSL switch, stays a Major, but it does not spend the
+    /// cooldown a real move after it needs: like our own exit's capture, it is
+    /// damped by ANY recent Major and stamps only that window. A real move is
+    /// damped by the last real move alone.
+    #[test]
+    fn an_interface_ending_off_the_control_path_does_not_spend_the_cooldown_a_real_move_needs() {
+        let s = |n| Some(Duration::from_secs(n));
+        // Which window each Major spends: (own capture only, control path moved).
+        let off_path = spends_real_window(false, false, true);
+        let real = spends_real_window(false, true, true);
+        assert!(!off_path, "an off-path end spends the real window");
+        assert!(real, "a real move does not spend the real window");
+        // The field case: a container's veth ended 13 s before the lookup
+        // moved. It stamped `since_any` alone, so the real move publishes.
+        assert!(!major_demoted(real, s(13), None), "the real move publishes");
+        // An off-path end 40 s after any Major is damped.
+        assert!(major_demoted(off_path, s(40), None));
+        assert!(major_demoted(off_path, s(40), s(40)));
+        // The first of each publishes.
+        assert!(!major_demoted(off_path, None, None));
+        assert!(!major_demoted(real, None, None));
+    }
+
+    /// FR-165 P1's switch, as an argument: `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0`
+    /// puts back the split from before P1. Off, every Major that is not only
+    /// our own exit's capture spends the real window, an interface ending off
+    /// the control path included, so a container's end demotes a real move
+    /// 13 s after it. On, the move publishes. Our own capture spends nothing
+    /// and a real move spends it, either way.
+    #[test]
+    fn with_the_path_cooldown_switch_off_every_major_but_our_own_capture_spends_the_real_window() {
+        let mut wrong = Vec::new();
+        for own in [false, true] {
+            for path in [false, true] {
+                for on in [false, true] {
+                    let want = !own && (path || !on);
+                    if spends_real_window(own, path, on) != want {
+                        wrong.push(format!(
+                            "own capture only {own}, control path moved {path}, switch on {on}: \
+                             spends the real window {}",
+                            !want
+                        ));
+                    }
+                }
+            }
+        }
+        // A container's end is the first Major, so it publishes, and it
+        // stamps the real window when it spends it. A real move 13 s later:
+        let move_demoted = |on: bool| {
+            let since_real =
+                spends_real_window(false, false, on).then_some(Duration::from_secs(13));
+            let real = spends_real_window(false, true, on);
+            major_demoted(real, Some(Duration::from_secs(13)), since_real)
+        };
+        if !move_demoted(false) {
+            wrong.push("the switch off: the container's end did not demote the move".into());
+        }
+        if move_demoted(true) {
+            wrong.push("the switch on: the container's end demoted the move".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// FR-97 N14 — a delta says whether the only thing that moved was our
@@ -2797,6 +2932,87 @@ sockaddrs: <DST,GATEWAY>
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// FR-165 P0 — the summary ends naming the interfaces that lost an
+    /// address, so a line tells a container's end from a VPN's: a veth whose
+    /// only address is a link-local IPv6 one and the WSL switch, which holds an
+    /// IPv4 address too, each name themselves in `lost=`, in name order when
+    /// they end together, and past two the rest are counted. An interface that
+    /// stays and loses an address names itself too. A move of the lookup that
+    /// loses nothing names none, and its summary is what it was.
+    #[test]
+    fn a_change_names_the_interfaces_that_lost_an_address() {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10"], 2),
+            ("wlan0", 3, &["198.51.100.20"], 1),
+            ("veth1a2b", 9, &[], 1),
+            ("vEthernet (WSL)", 41, &["203.0.113.1"], 1),
+            ("veth3c4d", 10, &[], 1),
+            ("veth5e6f", 11, &[], 1),
+        ];
+        let up = host(nics, ("eth0", 2));
+        let gone = |names: &[&str]| {
+            let mut s = up.clone();
+            for name in names {
+                s.ifaces.remove(*name);
+            }
+            s
+        };
+        let mut expired = up.clone();
+        expired.ifaces.get_mut("eth0").unwrap().v6_count = 1;
+        let cases = [
+            (
+                "a container's veth ended",
+                gone(&["veth1a2b"]),
+                Some("lost=veth1a2b"),
+            ),
+            (
+                "the WSL switch ended",
+                gone(&["vEthernet (WSL)"]),
+                Some("lost=vEthernet (WSL)"),
+            ),
+            (
+                "both ended",
+                gone(&["veth1a2b", "vEthernet (WSL)"]),
+                Some("lost=vEthernet (WSL),veth1a2b"),
+            ),
+            (
+                "four ended",
+                gone(&["veth5e6f", "veth3c4d", "veth1a2b", "vEthernet (WSL)"]),
+                Some("lost=vEthernet (WSL),veth1a2b,+2"),
+            ),
+            (
+                "an IPv6 address expired on the lookup's interface",
+                expired,
+                Some("lost=eth0"),
+            ),
+            ("the lookup moved", host(nics, ("wlan0", 3)), None),
+        ];
+        // The move's summary, word for word as before P0.
+        let moved = format!(
+            "default_moved=true v4_default={} addrs +0/-0 ifaces=6 (was 6, addrs 10→10)",
+            looked_up_as("wlan0", 3)
+        );
+        let mut wrong = Vec::new();
+        for (case, to, want) in cases {
+            let Some(d) = diff(&up, &to, true, true) else {
+                wrong.push(format!("{case}: no delta at all"));
+                continue;
+            };
+            let named = match want {
+                Some(lost) => d.summary.ends_with(&format!(" {lost}")),
+                None => d.summary == moved,
+            };
+            if !named {
+                wrong.push(format!(
+                    "{case}: wants {:?} at the end of: {}",
+                    want.unwrap_or(moved.as_str()),
+                    d.summary
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// FR-156 D6 — the far lookup moving is a Major and a move of the control
     /// path: onto another interface (Wi-Fi to Ethernet, or a full-tunnel VPN
     /// taking it), or to another gateway on the same one.
@@ -2929,11 +3145,120 @@ sockaddrs: <DST,GATEWAY>
     /// FR-156 D6 — the flap cooldown does not hide a move of the control path
     /// behind a container's Major in the same window. A container's veth ends:
     /// a Major, published and stamped as ever, that does not stamp the control
-    /// path. A second later the lookup moves to Wi-Fi: the cooldown demotes it
-    /// to a Minor for the heavy lanes, as ever, and it stamps the control path,
-    /// which no cooldown damps. Each line of the monitor's says which it was.
+    /// path. A second later our own exit captures the lookup, the uplink
+    /// beneath it unmoved: a move of the control path that the cooldown
+    /// demotes to a Minor for the heavy lanes, since our own capture is damped
+    /// by any recent Major (FR-97 N14), and it stamps the control path, which
+    /// no cooldown damps. Each line of the monitor's says which it was. Until
+    /// FR-165 P1 the move here was the lookup's to Wi-Fi, which a container's
+    /// Major no longer demotes
+    /// (`a_containers_major_does_not_spend_the_cooldown_a_real_move_needs`).
     #[tokio::test]
     async fn the_flap_cooldown_does_not_hide_a_control_path_move_behind_a_containers_major() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            let nics: &[Nic] = &[("eth0", 2, &["192.0.2.10"], 1), ("veth1a2b", 9, &[], 1)];
+            host(nics, ("eth0", 2))
+        }
+        /// The host at the test's step: from 1 the veth is gone, from 2 the
+        /// lookup leaves by our own adapter, the uplink still Ethernet.
+        fn sampled() -> NetSnapshot {
+            let mut s = before();
+            let step = STEP.load(Ordering::SeqCst);
+            if step >= 1 {
+                s.ifaces.remove("veth1a2b");
+            }
+            if step >= 2 {
+                s.default_v4 = host(&[], ("roomler0", 30)).default_v4;
+            }
+            s
+        }
+        let (logs, _logs) = Logs::start();
+        let stamps = own_stamps();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(before()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let monitor = tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(before()),
+            sampled,
+            ServerRoutes::new,
+            stop_rx,
+            stamps,
+        ));
+        let window = Duration::from_secs(600);
+        let mut wrong: Vec<String> = Vec::new();
+
+        STEP.store(1, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Iface, String::new())).unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("the veth's end is published within 10 s")
+            .expect("a delta");
+        if d.severity != Severity::Major {
+            wrong.push(format!("the veth's end is no Major: {}", d.summary));
+        }
+        if !stamps.major_within(window) {
+            wrong.push("the veth's Major is not stamped".into());
+        }
+        if stamps.control_path_within(window) {
+            wrong.push("the veth's Major stamped the control path".into());
+        }
+
+        STEP.store(2, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Route, String::new())).unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("the capture is published within 10 s")
+            .expect("a delta");
+        if !d.own_capture_only {
+            wrong.push(format!(
+                "the capture is not our own capture only: {}",
+                d.summary
+            ));
+        }
+        if d.severity != Severity::Minor || !d.summary.contains("[major demoted: flap cooldown]") {
+            wrong.push(format!("the cooldown did not demote it: {}", d.summary));
+        }
+        if !d.control_path_moved {
+            wrong.push(format!(
+                "the capture is no control-path move: {}",
+                d.summary
+            ));
+        }
+        if !stamps.control_path_within(window) {
+            wrong.push("the cooldown hid the control path's move".into());
+        }
+
+        stop_tx.send_replace(true);
+        drop(raw_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
+        let lines = logs.lines("INFO", "netstate: network changed");
+        let said: Vec<bool> = lines
+            .iter()
+            .map(|l| l.contains("control_path=true"))
+            .collect();
+        if said != [false, true] {
+            wrong.push(format!("the monitor's lines: {lines:#?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // ── FR-165 P1: the cooldown spends the real window only on a real move ──
+
+    /// FR-165 P1 — a container's Major does not spend the cooldown a real move
+    /// needs. A container's veth ends: a Major, published and stamped as ever,
+    /// that does not stamp the control path. A second later the lookup moves to
+    /// Wi-Fi: a real move, which the veth's Major does not damp, so it is
+    /// published as a Major for the heavy lanes, and it stamps the control
+    /// path. Each line of the monitor's says which it was. Before P1 the
+    /// cooldown demoted the move to a Minor (`[major demoted: flap cooldown]`).
+    #[tokio::test]
+    async fn a_containers_major_does_not_spend_the_cooldown_a_real_move_needs() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static STEP: AtomicUsize = AtomicUsize::new(0);
         fn before() -> NetSnapshot {
@@ -2984,8 +3309,11 @@ sockaddrs: <DST,GATEWAY>
             .await
             .expect("the veth's end is published within 10 s")
             .expect("a delta");
-        if d.severity != Severity::Major {
-            wrong.push(format!("the veth's end is no Major: {}", d.summary));
+        if d.severity != Severity::Major || d.control_path_moved {
+            wrong.push(format!(
+                "the veth's end: {:?} control_path={} ({})",
+                d.severity, d.control_path_moved, d.summary
+            ));
         }
         if !stamps.major_within(window) {
             wrong.push("the veth's Major is not stamped".into());
@@ -3000,8 +3328,8 @@ sockaddrs: <DST,GATEWAY>
             .await
             .expect("the lookup's move is published within 10 s")
             .expect("a delta");
-        if d.severity != Severity::Minor || !d.summary.contains("[major demoted: flap cooldown]") {
-            wrong.push(format!("the cooldown did not demote it: {}", d.summary));
+        if d.severity != Severity::Major || d.summary.contains("[major demoted") {
+            wrong.push(format!("the cooldown demoted the real move: {}", d.summary));
         }
         if !d.control_path_moved {
             wrong.push(format!(
@@ -3010,20 +3338,210 @@ sockaddrs: <DST,GATEWAY>
             ));
         }
         if !stamps.control_path_within(window) {
-            wrong.push("the cooldown hid the control path's move".into());
+            wrong.push("the lookup's move did not stamp the control path".into());
         }
 
         stop_tx.send_replace(true);
         drop(raw_tx);
         let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
         let lines = logs.lines("INFO", "netstate: network changed");
-        let said: Vec<bool> = lines
-            .iter()
-            .map(|l| l.contains("control_path=true"))
-            .collect();
-        if said != [false, true] {
-            wrong.push(format!("the monitor's lines: {lines:#?}"));
+        let want = [
+            "severity=Major control_path=false",
+            "severity=Major control_path=true",
+        ];
+        if lines.len() != want.len() || !lines.iter().zip(want).all(|(l, w)| l.contains(w)) {
+            wrong.push(format!("the monitor's lines, wanted {want:?}: {lines:#?}"));
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What a test reads off one published delta: its severity, whether the
+    /// cooldown demoted it, and whether it moved the control path.
+    fn verdict(d: &NetDelta) -> String {
+        format!(
+            "{:?}{} control_path={}",
+            d.severity,
+            if d.summary.contains("[major demoted: flap cooldown]") {
+                " demoted"
+            } else {
+                ""
+            },
+            d.control_path_moved
+        )
+    }
+
+    /// FR-165 P1 — the monitor fed one burst per entry of `signals`. Before
+    /// each, the test's `step` moves on by one, so `sampled` gives the host as
+    /// it is at that step, and each burst's delta is read before the next is
+    /// sent. Each delta's [`verdict`] with its summary, and the monitor's
+    /// "network changed" lines.
+    async fn verdicts_of_steps(
+        before: fn() -> NetSnapshot,
+        sampled: fn() -> NetSnapshot,
+        step: &'static std::sync::atomic::AtomicUsize,
+        signals: &[RawSignal],
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let (logs, _logs) = Logs::start();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(before()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let monitor = tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(before()),
+            sampled,
+            ServerRoutes::new,
+            stop_rx,
+            own_stamps(),
+        ));
+        let mut out = Vec::new();
+        for (n, signal) in signals.iter().enumerate() {
+            step.store(n + 1, std::sync::atomic::Ordering::SeqCst);
+            raw_tx.send((*signal, String::new())).unwrap();
+            let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+                .await
+                .unwrap_or_else(|_| panic!("step {} is published within 10 s", n + 1))
+                .expect("a delta");
+            out.push((verdict(&d), d.summary));
+        }
+        stop_tx.send_replace(true);
+        drop(raw_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
+        (out, logs.lines("INFO", "netstate: network changed"))
+    }
+
+    /// The steps whose [`verdict`] is not `want`'s, and the monitor's lines
+    /// that do not say what their step's verdict says.
+    fn steps_not_as_wanted(
+        got: &[(String, String)],
+        lines: &[String],
+        want: &[&str],
+    ) -> Vec<String> {
+        let mut wrong: Vec<String> = Vec::new();
+        if got.len() != want.len() || lines.len() != want.len() {
+            wrong.push(format!(
+                "{} steps and {} lines, wanted {}: {lines:#?}",
+                got.len(),
+                lines.len(),
+                want.len()
+            ));
+        }
+        for (n, ((verdict, summary), want)) in got.iter().zip(want).enumerate() {
+            if verdict != want {
+                wrong.push(format!(
+                    "step {}: {verdict}, wanted {want} ({summary})",
+                    n + 1
+                ));
+            }
+        }
+        for (n, (line, &want)) in lines.iter().zip(want).enumerate() {
+            // `Minor demoted control_path=true` reads `severity=Minor
+            // control_path=true` on its line, and the summary's suffix.
+            let (severity, rest) = want.split_once(' ').unwrap_or((want, ""));
+            let demoted = rest.starts_with("demoted ");
+            let path = rest.trim_start_matches("demoted ");
+            if !(line.contains(&format!("severity={severity} {path}"))
+                && line.contains("[major demoted: flap cooldown]") == demoted)
+            {
+                wrong.push(format!("line {}, wanted {want}: {line}", n + 1));
+            }
+        }
+        wrong
+    }
+
+    /// FR-165 P1 — a storm of container ends publishes one Major a window, and
+    /// a real move inside it still publishes. Three veths end one after
+    /// another, and the lookup moves after the second: the first end is a
+    /// Major; the second is damped by it; the move is a real move, which no
+    /// container's Major damps; the third end is damped by the move. Before P1
+    /// every Major after the first was demoted, the move's included.
+    #[tokio::test]
+    async fn a_storm_of_container_ends_publishes_one_major_a_window_and_a_real_move_still_publishes()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            let nics: &[Nic] = &[
+                ("eth0", 2, &["192.0.2.10"], 1),
+                ("wlan0", 3, &["198.51.100.20"], 1),
+                ("veth0a", 9, &[], 1),
+                ("veth0b", 10, &[], 1),
+                ("veth0c", 11, &[], 1),
+            ];
+            host(nics, ("eth0", 2))
+        }
+        /// The host at the test's step: veth A ends at 1, veth B at 2, the
+        /// lookup leaves by Wi-Fi from 3, and veth C ends at 4.
+        fn sampled() -> NetSnapshot {
+            let mut s = before();
+            let step = STEP.load(Ordering::SeqCst);
+            for (at, veth) in [(1, "veth0a"), (2, "veth0b"), (4, "veth0c")] {
+                if step >= at {
+                    s.ifaces.remove(veth);
+                }
+            }
+            if step >= 3 {
+                let wifi = host(&[], ("wlan0", 3)).default_v4;
+                s.default_v4 = wifi.clone();
+                s.uplink_v4 = wifi;
+            }
+            s
+        }
+        use RawSignal::{Iface, Route};
+        let (got, lines) =
+            verdicts_of_steps(before, sampled, &STEP, &[Iface, Iface, Route, Iface]).await;
+        let wrong = steps_not_as_wanted(
+            &got,
+            &lines,
+            &[
+                "Major control_path=false",
+                "Minor demoted control_path=false",
+                "Major control_path=true",
+                "Minor demoted control_path=false",
+            ],
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-165 P1 keeps N14's storm guard: a default route that flaps still
+    /// publishes one Major a window. The far lookup flips from Ethernet to
+    /// Wi-Fi, back, and to Wi-Fi again. Each flip is a real move: the first is
+    /// a Major, and it damps the other two. It held before P1 too: a guard.
+    #[tokio::test]
+    async fn a_flapping_default_route_still_publishes_one_major_a_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            let nics: &[Nic] = &[
+                ("eth0", 2, &["192.0.2.10"], 1),
+                ("wlan0", 3, &["198.51.100.20"], 1),
+            ];
+            host(nics, ("eth0", 2))
+        }
+        /// The host at the test's step: the lookup leaves by Wi-Fi at an odd
+        /// step and by Ethernet at an even one.
+        fn sampled() -> NetSnapshot {
+            let mut s = before();
+            if STEP.load(Ordering::SeqCst) % 2 == 1 {
+                let wifi = host(&[], ("wlan0", 3)).default_v4;
+                s.default_v4 = wifi.clone();
+                s.uplink_v4 = wifi;
+            }
+            s
+        }
+        use RawSignal::Route;
+        let (got, lines) = verdicts_of_steps(before, sampled, &STEP, &[Route, Route, Route]).await;
+        let wrong = steps_not_as_wanted(
+            &got,
+            &lines,
+            &[
+                "Major control_path=true",
+                "Minor demoted control_path=true",
+                "Minor demoted control_path=true",
+            ],
+        );
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 

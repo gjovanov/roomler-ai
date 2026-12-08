@@ -3998,8 +3998,8 @@ sequenceDiagram
 | Side of the race | Since #3080 | Where |
 |---|---|---|
 | **The reader** | The reap reads `ps` until `ps` **exits**, never until end-of-file, within 10 s, on the blocking pool. The child is reaped either way. A `ps` that fails or runs out of time only skips the reap, which leaves things as they were before #2987 | `agents/roomlerd/src/macos_supervisor.rs:1764`, `:1713`; `crates/tunnel-core/src/child.rs:86` |
-| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1616`, `macos_supervisor.rs:1504` |
-| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1326` |
+| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1687`, `macos_supervisor.rs:1504` |
+| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1397` |
 
 ⚠️ **Restoring a Mac on a release without the fix.** Kill the daemon's own
 `route -n monitor` child by its PID, after checking that its parent PID is the
@@ -4212,7 +4212,7 @@ flowchart TD
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
   the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
-  `worker_switches`, `crates/tunnel-core/src/env.rs:352`), so the 2223 server
+  `worker_switches`, `crates/tunnel-core/src/env.rs:360`), so the 2223 server
   and the worker's count agree. If the worker cannot be started with it, it
   is started without it, and the service's log says so in a WARN that names
   FR-156 P1c. A machine-wide value reaches the service and a SystemContext
@@ -4327,7 +4327,7 @@ until the next transition. Since FR-156 D6 the move it waits out is a move of
 the **control path**, the way the daemon reaches its server. netstate stamps
 such a move apart from its Major, from the same change
 (`last_control_path_move_within`,
-`crates/tunnel-core/src/overlay/netstate.rs:509`), and
+`crates/tunnel-core/src/overlay/netstate.rs:571`), and
 `net_transition_recent` reads that stamp (`agents/roomlerd/src/updater.rs:232`;
 `gate_moved`, `:6277`). `busy::now` fills `Busy`'s move from it
 (`agents/roomlerd/src/busy.rs:139`), so every gate that reads `Busy` waits out
@@ -4353,7 +4353,7 @@ restart onto a replaced binary, and a Mac's update helper, through
   often, and an update there could wait out the cap. Those interfaces carry
   neither the lookup nor the uplink, so their end no longer holds an update. A
   corporate full-tunnel VPN that reroutes still does: it moves the lookup.
-- **The rule** (`lost_on_control_path`, `netstate.rs:400`). The
+- **The rule** (`lost_on_control_path`, `netstate.rs:446`). The
   interfaces are the lookup's, the uplink's and each route to the server's, for
   both address families, before and after the change, named the way the lookup
   names them: by the interface index on Windows, by the device's name on Linux
@@ -4368,17 +4368,17 @@ restart onto a replaced binary, and a Mac's update helper, through
   each control socket, noted at the connect (`note_control_peer`,
   `agents/roomlerd/src/ws_connect.rs:421`): the last one per server (a redial
   goes where the last connect went), each address once, for at most 8 servers
-  (`CONTROL_PEERS_CAP`, `netstate.rs:526`), and never a loopback peer.
+  (`CONTROL_PEERS_CAP`, `netstate.rs:588`), and never a loopback peer.
   The control socket dials no HTTP proxy, so the peer is the server's own
   address. netstate looks up the route toward each at every
-  sample (`sample_server_routes`, `netstate.rs:601`), with the lookup it
+  sample (`sample_server_routes`, `netstate.rs:663`), with the lookup it
   already runs toward a far address: `GetBestRoute2` in-process on Windows,
   one `ip route get` on Linux and one `route -n get` on macOS. A move is an
   address both samples hold whose lookup took another interface or gateway,
-  or newly fails or newly answers (`diff`, `netstate.rs:320-324`). An address
+  or newly fails or newly answers (`diff`, `netstate.rs:326-330`). An address
   in one sample only (a first connect's, or a new server's) is a baseline and
   no move: a connect to an address new to netstate pokes it, and it looks the
-  address up as a baseline (`with_baselines`, `netstate.rs:625`), never in
+  address up as a baseline (`with_baselines`, `netstate.rs:687`), never in
   place of a route it already holds. A sample runs when netstate starts and
   after each burst of the OS's own route and address notifications (750 ms
   quiet, at most every 3 s in a storm), never on a timer, so the lookups add
@@ -4389,12 +4389,14 @@ restart onto a replaced binary, and a Mac's update helper, through
   with the control path's flag set, and every other reader of netstate reads
   it as before. A split tunnel's disconnect is a Major all the same when its
   adapter's address is lost.
-- **Not damped.** netstate's flap cooldown demotes a second Major within 2 min
-  to a Minor, to spare the lanes a Major fires. The control path's stamp
-  fires nothing, and the cooldown would hide a move of the lookup behind a
-  container's Major a moment before it, so every move of the control path
+- **Not damped.** netstate's flap cooldown demotes a Major to a Minor, to
+  spare the lanes a Major fires: a move of the control path within 2 min of
+  the last such move, and any other Major (a container's end, or this device's
+  own exit coming or going) within 2 min of any Major (FR-165 P1). The control
+  path's stamp fires nothing, and the cooldown would hide the second of two
+  moves of the lookup inside 2 min, so every move of the control path
   stamps, a move of the route to the server that changed nothing else too
-  (`netstate.rs:936`). The monitor writes the stamp itself,
+  (`netstate.rs:1007`). The monitor writes the stamp itself,
   before it tells any subscriber, so the gate cannot miss a move to a lag.
 - **The cap never forces over a move (FR-156 P2b).** A move defers by 2 min,
   as before. At the cap, after 7 defers in a row, a move defers again, 2 min at
@@ -4408,11 +4410,11 @@ restart onto a replaced binary, and a Mac's update helper, through
   as before D6, whatever the next switch says. `ROOMLERD_UPDATE_SERVER_ROUTE=0`
   keeps no control socket's address and looks up no route toward the server,
   so the control path is the lookup and the uplink alone, as before P2b1b
-  (`server_route_enabled`, `netstate.rs:519`). Each is set where
+  (`server_route_enabled`, `netstate.rs:581`). Each is set where
   `ROOMLERD_LIVE_WORK_PROOF` is
   ([above](#an-update-waits-for-live-work-3429)), and a Windows service and a
   supervised Mac's root daemon hand both on to their worker the same way
-  (`LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:333`). On
+  (`LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`). On
   Windows the worker runs the update gate and dials the control socket. A
   Mac's helper reads the root half's move alone
   (`agents/roomlerd/src/helper_gate.rs:240`), so there the root daemon's own
@@ -4421,7 +4423,10 @@ restart onto a replaced binary, and a Mac's update helper, through
   `netstate: network changed severity=Major control_path=false
   server_route=false absorbed=0 sample_ms=2 delta.summary=default_moved=false …`
   for a container's interface, and `control_path=true` for a move of the
-  lookup. A move of the route to the server that changed nothing else logs
+  lookup. A change that lost an address ends its summary naming the interfaces
+  that lost one, two at most and then how many more: `lost=veth1a2b`, or
+  `lost=vEthernet (WSL),veth1a2b,+2` (FR-165 P0). A move of the route to the
+  server that changed nothing else logs
   `netstate: the route to the server moved severity=Minor control_path=true
   server_route=true …`, its summary ending `server=<address> via <interface>`,
   so every `network changed` line stays a material change.
@@ -4604,7 +4609,7 @@ what `Busy` reads at that look:
 | the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9290` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
 | the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9276` |
-| the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:333` |
+| the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
   `PUSH_DEADLINE_DEFAULT`, `agents/roomlerd/src/updater.rs:4408`), and a number

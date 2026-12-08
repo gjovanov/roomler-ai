@@ -95,7 +95,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:1033`):
+sample before the capture probe at `netstate.rs:1104`):
 
 ```mermaid
 flowchart TD
@@ -324,7 +324,7 @@ cascade's guarantees while replacing its reactive counters:
   Two bounds keep it safe: only ESTABLISHED **direct** carriers are armed, and
   the chattier addr/iface cause (a virtual adapter blinking, a lease renewal —
   up to once per 3 s for a real move and once per 60 s for a burst that moved
-  nothing, vs. one Major per 120 s) still arms its poke on the **tier**
+  nothing, vs. at most two Majors per 120 s) still arms its poke on the **tier**
   deadline. The residual hole is now dominated by netstate's own
   debounce (0.75 s, capped at 3 s during a signal storm), which is deliberate
   flap damping — see `MAJOR_PUBLISH_COOLDOWN`.
