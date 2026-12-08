@@ -3998,8 +3998,8 @@ sequenceDiagram
 | Side of the race | Since #3080 | Where |
 |---|---|---|
 | **The reader** | The reap reads `ps` until `ps` **exits**, never until end-of-file, within 10 s, on the blocking pool. The child is reaped either way. A `ps` that fails or runs out of time only skips the reap, which leaves things as they were before #2987 | `agents/roomlerd/src/macos_supervisor.rs:1764`, `:1713`; `crates/tunnel-core/src/child.rs:86` |
-| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1687`, `macos_supervisor.rs:1504` |
-| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1397` |
+| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1701`, `macos_supervisor.rs:1504` |
+| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1411` |
 
 ⚠️ **Restoring a Mac on a release without the fix.** Kill the daemon's own
 `route -n monitor` child by its PID, after checking that its parent PID is the
@@ -4396,7 +4396,7 @@ restart onto a replaced binary, and a Mac's update helper, through
   path's stamp fires nothing, and the cooldown would hide the second of two
   moves of the lookup inside 2 min, so every move of the control path
   stamps, a move of the route to the server that changed nothing else too
-  (`netstate.rs:1007`). The monitor writes the stamp itself,
+  (`netstate.rs:1021`). The monitor writes the stamp itself,
   before it tells any subscriber, so the gate cannot miss a move to a lag.
 - **The cap never forces over a move (FR-156 P2b).** A move defers by 2 min,
   as before. At the cap, after 7 defers in a row, a move defers again, 2 min at
@@ -4420,16 +4420,27 @@ restart onto a replaced binary, and a Mac's update helper, through
   (`agents/roomlerd/src/helper_gate.rs:240`), so there the root daemon's own
   values decide.
 - **The log.** netstate's line says which a change was:
-  `netstate: network changed severity=Major control_path=false
+  `netstate: network changed severity=Major control_path=false real_move=false
   server_route=false absorbed=0 sample_ms=2 delta.summary=default_moved=false …`
-  for a container's interface, and `control_path=true` for a move of the
-  lookup. A change that lost an address ends its summary naming the interfaces
-  that lost one, two at most and then how many more: `lost=veth1a2b`, or
+  for a container's interface, and `control_path=true real_move=true` for a
+  move of the lookup. `real_move` is the window the change spends under the
+  flap cooldown (FR-165 P1): `true` for a real move, which a published Major
+  spent and a demoted one was damped by, and `false` for this device's own
+  exit coming or going and for an interface off the control path, which any
+  recent Major damps. A Minor spends no window, and the field names its class
+  alone. So a line demoted with `control_path=true real_move=false` is this
+  device's own exit after another Major, and every demoted line that says
+  `real_move=true` has a published `real_move=true` Major in the 2 min before
+  it. With `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` it reads the split from
+  before P1: every Major but the device's own exit is a real move. A change
+  that lost an address ends its summary naming the interfaces that lost one,
+  two at most and then how many more: `lost=veth1a2b`, or
   `lost=vEthernet (WSL),veth1a2b,+2` (FR-165 P0). A move of the route to the
   server that changed nothing else logs
   `netstate: the route to the server moved severity=Minor control_path=true
-  server_route=true …`, its summary ending `server=<address> via <interface>`,
-  so every `network changed` line stays a material change.
+  real_move=true server_route=true …`, its summary ending
+  `server=<address> via <interface>`, so every `network changed` line stays a
+  material change.
 
 #### An operator's push and its deadline (FR-156 P2a)
 

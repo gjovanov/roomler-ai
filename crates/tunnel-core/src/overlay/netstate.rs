@@ -831,6 +831,7 @@ async fn run_monitor(
         prev,
         sampler,
         sample_server_routes,
+        path_cooldown_enabled,
         stop,
         &STAMPS,
     )
@@ -838,9 +839,10 @@ async fn run_monitor(
 }
 
 /// [`run_monitor`], with the server lookups a new control address's baseline
-/// takes, the stop mark it reads and the stamps it writes passed in. A test
-/// stands in its own, because the process's mark is never cleared and its
-/// stamps are the update gate's.
+/// takes, FR-165 P1's switch it reads on each delta, the stop mark it reads
+/// and the stamps it writes passed in. A test stands in its own, because the
+/// process's mark is never cleared, its stamps are the update gate's, and its
+/// switch is the process's environment.
 #[allow(clippy::too_many_arguments)]
 async fn run_monitor_until(
     mut raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
@@ -849,6 +851,7 @@ async fn run_monitor_until(
     mut prev: Arc<NetSnapshot>,
     sampler: fn() -> NetSnapshot,
     server_sampler: fn() -> ServerRoutes,
+    path_cooldown: fn() -> bool,
     stop: watch::Receiver<bool>,
     stamps: &'static Stamps,
 ) {
@@ -949,7 +952,7 @@ async fn run_monitor_until(
                 let real = spends_real_window(
                     delta.own_capture_only,
                     delta.control_path_moved,
-                    path_cooldown_enabled(),
+                    path_cooldown(),
                 );
                 // Flap damping — see MAJOR_PUBLISH_COOLDOWN. Demotion keeps
                 // the wake-up flowing; only the heavy lanes are spared.
@@ -968,10 +971,20 @@ async fn run_monitor_until(
                 // immaterial, and says so on a line of its own: every
                 // "network changed" line stays a material change, as
                 // `scripts/fr65-stall-census.cjs` reads them.
+                // FR-165 P1 — `real_move` is `real`: which window this change
+                // spends under the policy in force. True for a real move: as
+                // a published Major it spent the window a real move needs,
+                // and a demoted one was damped by that window. False for our
+                // own exit's capture and an end off the control path, which
+                // spend only the window of any Major. A Minor spends neither,
+                // and the field names its class alone. With the switch off it
+                // reads the split from before P1: every Major but our own
+                // exit's capture is a real move.
                 if delta.material {
                     info!(
                         severity = ?delta.severity,
                         control_path = delta.control_path_moved,
+                        real_move = real,
                         server_route = delta.server_route_moved,
                         absorbed,
                         sample_ms,
@@ -982,6 +995,7 @@ async fn run_monitor_until(
                     info!(
                         severity = ?delta.severity,
                         control_path = delta.control_path_moved,
+                        real_move = real,
                         server_route = delta.server_route_moved,
                         absorbed,
                         sample_ms,
@@ -2633,6 +2647,7 @@ sockaddrs: <DST,GATEWAY>
                 Arc::new(NetSnapshot::default()),
                 NetSnapshot::default,
                 ServerRoutes::new,
+                path_cooldown_on,
                 stop_rx,
                 own_stamps(),
             ),
@@ -2714,6 +2729,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(NetSnapshot::default()),
             NetSnapshot::default,
             ServerRoutes::new,
+            path_cooldown_on,
             stop_rx,
             own_stamps(),
         ));
@@ -2837,6 +2853,18 @@ sockaddrs: <DST,GATEWAY>
     /// Stamps of a test's own: the process's are the update gate's.
     fn own_stamps() -> &'static Stamps {
         Box::leak(Box::new(Stamps::new()))
+    }
+
+    /// FR-165 P1's switch as a test hands it to the monitor, in place of the
+    /// process's environment: on, its default.
+    fn path_cooldown_on() -> bool {
+        true
+    }
+
+    /// FR-165 P1's switch handed to the monitor off, as
+    /// `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` sets it.
+    fn path_cooldown_off() -> bool {
+        false
     }
 
     /// What a route lookup names interface `name` (index `index`) by on this
@@ -3187,6 +3215,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(before()),
             sampled,
             ServerRoutes::new,
+            path_cooldown_on,
             stop_rx,
             stamps,
         ));
@@ -3250,6 +3279,27 @@ sockaddrs: <DST,GATEWAY>
 
     // ── FR-165 P1: the cooldown spends the real window only on a real move ──
 
+    /// The host of a container's end and then a real move, at `step`: Ethernet,
+    /// Wi-Fi and a container's veth, the far lookup by Ethernet. From 1 the
+    /// veth is gone, and from 2 the lookup leaves by Wi-Fi.
+    fn a_veth_ends_then_the_lookup_takes_wifi(step: usize) -> NetSnapshot {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10"], 1),
+            ("wlan0", 3, &["198.51.100.20"], 1),
+            ("veth1a2b", 9, &[], 1),
+        ];
+        let mut s = host(nics, ("eth0", 2));
+        if step >= 1 {
+            s.ifaces.remove("veth1a2b");
+        }
+        if step >= 2 {
+            let wifi = host(&[], ("wlan0", 3)).default_v4;
+            s.default_v4 = wifi.clone();
+            s.uplink_v4 = wifi;
+        }
+        s
+    }
+
     /// FR-165 P1 — a container's Major does not spend the cooldown a real move
     /// needs. A container's veth ends: a Major, published and stamped as ever,
     /// that does not stamp the control path. A second later the lookup moves to
@@ -3262,27 +3312,10 @@ sockaddrs: <DST,GATEWAY>
         use std::sync::atomic::{AtomicUsize, Ordering};
         static STEP: AtomicUsize = AtomicUsize::new(0);
         fn before() -> NetSnapshot {
-            let nics: &[Nic] = &[
-                ("eth0", 2, &["192.0.2.10"], 1),
-                ("wlan0", 3, &["198.51.100.20"], 1),
-                ("veth1a2b", 9, &[], 1),
-            ];
-            host(nics, ("eth0", 2))
+            a_veth_ends_then_the_lookup_takes_wifi(0)
         }
-        /// The host at the test's step: from 1 the veth is gone, from 2 the
-        /// lookup leaves by Wi-Fi.
         fn sampled() -> NetSnapshot {
-            let mut s = before();
-            let step = STEP.load(Ordering::SeqCst);
-            if step >= 1 {
-                s.ifaces.remove("veth1a2b");
-            }
-            if step >= 2 {
-                let wifi = host(&[], ("wlan0", 3)).default_v4;
-                s.default_v4 = wifi.clone();
-                s.uplink_v4 = wifi;
-            }
-            s
+            a_veth_ends_then_the_lookup_takes_wifi(STEP.load(Ordering::SeqCst))
         }
         let (logs, _logs) = Logs::start();
         let stamps = own_stamps();
@@ -3297,6 +3330,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(before()),
             sampled,
             ServerRoutes::new,
+            path_cooldown_on,
             stop_rx,
             stamps,
         ));
@@ -3346,12 +3380,41 @@ sockaddrs: <DST,GATEWAY>
         let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
         let lines = logs.lines("INFO", "netstate: network changed");
         let want = [
-            "severity=Major control_path=false",
-            "severity=Major control_path=true",
+            "severity=Major control_path=false real_move=false",
+            "severity=Major control_path=true real_move=true",
         ];
         if lines.len() != want.len() || !lines.iter().zip(want).all(|(l, w)| l.contains(w)) {
             wrong.push(format!("the monitor's lines, wanted {want:?}: {lines:#?}"));
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-165 P1's switch, end to end: the cell above, with the monitor handed
+    /// the switch off (`ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0`). The veth's
+    /// end then spends the real window, as every Major but our own exit's
+    /// capture did before P1, so the lookup's move a second later is demoted
+    /// to a Minor, and both lines say `real_move=true`.
+    #[tokio::test]
+    async fn with_the_path_cooldown_switch_off_a_containers_major_demotes_a_real_move_as_before() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            a_veth_ends_then_the_lookup_takes_wifi(0)
+        }
+        fn sampled() -> NetSnapshot {
+            a_veth_ends_then_the_lookup_takes_wifi(STEP.load(Ordering::SeqCst))
+        }
+        use RawSignal::{Iface, Route};
+        let (got, lines) =
+            verdicts_of_steps(before, sampled, &STEP, &[Iface, Route], path_cooldown_off).await;
+        let wrong = steps_not_as_wanted(
+            &got,
+            &lines,
+            &[
+                "Major control_path=false real_move=true",
+                "Minor demoted control_path=true real_move=true",
+            ],
+        );
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -3370,16 +3433,17 @@ sockaddrs: <DST,GATEWAY>
         )
     }
 
-    /// FR-165 P1 — the monitor fed one burst per entry of `signals`. Before
-    /// each, the test's `step` moves on by one, so `sampled` gives the host as
-    /// it is at that step, and each burst's delta is read before the next is
-    /// sent. Each delta's [`verdict`] with its summary, and the monitor's
-    /// "network changed" lines.
+    /// FR-165 P1 — the monitor, handed `path_cooldown` as its switch, fed one
+    /// burst per entry of `signals`. Before each, the test's `step` moves on by
+    /// one, so `sampled` gives the host as it is at that step, and each burst's
+    /// delta is read before the next is sent. Each delta's [`verdict`] with its
+    /// summary, and the monitor's "network changed" lines.
     async fn verdicts_of_steps(
         before: fn() -> NetSnapshot,
         sampled: fn() -> NetSnapshot,
         step: &'static std::sync::atomic::AtomicUsize,
         signals: &[RawSignal],
+        path_cooldown: fn() -> bool,
     ) -> (Vec<(String, String)>, Vec<String>) {
         let (logs, _logs) = Logs::start();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -3393,6 +3457,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(before()),
             sampled,
             ServerRoutes::new,
+            path_cooldown,
             stop_rx,
             own_stamps(),
         ));
@@ -3413,7 +3478,8 @@ sockaddrs: <DST,GATEWAY>
     }
 
     /// The steps whose [`verdict`] is not `want`'s, and the monitor's lines
-    /// that do not say what their step's verdict says.
+    /// that do not say what their step's verdict says. A `want` may end with
+    /// ` real_move=<bool>`, which only the line says.
     fn steps_not_as_wanted(
         got: &[(String, String)],
         lines: &[String],
@@ -3429,7 +3495,9 @@ sockaddrs: <DST,GATEWAY>
             ));
         }
         for (n, ((verdict, summary), want)) in got.iter().zip(want).enumerate() {
-            if verdict != want {
+            // The delta carries no `real_move`: it is its line's alone.
+            let of_delta = want.split_once(" real_move=").map_or(*want, |(d, _)| d);
+            if verdict != of_delta {
                 wrong.push(format!(
                     "step {}: {verdict}, wanted {want} ({summary})",
                     n + 1
@@ -3490,8 +3558,14 @@ sockaddrs: <DST,GATEWAY>
             s
         }
         use RawSignal::{Iface, Route};
-        let (got, lines) =
-            verdicts_of_steps(before, sampled, &STEP, &[Iface, Iface, Route, Iface]).await;
+        let (got, lines) = verdicts_of_steps(
+            before,
+            sampled,
+            &STEP,
+            &[Iface, Iface, Route, Iface],
+            path_cooldown_on,
+        )
+        .await;
         let wrong = steps_not_as_wanted(
             &got,
             &lines,
@@ -3532,7 +3606,14 @@ sockaddrs: <DST,GATEWAY>
             s
         }
         use RawSignal::Route;
-        let (got, lines) = verdicts_of_steps(before, sampled, &STEP, &[Route, Route, Route]).await;
+        let (got, lines) = verdicts_of_steps(
+            before,
+            sampled,
+            &STEP,
+            &[Route, Route, Route],
+            path_cooldown_on,
+        )
+        .await;
         let wrong = steps_not_as_wanted(
             &got,
             &lines,
@@ -3542,6 +3623,101 @@ sockaddrs: <DST,GATEWAY>
                 "Minor demoted control_path=true",
             ],
         );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-165 AC2's read on the fleet, over a monitor's "network changed"
+    /// lines: the demoted lines that say `real_move=true` with no published
+    /// `real_move=true` Major before them, and the lines that do not say
+    /// `real_move` at all. A test's steps are seconds apart, so every line is
+    /// inside one 120 s window.
+    fn demoted_real_moves_with_none_published_before(lines: &[String]) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let mut published = false;
+        for (n, line) in lines.iter().enumerate() {
+            let real = match (
+                line.contains("real_move=true"),
+                line.contains("real_move=false"),
+            ) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => {
+                    wrong.push(format!("line {} says no real_move: {line}", n + 1));
+                    continue;
+                }
+            };
+            let demoted = line.contains("[major demoted: flap cooldown]");
+            if real && demoted && !published {
+                wrong.push(format!(
+                    "line {}: a real move demoted with none published before it: {line}",
+                    n + 1
+                ));
+            }
+            published |= real && !demoted && line.contains("severity=Major");
+        }
+        wrong
+    }
+
+    /// FR-165 P1 — each line says whether its change is a real move
+    /// (`real_move=`), so AC2's read on the fleet tells the cooldown's
+    /// demotions apart: every demoted line that says `real_move=true` has a
+    /// published `real_move=true` Major in the 120 s before it. A container's
+    /// veth ends, a Major off the control path. Our own exit then captures the
+    /// lookup, the uplink beneath it unmoved: a move of the control path that
+    /// any recent Major damps, so its line says `severity=Minor
+    /// control_path=true` after a published `control_path=false` Major, a pair
+    /// no line could explain before it said `real_move=false`. The uplink
+    /// beneath the exit then moves to Wi-Fi, a real move that no Major before
+    /// it damps, and back to Ethernet, a real move that the one before damps.
+    #[tokio::test]
+    async fn each_line_says_whether_its_change_is_a_real_move() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            let nics: &[Nic] = &[
+                ("eth0", 2, &["192.0.2.10"], 1),
+                ("wlan0", 3, &["198.51.100.20"], 1),
+                ("veth1a2b", 9, &[], 1),
+            ];
+            host(nics, ("eth0", 2))
+        }
+        /// The host at the test's step: from 1 the veth is gone, from 2 the
+        /// lookup leaves by our own adapter, and the uplink beneath it is
+        /// Wi-Fi at 3 and Ethernet before and after.
+        fn sampled() -> NetSnapshot {
+            let mut s = before();
+            let step = STEP.load(Ordering::SeqCst);
+            if step >= 1 {
+                s.ifaces.remove("veth1a2b");
+            }
+            if step >= 2 {
+                s.default_v4 = host(&[], ("roomler0", 30)).default_v4;
+            }
+            if step == 3 {
+                s.uplink_v4 = host(&[], ("wlan0", 3)).default_v4;
+            }
+            s
+        }
+        use RawSignal::{Iface, Route};
+        let (got, lines) = verdicts_of_steps(
+            before,
+            sampled,
+            &STEP,
+            &[Iface, Route, Route, Route],
+            path_cooldown_on,
+        )
+        .await;
+        let mut wrong = steps_not_as_wanted(
+            &got,
+            &lines,
+            &[
+                "Major control_path=false real_move=false",
+                "Minor demoted control_path=true real_move=false",
+                "Major control_path=true real_move=true",
+                "Minor demoted control_path=true real_move=true",
+            ],
+        );
+        wrong.extend(demoted_real_moves_with_none_published_before(&lines));
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -3893,6 +4069,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(split_host_alone()),
             sampled,
             baseline,
+            path_cooldown_on,
             stop_rx,
             stamps,
         ));
@@ -3946,8 +4123,9 @@ sockaddrs: <DST,GATEWAY>
         drop(raw_tx);
         let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
         let moved = logs.lines("INFO", "netstate: the route to the server moved");
+        // FR-165 P1: a Minor spends no window, and its line names its class.
         if !(moved.len() == 1
-            && moved[0].contains("control_path=true")
+            && moved[0].contains("control_path=true real_move=true")
             && moved[0].contains("server_route=true"))
         {
             wrong.push(format!("the monitor's line: {moved:#?}"));
@@ -4005,6 +4183,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(before()),
             sampled,
             ServerRoutes::new,
+            path_cooldown_on,
             stop_rx,
             stamps,
         ));
