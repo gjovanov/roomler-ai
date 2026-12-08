@@ -643,6 +643,14 @@ pub fn held_switch_turned_off_by() -> Option<String> {
     turned_off_by("MACHINE_TREE_HELD")
 }
 
+/// FR-145 P3b-3 — the variable that turned [`Switches::repair`] off, with its
+/// value, as `ROOMLERD_MACHINE_TREE_REPAIR=0` ([`turned_off_by`]); `None` while
+/// the repair is on. Setup names it where a folder it would have taken for
+/// Administrators stops the install.
+pub fn repair_switch_turned_off_by() -> Option<String> {
+    turned_off_by("MACHINE_TREE_REPAIR")
+}
+
 /// The variable that switched the knob `suffix` off, with its value, as
 /// `ROOMLERD_MACHINE_TREE_HELD=0`: the first of `ROOMLERD_<suffix>` and
 /// `ROOMLER_NODE_<suffix>` that is set, when it holds an off word
@@ -1292,6 +1300,32 @@ pub(crate) fn adopt_machine_folder_under(
     tree: &MachineTree,
     closed: &Closed,
 ) -> Result<bool, String> {
+    adopt_machine_folder_unless(tree, closed, trusted)
+}
+
+/// FR-145 P3b-3 — Setup's take of an existing machine folder before the
+/// enroll spends the token (`config::take_existing_machine_folder`):
+/// [`adopt_machine_folder_under`] for a folder whose owner as found is not an
+/// administrator of this computer ([`win::is_administrator`]), and for no
+/// other, so that this take is always the trust transition. A folder an
+/// administrator's own account owns is left to the take after the enroll. It
+/// makes nothing: `Ok(false)` when the folder is not there.
+#[cfg(windows)]
+pub(crate) fn adopt_foreign_machine_folder_under(
+    tree: &MachineTree,
+    closed: &Closed,
+) -> Result<bool, String> {
+    adopt_machine_folder_unless(tree, closed, win::is_administrator)
+}
+
+/// The two takes of the machine folder: it is left as it is where `left`
+/// holds for its owner as found.
+#[cfg(windows)]
+fn adopt_machine_folder_unless(
+    tree: &MachineTree,
+    closed: &Closed,
+    left: fn(&str) -> bool,
+) -> Result<bool, String> {
     let folder = tree.folder();
     let Some(entry) = open_by_walk(tree.program_data(), folder, win::Kind::Dir, true)? else {
         return Ok(false);
@@ -1301,7 +1335,7 @@ pub(crate) fn adopt_machine_folder_under(
         None => win::read_sd(&entry.file)
             .map_err(|e| format!("{}: reading its security: {e}", folder.display()))?,
     };
-    if trusted(&sd.owner) {
+    if left(&sd.owner) {
         return Ok(false);
     }
     if !entry.writable {

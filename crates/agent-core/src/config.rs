@@ -5746,26 +5746,55 @@ pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Un
     crate::machine_tree::seal_machine_parent_under(parent, &closed).map_err(Untaken::Failed)
 }
 
+/// FR-145 P3b-3 — Setup's take of the machine folder for the machine config at
+/// `path` before the enroll spends the token, once it has taken and sealed the
+/// parent ([`take_machine_parent`], [`seal_machine_parent`]): an existing
+/// machine folder that an account other than an administrator of this
+/// computer owns is taken for Administrators, in a hold of its own, as the
+/// take after the enroll would take it ([`take_machine_folder`]), so that
+/// account holds no right in it while the enroll runs. It makes nothing: a
+/// machine folder that is not there stays so until the save after the enroll
+/// makes it, sealed. One that an administrator's own account owns is left to
+/// the take after the enroll. `Ok(false)` at any other path, when there was
+/// nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`; the look that
+/// follows ([`check_machine_folder_before_the_token`]) stops at a machine
+/// folder such an account still owns.
+#[cfg(windows)]
+pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
+    let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)?
+    else {
+        return Ok(false);
+    };
+    if !crate::machine_tree::Switches::from_env().repair {
+        return Ok(false);
+    }
+    crate::machine_tree::adopt_foreign_machine_folder_under(&tree, &closed).map_err(Untaken::Failed)
+}
+
 /// FR-145 P3b — what Setup finds at the machine folder for the machine config
 /// at `path`, once it has taken and sealed the parent ([`take_machine_parent`],
-/// [`seal_machine_parent`]) and before the enroll spends the token. It makes
-/// nothing: the machine folder is held where it is there, by the walk that
-/// makes nothing (`machine_tree::HeldPath::machine_owned_if_there`), and the
-/// write after the enroll makes or takes it, as before.
+/// [`seal_machine_parent`]) and taken an existing machine folder another
+/// account owns ([`take_existing_machine_folder`]), and before the enroll
+/// spends the token. It makes nothing: the machine folder is held where it is
+/// there, by the walk that makes nothing
+/// (`machine_tree::HeldPath::machine_owned_if_there`), and the write after the
+/// enroll makes or takes it, as before.
 ///
 /// A link, an entry that is not a folder, or one that ends elsewhere at the
 /// machine folder is [`Untaken::Stopped`], in words that say what was found
-/// there. A machine folder another account owns is left to the take after the
-/// enroll, with one INFO line; any other refusal is [`Untaken::Failed`].
-/// Setup skips it after a failed take or seal. A link it does not find, such
-/// as one the machine folder's owner makes during the enroll, costs the
-/// token, and the save's own hold refuses it: nothing goes through it. At
-/// any other path, and with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+/// there. FR-145 P3b-3 — so is a machine folder that an account other than an
+/// administrator still owns, its take before the token having failed or been
+/// turned off (`ROOMLERD_MACHINE_TREE_REPAIR=0`), in words that say it was not
+/// taken for Administrators, and what to do: the save after the enroll would
+/// refuse it. Any other refusal is [`Untaken::Failed`]. Setup skips it after a
+/// failed take or seal of the parent. A link made after it looked costs the
+/// token, and the save's own hold refuses it: nothing goes through it. At any
+/// other path, and with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
 #[cfg(windows)]
 pub fn check_machine_folder_before_the_token(
     path: &std::path::Path,
 ) -> std::result::Result<(), Untaken> {
-    use crate::machine_tree::{HeldPath, Why, held::Refusal};
+    use crate::machine_tree::{HeldPath, Why};
     let Some(tree) = machine_tree_of(path) else {
         return Ok(());
     };
@@ -5774,16 +5803,8 @@ pub fn check_machine_folder_before_the_token(
     }
     match HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()) {
         Ok(_) => Ok(()),
-        Err(Refusal {
-            at,
-            why: Why::Foreign { owner },
-        }) if at == tree.folder() => {
-            tracing::info!(
-                path = %at.display(), %owner,
-                "config: the machine folder is owned by an account that is not an \
-                 administrator; the take after the enroll takes it for Administrators"
-            );
-            Ok(())
+        Err(r) if r.at == tree.folder() && matches!(r.why, Why::Foreign { .. }) => {
+            Err(Untaken::Stopped(not_taken_for_administrators(&r)))
         }
         Err(r)
             if r.at == tree.folder()
@@ -5797,6 +5818,25 @@ pub fn check_machine_folder_before_the_token(
         }
         Err(r) => Err(Untaken::Failed(r.to_string())),
     }
+}
+
+/// FR-145 P3b-3 — what Setup says where a folder of the machine tree that an
+/// account other than an administrator owns (`r`, `Why::Foreign`) is still
+/// that account's once its take had its turn: why it was not taken for
+/// Administrators (naming the variable that turned the take off, when one
+/// did), and what to do. The save after the enroll would refuse it.
+#[cfg(windows)]
+fn not_taken_for_administrators(r: &crate::machine_tree::held::Refusal) -> String {
+    let at = r.at.display();
+    let why = match crate::machine_tree::repair_switch_turned_off_by() {
+        Some(by) => format!("{by} turns off its take for Administrators"),
+        None => "it could not be taken for Administrators".to_string(),
+    };
+    format!(
+        "{r}, and {why}: the machine config is never written there, so the install stops. From \
+         an elevated prompt, give it to Administrators and reset its permissions (takeown /a /f \
+         \"{at}\", then icacls \"{at}\" /reset), then run Setup again."
+    )
 }
 
 /// #3609 — keep the outgoing config at `path` as its `.prev`, through a new
@@ -6212,7 +6252,8 @@ fn copy_beside_the_config(
 }
 
 /// #4453 — [`machine_tree_of`] for an elevated save at `path` ([`save_with_base`],
-/// [`take_machine_folder`], [`take_machine_parent`], [`seal_machine_parent`]),
+/// [`take_machine_folder`], [`take_machine_parent`], [`seal_machine_parent`],
+/// [`take_existing_machine_folder`]),
 /// which also keeps aside what the machine folder holds that was not the
 /// machine's as found (`machine_tree::keep_aside_what_was_not_the_machines`):
 /// the copy, the key files, and the config at `path` when the save keeps
@@ -6251,16 +6292,18 @@ fn machine_tree_for_a_save(
 }
 
 /// Why an elevated writer's take or seal of the machine folder's parent
-/// ([`take_machine_parent`], [`seal_machine_parent`]), or its look at the
+/// ([`take_machine_parent`], [`seal_machine_parent`]), its take of an existing
+/// machine folder ([`take_existing_machine_folder`]), or its look at the
 /// machine folder ([`check_machine_folder_before_the_token`]), did not finish.
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Untaken {
     /// What the machine folder holds could not be kept aside, a folder could
     /// not be closed while the save judges what it holds, or a link, an entry
-    /// that is not a folder, or one that ends elsewhere stands at the machine
-    /// folder (the text names it and what to do): the writer stops before it
-    /// spends anything.
+    /// that is not a folder, one that ends elsewhere, or a folder an account
+    /// other than an administrator still owns stands at the machine folder
+    /// (the text names it and what to do): the writer stops before it spends
+    /// anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),
@@ -11011,6 +11054,36 @@ tenant_id = "tid2"
             let taken = sddls("P3b2-Q4e", &[tree.folder().to_path_buf()]).remove(0);
             assert_eq!(owner(&taken), "BA", "{taken}");
             assert!(!names(&taken, GUESTS), "no entry for Guests: {taken}");
+        }
+
+        /// FR-145 P3b-3 — Setup's take before the token takes an existing
+        /// machine folder whose owner is not an administrator, and only such
+        /// a folder: one an administrator's own account owns is left to the
+        /// take after the enroll, and one that is not there is not made.
+        #[test]
+        fn the_take_before_the_token_takes_only_a_machine_folder_another_account_owns() {
+            if !elevated_or_skip("the take of an existing machine folder before the token") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            let folder = [tree.folder().to_path_buf()];
+            stand_in(&tree);
+            let me = me();
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{me}")]));
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(false));
+            let mine = sddls("P3b2-R8-2c-mine", &folder).remove(0);
+            assert_eq!(owner(&mine), me, "an administrator's own account keeps it");
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-R8-2c-taken", &folder).remove(0);
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            std::fs::remove_dir(tree.folder()).unwrap();
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(false));
+            assert!(
+                tree.folder().symlink_metadata().is_err(),
+                "no machine folder is made"
+            );
         }
     }
 
