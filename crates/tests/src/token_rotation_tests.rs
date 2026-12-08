@@ -25,10 +25,10 @@
 //! cell although it is the default since P1f, except where a cell is about
 //! the switch, which sets it off itself.
 //!
-//! FR-162 AC7: each cell in which a rotation ends a device's sockets, or a
-//! registration of the generation before is refused, runs once more with the
-//! socket budget at `act` on every pod (`…_at_act`). The rotation ends what
-//! it ends there too, and the budget ends none of the cell's sockets.
+//! FR-162 AC7: each cell that opens a socket runs once more with the socket
+//! budget at `act` on every pod (`…_at_act`). The rotation ends and refuses
+//! what it does at the default, and the budget ends none of the cell's
+//! sockets. A cell that opens no socket gives the budget nothing to count.
 
 use crate::agent_presence_tests::{connect_agent, open_agent_socket, say_hello};
 use crate::agent_removal_tests::{Heard, listen, still_served, wait_registered};
@@ -188,7 +188,22 @@ fn decision(d: &str, reason: Option<&str>) -> (String, Option<String>) {
 /// with the one before is refused after the commit (P1b).
 #[tokio::test]
 async fn a_rotation_issues_the_next_generation() {
-    let app = spawn_on().await;
+    rotation_issues_the_next_generation_with(at_default).await;
+}
+
+/// FR-162 AC7: T1 with the socket budget at `act`.
+#[tokio::test]
+async fn a_rotation_issues_the_next_generation_at_act() {
+    the_budget_ended_nothing(&rotation_issues_the_next_generation_with(at_act).await);
+}
+
+/// T1 on a server whose socket budget `budget` sets; it hands its pod back.
+async fn rotation_issues_the_next_generation_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let app = TestApp::spawn_with_settings(move |s| {
+        s.rc.agent_token_rotation = true;
+        budget(s);
+    })
+    .await;
     let seeded = app.seed_tenant("fr155next").await;
     let (agent_id, old) = enroll(&app, &seeded, "m-fr155-next").await;
     assert_eq!(token_generation(&old), 0);
@@ -247,6 +262,7 @@ async fn a_rotation_issues_the_next_generation() {
         401,
         "a renewal with the one before, after the commit"
     );
+    vec![app]
 }
 
 /// T2: an answer that was lost is asked for again with the same token and
@@ -1167,7 +1183,23 @@ async fn rotation_takes_the_node_offline_with(budget: BudgetSettings) -> Vec<Tes
 /// of the same generation registers, so no floor was kept.
 #[tokio::test]
 async fn a_rotation_switched_off_ends_no_connection() {
-    let (a, b) = TestApp::spawn_pair(|s| s.rc.agent_token_rotation = false).await;
+    rotation_switched_off_ends_no_connection_with(at_default).await;
+}
+
+/// FR-162 AC7: the cell above with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_rotation_switched_off_ends_no_connection_at_act() {
+    the_budget_ended_nothing(&rotation_switched_off_ends_no_connection_with(at_act).await);
+}
+
+/// The cell above on two pods whose socket budget `budget` sets; it hands
+/// its pods back.
+async fn rotation_switched_off_ends_no_connection_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let (a, b) = TestApp::spawn_pair(move |s| {
+        s.rc.agent_token_rotation = false;
+        budget(s);
+    })
+    .await;
     let seeded = a.seed_tenant("fr155offends").await;
 
     let (here, token) = enroll(&a, &seeded, "m-fr155-off-here").await;
@@ -1188,7 +1220,7 @@ async fn a_rotation_switched_off_ends_no_connection() {
 
     if a.state.redis_pubsub.is_none() {
         eprintln!("skipping the second pod: no Redis available");
-        return;
+        return vec![a, b];
     }
     let (there, token) = enroll(&a, &seeded, "m-fr155-off-there").await;
     let mut socket = connect_agent(&b, &token).await;
@@ -1198,6 +1230,7 @@ async fn a_rotation_switched_off_ends_no_connection() {
         still_served(&mut socket).await,
         "nothing reached the second pod"
     );
+    vec![a, b]
 }
 
 /// How often the pods of T17 and T18 run their generation check
@@ -1378,13 +1411,27 @@ async fn every_pod_ends_an_entry_below_with(budget: BudgetSettings) -> Vec<TestA
 /// nothing new through two of the check's periods.
 #[tokio::test]
 async fn a_pod_switched_off_ends_and_refuses_nothing_new() {
+    pod_switched_off_ends_and_refuses_nothing_new_with(at_default).await;
+}
+
+/// FR-162 AC7: T18 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_pod_switched_off_ends_and_refuses_nothing_new_at_act() {
+    the_budget_ended_nothing(&pod_switched_off_ends_and_refuses_nothing_new_with(at_act).await);
+}
+
+/// T18 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn pod_switched_off_ends_and_refuses_nothing_new_with(
+    budget: BudgetSettings,
+) -> Vec<TestApp> {
     let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
-    let off = spawn_sharing(&db, "off", |s| {
+    let off = spawn_sharing(&db, "off", move |s| {
         s.rc.agent_token_rotation = false;
         s.rc.presence_sweep_secs = CHECK_SECS;
+        budget(s);
     })
     .await;
-    let rotating = spawn_without_redis(&db, at_default).await;
+    let rotating = spawn_without_redis(&db, budget).await;
     let seeded = off.seed_tenant("fr155offnew").await;
     let tenant = oid(&seeded.tenant_id);
 
@@ -1428,6 +1475,7 @@ async fn a_pod_switched_off_ends_and_refuses_nothing_new() {
         still_served(&mut kept).await,
         "with the switch off, the pod ends nothing new"
     );
+    vec![off, rotating]
 }
 
 /// T19 (P1d): a DERP registration admits only the device's current
@@ -1622,13 +1670,29 @@ async fn every_pod_ends_a_derp_registration_below_with(budget: BudgetSettings) -
 /// registration through two of the check's periods.
 #[tokio::test]
 async fn a_pod_switched_off_ends_and_refuses_no_derp_registration() {
+    pod_switched_off_ends_and_refuses_no_derp_registration_with(at_default).await;
+}
+
+/// FR-162 AC7: T22 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_pod_switched_off_ends_and_refuses_no_derp_registration_at_act() {
+    the_budget_ended_nothing(
+        &pod_switched_off_ends_and_refuses_no_derp_registration_with(at_act).await,
+    );
+}
+
+/// T22 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn pod_switched_off_ends_and_refuses_no_derp_registration_with(
+    budget: BudgetSettings,
+) -> Vec<TestApp> {
     let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
-    let off = spawn_sharing(&db, "off", |s| {
+    let off = spawn_sharing(&db, "off", move |s| {
         s.rc.agent_token_rotation = false;
         s.rc.presence_sweep_secs = CHECK_SECS;
+        budget(s);
     })
     .await;
-    let rotating = spawn_without_redis(&db, at_default).await;
+    let rotating = spawn_without_redis(&db, budget).await;
     let seeded = off.seed_tenant("fr155derpoff").await;
 
     // T21's setup: a registration at G, then a rotation.
@@ -1702,6 +1766,7 @@ async fn a_pod_switched_off_ends_and_refuses_no_derp_registration() {
         "with the switch off, the pod ends no DERP registration"
     );
     assert!(derp_registered(&off, network, kept_key));
+    vec![off, rotating]
 }
 
 /// How long T24 and T25 give each effect of a commit's work, once the seam
@@ -2035,11 +2100,13 @@ fn ticket_keys() -> (
 
 /// A server with `rc.agent_token_rotation` as `on` says, whose one region
 /// polls `relay` every `poll_secs`, with the ticket key `private_b64`.
+/// `budget` sets its socket budget.
 async fn spawn_with_relay(
     on: bool,
     relay: &StandInRelay,
     private_b64: &str,
     poll_secs: u64,
+    budget: BudgetSettings,
 ) -> TestApp {
     let (url, key) = (relay.stats_url.clone(), private_b64.to_string());
     TestApp::spawn_with_settings(move |s| {
@@ -2052,6 +2119,7 @@ async fn spawn_with_relay(
         ));
         s.relay.stats_poll_secs = poll_secs;
         s.relay.derp_ticket_private_key = Some(key);
+        budget(s);
     })
     .await
 }
@@ -2064,12 +2132,23 @@ async fn spawn_with_relay(
 /// ticket minted to the device's control socket at G+1 carries G+1.
 #[tokio::test]
 async fn the_commit_pushes_the_floor_to_every_relay_before_it_answers() {
+    the_commit_pushes_the_floor_with(at_default).await;
+}
+
+/// FR-162 AC7: T31 with the socket budget at `act`.
+#[tokio::test]
+async fn the_commit_pushes_the_floor_to_every_relay_before_it_answers_at_act() {
+    the_budget_ended_nothing(&the_commit_pushes_the_floor_with(at_act).await);
+}
+
+/// T31 on a server whose socket budget `budget` sets; it hands its pod back.
+async fn the_commit_pushes_the_floor_with(budget: BudgetSettings) -> Vec<TestApp> {
     use base64::Engine as _;
     use roomler_ai_remote_control::derp_ticket::{self, DERP_TICKET_LEEWAY_SECS, DERP_TICKET_TTL};
     use std::sync::atomic::Ordering;
     let relay = stand_in_relay().await;
     let (private_b64, public) = ticket_keys();
-    let app = spawn_with_relay(true, &relay, &private_b64, 60).await;
+    let app = spawn_with_relay(true, &relay, &private_b64, 60, budget).await;
     let seeded = app.seed_tenant("fr155floors").await;
     let (agent_id, token) = enroll(&app, &seeded, "m-fr155-floors").await;
     let key = [0x5a; 32];
@@ -2153,6 +2232,7 @@ async fn the_commit_pushes_the_floor_to_every_relay_before_it_answers() {
         Some(next),
         "a ticket minted to the socket at G+1 carries G+1"
     );
+    vec![app]
 }
 
 /// T32 (FR-155 P1e), the control: with the switch off, no relay is told a
@@ -2163,7 +2243,7 @@ async fn with_the_switch_off_no_relay_is_told_a_floor() {
     use std::sync::atomic::Ordering;
     let relay = stand_in_relay().await;
     let (private_b64, _) = ticket_keys();
-    let _app = spawn_with_relay(false, &relay, &private_b64, 1).await;
+    let _app = spawn_with_relay(false, &relay, &private_b64, 1, at_default).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while relay.gets.load(Ordering::SeqCst) < 3 {
         assert!(
