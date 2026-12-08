@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{HeldPath, Seal, Why};
+use super::{Below, HeldPath, Seal, Why};
 use crate::machine_tree::test_support::{
     between_check_and_use, elevated_or_skip, icacls, junction, local_guest, owner, protected, sddl,
     sealed,
@@ -864,4 +864,107 @@ fn obj_dont_reparse_is_measured_and_never_relied_on_alone() {
     println!("OBJ_DONT_REPARSE honoured: {answer} ({build})");
     let refused = held.walk(&["j"]).expect_err("the junction is refused");
     assert!(matches!(refused.why, Why::Link), "{refused}");
+}
+
+/// Each entry's deny entries for Administrators, taken out when a case ends,
+/// passed or failed: the entry's owner may always change its DACL.
+struct Undeny(Vec<PathBuf>);
+
+impl Drop for Undeny {
+    fn drop(&mut self) {
+        for entry in &self.0 {
+            icacls(entry, &["/remove:d", "*S-1-5-32-544", "/L"]);
+        }
+    }
+}
+
+/// `base`, under `root`, holding `Link`, a junction, and `plain`, a folder,
+/// each denying Administrators every right, and `closed`, a folder that
+/// denies them its listing, holding `link`, a junction that denies them every
+/// right. No privilege is needed: each entry is this process's own, and an
+/// owner may still read and change its DACL.
+fn denied_entries(root: &Path) -> (PathBuf, Undeny) {
+    let base = root.join("base");
+    let target = root.join("target");
+    std::fs::create_dir_all(base.join("plain")).unwrap();
+    std::fs::create_dir_all(base.join("closed")).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    junction(&base.join("Link"), &target);
+    junction(&base.join("closed").join("link"), &target);
+    let undeny = Undeny(vec![
+        base.join("closed"),
+        base.join("Link"),
+        base.join("plain"),
+        base.join("closed").join("link"),
+    ]);
+    for entry in &undeny.0[1..] {
+        let denied = icacls(entry, &["/deny", "*S-1-5-32-544:(F)", "/L"]);
+        assert!(denied, "{}", entry.display());
+    }
+    assert!(icacls(&undeny.0[0], &["/deny", "*S-1-5-32-544:(RD)"]));
+    (base, undeny)
+}
+
+/// The system's own refusal of an open, access denied.
+fn denied(why: &Why) -> bool {
+    matches!(why, Why::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// FR-145 P3b-3 — a walk's open, refused access, of an entry that the held
+/// folder's own listing shows as a reparse point is refused as a link, the
+/// name matched without regard to case: a junction whose own DACL keeps
+/// this process out, which no open of it as itself can read. Opened, made
+/// where it is not there, or given the leaf policy, alike, and nothing is
+/// made where it leads. Controls: a plain folder that denies the same stays
+/// the system's answer, and so does the junction below a folder the walk
+/// holds without its listing.
+#[test]
+fn a_walk_refuses_as_a_link_an_entry_it_may_not_open_that_its_folder_lists_as_one() {
+    let root = tempfile::tempdir().unwrap();
+    let (base, _undeny) = denied_entries(root.path());
+    let held = base_of(&base);
+    let refused = held
+        .open_dir("link")
+        .expect_err("a junction it may not open is refused");
+    assert!(matches!(refused.why, Why::Link), "{refused}");
+    assert!(named(&refused.at, "link"), "{refused}");
+    let made = held
+        .open_or_make_dir("link", Seal::Private)
+        .expect_err("a junction it may not open is refused");
+    assert!(matches!(made.why, Why::Link), "{made}");
+    let leaf = held
+        .sealed_dir("link", Seal::Private)
+        .expect_err("a junction it may not open to move is refused");
+    assert!(matches!(leaf.why, Why::Link), "{leaf}");
+    assert!(
+        names_in(&root.path().join("target")).is_empty(),
+        "nothing made where it leads"
+    );
+
+    let plain = held
+        .open_dir("plain")
+        .expect_err("a folder it may not open is refused");
+    assert!(denied(&plain.why), "{plain}");
+    let unlisted = held
+        .walk(&["closed", "link"])
+        .expect_err("a junction it may not open is refused");
+    assert!(denied(&unlisted.why), "{unlisted}");
+}
+
+/// FR-145 P3b-3 — the same entry, opened as `machine_tree::open_by_walk`
+/// opens the last name (the takes, the parent's seal, a save's close), is
+/// answered as a link too. Control: the plain folder that denies the same
+/// stays the system's answer.
+#[test]
+fn an_open_any_below_refused_on_an_entry_its_folder_lists_as_a_link_is_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let (base, _undeny) = denied_entries(root.path());
+    let held = base_of(&base);
+    let below = held.open_any_below("link", super::READ_CONTROL);
+    assert!(matches!(below, Err(Below::Link)), "{below:?}");
+    let plain = held.open_any_below("plain", super::READ_CONTROL);
+    assert!(
+        matches!(&plain, Err(Below::Failed(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{plain:?}"
+    );
 }

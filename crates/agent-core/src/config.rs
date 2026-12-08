@@ -4256,10 +4256,11 @@ pub fn probe_writable(path: &std::path::Path) -> std::io::Result<()> {
 /// folder owned by an account that is not an administrator is left as found
 /// and answers `Ok`, as a probe by path did, with one INFO line that names it
 /// and its owner: Setup's take, which follows on the background-service role,
-/// takes it for Administrators, and the save's own hold refuses it otherwise.
-/// What is at the machine folder below such a parent, Setup looks at once it
-/// has taken and sealed the parent ([`check_machine_folder_before_the_token`]).
-/// Any other refusal is an `Err` that names the entry and why, before anything is spent.
+/// takes it for Administrators. What is at the parent and the machine folder
+/// once its takes and its seal have run, Setup looks at before the token
+/// ([`check_machine_folder_before_the_token`]), and it stops there where such
+/// an account still owns either. Any other refusal is an `Err` that names the
+/// entry and why, before anything is spent.
 #[cfg(windows)]
 fn probe_held(
     tree: &crate::machine_tree::MachineTree,
@@ -5771,25 +5772,27 @@ pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Resu
     crate::machine_tree::adopt_foreign_machine_folder_under(&tree, &closed).map_err(Untaken::Failed)
 }
 
-/// FR-145 P3b — what Setup finds at the machine folder for the machine config
-/// at `path`, once it has taken and sealed the parent ([`take_machine_parent`],
-/// [`seal_machine_parent`]) and taken an existing machine folder another
-/// account owns ([`take_existing_machine_folder`]), and before the enroll
-/// spends the token. It makes nothing: the machine folder is held where it is
-/// there, by the walk that makes nothing
+/// FR-145 P3b — what Setup finds at the parent and the machine folder for the
+/// machine config at `path`, once it has taken and sealed the parent
+/// ([`take_machine_parent`], [`seal_machine_parent`]) and taken an existing
+/// machine folder another account owns ([`take_existing_machine_folder`]),
+/// and before the enroll spends the token. It makes nothing: each is held
+/// where it is there, by the walk that makes nothing
 /// (`machine_tree::HeldPath::machine_owned_if_there`), and the write after the
-/// enroll makes or takes it, as before.
+/// enroll makes or takes the machine folder, as before.
 ///
-/// A link, an entry that is not a folder, or one that ends elsewhere at the
-/// machine folder is [`Untaken::Stopped`], in words that say what was found
-/// there. FR-145 P3b-3 — so is a machine folder that an account other than an
-/// administrator still owns, its take before the token having failed or been
-/// turned off (`ROOMLERD_MACHINE_TREE_REPAIR=0`), in words that say it was not
-/// taken for Administrators, and what to do: the save after the enroll would
-/// refuse it. Any other refusal is [`Untaken::Failed`]. Setup skips it after a
-/// failed take or seal of the parent. A link made after it looked costs the
-/// token, and the save's own hold refuses it: nothing goes through it. At any
-/// other path, and with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+/// FR-145 P3b-3 — Setup spends the enrollment token only on a machine tree its
+/// save will accept. At the parent or at the machine folder, a link, an entry
+/// that is not a folder, or one that ends elsewhere is [`Untaken::Stopped`], in
+/// words that say what was found there; so is a folder that an account other
+/// than an administrator still owns, its take having failed or been turned off
+/// (`ROOMLERD_MACHINE_TREE_REPAIR=0`), in words that say it was not taken for
+/// Administrators, and what to do. The save after the enroll would refuse each
+/// of them. An absent machine folder is no stop: the save makes it, sealed. Any
+/// other refusal is [`Untaken::Failed`]. Setup runs it whatever its takes and
+/// its seal answered. A link made after it looked costs the token, and the
+/// save's own hold refuses it: nothing goes through it. At any other path, and
+/// with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
 #[cfg(windows)]
 pub fn check_machine_folder_before_the_token(
     path: &std::path::Path,
@@ -5803,17 +5806,18 @@ pub fn check_machine_folder_before_the_token(
     }
     match HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()) {
         Ok(_) => Ok(()),
-        Err(r) if r.at == tree.folder() && matches!(r.why, Why::Foreign { .. }) => {
+        Err(r) if r.at != tree.parent() && r.at != tree.folder() => {
+            Err(Untaken::Failed(r.to_string()))
+        }
+        Err(r) if matches!(r.why, Why::Foreign { .. }) => {
             Err(Untaken::Stopped(not_taken_for_administrators(&r)))
         }
-        Err(r)
-            if r.at == tree.folder()
-                && matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) =>
-        {
+        Err(r) if matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) => {
+            let above = r.at.parent().unwrap_or(tree.program_data());
             Err(Untaken::Stopped(format!(
                 "{r}: the machine config is never written there, so the install stops. From an \
                  elevated prompt, move it out of {}, then run Setup again.",
-                tree.parent().display()
+                above.display()
             )))
         }
         Err(r) => Err(Untaken::Failed(r.to_string())),
@@ -6294,16 +6298,17 @@ fn machine_tree_for_a_save(
 /// Why an elevated writer's take or seal of the machine folder's parent
 /// ([`take_machine_parent`], [`seal_machine_parent`]), its take of an existing
 /// machine folder ([`take_existing_machine_folder`]), or its look at the
-/// machine folder ([`check_machine_folder_before_the_token`]), did not finish.
+/// parent and the machine folder ([`check_machine_folder_before_the_token`]),
+/// did not finish.
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Untaken {
     /// What the machine folder holds could not be kept aside, a folder could
     /// not be closed while the save judges what it holds, or a link, an entry
     /// that is not a folder, one that ends elsewhere, or a folder an account
-    /// other than an administrator still owns stands at the machine folder
-    /// (the text names it and what to do): the writer stops before it spends
-    /// anything.
+    /// other than an administrator still owns stands at the parent or at the
+    /// machine folder (the text names it and what to do): the writer stops
+    /// before it spends anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),

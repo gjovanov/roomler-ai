@@ -43,6 +43,13 @@
 //! know it answers `STATUS_INVALID_PARAMETER`, and the open is made again
 //! without it (remembered for the process). Nothing relies on it alone.
 //!
+//! FR-145 P3b-3 — a link whose own DACL keeps this process out cannot be
+//! opened as itself, so no open reads what it is. Where a walk's open of a
+//! name is refused access, the held folder's own listing is read: a name it
+//! shows as a reparse point is refused as a link ([`Why::Link`]), as a link
+//! this process may open is. A listing that cannot be read leaves the
+//! system's answer as it is.
+//!
 //! Windows only. The machine folder's own repair and check stay FR-94's
 //! (`super::repair`, `super::check`).
 
@@ -124,6 +131,7 @@ const STATUS_FILE_IS_A_DIRECTORY: i32 = status(0xC000_00BA);
 const STATUS_NOT_A_DIRECTORY: i32 = status(0xC000_0103);
 const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = status(0xC000_050B);
 
+const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const ERROR_DIR_NOT_EMPTY: i32 = 145;
 
@@ -1021,15 +1029,19 @@ impl HeldPath {
                             None,
                         ) {
                             Ok((file, _)) => (file, false, true),
-                            Err(code) => return Err(self.refuse_at(name, why_of(code, Kind::Dir))),
+                            Err(code) => return Err(self.refused(name, code, Kind::Dir)),
                         }
                     }
-                    Err(code) => return Err(self.refuse_at(name, why_of(code, Kind::Dir))),
+                    Err(code) => return Err(self.refused(name, code, Kind::Dir)),
                 }
             }
             Step::Make(seal) => {
-                let (file, created) =
-                    self.make(name, FOLDER, FILE_OPEN_IF, FILE_DIRECTORY_FILE, seal)?;
+                let (file, created) = self
+                    .make(name, FOLDER, FILE_OPEN_IF, FILE_DIRECTORY_FILE, seal)
+                    .map_err(|r| Refusal {
+                        why: self.as_listed(name, r.why),
+                        at: r.at,
+                    })?;
                 (file, created, false)
             }
             Step::Leaf(seal) => return self.leaf(name, seal).map(Some),
@@ -1053,17 +1065,18 @@ impl HeldPath {
             }) => {
                 let file = self
                     .open_entry_raw(name, MOVE, FILE_NON_DIRECTORY_FILE)
-                    .map_err(|code| self.refuse_at(name, why_of(code, Kind::File)))?;
+                    .map_err(|code| self.refused(name, code, Kind::File))?;
                 return self.move_aside_and_make(file, name, "is not a folder", seal);
             }
             // SYSTEM may not open it whole: enough to read its owner and
-            // move it aside.
+            // move it aside. A link it may not open even for that is refused
+            // as a link (`refused`).
             Err(Refusal {
                 why: Why::Io(ref e),
                 ..
             }) if e.kind() == std::io::ErrorKind::PermissionDenied => self
                 .open_entry_raw(name, MOVE, FILE_DIRECTORY_FILE)
-                .map_err(|code| self.refuse_at(name, why_of(code, Kind::Dir)))?,
+                .map_err(|code| self.refused(name, code, Kind::Dir))?,
             Err(r) => return Err(r),
         };
         if is_link(&found).map_err(|e| self.refuse_at(name, Why::Io(e)))? {
@@ -1202,7 +1215,7 @@ impl HeldPath {
         let file = match self.open_entry_raw(name, access, options) {
             Ok(file) => file,
             Err(code) if is_absent(code) => return Ok(None),
-            Err(code) => return Err(self.refuse_at(name, why_of(code, kind))),
+            Err(code) => return Err(self.refused(name, code, kind)),
         };
         if is_link(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))? {
             return Err(self.refuse_at(name, Why::Link));
@@ -1215,7 +1228,9 @@ impl HeldPath {
     /// `access` and its attributes, its final path checked: for the opens of
     /// `machine_tree::open_by_walk`, which judge its kind themselves and
     /// change its owner or DACL through the handle. `Ok(None)`: it is not
-    /// there.
+    /// there. FR-145 P3b-3 — an open refused access of an entry this folder's
+    /// own listing shows as a reparse point is [`Below::Link`]
+    /// ([`HeldPath::as_listed`]).
     pub(super) fn open_any_below(&self, name: &str, access: u32) -> Result<Option<File>, Below> {
         let file = match open_below(
             self.handle(),
@@ -1229,8 +1244,11 @@ impl HeldPath {
             Err(code) if is_absent(code) => return Ok(None),
             Err(code) => {
                 // SAFETY: a pure conversion of a status code.
-                let dos = unsafe { RtlNtStatusToDosError(code) };
-                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos as i32)));
+                let dos = unsafe { RtlNtStatusToDosError(code) } as i32;
+                if dos == ERROR_ACCESS_DENIED && self.lists_a_link(name) {
+                    return Err(Below::Link);
+                }
+                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos)));
             }
         };
         let final_path = final_path(&file).map_err(Below::Failed)?;
@@ -1250,6 +1268,39 @@ impl HeldPath {
             None,
         )
         .map(|(file, _)| file)
+    }
+
+    /// The refusal of an open of `name` below this folder that the system
+    /// answered `code`, read as [`HeldPath::as_listed`] reads it.
+    fn refused(&self, name: &str, code: i32, kind: Kind) -> Refusal {
+        self.refuse_at(name, self.as_listed(name, why_of(code, kind)))
+    }
+
+    /// FR-145 P3b-3 — `why`, the refusal of an open of `name` below this
+    /// folder, read against this folder's own listing: an open refused
+    /// access (`ERROR_ACCESS_DENIED`) of an entry that the listing shows as a
+    /// reparse point is [`Why::Link`]. That is a junction or a symbolic link
+    /// whose own DACL keeps this process out, which no open of it as itself
+    /// can read. Any other answer stays as it is, and so does this one where
+    /// the listing cannot be read (a folder held for its name alone).
+    fn as_listed(&self, name: &str, why: Why) -> Why {
+        let denied = matches!(&why, Why::Io(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED));
+        if denied && self.lists_a_link(name) {
+            Why::Link
+        } else {
+            why
+        }
+    }
+
+    /// This folder's own listing shows `name` as a reparse point, the name
+    /// matched as the walk matches names, without regard to case. `false`
+    /// when the listing cannot be read.
+    fn lists_a_link(&self, name: &str) -> bool {
+        list(self.handle()).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.is_link && same_path(Path::new(&e.name), Path::new(name)))
+        })
     }
 }
 
@@ -1332,6 +1383,10 @@ pub(super) enum Below {
     Failed(std::io::Error),
     /// It opened, and its final path is not the name it was reached by.
     Elsewhere(PathBuf),
+    /// FR-145 P3b-3 — the open was refused access, and the folder's own
+    /// listing shows the name as a reparse point: a link
+    /// ([`HeldPath::as_listed`]).
+    Link,
 }
 
 fn is_absent(code: i32) -> bool {

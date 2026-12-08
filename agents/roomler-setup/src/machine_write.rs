@@ -35,6 +35,15 @@
 //! `machine_global_config_path()`. Every other install (an elevated wizard, the
 //! per-user and plain machine-wide roles) runs the same two functions,
 //! [`prepare`] and [`write`], in its own process.
+//!
+//! FR-145 P3b-3 — Setup spends the enrollment token only on a machine tree its
+//! save will accept. Before the enroll, once the parent is taken and sealed
+//! and an existing machine folder that an account other than an administrator
+//! owns is taken, Setup looks at the parent and the machine folder
+//! (`seal_parent`, on Windows). It stops there wherever the save's own hold
+//! after the enroll would refuse them: a link, an entry that is not a folder,
+//! one that ends elsewhere, or a folder such an account still owns. An absent
+//! machine folder is no stop: the save makes it, sealed.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -471,51 +480,54 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// then sealed through one handle to it, the one that judged it a plain folder
 /// (`config::seal_machine_parent`). A parent that is not a plain folder, or
 /// holds an explicit entry that is neither an allow nor a deny, is not sealed:
-/// it and all it holds keep their permissions. The warnings, for the person.
+/// it and all it holds keep their permissions. A take or a seal that fails is
+/// a warning, and no seal follows a take that failed, so a parent the take
+/// could not take stays as found for the look below. The warnings, for the
+/// person.
 ///
 /// `Err` when what the machine folder holds could not be kept aside, or a
 /// folder could not be closed while the save judges what it holds
 /// (`config::Untaken::Stopped`): the install stops there, before the enroll
 /// spends the token, saying so.
 ///
-/// FR-145 P3b — once the parent is taken and sealed, what is at the machine
-/// folder (`config::check_machine_folder_before_the_token`, which makes
-/// nothing): a link, an entry that is not a folder, or one that ends
-/// elsewhere there stops the install the same way. A take or a seal of the
-/// parent that fails is a warning, and then the machine folder is not looked
-/// at; a link not found costs the token, and the save's own hold then refuses
-/// it.
-///
-/// FR-145 P3b-3 — before that look, an existing machine folder that an
-/// account other than an administrator owns is taken for Administrators
+/// FR-145 P3b-3 — then an existing machine folder that an account other than
+/// an administrator owns is taken for Administrators
 /// (`config::take_existing_machine_folder`, which makes nothing), so that
-/// account holds no right in it while the enroll runs. A take that fails is a
-/// warning, and the look that follows stops the install where that account
-/// still owns the folder, as it does where `ROOMLERD_MACHINE_TREE_REPAIR=0`
-/// turned the take off: the save after the enroll would refuse it.
+/// account holds no right in it while the enroll runs; a take that fails is a
+/// warning. Last, whatever the takes and the seal answered, Setup looks at the
+/// parent and the machine folder (`config::check_machine_folder_before_the_token`,
+/// which makes nothing): Setup spends the enrollment token only on a machine
+/// tree its save will accept. A link, an entry that is not a folder, or one
+/// that ends elsewhere at either, or either still owned by such an account
+/// (its take failed, or `ROOMLERD_MACHINE_TREE_REPAIR=0` turned it off), stops
+/// the install the same way: the save after the enroll would refuse it. A link
+/// made after the look costs the token, and the save's own hold then refuses
+/// it.
 #[cfg(target_os = "windows")]
 pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
-    if let Err(e) = roomlerd::config::take_machine_parent(config_path) {
-        return untaken(e, |e| {
+    let mut warnings = match roomlerd::config::take_machine_parent(config_path) {
+        Err(e) => untaken(e, |e| {
             format!(
                 "could not take the machine-global config directory's parent for Administrators ({e})"
             )
-        });
-    }
-    if let Err(e) = roomlerd::config::seal_machine_parent(config_path) {
-        return untaken(e, |e| {
-            format!("could not restrict permissions on the machine-global config directory ({e})")
-        });
-    }
-    let mut warnings = Vec::new();
+        })?,
+        Ok(_) => match roomlerd::config::seal_machine_parent(config_path) {
+            Err(e) => untaken(e, |e| {
+                format!(
+                    "could not restrict permissions on the machine-global config directory ({e})"
+                )
+            })?,
+            Ok(()) => Vec::new(),
+        },
+    };
     if let Err(e) = roomlerd::config::take_existing_machine_folder(config_path) {
-        warnings = untaken(e, |e| {
+        warnings.extend(untaken(e, |e| {
             format!("could not take the machine-global config folder for Administrators ({e})")
-        })?;
+        })?);
     }
     if let Err(e) = roomlerd::config::check_machine_folder_before_the_token(config_path) {
         warnings.extend(untaken(e, |e| {
-            format!("could not look at the machine-global config folder ({e})")
+            format!("could not look at the machine-global config directory and folder ({e})")
         })?);
     }
     Ok(warnings)
@@ -1087,6 +1099,7 @@ mod tests {
         const KEPT_BY_REFUSED_TEST: &str = "machine_write::tests::on_ntfs::setup_stops_before_the_token_where_a_save_cannot_hold_the_machine_folder_to_keep_aside";
         const TAKEN_BEFORE_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_machine_folder_another_account_owns_before_the_token";
         const NOT_TAKEN_TEST: &str = "machine_write::tests::on_ntfs::a_machine_folder_another_account_still_owns_stops_setup_before_the_token";
+        const LOOK_TEST: &str = "machine_write::tests::on_ntfs::the_look_stops_setup_before_the_token_at_a_parent_its_save_would_refuse";
         /// A config with a key no build writes, planted in the machine folder.
         const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
                                agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
@@ -1476,10 +1489,12 @@ mod tests {
 
         /// #4488 — `ROOMLERD_MACHINE_TREE_REPAIR=0` skips the take of the
         /// machine config's parent and never its seal: a parent that is a
-        /// link is refused by the take, in its words, and with the switch off
-        /// by the seal, in its own; a plain parent a person made is sealed
-        /// either way, and ends the same. A child process runs each case, with
-        /// `%ProgramData%` a stand-in, as [`the_wizard_and_its_step`] does.
+        /// link is refused by the take, in its words, or with the switch off
+        /// taken not at all, and by the seal, in its own; a plain parent a
+        /// person made is sealed either way, and ends the same. FR-145 P3b-3:
+        /// Setup's look then stops at such a link before the token, either
+        /// way. A child process runs each case, with `%ProgramData%` a
+        /// stand-in, as [`the_wizard_and_its_step`] does.
         #[test]
         fn the_repair_switch_skips_the_parents_take_and_never_its_seal() {
             if let Some(root) = std::env::var_os(ROOT) {
@@ -1523,27 +1538,39 @@ mod tests {
             assert!(config_path.starts_with(root), "{}", config_path.display());
             let parent = root.join("ProgramData").join("roomler");
             let repair_off = std::env::var_os("ROOMLERD_MACHINE_TREE_REPAIR").is_some();
-            let warnings = seal_parent(&config_path).expect("the seal goes on");
             match std::env::var(CASE).as_deref() {
                 Ok("link") => {
+                    use roomlerd::config::Untaken;
                     let link = format!(
                         "{} is a link (a junction or a symbolic link), not a plain folder",
                         parent.display()
                     );
-                    let said = if repair_off {
-                        format!(
-                            "could not restrict permissions on the machine-global config \
-                             directory ({link})"
-                        )
-                    } else {
-                        format!(
-                            "could not take the machine-global config directory's parent for \
-                             Administrators ({link})"
-                        )
+                    match roomlerd::config::take_machine_parent(&config_path) {
+                        Ok(false) if repair_off => {}
+                        Err(Untaken::Failed(why)) if !repair_off => assert_eq!(why, link),
+                        other => panic!("the take, repair off {repair_off}: {other:?}"),
+                    }
+                    assert_eq!(
+                        roomlerd::config::seal_machine_parent(&config_path),
+                        Err(Untaken::Failed(link))
+                    );
+                    let said = match seal_parent(&config_path) {
+                        Ok(warnings) => {
+                            panic!("Setup would go on to spend the token: {warnings:?}")
+                        }
+                        Err(failure) => failure.message,
                     };
-                    assert_eq!(warnings, vec![said]);
+                    assert!(
+                        said.contains(&format!("{} is a link", parent.display())),
+                        "{said}"
+                    );
+                    assert!(
+                        said.contains(crate::orchestrator_agent::NOTHING_SPENT),
+                        "{said}"
+                    );
                 }
                 Ok("plain") => {
+                    let warnings = seal_parent(&config_path).expect("the seal goes on");
                     assert!(warnings.is_empty(), "{warnings:?}");
                     let got = sddl(&parent);
                     assert_eq!(owner(&got), "BA", "{got}");
@@ -2119,6 +2146,15 @@ mod tests {
         /// [`run_the_child`] with `envs` set in the child, once FR-145's
         /// switches are taken out of what it inherits.
         fn run_the_child_with(test: &str, root: &Path, envs: &[(&str, &str)]) {
+            if let Err(said) = the_child_said(test, root, envs) {
+                panic!("{said}");
+            }
+        }
+
+        /// [`run_the_child_with`]'s run, answering what a child that failed,
+        /// or did not run the case, said, so that a test of several cases
+        /// says each case's answer.
+        fn the_child_said(test: &str, root: &Path, envs: &[(&str, &str)]) -> Result<(), String> {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args([test, "--exact", "--nocapture", "--test-threads=1"])
@@ -2137,8 +2173,13 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert!(out.status.success(), "{envs:?}: {said}");
-            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+            if !out.status.success() {
+                return Err(format!("{envs:?}: {said}"));
+            }
+            if !said.contains(CHECKED) {
+                return Err(format!("{envs:?}: the child did not run the case: {said}"));
+            }
+            Ok(())
         }
 
         /// The names a folder holds, sorted.
@@ -2286,6 +2327,158 @@ mod tests {
                 said.contains(&format!("takeown /a /f \"{}\"", folder.display())),
                 "and what to do: {said}"
             );
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-3 — Setup's look before the token at the parent,
+        /// `%ProgramData%\roomler`, runs whatever the parent's take and seal
+        /// answered, and stops the install before the enroll spends the token
+        /// wherever the save's own hold would refuse the parent, saying what
+        /// it found there and what to do. Each case in a child process, with
+        /// `%ProgramData%` a stand-in:
+        ///
+        /// - `swapped`: a plain folder at Setup's read, and a junction at the
+        ///   parent's take: a link;
+        /// - `denied-link`: a junction this process may not open as itself:
+        ///   the folder above lists it as a link;
+        /// - `untaken`: a folder another account owns whose DACL lets
+        ///   Administrators read it and nothing more, so its take fails: it is
+        ///   still that account's;
+        /// - `file`: a file at the parent's name;
+        /// - `short-name`: a folder whose short name is the parent's name, so
+        ///   that the name ends elsewhere.
+        ///
+        /// With `ROOMLERD_MACHINE_TREE_HELD=0` (`held-off`, a file at the
+        /// parent's name) the look does nothing, and Setup goes on with the
+        /// take's warning, as before the look. Nothing is made where a junction
+        /// leads.
+        #[test]
+        fn the_look_stops_setup_before_the_token_at_a_parent_its_save_would_refuse() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_look_at_the_parent(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's look at the parent before the token") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in [
+                "swapped",
+                "denied-link",
+                "untaken",
+                "file",
+                "short-name",
+                "held-off",
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let program_data = stand_in(root.path());
+                let parent = program_data.join("roomler");
+                let elsewhere = root.path().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                let guests = format!("*{GUESTS}");
+                match case {
+                    "swapped" => assert!(icacls(&parent, &["/setowner", &guests])),
+                    "denied-link" => {
+                        std::fs::remove_dir_all(&parent).unwrap();
+                        junction(&parent, &elsewhere);
+                        assert!(icacls(&parent, &["/deny", "*S-1-5-32-544:(F)", "/L"]));
+                    }
+                    "untaken" => {
+                        // No machine folder: an absent one is no stop.
+                        std::fs::remove_dir(parent.join("roomler")).unwrap();
+                        assert!(icacls(&parent, &["/setowner", &guests]));
+                        set_dacl(
+                            &parent,
+                            "D:P(A;OICI;FA;;;BG)(A;OICI;0x1200a9;;;BA)(A;OICI;FA;;;SY)",
+                        );
+                    }
+                    "file" | "held-off" => {
+                        std::fs::remove_dir_all(&parent).unwrap();
+                        std::fs::write(&parent, b"x").unwrap();
+                    }
+                    _ => {
+                        std::fs::remove_dir_all(&parent).unwrap();
+                        let long = program_data.join("roomler-long");
+                        std::fs::create_dir(&long).unwrap();
+                        if !short_name(&long, "ROOMLER") {
+                            eprintln!(
+                                "SKIPPED the short-name case of {LOOK_TEST}: this volume gives no \
+                                 short names, so it proved nothing here"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let mut envs = vec![(CASE, case)];
+                if case == "held-off" {
+                    envs.push(("ROOMLERD_MACHINE_TREE_HELD", "0"));
+                }
+                let said = the_child_said(LOOK_TEST, root.path(), &envs);
+                if case == "denied-link" {
+                    assert!(icacls(&parent, &["/remove:d", "*S-1-5-32-544", "/L"]));
+                }
+                if let Err(said) = said {
+                    failed.push(format!("{case}: {said}"));
+                }
+                assert!(
+                    names_in(&elsewhere).is_empty(),
+                    "{case}: nothing is made where a junction leads"
+                );
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// [`LOOK_TEST`]'s child, on the stand-in under `root`: Setup's read
+        /// where it goes on (`swapped`, `untaken`), and the parent's seal, as
+        /// Setup runs them before the enroll.
+        fn the_look_at_the_parent(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let program_data = root.join("ProgramData");
+            let parent = program_data.join("roomler");
+            let case = std::env::var(CASE).unwrap();
+            if matches!(case.as_str(), "swapped" | "untaken")
+                && let Err(failure) = prepare(&config_path)
+            {
+                panic!("Setup's read stopped: {}", failure.message);
+            }
+            if case == "swapped" {
+                std::fs::rename(&parent, program_data.join("roomler-was")).unwrap();
+                junction(&parent, &root.join("elsewhere"));
+            }
+            let said = match (case.as_str(), seal_parent(&config_path)) {
+                ("held-off", Ok(warnings)) => {
+                    assert!(
+                        warnings
+                            .iter()
+                            .any(|w| w.contains(&parent.display().to_string())),
+                        "the take's warning names the parent: {warnings:?}"
+                    );
+                    println!("{CHECKED}");
+                    return;
+                }
+                (_, Ok(warnings)) => {
+                    panic!("Setup would go on to spend the token: {warnings:?}")
+                }
+                (_, Err(failure)) => failure.message,
+            };
+            let parent = parent.display();
+            let what = match case.as_str() {
+                "swapped" | "denied-link" => format!("{parent} is a link"),
+                "untaken" => format!(
+                    "{parent} is owned by another account ({GUESTS}), and it could not be taken \
+                     for Administrators"
+                ),
+                "file" => format!("{parent} is not a folder"),
+                "short-name" => format!("{parent} ends elsewhere"),
+                other => panic!("no such case: {other}"),
+            };
+            assert!(
+                said.contains(&what),
+                "it says what is at the parent: {said}"
+            );
+            assert!(said.contains(NOTHING_SPENT), "{said}");
             println!("{CHECKED}");
         }
 

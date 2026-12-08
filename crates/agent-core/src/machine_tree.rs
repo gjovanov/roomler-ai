@@ -571,7 +571,9 @@ pub fn held_switch_on(site: &'static str) -> bool {
 /// the entry's opened below the one above it, and the entry opened below
 /// that handle as itself, its final path checked. A link anywhere on the way
 /// is refused, never followed; the entry is judged in [`win::open`]'s own
-/// words, so what is left and why reads as before. With
+/// words, so what is left and why reads as before. FR-145 P3b-3 — an entry
+/// this process may not open that the folder above lists as a link is a link
+/// in those words too. With
 /// `ROOMLERD_MACHINE_TREE_HELD=0`, [`win::open`].
 #[cfg(windows)]
 fn open_by_walk(
@@ -614,6 +616,7 @@ fn open_by_walk(
             path.display(),
             final_path.display()
         )),
+        Err(Below::Link) => Err(win::a_link(path, kind)),
     };
     const READ_CONTROL: u32 = 0x2_0000;
     const WRITE_DAC: u32 = 0x4_0000;
@@ -2466,23 +2469,34 @@ mod win {
         let meta = file
             .metadata()
             .map_err(|e| NotOpened::Failed(e.kind(), format!("{}: {e}", path.display())))?;
-        let noun = match kind {
-            Kind::Dir => "folder",
-            Kind::File => "file",
-        };
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(NotOpened::NotPlain(format!(
-                "{} is a link (a junction or a symbolic link), not a plain {noun}",
-                path.display()
-            )));
+            return Err(NotOpened::NotPlain(a_link(path, kind)));
         }
         if meta.is_dir() != (kind == Kind::Dir) {
             return Err(NotOpened::NotPlain(format!(
-                "{} is not a plain {noun}",
-                path.display()
+                "{} is not a plain {}",
+                path.display(),
+                noun(kind)
             )));
         }
         Ok(())
+    }
+
+    /// `path` is a link (a junction or a symbolic link) where a plain `kind`
+    /// was asked for, in [`open`]'s words.
+    pub(super) fn a_link(path: &Path, kind: Kind) -> String {
+        format!(
+            "{} is a link (a junction or a symbolic link), not a plain {}",
+            path.display(),
+            noun(kind)
+        )
+    }
+
+    fn noun(kind: Kind) -> &'static str {
+        match kind {
+            Kind::Dir => "folder",
+            Kind::File => "file",
+        }
     }
 
     /// Read at most `max_len` bytes of `file`, opened with `read_data`.
