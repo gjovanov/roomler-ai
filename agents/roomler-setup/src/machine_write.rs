@@ -500,7 +500,9 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// tree its save will accept. A link, an entry that is not a folder, or one
 /// that ends elsewhere at either, or either still owned by such an account
 /// (its take failed, or `ROOMLERD_MACHINE_TREE_REPAIR=0` turned it off), stops
-/// the install the same way: the save after the enroll would refuse it. A link
+/// the install the same way: the save after the enroll would refuse it. So
+/// does (FR-145 P3b-3) a link, an entry that is not a folder, or one that ends
+/// elsewhere at `%ProgramData%` itself, in words that name no command. A link
 /// made after the look costs the token, and the save's own hold then refuses
 /// it.
 #[cfg(target_os = "windows")]
@@ -1100,6 +1102,7 @@ mod tests {
         const TAKEN_BEFORE_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_machine_folder_another_account_owns_before_the_token";
         const NOT_TAKEN_TEST: &str = "machine_write::tests::on_ntfs::a_machine_folder_another_account_still_owns_stops_setup_before_the_token";
         const LOOK_TEST: &str = "machine_write::tests::on_ntfs::the_look_stops_setup_before_the_token_at_a_parent_its_save_would_refuse";
+        const BASE_TEST: &str = "machine_write::tests::on_ntfs::a_program_data_that_is_a_link_no_folder_or_ends_elsewhere_stops_setup_before_the_token";
         /// A config with a key no build writes, planted in the machine folder.
         const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
                                agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
@@ -2478,6 +2481,108 @@ mod tests {
                 said.contains(&what),
                 "it says what is at the parent: {said}"
             );
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-3 — Setup where `%ProgramData%` itself, the folder the
+        /// save's walk starts from, is not one it writes through: a junction
+        /// to a tree (`link`), a file (`file`), or a name reached through a
+        /// junction above it, so that it ends elsewhere (`elsewhere`). The
+        /// look stops Setup before the token, saying what was found there and
+        /// that the machine-global install does not write through it, and
+        /// never that anything be moved. Setup's read stops there first: its
+        /// probe holds the machine folder from the same base. Nothing is made
+        /// or changed in the tree behind the junctions, and the file keeps
+        /// what it holds.
+        #[test]
+        fn a_program_data_that_is_a_link_no_folder_or_ends_elsewhere_stops_setup_before_the_token()
+        {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_base_that_stops(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup where %ProgramData% is not a folder it writes through") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in ["link", "file", "elsewhere"] {
+                let root = tempfile::tempdir().unwrap();
+                // The tree a walk through either junction would find.
+                let real = root.path().join("real");
+                std::fs::create_dir(&real).unwrap();
+                let program_data = stand_in(&real);
+                match case {
+                    "link" => junction(&root.path().join("ProgramData"), &program_data),
+                    "file" => std::fs::write(root.path().join("ProgramData"), b"x").unwrap(),
+                    _ => junction(&root.path().join("above"), &real),
+                }
+                let entries = [
+                    program_data.join("roomler"),
+                    program_data.join("roomler").join("roomler"),
+                ];
+                let found: Vec<String> = entries.iter().map(|entry| sddl(entry)).collect();
+                if let Err(said) = the_child_said(BASE_TEST, root.path(), &[(CASE, case)]) {
+                    failed.push(format!("{case}: {said}"));
+                }
+                let now: Vec<String> = entries.iter().map(|entry| sddl(entry)).collect();
+                assert_eq!(
+                    now, found,
+                    "{case}: the tree behind it keeps its owners and DACLs"
+                );
+                assert!(
+                    names_in(&entries[1]).is_empty(),
+                    "{case}: nothing is made in the machine folder behind it"
+                );
+                if case == "file" {
+                    assert_eq!(
+                        std::fs::read(root.path().join("ProgramData")).unwrap(),
+                        b"x",
+                        "the file keeps what it holds"
+                    );
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// [`BASE_TEST`]'s child, on the stand-in under `root`: Setup's read,
+        /// then the parent's seal and the look, as Setup runs them before the
+        /// enroll, each asked on its own.
+        fn the_base_that_stops(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            let case = std::env::var(CASE).unwrap();
+            let program_data = if case == "elsewhere" {
+                root.join("above").join("ProgramData")
+            } else {
+                root.join("ProgramData")
+            };
+            roomler_node_core::appdirs::test_fixture::program_data_is(program_data.clone());
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let base = program_data.display();
+            let what = match case.as_str() {
+                "link" => format!("{base} is a link"),
+                "file" => format!("{base} is not a folder"),
+                "elsewhere" => format!("{base} ends elsewhere"),
+                other => panic!("no such case: {other}"),
+            };
+            match prepare(&config_path) {
+                Ok(_) => panic!("Setup's read would go on"),
+                Err(failure) => assert!(
+                    failure.message.contains(&what) && failure.message.contains(NOTHING_SPENT),
+                    "the read stops, saying what is there: {}",
+                    failure.message
+                ),
+            }
+            let said = match seal_parent(&config_path) {
+                Ok(warnings) => panic!("Setup would go on to spend the token: {warnings:?}"),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(&what), "it says what is there: {said}");
+            assert!(
+                said.contains("the machine-global install does not write through it"),
+                "{said}"
+            );
+            assert!(!said.contains("move it"), "nothing is to be moved: {said}");
             assert!(said.contains(NOTHING_SPENT), "{said}");
             println!("{CHECKED}");
         }

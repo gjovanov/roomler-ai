@@ -5793,6 +5793,16 @@ pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Resu
 /// its seal answered. A link made after it looked costs the token, and the
 /// save's own hold refuses it: nothing goes through it. At any other path, and
 /// with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+///
+/// FR-145 P3b-3 — the same at `%ProgramData%` itself, where the save's walk
+/// starts (`HeldPath::base`): a link, an entry that is not a folder, or one
+/// that ends elsewhere there is [`Untaken::Stopped`], judged as that walk
+/// judges it, in words of its own: what was found there, and that the
+/// machine-global install does not write through it. They name no command,
+/// since nothing Setup would advise may change `%ProgramData%`. Setup's read
+/// stops there first, as its probe holds the machine folder from the same
+/// base; this arm stops a base that changed after the read. Any other refusal
+/// there is [`Untaken::Failed`].
 #[cfg(windows)]
 pub fn check_machine_folder_before_the_token(
     path: &std::path::Path,
@@ -5806,6 +5816,15 @@ pub fn check_machine_folder_before_the_token(
     }
     match HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()) {
         Ok(_) => Ok(()),
+        Err(r)
+            if r.at == tree.program_data()
+                && matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) =>
+        {
+            Err(Untaken::Stopped(format!(
+                "{r}: the machine-global install does not write through it, so the install \
+                 stops."
+            )))
+        }
         Err(r) if r.at != tree.parent() && r.at != tree.folder() => {
             Err(Untaken::Failed(r.to_string()))
         }
@@ -6307,8 +6326,9 @@ pub enum Untaken {
     /// not be closed while the save judges what it holds, or a link, an entry
     /// that is not a folder, one that ends elsewhere, or a folder an account
     /// other than an administrator still owns stands at the parent or at the
-    /// machine folder (the text names it and what to do): the writer stops
-    /// before it spends anything.
+    /// machine folder (the text names it and what to do), or one of the first
+    /// three at `%ProgramData%` itself (the text says what was found there):
+    /// the writer stops before it spends anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),
