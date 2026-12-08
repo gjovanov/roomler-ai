@@ -1,6 +1,6 @@
 # FR-22: Time-to-first-frame — connecting sometimes takes 10–15 s
 
-Status: **CLOSED 2026-12-08, every box ticked.** How it got there: **parts 1 + 3 + 3b + 4 shipped (part 4 live since `hosted-20260925-d5a7a3d`); ROOT CAUSE
+Status: **CLOSED 2026-12-07, every box ticked.** How it got there: **parts 1 + 3 + 3b + 4 shipped (part 4 live since `hosted-20260925-d5a7a3d`); ROOT CAUSE
 TRACED 2026-10-06 (prod `0.4.116`) — the 10–15 s connect is the agent's control WebSocket going
 half-open after a host network-path change, so the ladder's retry request sits undelivered until
 the far end resets the socket 11–16 s later (AC5 `[x]`, two instances traced browser ↔ server ↔
@@ -25,12 +25,12 @@ another socket of the daemon has reached the server), is on master since 2026-12
 2026-12-02. Their first day held no return it could wake. The reads of 2026-12-04 found 5
 returns on 2 laptops (4 on `0.4.243`, 1 on `0.4.244`), each woken loop's hello 0.80 to 1.45 s
 after the relay socket's (16.6 to 31.0 s before Part 6), so Part 6's box is ticked. Every box is
-ticked, and the FR is done (2026-12-08).** Tracking issue: `FR-22` (#819). Reader-facing doc:
+ticked, and the FR is done (2026-12-07).** Tracking issue: `FR-22` (#819). Reader-facing doc:
 `docs/remote-control.md` §12.1, the hand-over in §12.1.8, the path wake in `docs/real-time.md`.
 UX rather than picture quality — but it is the first thing every session is judged on,
 and the quality work is invisible to someone still looking at a blank stage.
 
-**Anchors:** master `b4b103eda` (closed 2026-12-08): this spec is the record of the work, and its line anchors read at that commit.
+**Anchors:** master `b4b103eda` (closed 2026-12-07): this spec is the record of the work, and its line anchors read at that commit.
 
 ## Report
 
