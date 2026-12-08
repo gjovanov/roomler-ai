@@ -253,11 +253,13 @@ pub fn write(
     // that org's row, never the primary's (the config's top-level ids).
     let (agent_id, tenant_id) = roomlerd::enrollment::enrolled_identity(&cfg, &outcome);
     let added_org = roomlerd::enrollment::is_added_org(&outcome);
-    // #3609 — the machine folder is taken for Administrators first, the owner
-    // and nothing else, so the save's own repair seals it: the repair never
-    // takes over a folder another account made (a person's daemon stages
-    // received files below it). This runs as an administrator: an elevated
-    // wizard, or the step. Best-effort, said if it fails.
+    // #3609 — the machine folder is taken for Administrators first, so the
+    // save's own repair seals it: the repair never takes over a folder another
+    // account made (a person's daemon stages received files below it). From an
+    // account that is not an administrator, the take also leaves that account
+    // no entry of the folder's own (FR-145 P3b-3). This runs as an
+    // administrator: an elevated wizard, or the step. Best-effort, said if it
+    // fails.
     #[cfg(target_os = "windows")]
     if is_system_context && let Err(e) = roomlerd::config::take_machine_folder(config_path) {
         warnings.push(format!(

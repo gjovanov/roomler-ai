@@ -427,6 +427,18 @@ pub fn parent_seal(sd: &Sd) -> Result<Vec<Ace>, String> {
         }
         plan.push(ace.clone());
     }
+    Ok(with_full_control(plan))
+}
+
+/// [`parent_seal`]'s last two steps on `plan`, a DACL's own entries in their
+/// order: for SYSTEM, then Administrators, among the entries that hand down to
+/// folders and files and say nothing more (exactly `(OI)(CI)`), each deny up to
+/// the first allow is dropped, and that allow becomes full control in place;
+/// with no such allow, a full-control `(OI)(CI)` allow goes before the first
+/// allow whose flags hold both `OI` and `CI`, or at the end. Then an entry the
+/// same as one before it is dropped.
+fn with_full_control(mut plan: Vec<Ace>) -> Vec<Ace> {
+    const OICI: u8 = OBJECT_INHERIT | CONTAINER_INHERIT;
     for sid in [SYSTEM, ADMINISTRATORS] {
         let full = Ace {
             kind: ACE_ALLOW,
@@ -462,7 +474,31 @@ pub fn parent_seal(sd: &Sd) -> Result<Vec<Ace>, String> {
             kept.push(ace);
         }
     }
-    Ok(kept)
+    kept
+}
+
+/// FR-145 P3b-3 — the DACL the take of a folder of the machine tree writes
+/// when its owner as found is not an administrator ([`adopt_machine_parent`],
+/// [`adopt_machine_folder`]; the owner rule of [`closed_as_found`]): the take
+/// is the trust transition, after which the account that owned the folder
+/// holds no right in it. Of the folder's own entries (none inherited), only the
+/// allows for SYSTEM and Administrators are kept, in their order: every other
+/// account's entries go, allows and denies alike, and every deny goes, one that
+/// names SYSTEM or Administrators included, since an account that was not an
+/// administrator set it. SYSTEM and Administrators are then given full control
+/// as [`parent_seal`] gives it, so that no take leaves either without it (a
+/// protected DACL that held the former owner's entries alone would otherwise be
+/// written empty). A NULL DACL has no entries of its own. Whether it is
+/// protected stays as found.
+pub fn taken_dacl(sd: &Sd) -> Vec<Ace> {
+    with_full_control(
+        sd.dacl
+            .iter()
+            .flatten()
+            .filter(|a| a.flags & INHERITED == 0 && a.kind == ACE_ALLOW && trusted(&a.sid))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Whether `sid` is an account of this computer: its account domain
@@ -1233,19 +1269,24 @@ fn key_files(keys: &Path) -> Vec<PathBuf> {
 /// have made it before the service ever ran, and such a device would wait for
 /// its machine enrollment.
 ///
-/// The owner and nothing else, in one call: the DACL is the repair's to write,
-/// and nothing below the folder changes hands (what another account made there
-/// keeps its owner). A plain folder only: anything else is an `Err` naming it,
-/// and is never taken over. `Ok(true)` when it was taken; `Ok(false)` when it
-/// is not there, or SYSTEM or Administrators own it. The daemon never calls
-/// this: its own saves and repairs take nothing over.
+/// The owner, first, and nothing below the folder changes hands (what another
+/// account made there keeps its owner). Its DACL is the repair's to write,
+/// except where the owner as found is not an administrator (FR-145 P3b-3):
+/// then the take is the trust transition, and it writes the folder's DACL
+/// ([`taken_dacl`]) so that the account that owned it holds no right in it. A
+/// plain folder only: anything else is an `Err` naming it, and is never taken
+/// over. `Ok(true)` when it was taken; `Ok(false)` when it is not there, or
+/// SYSTEM or Administrators own it. The daemon never calls this: its own saves
+/// and repairs take nothing over.
 #[cfg(windows)]
 pub fn adopt_machine_folder(tree: &MachineTree) -> Result<bool, String> {
     adopt_machine_folder_under(tree, &Closed::nothing())
 }
 
 /// [`adopt_machine_folder`] in a save that may hold the folder ([`Closed`]):
-/// whether it is taken is decided on its owner as found.
+/// whether it is taken, and the DACL a trust transition writes, are decided on
+/// its owner and DACL as found. A DACL it writes is the save's to keep: it is
+/// told so (`Closed::wrote`), and leaves the folder as the take wrote it.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_folder_under(
     tree: &MachineTree,
@@ -1269,8 +1310,13 @@ pub(crate) fn adopt_machine_folder_under(
             folder.display()
         ));
     }
-    win::set_sd(&entry.file, true, None)
-        .map_err(|e| format!("{}: taking it for Administrators: {e}", folder.display()))?;
+    let taking =
+        |e: std::io::Error| format!("{}: taking it for Administrators: {e}", folder.display());
+    win::set_sd(&entry.file, true, None).map_err(taking)?;
+    if !win::is_administrator(&sd.owner) {
+        win::set_sd(&entry.file, false, Some((&taken_dacl(&sd), sd.protected))).map_err(taking)?;
+        closed.wrote(Closes::Folder);
+    }
     Ok(true)
 }
 
@@ -1283,19 +1329,27 @@ pub(crate) fn adopt_machine_folder_under(
 /// beside it, through `config::take_machine_folder`).
 ///
 /// The owner, and what the parent inherits derived again for that owner, so
-/// the creator's entry names Administrators: its own entries and its
-/// protection stay as they are, and nothing below it changes hands. A plain
-/// folder only: anything else is an `Err` naming it, and is never taken over.
-/// `Ok(true)` when it was taken; `Ok(false)` when it is not there, or SYSTEM or
-/// Administrators own it. The daemon never calls this.
+/// the creator's entry names Administrators: its protection stays as it is,
+/// and nothing below it changes hands. Its own entries stay as they are where
+/// an administrator owned it (an administrator's own account: an administrator
+/// set them). FR-145 P3b-3 — where the owner as found is not an administrator,
+/// the take is the trust transition: the DACL it writes keeps, of the parent's
+/// own entries, only the allows for SYSTEM and Administrators, with full
+/// control for both ([`taken_dacl`]), so that the account that owned it holds
+/// no right in it. A plain folder only: anything else is an `Err` naming it,
+/// and is never taken over. `Ok(true)` when it was taken; `Ok(false)` when it
+/// is not there, or SYSTEM or Administrators own it. The daemon never calls
+/// this.
 #[cfg(windows)]
 pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
     adopt_machine_parent_under(tree, &Closed::nothing())
 }
 
 /// [`adopt_machine_parent`] in a save that may hold the parent ([`Closed`]):
-/// whether it is taken, and what is derived again, is decided on its owner and
-/// DACL as found.
+/// whether it is taken, and the DACL it writes, are decided on its owner and
+/// DACL as found. A DACL it writes is the save's to keep: it is told so
+/// (`Closed::wrote`), whatever the protection. A seal that follows plans
+/// from what the take left, in a close of its own.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_parent_under(
     tree: &MachineTree,
@@ -1323,7 +1377,10 @@ pub(crate) fn adopt_machine_parent_under(
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", parent.display());
     // The owner first: what is inherited is then derived for Administrators.
     win::set_sd(&entry.file, true, None).map_err(taking)?;
-    if !sd.protected {
+    if !win::is_administrator(&sd.owner) {
+        win::set_sd(&entry.file, false, Some((&taken_dacl(&sd), sd.protected))).map_err(taking)?;
+        closed.wrote(Closes::Parent);
+    } else if !sd.protected {
         let own: Vec<Ace> = sd
             .dacl
             .iter()
@@ -5700,6 +5757,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// FR-145 P3b-3 — the take's trust transition keeps, of a folder's own
+    /// entries, only the allows for SYSTEM and Administrators, in their
+    /// order: another account's allows and denies go, so does a deny that
+    /// names Administrators, and so does every inherited entry. SYSTEM and
+    /// Administrators then hold full control as the seal gives it, so the
+    /// former owner's entries alone are never written as an empty DACL.
+    #[test]
+    fn the_takes_dacl_keeps_only_system_and_administrators_allows_with_full_control() {
+        let found = |protected: bool, own: &str| {
+            let mut aces = sddl_aces(own);
+            aces.push(ace(ACE_ALLOW, OICI | INHERITED, READ_EXECUTE, USERS));
+            sd(ACCOUNT, protected, aces)
+        };
+        assert_eq!(
+            taken_dacl(&found(
+                false,
+                "(A;OICI;FA;;;BG)(D;OICI;0x40;;;BA)(A;;0x1200a9;;;BA)(D;;FA;;;WD)"
+            )),
+            sddl_aces("(A;;0x1200a9;;;BA)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+            "another account's entries, every deny and what is inherited go"
+        );
+        assert_eq!(
+            taken_dacl(&found(true, "(A;OICI;FA;;;BG)")),
+            sddl_aces("(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+            "the former owner's entry alone: SYSTEM and Administrators with full control"
+        );
+        assert_eq!(
+            taken_dacl(&found(
+                false,
+                "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BG)"
+            )),
+            sddl_aces("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            "full control already: kept in its order"
+        );
+        let null = Sd {
+            owner: ACCOUNT.into(),
+            protected: false,
+            dacl: None,
+        };
+        assert_eq!(
+            taken_dacl(&null),
+            sddl_aces("(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+            "a NULL DACL"
+        );
+    }
+
     /// FR-145 — the switch's WARN names the variable that turned the switch
     /// off: `ROOMLER_NODE_MACHINE_TREE_HELD=0` when that alias did, never the
     /// `ROOMLERD_` name nobody set. A child process runs it: the switch is read
@@ -7373,9 +7476,11 @@ pub(crate) mod tests {
         /// A machine folder another account made (a person's daemon stages
         /// received files below it before the service ever ran) keeps the
         /// device waiting: the repair never takes it over. An elevated save
-        /// of the machine config does, the owner and nothing else, before it
-        /// writes; then the repair and the check pass, and what that account
-        /// made below the folder keeps its owner.
+        /// of the machine config does before it writes: Administrators own
+        /// it, and its own entries keep only full control for SYSTEM and
+        /// Administrators, its protection and its inherited entries as found.
+        /// Then the repair and the check pass, and what that account made
+        /// below the folder keeps its owner.
         #[test]
         fn an_elevated_save_takes_the_machine_folder_and_nothing_below_it() {
             if !elevated_or_skip("the machine folder taken by an elevated save") {
@@ -7404,7 +7509,13 @@ pub(crate) mod tests {
             assert_eq!(adopt_machine_folder(&tree), Ok(true));
             let adopted = sddl(tree.folder());
             assert_eq!(owner(&adopted), "BA", "{adopted}");
-            assert_eq!(aces(&adopted), aces(&before), "the owner only: {adopted}");
+            let mut taken = vec!["A;OICI;FA;;;BA".to_string(), "A;OICI;FA;;;SY".to_string()];
+            taken.extend(aces(&before));
+            assert_eq!(
+                aces(&adopted),
+                taken,
+                "full control for SYSTEM and Administrators, then the inherited entries: {adopted}"
+            );
             assert_eq!(protected(&adopted), protected(&before), "{adopted}");
             repair(&tree, true);
             assert_eq!(check(&tree), Ok(()));

@@ -5613,6 +5613,12 @@ fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
 /// account owns. With `ROOMLERD_MACHINE_TREE_HELD=0`, the order before P3b:
 /// the machine folder made by path first (`create_dir_all`), and nothing
 /// taken when that fails.
+///
+/// FR-145 P3b-3 — a take from an account that is not an administrator of this
+/// computer is a transition of trust: the entry's own DACL keeps only the
+/// allows for SYSTEM and Administrators, each with full control
+/// ([`crate::machine_tree::taken_dacl`]), so the account that made it keeps no
+/// entry of its own there.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
     let Some((tree, closed)) = machine_tree_for_a_save(path, false)? else {
@@ -10329,9 +10335,10 @@ tenant_id = "tid2"
 
         /// The take of a tree Guests own, where `%ProgramData%` gives the
         /// creator of what is made in it full control: after the take, the
-        /// machine folder holds no entry for the account that made it where
-        /// the take held it, and one for Guests after the two takes alone;
-        /// nothing else differs, and a save then leaves the two trees alike.
+        /// machine folder holds no entry for the account that made it, and no
+        /// creator's entry, whether the take held the tree or the two takes
+        /// ran alone; the two trees are alike, and a save then leaves them
+        /// alike.
         #[test]
         fn taking_a_tree_another_owner_made_under_a_creator_owner_entry_ends_as_the_takes_alone_leave_it()
          {
@@ -10357,18 +10364,14 @@ tenant_id = "tid2"
             assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
             let taken = sddls("M-b3co-take", &entries_a);
             let takes = sddls("M-b3co-takes", &entries_b);
-            assert!(
-                !taken[1].contains(";;;BG)") && !taken[1].contains("(A;ID;FA;;;"),
-                "no entry for Guests and no creator's entry where the take held it: {}",
-                taken[1]
-            );
-            assert!(takes[1].contains("(A;ID;FA;;;BG)"), "{}", takes[1]);
-            assert_eq!(
-                taken[1],
-                takes[1].replacen("(A;ID;FA;;;BG)", "", 1),
-                "the folder differs by Guests' creator entry alone"
-            );
+            for folder in [&taken[1], &takes[1]] {
+                assert!(
+                    !folder.contains(";;;BG)") && !folder.contains("(A;ID;FA;;;"),
+                    "no entry for Guests and no creator's entry: {folder}"
+                );
+            }
             assert_eq!(taken[0], takes[0], "the parent");
+            assert_eq!(taken[1], takes[1], "the folder");
             assert_eq!(taken[2..], takes[2..], "what the folder holds");
             for tree in [&a, &b] {
                 stand_in(tree);
@@ -10845,6 +10848,169 @@ tenant_id = "tid2"
                 matches!(lines[..], [line] if line.contains(&other)),
                 "one INFO line naming {parent} and its owner {other}: {text}"
             );
+        }
+
+        /// FR-145 P3b-3 — `dir`'s owner and DACL, read through a handle of
+        /// this call's own.
+        fn sd_of(dir: &std::path::Path) -> crate::machine_tree::Sd {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::os::windows::io::AsRawHandle as _;
+            // READ_CONTROL alone; FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+            let file = std::fs::OpenOptions::new()
+                .access_mode(0x2_0000)
+                .custom_flags(0x0200_0000)
+                .open(dir)
+                .unwrap();
+            crate::machine_tree::security_of(
+                file.as_raw_handle() as _,
+                windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
+            )
+            .unwrap()
+        }
+
+        /// FR-145 P3b-3 — Setup's take and seal of a parent another account
+        /// owns, each in its own close as Setup runs them, where that account
+        /// gave itself an explicit full-control entry handed down: the take is
+        /// the trust transition, so that entry is gone, and the seal, which
+        /// plans from the DACL the take left, puts none of it back.
+        /// Administrators own the parent, and the check's rule for the parent
+        /// passes.
+        #[test]
+        fn setups_take_and_seal_leave_no_entry_for_the_account_that_owned_the_parent() {
+            if !elevated_or_skip("the take and seal of a parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{GUESTS}")]));
+            set_own_entries(tree.parent(), "D:(A;OICI;FA;;;BG)");
+            let parent = [tree.parent().to_path_buf()];
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4a-taken", &parent).remove(0);
+            assert!(
+                !names(&taken, GUESTS),
+                "the take keeps no entry for Guests: {taken}"
+            );
+            assert_eq!(seal_machine_parent(&tree.config()), Ok(()));
+            let sealed_parent = sddls("P3b2-Q4a-sealed", &parent).remove(0);
+            assert_eq!(owner(&sealed_parent), "BA", "{sealed_parent}");
+            assert!(
+                !names(&sealed_parent, GUESTS),
+                "the seal puts none back: {sealed_parent}"
+            );
+            assert_eq!(
+                crate::machine_tree::verdict(
+                    &sd_of(tree.parent()),
+                    crate::machine_tree::SWAP,
+                    "the parent"
+                ),
+                Ok(())
+            );
+        }
+
+        /// FR-145 P3b-3 — a parent another account owns (here Users, so this
+        /// process reaches it) whose DACL is protected and holds that
+        /// account's entry alone: the take never leaves SYSTEM or
+        /// Administrators without full control, so the seal that follows
+        /// opens it and raises no warning. Administrators own it, and SYSTEM
+        /// and Administrators hold full control and nothing else.
+        #[test]
+        fn a_protected_parent_whose_only_entry_is_its_former_owners_is_taken_and_sealed() {
+            if !elevated_or_skip("the take of a protected parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{USERS}")]));
+            set_dacl(tree.parent(), "D:P(A;OICI;FA;;;BU)");
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            assert_eq!(
+                seal_machine_parent(&tree.config()),
+                Ok(()),
+                "the seal raises no warning"
+            );
+            let got = sddls("P3b2-Q4b", &[tree.parent().to_path_buf()]).remove(0);
+            assert_eq!(owner(&got), "BA", "{got}");
+            assert!(protected(&got), "{got}");
+            let mut entries = aces(&got);
+            entries.sort();
+            assert_eq!(
+                entries,
+                ["A;OICI;FA;;;BA", "A;OICI;FA;;;SY"],
+                "SYSTEM and Administrators alone: {got}"
+            );
+            assert_eq!(
+                crate::machine_tree::verdict(
+                    &sd_of(tree.parent()),
+                    crate::machine_tree::SWAP,
+                    "the parent"
+                ),
+                Ok(())
+            );
+        }
+
+        /// FR-145 P3b-3 — the take of a parent another account owns drops
+        /// every deny of its own, one that names Administrators included: an
+        /// account that was not an administrator set it.
+        #[test]
+        fn the_take_of_a_parent_another_account_owns_drops_a_deny_naming_administrators() {
+            if !elevated_or_skip("the take of a parent with a deny for Administrators") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{GUESTS}")]));
+            set_own_entries(tree.parent(), "D:(D;OICI;0x40;;;BA)(A;OICI;FA;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4c", &[tree.parent().to_path_buf()]).remove(0);
+            assert!(
+                !aces(&taken).iter().any(|ace| ace.starts_with("D;")),
+                "no deny is left: {taken}"
+            );
+        }
+
+        /// FR-145 P3b-3 — a parent that an administrator's own account owns
+        /// (this process's) is taken for the group, as before, and keeps the
+        /// entry of its own it held: an administrator set it. Only an owner
+        /// that is not an administrator makes the take the trust transition.
+        #[test]
+        fn a_parent_an_administrators_own_account_owns_keeps_its_own_entries_at_the_take() {
+            if !elevated_or_skip("the take of a parent an administrator's account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            let me = me();
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{me}")]));
+            set_own_entries(tree.parent(), "D:(A;OICI;0x1200a9;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4d", &[tree.parent().to_path_buf()]).remove(0);
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            assert!(names(&taken, GUESTS), "the entry it held is kept: {taken}");
+        }
+
+        /// FR-145 P3b-3 — an elevated save's take of a machine folder another
+        /// account owns, holding an explicit entry for that account, is the
+        /// trust transition too: Administrators own it, and no entry names
+        /// that account.
+        #[test]
+        fn the_take_of_a_machine_folder_another_account_owns_leaves_no_entry_for_it() {
+            if !elevated_or_skip("the take of a machine folder another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+            set_own_entries(tree.folder(), "D:(A;OICI;FA;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_folder(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4e", &[tree.folder().to_path_buf()]).remove(0);
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            assert!(!names(&taken, GUESTS), "no entry for Guests: {taken}");
         }
     }
 
