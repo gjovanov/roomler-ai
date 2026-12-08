@@ -270,7 +270,7 @@ the service host, the SYSTEM worker, `netd`, the per-Machine package's steps), a
 | the prune (`logging.rs:1201-1216`) | `read_dir`, `remove_file(entry.path())` | `entries()`, the same name and age rule, `remove_file(name)` |
 | the panic file (`:1119-1140`) | `fs::write` | the hook keeps the `Arc<HeldPath>`: `write_file("panic-<pid>-<ts>.log", ..)` |
 | the stderr file (`:810-816`) | `OpenOptions`, create and append | `append_file(name, Seal::Readable)` |
-| the encoder caps cache (`agents/roomlerd/src/encode/caps_cache.rs:339-374`, its path `:183-187`) | `create_dir_all`, `fs::write(tmp)`, `fs::rename` | `write_file(FILE_NAME, ..)`; its readers read with `read_file` |
+| the encoder caps cache (`agents/roomlerd/src/encode/caps_cache.rs:339-375`, its path `:183-187`) | `create_dir_all`, `fs::write(tmp)`, `fs::rename` | `write_file(FILE_NAME, ..)`; its readers read with `read_file` |
 | the install outcome (`agents/roomlerd/src/post_install.rs:206-208`, `:254-313`) | `create_dir_all`, `fs::write` | `write_file("last-install.json", ..)` |
 | the wedged MSI log (`post_install.rs:1000-1017`) | `fs::rename` to `.prev`, `fs::copy` | `rename_file("msi-wedged.log", held, "msi-wedged.prev.log", true)`, then `write_file` of the copy, read from SYSTEM's own staging |
 | the update-attempt marker (`agents/roomlerd/src/updater.rs:249-251`, `:261-287`) | `create_dir_all`, `fs::write` | `write_file("update-attempt", ..)` |
@@ -351,22 +351,24 @@ above).
   `HeldPath::machine_owned(.., Seal::Private)`): sealed from its making, never through a link, never in a parent
   another account owns. A refusal leaves the key unwritten; it is never written by path instead. A person's own
   config folder is made by path, as before. With the switch at 0, so is the machine's, and only when it is not
-  there; `peer-auth` and its files are still sealed and written by handle. The WARN comes only with that make, once
-  a process, says just that, and names the variable that turned the switch off (`made_by_path`,
-  `agents/roomlerd/src/peer_auth.rs:1559`).
+  there; `peer-auth` and its files are still sealed and written by handle. The WARN comes only with that make, and
+  only once the seal holds the folder it made, so a folder the seal then refuses never gets it; it comes once a
+  process, says just that, and names the variable that turned the switch off (`made_by_path`,
+  `agents/roomlerd/src/peer_auth.rs:1564`).
 - The last three `service-logs` writers go below the held folder. The GPU clock pin's marker is written and removed
   through `held_logs::held_file` (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`), the removal by a new
   `HeldLogDir::remove_file` (`crates/agent-core/src/logging/held_logs.rs:125`), which deletes by handle and refuses
   a link at the name. The rate-class cache writes through the probe cache's own write (`fps_class_cache::record`,
   `agents/roomlerd/src/encode/fps_class_cache.rs:107`; `caps_cache::write_atomic`,
-  `agents/roomlerd/src/encode/caps_cache.rs:348`). The stall capture prunes its older reports only where it writes
+  `agents/roomlerd/src/encode/caps_cache.rs:349`). The stall capture prunes its older reports only where it writes
   one, on macOS and Linux (`thread_dump::capture`, `agents/roomlerd/src/thread_dump.rs:67`), so on Windows it removes
-  nothing from the folder it is given. Names, formats, meanings and readers are unchanged. With the switch on, a
-  `service-logs` writer acts in the machine folder only through its hold: where no hold of the process covers the
-  file, the marker's write and removal and the caches' write do nothing there, say so in one WARN, once a process
-  (`held_logs::not_by_path`, `crates/agent-core/src/logging/held_logs.rs:318`), and their callers go on
-  as after a failed write. With the switch at 0, and outside the machine folder (a process with no service role logs
-  in a profile's folder), they write by path, as P2's writers do.
+  nothing from the folder it is given. Names, formats, meanings and readers are unchanged. With the switch on, these
+  writers act under the machine's `ProgramData`, in the machine folder or not, only through a hold: where no hold of the
+  process covers the file, the marker's write and removal and the caches' write leave that file as it is, and the
+  first such file is named in one WARN, once a process, which speaks of that file alone
+  (`held_logs::not_by_path`, `crates/agent-core/src/logging/held_logs.rs:320`); their callers go on as after a
+  failed write. With the switch at 0, and for a file not under `ProgramData` (a process with no service role logs in
+  a profile's folder), they write by path, as P2's writers do.
 - A copy that is kept as found must be a plain file of one link, as every other entry SYSTEM rewrites in the machine
   folder must be (`keep_as_found`, `crates/agent-core/src/machine_tree.rs:4731`). A copy of more than one link is
   not kept, and the save stops, naming it and what to do.
@@ -399,7 +401,7 @@ above).
 | the key folder's seal, where the config's folder is the machine folder (`agents/roomlerd/src/peer_auth.rs:1435`) | `create_dir_all` | P3b-2: `HeldPath::machine_owned(.., Seal::Private)`; a person's own config folder by path, as before |
 | the GPU clock pin's marker in `service-logs` (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`) | `fs::write`, `fs::remove_file` | P3b-2: `write_file` and `remove_file` through `held_logs::held_file` |
 | the rate-class cache in `service-logs` (`agents/roomlerd/src/encode/fps_class_cache.rs:107`) | `create_dir_all`, a temp file, `fs::rename` | P3b-2: the probe cache's write (`caps_cache::write_atomic`), so P2's `write_file` |
-| a file in `service-logs` that no hold of the process covers: the marker's write and removal, the caches' write (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `agents/roomlerd/src/encode/caps_cache.rs:348`) | `fs::write`, `fs::remove_file`; `create_dir_all`, a temp file, `fs::rename` | P3b-2, with the switch on: nothing, said in one WARN, once a process (`held_logs::not_by_path`, `crates/agent-core/src/logging/held_logs.rs:318`); the caller goes on as after a failed write. With the switch at 0, and outside the machine folder, by path, as before |
+| a file under `ProgramData`, in `service-logs` or elsewhere, that no hold of the process covers: the marker's write and removal, the caches' write (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `agents/roomlerd/src/encode/caps_cache.rs:349`) | `fs::write`, `fs::remove_file`; `create_dir_all`, a temp file, `fs::rename` | P3b-2, with the switch on: nothing, and the first such file named in one WARN, once a process (`held_logs::not_by_path`, `crates/agent-core/src/logging/held_logs.rs:320`); the caller goes on as after a failed write. With the switch at 0, and not under `ProgramData`, by path, as before |
 | the stall capture's prune, in the folder it is given (`agents/roomlerd/src/thread_dump.rs:67`, `:157`) | `read_dir` and `remove_file`, on every OS | P3b-2: only where a report is written (macOS, Linux); on Windows nothing is removed |
 | a copy kept as found (`crates/agent-core/src/machine_tree.rs:4731`) | any file the walk opens | P3b-2: a plain file of one link, or the save stops |
 | the gate (D8) | none | P3b-2: `machine_folder_gate`, a test that reads the source and fails on a new write by path in the machine folder (below) |
@@ -411,12 +413,12 @@ write in the machine folder on `HeldPath`: a new write by path there fails it, b
 
 | Question | Answer |
 |---|---|
-| What it reads | every file a Windows product build of the daemon, Setup and the per-Machine package's custom actions compiles, with every package of this repository each of them links (`ROOTS`, `crates/agent-core/src/machine_folder_gate.rs:75`), parsed with `syn` as `folder_gate` parses the daemon. Code behind `cfg(test)` or the `test-fixtures` feature is not read. A `cfg` the gate cannot read counts as compiled, in this gate and in `folder_gate` |
-| What acts on the machine folder | a function, `const` or `static` whose body names it: a call of `SOURCES` (`machine_folder_gate.rs:84`: `appdirs::machine_global_dir` and the other calls that name the machine folder or `%ProgramData%`, and `logging::log_dir`, which is `service-logs` in a process with a service role), or `MachineTree::here` or `::under`; a function returning a path, or a `const` or `static`, that names one, found to a fixed point; a literal path below `%ProgramData%`. And every function a row names: one whose callers hand it such a path |
-| What a write by path is | `std::fs` or `tokio::fs` create, write, rename, copy, remove, link or `set_permissions`; `File::create`, `OpenOptions::new`, `DirBuilder::new` and its `create` by its type, `tempfile`'s `*_in` and `persist` (and `persist_noclobber`), and tracing-appender's rolling log; `machine_tree::create_fresh`; the Win32 calls that create, move, copy, delete, link or re-permission by path. Called or passed as a value, by its path, imported or renamed, in a macro's arguments too. `tempfile`'s `Builder` calls and `persist` count as methods by their names alone (`METHOD_WRITES`, `crates/agent-core/src/machine_folder_gate.rs:157`), as a parser does not know a receiver's type |
-| The rule | outside `machine_tree::held`, such a function makes no write by path, or exactly the writes its row in `BY_PATH` (`machine_folder_gate.rs:258`) names. The writes compare as a multiset: a second write of one call or a write of another call fails, and so do a stale row, a second row for one function and a row with no reason. A row names one function of one file: no wildcard, no folder, no module. A failure names its `file:line` and the way out |
-| A row's reason | one of four (`Why`, `machine_folder_gate.rs:192`): the kill switch's branch; a write that is not the machine's (a person's own config folder, Setup's own staging, the wizard when it is not elevated); D5, file transfer; D11, the recorder's own writes inside `recordings`. Every run prints the count: `machine folder gate: 60 rows (D11 9, D5 8, not the machine's 3, the kill switch's branch 40)` |
-| What it does not see | a function its callers hand a machine-folder path that no row names (the rows name every one known); a path that reaches a write through a method (a parser does not know a receiver's type) or through a helper's helper that returns no path; a write by a method whose name many types share (`open`, `create`) on an `OpenOptions` or a `DirBuilder` made in another function; and a process the roots do not link, such as the tray, which runs as the signed-in person |
+| What it reads | every file a Windows product build of the daemon, Setup and the per-Machine package's custom actions compiles, with every package of this repository each of them links (`ROOTS`, `crates/agent-core/src/machine_folder_gate.rs:81`), parsed with `syn` as `folder_gate` parses the daemon. Code behind `cfg(test)` or the `test-fixtures` feature is not read. A `cfg` the gate cannot read counts as compiled, in this gate and in `folder_gate` |
+| What acts on the machine folder | a function, `const` or `static` whose body names it: a call of `SOURCES` (`machine_folder_gate.rs:90`: `appdirs::machine_global_dir` and the other calls that name the machine folder or `%ProgramData%`, and `logging::log_dir`, which is `service-logs` in a process with a service role), or `MachineTree::here` or `::under`; a function returning a path, or a `const` or `static`, that names one, found to a fixed point; a literal path below `%ProgramData%`. And every function a row names: one whose callers hand it such a path |
+| What a write by path is | `std::fs` or `tokio::fs` create, write, rename, copy, remove, link or `set_permissions`; `File::create`, `OpenOptions::new`, `DirBuilder::new` and its `create` by its type, `tempfile`'s `*_in` and `persist` (and `persist_noclobber`), and tracing-appender's rolling log; `machine_tree::create_fresh`; the Win32 calls that create, move, copy, delete, link or re-permission by path. Called or passed as a value, by its path, imported or renamed, in a macro's arguments too. `tempfile`'s `Builder` calls and `persist` count as methods by their names alone (`METHOD_WRITES`, `crates/agent-core/src/machine_folder_gate.rs:163`), as a parser does not know a receiver's type |
+| The rule | outside `machine_tree::held`, such a function makes no write by path, or exactly the writes its row in `BY_PATH` (`machine_folder_gate.rs:264`) names. The writes compare as a multiset: a second write of one call or a write of another call fails, and so do a stale row, a second row for one function and a row with no reason. A row names one function of one file: no wildcard, no folder, no module. A failure names its `file:line` and the way out. A glob import of a module whose writes it knows by their names (`std::fs`, `tokio::fs`, `tempfile`, tracing-appender's `rolling`; `hides_writes`, `crates/agent-core/src/machine_folder_gate.rs:1415`), in a product build, in any form, fails it too, naming its line: import the names |
+| A row's reason | one of four (`Why`, `machine_folder_gate.rs:198`): the kill switch's branch; a write that is not the machine's (a person's own config folder, Setup's own staging, the wizard when it is not elevated); D5, file transfer; D11, the recorder's own writes inside `recordings`. Every run prints the count: `machine folder gate: 60 rows (D11 9, D5 8, not the machine's 3, the kill switch's branch 40)` |
+| What it does not see | a function its callers hand a machine-folder path that no row names (the rows name every one known); a path that reaches a write through a method (a parser does not know a receiver's type) or through a helper's helper that returns no path; a write by a method whose name many types share (`open`, `create`) on an `OpenOptions` or a `DirBuilder` made in another function; a glob import that a macro builds from its input; and a process the roots do not link, such as the tray, which runs as the signed-in person |
 
 ### The kill switch
 
@@ -425,18 +427,19 @@ field of `Switches`, beside FR-94's `ROOMLERD_MACHINE_TREE_REPAIR` and `ROOMLERD
 (`machine_tree.rs:479-512`), read through `switched_off("MACHINE_TREE_HELD")` (`:598-623`), from the process
 environment only (the service's `Environment` block), never from the config.
 
-- On: a `service-logs` writer acts in the machine folder only through its hold (`held_logs::not_by_path`,
-  `crates/agent-core/src/logging/held_logs.rs:318`, since P3b-2): where no hold of the process covers the file, it
-  writes, renames and removes nothing there, says so in one WARN, once a process, and its caller goes on as after a
-  failed write.
+- On: a `service-logs` writer acts under the machine's `ProgramData` only through a hold (`held_logs::not_by_path`,
+  `crates/agent-core/src/logging/held_logs.rs:320`, since P3b-2): where no hold of the process covers the file, it
+  writes, renames and removes nothing there, names the first such file in one WARN, once a process, and its caller
+  goes on as after a failed write.
 - Off: the crash recorder (P1), the log writer and the other `service-logs` writers (P2), and the P3 writers write
   as they do today, by path, with one WARN that names the switch. Each WARN names the variable that turned it off,
   with its value, as `ROOMLER_NODE_MACHINE_TREE_HELD=off`: the P3 writers' (`held_switch_on`, `machine_tree.rs:519`)
   since P3b-1, and the crash recorder's, the logs' and the key files' (`held_switch_turned_off_by`, `:606`) since
   P3b-2. Before P3b-2 those three printed `ROOMLERD_MACHINE_TREE_HELD=0` whichever variable and value turned it off.
   The key folder's seal makes the machine config's folder by path, and only when it is not there; `peer-auth` and
-  its files are still sealed and written by handle. Its WARN comes only with that make, once a process, and names
-  the variable too (`made_by_path`, `agents/roomlerd/src/peer_auth.rs:1559`, since P3b-2).
+  its files are still sealed and written by handle. Its WARN comes only with that make, once the seal holds the
+  folder made, once a process, and names the variable too (`made_by_path`, `agents/roomlerd/src/peer_auth.rs:1564`,
+  since P3b-2).
 - No switch for the clean-up's removals: a removal that follows a link has no safe old way to return to.
 - No switch for the gate, which is a test, or for the stall capture's prune: on Windows, where no report is written,
   it removes nothing (P3b-2).
@@ -538,7 +541,8 @@ P2's site tests run; T36–T39, T47 and T48 need none. P2's `only_a_role_process
 now turns the switch off by its alias, as T47 and T48 do, so it holds the service log's WARN. The gate is also shown
 failing on a deliberate write by path, a commit of its own (AC4). T71–T73 came with the review's fix round, each
 failing on the commit before its fix, as T38's new cases did. They run in the daemon's whole `--lib` step, each in
-a child process: T71 and T72 need no elevation, T73 requires it.
+a child process: T71 and T72 need no elevation, T73 requires it. T74 came with the review's second read, failing on
+the commit before its fix, as that read's new assertions in T71–T73 did; it runs where T37–T39 run and needs none.
 
 | # | Test | Where | What it holds |
 |---|---|---|---|
@@ -559,9 +563,10 @@ a child process: T71 and T72 need no elevation, T73 requires it.
 | T53 | `a_key_file_that_cannot_be_moved_stops_the_save` | same | an entry that cannot be moved while it is kept aside stops the save, naming it and what to do; it stays where it is, holding what it held |
 | T54 | `setup_stops_before_the_token_where_a_save_cannot_hold_the_machine_folder_to_keep_aside` | `agents/roomler-setup/src/machine_write.rs` tests, `on_ntfs` | where the keep-aside cannot hold the machine folder, Setup's read stops before the token, nothing spent |
 | T55 | `a_machine_folder_that_is_no_folder_or_ends_elsewhere_stops_setup_before_the_token` | same | under a parent another account owns, an entry at the machine folder's name that is not a folder, or a name that ends elsewhere, stops Setup before the token, saying what was found there; what stands there keeps its owner, DACL and content |
-| T71 | `with_no_hold_the_marker_never_goes_by_path_in_the_machine_folder` | `agents/roomlerd/src/gpu_clock.rs` tests | a process with a service role, a stand-in machine folder and no hold: with the switch on, the pin's marker is neither written nor removed in `service-logs`, nor where a junction at its name leads, and one WARN says so, once; with the switch at 0 it goes by path, as before, and nothing is said |
-| T72 | `with_no_hold_the_cache_never_goes_by_path_in_the_machine_folder` | `agents/roomlerd/src/encode/caps_cache.rs` tests | the same for the caches' write (the caps cache, `gpu-cross.json`, the rate-class verdicts): it fails without making `service-logs`, writing in it, or writing where a junction at its name leads, with one WARN, once; outside the machine folder, and with the switch at 0, it writes by path |
-| T73 | `with_the_switch_off_the_key_folders_warn_comes_only_with_its_make_by_path` | `agents/roomlerd/src/peer_auth.rs` tests, `sealed_folder` | the switch at 0: a seal that finds the config's folder says nothing; two seals that each make one say one WARN, for the first, naming the variable, the make by path, and that `peer-auth` and its files are still sealed and written by handle; each `peer-auth` is sealed |
+| T71 | `with_no_hold_the_marker_never_goes_by_path_in_the_machine_folder` | `agents/roomlerd/src/gpu_clock.rs` tests | a process with a service role, a stand-in machine folder and no hold: with the switch on, the pin's marker is neither written nor removed in `service-logs`, nor where a junction at its name leads, and one WARN, once, names the marker and says it is under `ProgramData` and no hold covers it; with the switch at 0 it goes by path, as before, and nothing is said |
+| T72 | `with_no_hold_the_cache_never_goes_by_path_in_the_machine_folder` | `agents/roomlerd/src/encode/caps_cache.rs` tests | the same for the caches' write (the caps cache, `gpu-cross.json`, the rate-class verdicts): it fails without making `service-logs`, writing in it, or writing where a junction at its name leads, with one WARN, once, naming the cache; a file under `ProgramData` outside the machine folder, as a by-hand `gpu-cross-smoke --write` may name, is refused the same way, its folder not made; not under `ProgramData`, and with the switch at 0, it writes by path |
+| T73 | `with_the_switch_off_the_key_folders_warn_comes_only_with_its_make_by_path` | `agents/roomlerd/src/peer_auth.rs` tests, `sealed_folder` | the switch at 0: a seal that finds the config's folder says nothing, and so does one that makes it where a junction leads and then refuses it as unsealable; two seals that each make one say one WARN, for the first, naming the variable, the make by path, and that `peer-auth` and its files are still sealed and written by handle; each `peer-auth` is sealed |
+| T74 | `a_glob_import_of_a_module_the_gate_reads_writes_from_is_a_finding` | `crates/agent-core/src/machine_folder_gate.rs` | made-up sources: a glob import of `std::fs`, `tokio::fs`, `tempfile` (with a leading `::` too) or tracing-appender's `rolling` is a finding of its own, naming its line and saying to import the names, in every form: `pub(crate)`, in braces beside other names or `self`, braced alone, across lines, in a function body, in an inline module, through a `use … as` or an `extern crate … as`, in a macro's arguments, and after a `cfg(test)` one; a glob of `std`, `std::io`, `super` or a Win32 module, one in a `cfg(test)` module or function or behind `cfg(unix)`, names imported, a comment, and the helper's own file are not |
 
 ### Lab cells (the release candidate, Windows 11 guests)
 
@@ -592,8 +597,8 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
   names, formats and meanings, and the stall capture never wrote a report on Windows. Setup's words for a machine
   config that is not private now say that it "is not carried over"; an elevated Setup that stops before the token says
   only why; and a switch WARN names the variable that turned the switch off. A `service-logs` writer that finds no
-  hold of its process for its file in the machine folder writes nothing there, and says so in one WARN, once a
-  process.
+  hold of its process for a file under `ProgramData` writes nothing there, and names the first such file in one
+  WARN, once a process.
 
 ## Phases
 
@@ -603,9 +608,9 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
 | P2 | service logs: `HeldRollingWriter` and every other `service-logs` writer (the prune, the panic and stderr files, the caps cache, the install outcome, the wedged MSI log, the update marker) | the same switch: `RollingFileAppender` and today's writers | merged: [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27). The crash recorder's SYSTEM-worker arm and the verdicts ledger keep P1's own walk |
 | P3a | the writers: the attempt record, the machine attention file, the launch marker, the presence lock and its reader (D4), the machine config's saves (the config, its `.prev`, the copy of a config that does not load); the opens of the repair, the adoption, Setup's seal of the parent and a save's close, onto a walk from the base. Each writer of the machine folder or its parent holds it with `HeldPath::machine_owned`, which refuses a parent or machine folder an account other than an administrator owns before anything changes | the same switch: each site's write by path, with one WARN per site | merged: [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) (2026-12-05) |
 | P3b-1 | the last writers: a save's close and its rename, the restart record, the unattended `recordings` folder, Setup's probe, the take's and the seal's makes, and Setup's look at the machine folder before the token; D7's retirement of the segment move; their tests, red at a seam commit, and the review's, red on the head before its fix round; its PR lists every write left by path, with why | the same switch: each site's write by path, with one WARN per site. None for D7's retirement | merged: [#4883](https://github.com/gjovanov/roomler-ai/pull/4883) (2026-12-06) |
-| P3b-2 | the gate (D8), shown failing on a deliberate write by path; the key folder's seal by handle where it makes the machine folder; the last `service-logs` writers (the GPU clock pin's marker, the rate-class cache, the stall capture's prune); a copy kept as found, a plain file of one link; Setup's words for a config that is not private, and an elevated Setup that stops before the token says only why; each switch WARN names the variable that turned it off; T32–T39, red at two seam commits, and T47–T55; D8's decided text, D11 and AC4's wording; `docs/security-baseline.md`'s sites and the gate, and the rest of the docs | the same switch for the seal, the marker and the cache. None for the gate, a test, or the prune | in review: [#4892](https://github.com/gjovanov/roomler-ai/pull/4892) |
+| P3b-2 | the gate (D8), shown failing on a deliberate write by path; the key folder's seal by handle where it makes the machine folder; the last `service-logs` writers (the GPU clock pin's marker, the rate-class cache, the stall capture's prune); a copy kept as found, a plain file of one link; Setup's words for a config that is not private, and an elevated Setup that stops before the token says only why; each switch WARN names the variable that turned it off; T32–T39, red at two seam commits, T47–T55 and T71–T74; D8's decided text, D11 and AC4's wording; `docs/security-baseline.md`'s sites and the gate, and the rest of the docs | the same switch for the seal, the marker and the cache. None for the gate, a test, or the prune | in review: [#4892](https://github.com/gjovanov/roomler-ai/pull/4892) |
 | P3b-3 | Setup spends the enrollment token only on a machine tree its save will accept | no new switch | follows P3b-2 |
-| Docs | the docs below, each in the PR of the phase it describes, the rest by P3b-2 | none | in review: P1's in [#3758](https://github.com/gjovanov/roomler-ai/pull/3758), P2's in [#4493](https://github.com/gjovanov/roomler-ai/pull/4493), P3a's in [#4872](https://github.com/gjovanov/roomler-ai/pull/4872); P3b-1's (this spec's P3b-1 notes, D7, `docs/installation.md`'s note on the older machine folder, `docs/operator-systemcontext-smoke.md`'s rows for Setup's stop before the token and its lines, the module docs) in [#4883](https://github.com/gjovanov/roomler-ai/pull/4883); the rest in P3b-2, [#4892](https://github.com/gjovanov/roomler-ai/pull/4892): this spec's P3b-2 notes, D8, D11 and AC4, `docs/security-baseline.md`, `.claude/rules/security.md`, `docs/operator-systemcontext-smoke.md` and `docs/installation.md`'s words, `docs/README.md` and the module docs; P3b-3's in its own PR |
+| Docs | the docs below, each in the PR of the phase it describes, the rest by P3b-2 | none | in review: P1's in [#3758](https://github.com/gjovanov/roomler-ai/pull/3758), P2's in [#4493](https://github.com/gjovanov/roomler-ai/pull/4493), P3a's in [#4872](https://github.com/gjovanov/roomler-ai/pull/4872); P3b-1's (this spec's P3b-1 notes, D7, `docs/installation.md`'s note on the older machine folder, `docs/operator-systemcontext-smoke.md`'s rows for Setup's stop before the token and its lines, the module docs) in [#4883](https://github.com/gjovanov/roomler-ai/pull/4883); the rest in P3b-2, [#4892](https://github.com/gjovanov/roomler-ai/pull/4892): this spec's P3b-2 notes, D8, D11 and AC4, `docs/security-baseline.md`, `.claude/rules/security.md`, `docs/operator-systemcontext-smoke.md` and `docs/installation.md`'s words, `docs/encoders.md`'s `--write` row, `docs/README.md` and the module docs; P3b-3's in its own PR |
 | Field | the read on a released build (AC6) | read only | not started |
 
 The docs:
@@ -620,7 +625,10 @@ The docs:
 - `.claude/rules/security.md`: the one-line rule for new code, and the gate.
 - `docs/operator-systemcontext-smoke.md` (`:513-515`): the folders are sealed (SYSTEM and Administrators write,
   Users read), and what a `<name>.moved-<unix>` entry means; and (P3b-2, `:50`, `:159`, `:496`, `:499`, `:525`)
-  what Setup says of a machine config that is not private, and what becomes of that config.
+  what Setup says of a machine config that is not private, and what becomes of that config; and (`:521`) the WARN
+  of a `service-logs` writer that no hold covers.
+- `docs/encoders.md` (P3b-2, `:770`): with the switch on, `gpu-cross-smoke --write` refuses a path under
+  `ProgramData` too.
 - The module docs: `machine_tree.rs:3-108`, `install_cleanup.rs:19-47`, `crash_recorder.rs:17-62`,
   `win_identity.rs:16-20`; P3b-2's `logging/held_logs.rs`, whose table names the `service-logs` writers, and
   `machine_folder_gate.rs`.

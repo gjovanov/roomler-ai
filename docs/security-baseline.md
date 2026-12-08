@@ -926,18 +926,19 @@ SYSTEM worker, `netd`, the per-Machine package's steps) holds its `service-logs`
 whole life, `HeldPath::machine(.., Seal::Readable)`, and acts there only below that
 handle; an act refused there walks again once, since the folder may have been deleted or
 swapped. A process with no role, and every platform but Windows, writes as before. With
-the switch on, a `service-logs` writer acts in the machine folder only through its hold:
-where no hold of the process covers the file, the marker and the caches below write,
-rename and remove nothing there, say so in one WARN, once a process, and their callers
-go on as after a failed write (`held_logs::not_by_path`,
-`crates/agent-core/src/logging/held_logs.rs:318`).
+the switch on, a `service-logs` writer acts under the machine's `ProgramData` only
+through a hold: where no hold of the process covers the file, in the machine folder or
+not, the marker and the caches below write, rename and remove nothing there, name the
+first such file in one WARN, once a process, and their callers go on as after a failed
+write (`held_logs::not_by_path`,
+`crates/agent-core/src/logging/held_logs.rs:320`).
 
 | Writer | By handle | Code |
 |---|---|---|
-| The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:337`, `crates/agent-core/src/logging/held_logs.rs:402` |
+| The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:339`, `crates/agent-core/src/logging/held_logs.rs:404` |
 | The prune, the panic file, stderr's file (#3292, #3438) | `entries` and `remove_file`, by the same name and age rule; `write_file`; `append_file` twice, the cap read from the file itself, never from the folder's listing, which NTFS updates lazily for a file open for writing | `crates/agent-core/src/logging.rs:1166`, `crates/agent-core/src/logging.rs:1218`, `crates/agent-core/src/logging.rs:863` |
 | The daemon's encoder caps cache, install record, wedged MSI log and update-attempt marker | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:319`, `:339`, `agents/roomlerd/src/post_install.rs:272`, `agents/roomlerd/src/post_install.rs:1000`, `agents/roomlerd/src/updater.rs:261` |
-| `gpu-cross.json` and the rate-class cache beside the caps cache (P3b-2: the rate-class cache), the push record | the caps cache's own write, `write_file` | `agents/roomlerd/src/encode/caps_cache.rs:348`, `agents/roomlerd/src/encode/gpu_cross.rs:797`, `agents/roomlerd/src/encode/fps_class_cache.rs:107`, `agents/roomlerd/src/updater.rs:4816` |
+| `gpu-cross.json` and the rate-class cache beside the caps cache (P3b-2: the rate-class cache), the push record | the caps cache's own write, `write_file` | `agents/roomlerd/src/encode/caps_cache.rs:349`, `agents/roomlerd/src/encode/gpu_cross.rs:797`, `agents/roomlerd/src/encode/fps_class_cache.rs:107`, `agents/roomlerd/src/updater.rs:4816` |
 | The GPU clock pin's marker (P3b-2) | `write_file`, and `remove_file` when the pin ends | `agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `crates/agent-core/src/logging/held_logs.rs:125` |
 
 Every handle a writer keeps open there appends and reads attributes, nothing more: the
@@ -973,7 +974,7 @@ takes the leaf policy.
 | The peer-presence lock, in its folder directly below `%ProgramData%` | `sealed_dir` with the leaf policy, then `write_file` and `remove_file`; its reader reads through the same walk | `agents/roomlerd/src/system_context/peer_presence.rs:215` |
 | The service's restart record | `write_file(.., Seal::Private)` below the held machine folder | `agents/roomlerd/src/supervision.rs:612` |
 | The unattended `recordings` folder | made, or sealed in place, by the leaf policy. The recorder's own writes inside it are a design pass of their own (FR-145 D11) | `agents/roomlerd/src/recording/folder.rs:102` |
-| The key folder's seal, where the config's folder is the machine folder (P3b-2) | made sealed at the end of the walk; a refusal leaves the key unwritten, never written by path. A person's own config folder is made by path. With the switch at 0, so is the machine's, only when it is not there, with one WARN that says so and names the variable; `peer-auth` and its files are still sealed and written by handle | `agents/roomlerd/src/peer_auth.rs:1435`, `:1559` |
+| The key folder's seal, where the config's folder is the machine folder (P3b-2) | made sealed at the end of the walk; a refusal leaves the key unwritten, never written by path. A person's own config folder is made by path. With the switch at 0, so is the machine's, only when it is not there, with one WARN, once the seal holds the folder it made, that says so and names the variable; `peer-auth` and its files are still sealed and written by handle | `agents/roomlerd/src/peer_auth.rs:1435`, `:1564` |
 
 A test keeps it so (FR-145 D8). `machine_folder_gate`
 (`crates/agent-core/src/machine_folder_gate.rs`) reads every file a Windows product build
@@ -984,8 +985,11 @@ and fails on a write by path in one of them outside `machine_tree::held`, naming
 function, its writes and one of four reasons: the kill switch's branch; a write that is
 not the machine's; and two design passes of their own, file transfer (D5) and the
 recorder's own writes inside `recordings` (D11). A row never names a folder or a module,
-and a stale row fails too. The gate does not see a process the roots do not link, such as
-the tray, which runs as the signed-in person.
+and a stale row fails too. A glob import of a module whose writes the gate knows by their
+names (`use std::fs::*`, `use tempfile::*`) hides those names, so in a product build it
+fails the gate on its own, in any form, naming its line: import the names. The gate does
+not see a glob import that a macro builds from its input, or a process the roots do not
+link, such as the tray, which runs as the signed-in person.
 
 ### A viewer's file transfer acts as the person at the screen (#3048, #3669, #3688)
 
