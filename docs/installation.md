@@ -4212,7 +4212,7 @@ flowchart TD
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
   the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
-  `worker_switches`, `crates/tunnel-core/src/env.rs:360`), so the 2223 server
+  `worker_switches`, `crates/tunnel-core/src/env.rs:361`), so the 2223 server
   and the worker's count agree. If the worker cannot be started with it, it
   is started without it, and the service's log says so in a WARN that names
   FR-156 P1c. A machine-wide value reaches the service and a SystemContext
@@ -4412,8 +4412,9 @@ restart onto a replaced binary, and a Mac's update helper, through
   so the control path is the lookup and the uplink alone, as before P2b1b
   (`server_route_enabled`, `netstate.rs:581`). Each is set where
   `ROOMLERD_LIVE_WORK_PROOF` is
-  ([above](#an-update-waits-for-live-work-3429)), and a Windows service and a
-  supervised Mac's root daemon hand both on to their worker the same way
+  ([above](#an-update-waits-for-live-work-3429)), and so is FR-165's
+  `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN` (below). A Windows service and a
+  supervised Mac's root daemon hand all three on to their worker the same way
   (`LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`). On
   Windows the worker runs the update gate and dials the control socket. A
   Mac's helper reads the root half's move alone

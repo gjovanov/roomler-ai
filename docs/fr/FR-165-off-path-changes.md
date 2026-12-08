@@ -304,9 +304,16 @@ Each switch is also shown to restore master's lines.
 - **D4.** On a cluster node, the overlay's roam lane pokes every direct carrier at each container delta with no quiet
   gate, and each re-arm postpones the verdicts on dead carriers (`lifecycle.rs:240-244`). Is that part of this FR, or
   an issue of its own?
-- **D5.** The switches: their names, and whether remote config reaches them as well as the environment.
+- **D5.** The switches: their names, and whether remote config reaches them as well as the environment. **Decided
+  2026-12-08 by the operator, as recommended:** P1's `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN` is handed on with
+  `LIVE_WORK_SWITCHES` (`crates/tunnel-core/src/env.rs:341`), as FR-156's `UPDATE_SERVER_ROUTE` is: on Windows netstate
+  runs in the worker the service starts as the person, whose environment holds none of the service's, so a switch set
+  on the service reaches it only that way. Remote config reaching FR-165's switches is a phase of its own, before P3
+  changes the control loop. A later phase's switch is named when that phase is built.
 - **D6.** Which production devices P0 reads, and when. The racing device's owner is not the operator, so its own lines
-  are read from what it uploaded, by bounded reads on the production database.
+  are read from what it uploaded, by bounded reads on the production database. **Decided 2026-12-08 by the operator:**
+  reading what the racing device uploaded is approved. P0 reads it and one cluster node, one Docker host and one WSL
+  host, in a slot the release owner names.
 
 ## Out of scope
 
@@ -330,3 +337,4 @@ Each switch is also shown to restore master's lines.
 | 2026-12-08 | — | Claimed. Nothing is built and nothing is measured |
 | 2026-12-08 | — | P0's line and P1 built, in review. The P0 cell and P1's pure, inverted, storm and switch cells failed on master's code, each on its own assertion (the pure and the switch cells through `spends_real_window` giving master's split), and pass with the change. The flapping default route's cell passes on both, as the guard it is. On no device yet, and P0's read is still owed |
 | 2026-12-08 | — | The independent review's round (MERGE-WITH-NITS). Both of netstate's lines say `real_move=`, and AC2's fleet clause reads it: our own capture, demoted after a published off-path Major, read like the demotion AC2 forbade. The monitor is handed the switch, and the inverted cell's sequence runs with it off and reads master's demotion. Each new cell failed without its change first: the line's cell without the field, and the switch's with the monitor reading the environment in place of the switch it is handed. The edge cases P1 keeps are named under P1. On no device yet. D5 stays open |
+| 2026-12-08 | — | The operator decided D5 and D6, as recommended. P1's switch is handed on to the worker with FR-156's (`LIVE_WORK_SWITCHES`), so a Windows service's `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` reaches the netstate its worker runs, as `UPDATE_SERVER_ROUTE`'s does. The new cell failed without the entry first. On no device yet |
