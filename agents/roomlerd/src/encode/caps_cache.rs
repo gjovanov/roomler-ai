@@ -717,7 +717,8 @@ mod tests {
         let at = path().expect("service-logs in the machine folder");
         assert_eq!(at, dir.join(FILE_NAME));
         let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
-        let switch_off = std::env::var_os("ROOMLERD_MACHINE_TREE_HELD").is_some();
+        // The switch as the code reads it: its alias and its off words too.
+        let switch_off = roomler_node_core::machine_tree::held_switch_turned_off_by().is_some();
         let file = CacheFile::new(key(), 1_000, 3986, hw_caps(), None);
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())

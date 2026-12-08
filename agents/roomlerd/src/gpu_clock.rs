@@ -839,7 +839,8 @@ mod tests {
         // before any write.
         assert_eq!(marker_path(), Some(dir.join(MARKER)));
         let empty = |d: &std::path::Path| std::fs::read_dir(d).unwrap().next().is_none();
-        let switch_off = std::env::var_os("ROOMLERD_MACHINE_TREE_HELD").is_some();
+        // The switch as the code reads it: its alias and its off words too.
+        let switch_off = roomler_node_core::machine_tree::held_switch_turned_off_by().is_some();
         std::fs::create_dir(&dir).unwrap();
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())
