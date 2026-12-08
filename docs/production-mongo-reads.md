@@ -174,6 +174,7 @@ can prevent it:
 | `scripts/handover-shadow-read.cjs` | FR-22 Part 5's hand-over records, the shadow races and the hand-overs that were done, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
 | `scripts/peer-close-census.cjs` | what a peer's close did, across the fleet: closes given up by a clock jump, and tunnel sweeps that held the control loop (§10) | the same, with `scripts/peer-close-census.cjs`. Paced and gated: `--env CLOSE_EXPLAIN=1` first, then one day, then the week |
 | `scripts/socket-budget-read.cjs` | FR-162's socket hours: for each socket role, how many identities peaked at how many sockets, and what the budget did or would have done (§11) | the same, with `scripts/socket-budget-read.cjs`. `--env SOCKETS_HOURS=1` adds one line per hour, pod and role |
+| `scripts/netchange-read.cjs` | FR-165's network changes on one device: what each netstate line said, and each race set against the line that started it (§12) | the same, with `scripts/netchange-read.cjs` and the mode, the window, the org and the device as `--env NETCHANGE_*`. `NETCHANGE_MODE=plan` first, then `read` |
 | `scripts/fr65-stall-census.sh` + `.cjs` | FR-65's stall census (`docs/stall-watch.md` §7) | `--mars --yes` ships the census and the runner in one `roomler ssh`. `--kubectl` hands the census to the runner (`scripts/fr65-stall-census.sh:93`) |
 | `scripts/rc-shadow-report.sh` + `.cjs` | FR-63's shadow report and its verdict: the flip criterion's agreement, and FR-148's under-drive clause (per class, spent ≤ 1.25 × shadow in ≥ 90 % of the clean windows at the class's gate, 2 Mbit/s direct and 0.5 Mbit/s constrained, over ≥ 20 sessions), whose thresholds were published on 2026-11-02, before the seven-day read (`docs/rate-control.md`) | the same shape (`scripts/rc-shadow-report.sh:142`) |
 | `scripts/fr97-caps-census.sh` | FR-97's capability words by OS | on mars. The aggregation goes to the runner on stdin with `--db` (`scripts/fr97-caps-census.sh:78`). It no longer reads the app's database URL, which holds the password, from `roomler2` |
@@ -977,3 +978,97 @@ a new rehearsal first.
 written by then: 2 records from 2 pods, with no hour missing. The plan read the index `ts_1`
 with no sort stage and no collection scan. The counts are in FR-162's field log
 (`docs/fr/FR-162-socket-budget-per-identity.md`).
+
+## 12. FR-165's network changes: what a change starts on one device
+
+Each published MAJOR network change makes every control loop of the daemon probe its control
+socket and, where FR-22's race runs, dial a replacement beside it. netstate calls a change
+MAJOR when any address was lost, so a container's interface or a WSL switch that ends is one,
+with `control_path=false` ([FR-165](fr/FR-165-off-path-changes.md), "P0"). A device uploads
+its own log as `agent` batches, and `scripts/netchange-read.cjs` reads one device's window of
+them: netstate's two lines, the probe line, and the race's record and hold. It sets each race
+against the netstate line that started it, so it shows whether a device's races follow
+changes that moved nothing on its control path.
+
+The read joins a race to its probe, the latest one before it within 40 s that no other race
+took: a device in two orgs probes and races once in each. It joins the probe to its netstate
+line by the probe's field `change`, which is the summary of the Major that started it. A
+probe with no such line takes the latest published Major within 40 s, and the `pair` line
+says which join it made.
+
+⚠️ **The summary is stored under the field name `delta.summary`**, a name with a dot in it.
+A path reads it as `delta`, then `summary`, and finds nothing, so the read takes it with
+`$getField` (`pipelineFor`, `scripts/netchange-read.cjs:404`).
+
+⚠️ **A line's time is the device's clock, and a batch's is the server's.** The window is by
+the batches' store time. The `hour` lines count a line in the hour of its own time and a batch
+in the hour it was stored. A line written before the window's hours and uploaded inside them
+is counted on `device` as `outside-the-hours`.
+
+From 0.4.247 the netstate line also says `real_move`, and its summary ends with
+` lost=<iface>[,<iface>][,+n]`, before a demotion's suffix. The read prints both where they
+are present, and `-` where an older build did not write them.
+
+P0's fourth line, `agent WS closed before its hello: an unused hand-over probe`, is in the
+server pods' logs and not in this collection. `kubectl logs` returns only a pod's current log
+file, so a count read there states the time it covers.
+
+```bash
+scripts/prod-mongo-read.sh --mars --yes --env NETCHANGE_MODE=plan --env NETCHANGE_TENANT=HEX --env NETCHANGE_AGENTS=HEX \
+  --env NETCHANGE_SINCE=ISO --env NETCHANGE_UNTIL=ISO scripts/netchange-read.cjs | grep -o 'OUT .*'   # each device's plan, and nothing read
+# the same with --env NETCHANGE_MODE=read: the read
+node scripts/netchange-read.cjs --self-test    # the fold, the joins, the plan lines, the bounds and the masking, on invented lines (108 checks)
+node scripts/netchange-read.cjs --fixtures     # four invented devices' lines as `agent_logs` batches: a rehearsal's seed
+node scripts/netchange-read.cjs --window       # the settings that read that seed
+node scripts/netchange-read.cjs --want         # the lines a read of that seed prints, the timed ones aside
+```
+
+**What bounds it.** One query a device, matched on its org, its row and the window, over the
+device's own index by hint. Every key of that index before `created_at` is an equality of the
+match, so the sort is the index walked backward and never a SORT stage. Only the matching
+lines and the fields the read uses leave the server. A batch with no matching line leaves as
+one row with no line, so the read can say in which hours the device uploaded at all.
+
+| Bound | Value | Where |
+|---|---|---|
+| the window | 24 h, both ends in the past. Anything else is refused before any query | `settingsOf`, `scripts/netchange-read.cjs:473` |
+| the devices | 4 at most, one query each | `MAX_DEVICES`, `scripts/netchange-read.cjs:67` |
+| a device's rows | 100 000: one for each matching line and one for each batch with none. Over it the read ends with `OUT STOPPED` and folds nothing of that device | `MAX_ROWS`, `scripts/netchange-read.cjs:70` |
+| the query | 120 s (`maxTimeMS`), `allowDiskUse: false`, on `tenant_id_1_agent_id_1_created_at_-1` by hint, never a `$text` phrase | `mongoMain`, `scripts/netchange-read.cjs:503` |
+
+**What it prints**, each line behind `OUT ` and scrubbed: a 24-hex id prints as `…` and its
+last 4, and an IPv4 or IPv6 address as `<ip>`. A race's org prints as its loop's order on the
+device (`foldDevice`, `scripts/netchange-read.cjs:230`).
+
+| Line | What it says |
+|---|---|
+| `plan`, `blocking-sort`, `plan-index` | with `NETCHANGE_MODE=plan`, each device's plan: the index it scans, and whether it holds a SORT stage or a collection scan. `plan-ran nothing` ends it |
+| `device` | the batches read, by version, the lines of each kind, the race's loops, and the lines outside the window's hours |
+| `races` | FR-165's AC1: how many races followed a Major with `control_path=false`, one with `control_path=true`, and none found within 40 s; how each was joined; and `real_move` where the build says it |
+| `probes`, `holds` | the probes by the Major before them, how many a race followed, and the holds |
+| `gaps` | the seconds between published Majors off the control path |
+| `shape` | the netstate lines by what they said, the commonest first, at most 25 |
+| `lost` | the interfaces that `lost=` names, by count |
+| `absorbed` | the changes each netstate line absorbed |
+| `hour` | each clock hour: batches stored, netstate lines by severity and path, demoted ones, and the route, probe, race and hold lines |
+| `pair` | each race: its loop, what it did, the probe before it, and the netstate line that started it, with the time between them |
+| `nc`, `route` | each netstate line, at most 400 a device |
+| `query` | each device's rows and the time its query took |
+
+| Setting (`--env NAME=VALUE`) | What it does |
+|---|---|
+| `NETCHANGE_MODE` | `plan`: the plan of each device's query, and nothing read. `read`: the read. `stats`: the plan and what one run examined, on a rehearsal's server only |
+| `NETCHANGE_SINCE`, `NETCHANGE_UNTIL` | the window, by store time (ISO 8601 with a zone) |
+| `NETCHANGE_TENANT` | the org the devices upload on |
+| `NETCHANGE_AGENTS` | the devices, comma-separated |
+| `NETCHANGE_URI`, `NETCHANGE_DB` | another server and database: a rehearsal's |
+
+**The daemon's words are pinned.** Run inside the repository, the self-test reads
+netstate's line and summary format, the probe line and the race's two phrases from the
+daemon's source, and fails when one of them moves without the reader (`sourcePins`,
+`scripts/netchange-read.cjs:1029`).
+
+**Not yet rehearsed on a server.** The self-test evaluates the read's own pipeline in process,
+with an evaluator that refuses any stage or operator it does not know (`serverRows`,
+`scripts/netchange-read.cjs:691`). A rehearsal on a throwaway server seeded with `--fixtures`,
+as §9's and §11's readers had, is owed before its first read on production.

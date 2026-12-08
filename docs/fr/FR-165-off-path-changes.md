@@ -118,6 +118,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
     (`crates/modules/fleet/src/socket_end.rs:208`).
 
   It reads them on the racing device and on three other kinds of host: a cluster node, a Docker host and a WSL host.
+  The reader is `scripts/netchange-read.cjs` (`docs/production-mongo-reads.md` §12); the pods' line is in their logs.
 - **The line names where addresses were lost**: a summary suffix `lost=<iface>[,<iface>][,+n]`. With it, a line tells
   a container from a VPN. The census matches the message only (`scripts/fr65-stall-census.cjs:380`), so a suffix
   breaks no reader.
