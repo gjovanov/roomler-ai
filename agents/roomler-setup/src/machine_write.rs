@@ -37,13 +37,13 @@
 //! [`prepare`] and [`write`], in its own process.
 //!
 //! FR-145 P3b-3 — Setup spends the enrollment token only on a machine tree its
-//! save will accept. Before the enroll, once the parent is taken and sealed
-//! and an existing machine folder that an account other than an administrator
-//! owns is taken, Setup looks at the parent and the machine folder
-//! (`seal_parent`, on Windows). It stops there wherever the save's own hold
-//! after the enroll would refuse them: a link, an entry that is not a folder,
-//! one that ends elsewhere, or a folder such an account still owns. An absent
-//! machine folder is no stop: the save makes it, sealed.
+//! save will accept. Before the enroll, after the parent's take and seal and
+//! the take of an existing machine folder that an account other than an
+//! administrator owns, whatever they answered, Setup looks at `%ProgramData%`,
+//! the parent and the machine folder (`seal_parent`, on Windows). It stops
+//! there wherever the save's own hold after the enroll would refuse them: a
+//! link, an entry that is not a folder, one that ends elsewhere, or a folder
+//! such an account still owns. An absent machine folder is no stop.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};

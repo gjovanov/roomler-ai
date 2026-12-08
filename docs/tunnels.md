@@ -1187,7 +1187,7 @@ by silence. The wait holds where the stop waits for the loop: the primary org's 
 a stop the daemon decided itself (an update, a rollback, a requested restart) and before
 exit 7. ⚠️ A stop from the operating system (a signal, a service stop) waits 200 ms for
 the loops and then goes on to end the runtime, whatever a loop is still doing
-(`agents/roomlerd/src/app.rs:6154` and `:6165`). No wait in the loop extends that. What
+(`agents/roomlerd/src/app.rs:6155` and `:6166`). No wait in the loop extends that. What
 P5-0 changes there: once the sweep is reached every close starts at once, where before
 each stood behind the one before it.
 
