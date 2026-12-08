@@ -4470,8 +4470,8 @@ that a session can read its path again after the open (P3's up-step). **Nothing 
 P3-3 adds the scheduler that starts it on the data-channel pumps. P3-2 is the machine, its unit
 cells, which gate CI, and its shaped-link cells, which measure it.
 
-**One machine, two modes.** `Beside` (`media_train/beside.rs:360`) owns a `Train` made by
-`Train::new` and drives the train's own helpers from a step of its own (`:671`): `sample`
+**One machine, two modes.** `Beside` (`media_train/beside.rs:417`) owns a `Train` made by
+`Train::new` and drives the train's own helpers from a step of its own (`:825`): `sample`
 (`media_train.rs:817`), `extend_run` (`:1023`), `run_stands` (`:1053`), `run_rates` (`:1066`),
 `disperse` (`:966`) and `close_round` (`:1214`). It never calls `judge` (`:841`). Beside a stream
 the cap is the target's from the first step, so no round is held at a cap, and `close_round`
@@ -4484,7 +4484,7 @@ and one message more, and counts what it wrote as all there is. Beside a stream 
 
 | D94 P3-2 item | Beside a stream | Where |
 |---|---|---|
-| 1. Start | from the in-flight budget's rate (`Given::rate_bps`), at least a message a round; the first target is a quarter above it | `Beside::new`, `beside.rs:417`, `:425` |
+| 1. Start | from the in-flight budget's rate (`Given::rate_bps`), at least a message a round; the first target is a quarter above it | `Beside::new`, `beside.rs:495`, `:503` |
 | 2. Count | the association's bytes: acknowledged, in flight and pending, from the clock and the gauges, the stream's and the padding's together | `:439`-`:441` |
 | 3. Grow | a quarter a round at most (`GROWTH`, `:60`), from the least of the target and what the association offered over the closing round and the one before: a round shorter than a frame interval may hold no frame | `:496` |
 | 4. Judge | against the session's least (`Given::least`) from the first round; a lower sample lowers it | `:303` |
@@ -4494,14 +4494,14 @@ and one message more, and counts what it wrote as all there is. Beside a stream 
 | 8. Stop | at its next step on any event the writer saw, before anything the step read | `:434`, `Events::first` `:152` |
 | 9. End | the window lowered, the pacer off, and the lowering tried again after fast recovery (E2) | `Exit` `:733` |
 
-**The meter.** A bucket (`meter`, `beside.rs:878`) fills at the round's target and empties by every
+**The meter.** A bucket (`meter`, `beside.rs:1055`) fills at the round's target and empties by every
 byte the association is offered, the stream's and the padding's. A padding message is written when
-it holds one (`:846`). It owes a pipe at most, so the stream's bytes past the target are paid back
-in the rounds after theirs. It holds the stream's next frame and `METER_MESSAGES` (`:98`, two
-messages) at most (`:883`). Where the target carries more than the message a step the padding may
+it holds one (`:1023`). It owes a pipe at most, so the stream's bytes past the target are paid back
+in the rounds after theirs. It holds the stream's next frame and `METER_MESSAGES` (`:147`, two
+messages) at most (`:1060`). Where the target carries more than the message a step the padding may
 write, the meter keeps the surplus until the frame arrives and the frame uses it, so the padding
 keeps writing in the steps after the frame. A pause, a pending queue or a full pipe, brings it back
-to `METER_MESSAGES` (`:843`), so it saves up no burst of padding. The frame's room came after the
+to `METER_MESSAGES` (`:1020`), so it saves up no burst of padding. The frame's room came after the
 first real-time runs: with two messages at most, a Windows host's step of 2.3 ms gives a target
 above 4.2 Mbit/s more than a message a step, and the meter lost the surplus every step. Each 16 kB
 frame then put it in debt, which held the padding back over half the steps to the next frame. At
@@ -4545,7 +4545,7 @@ Events are named in `Events::first`'s order: a carrier move, the channel, the vi
 then a frame with no room under the cap (`Beside::fits`, `:367`). Only `delay`, `plateau` and `loss`
 are push-backs; every other end is a floor (`Probed::floor_only`).
 
-**How it ends (E2).** `Exit` (`beside.rs:1104`) holds the pacer, and each step (`:1139`) tries
+**How it ends (E2).** `Exit` (`beside.rs:1343`) holds the pacer, and each step (`:1378`) tries
 `WindowHandle::try_lower` once at the snapshot the probe's first write took. The lowering never
 goes below what is in flight or one MTU, and never raises the window.
 
@@ -4663,11 +4663,11 @@ every round, before any stop fires.
 
 | Part | As built | Where |
 |---|---|---|
-| The pipe | What the padding keeps in flight within. The cap is the pipe, room for the stream's next frame, and `SACK_PACKETS` messages for the acknowledgement clock's grain | `Beside::pipe`, `media_train/beside.rs:526`; `cap` `:501`; `pad` `:834` |
+| The pipe | What the padding keeps in flight within. The cap is the pipe, room for the stream's next frame, and `SACK_PACKETS` messages for the acknowledgement clock's grain | `Beside::pipe`, `media_train/beside.rs:616`; `cap` `:591`; `pad` `:1011` |
 | The sample (R1‴) | One packet's delay s and the bytes in flight when it left, lo, its own included. The association records lo when it stamps the chunk's first transmission. The SACK that finds the chunk the newest one sent once reports both as one pair. The gauges keep the pair with the least delay since the last take | `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2111`, `:1250`, `:1428`; `gauges.rs:147`, `Gauges::ack_sample_min` `gauges.rs:270` |
-| The proof | J = lo − 2·msg ≤ C·s, whatever the sample stood (below) | `Beside::judge`, `beside.rs:620`, `:626` |
-| Growth | The pipe grows to a message plus F·J where that is more, with F = (least + `STANDING`)/s and never more than `GROWTH`. So it stands at most C·(least + `STANDING`) plus a message | `factor_of` `:922`; `:568` |
-| The plateau | A full judgement is `ROUND_SAMPLES` samples over the slack, all of packets within the pipe, spanning max(least/2, `EARLY_SPAN`). Any clean sample starts it again. `PLATEAU_ROUNDS` full judgements in a row end the probe on `plateau`, a push-back: low is J's best carried rate, high the full pipe's offered rate. The open train's 10 % rule is not used | `:578`, `:592` |
+| The proof | J = lo − 2·msg ≤ C·s, whatever the sample stood (below) | `Beside::judge`, `beside.rs:774`, `:780` |
+| Growth | The pipe grows to a message plus F·J where that is more, with F = (least + `STANDING`)/s and never more than `GROWTH`; since D97 F = (least + `STANDING`)/(s + N), N the path's noise (D96, below). So it stands at most C·(least + `STANDING`) plus a message | `factor_of` `:922`; `:568` |
+| The plateau | A full judgement is `ROUND_SAMPLES` samples over the slack, all of packets within the pipe, spanning max(least/2, `EARLY_SPAN`). Any clean sample starts it again. `PLATEAU_ROUNDS` full judgements in a row end the probe on `plateau`, since D97 only while the closed rounds show the link full (below), a push-back: low is J's best carried rate (since D97 the most of J/(s + N)'s best and the path's shown delivery, at every end), high the full pipe's offered rate. The open train's 10 % rule is not used | `:578`, `:592` |
 | The start (R1″) | pipe₀ = max(msg + F₀·J₀, `CAP_FLOOR_MESSAGES` messages), where J₀ = (B − 2·msg)·least/W comes from the acknowledgement clock's newest figure (B bytes over W). It never uses the budget's held rate | `start_pipe` `:958`; `Budget::newest`, `media_inflight.rs:911` |
 | The safety stop | The delay stop as P3-2 built it. Under the pipe the probe's own queue cannot reach θ, so a queue that stands there means the link moved under the probe. Loss, stall, deadline, budget and every event are unchanged | `run_stands` `:722` |
 
@@ -4687,7 +4687,7 @@ Before R1‴, `Beside` paired the association's delay with a note from its own f
 the acknowledged count of the step that *wrote* the message. A hold shorter than a step therefore
 counted the acknowledgements that came during the hold as still in flight. J read 1.052 C·s on the
 harness at 150 ms, and the model cell
-`a_padding_message_the_pacer_held_is_sampled_at_its_departure` (`agents/roomlerd/src/media_train/beside/machine.rs:1844`: a 5 ms
+`a_padding_message_the_pacer_held_is_sampled_at_its_departure` (`agents/roomlerd/src/media_train/beside/machine.rs:1902`: a 5 ms
 step, a 4 ms hold, the stream at 0.77 C) read J's carried rate at 1.034, 1.045 and 1.015 C at 20,
 80 and 150 ms. The association now reads lo when the chunk leaves, so the proof no longer depends on
 when the padding leaves. The cell reads 0.901 to 0.934 C at all four round trips.
@@ -4709,11 +4709,11 @@ doubles its start in 94 ms at 20 ms, 352 ms at 80 and 950 ms at 150. At 250 ms i
 `DEADLINE` (2.5 s), which is unchanged.
 
 **On the model** (4 Mbit/s), J's best carried rate stays at or under C at 20,
-80, 150 and 250 ms in the invariant cell (`agents/roomlerd/src/media_train/beside/machine.rs:1765`), the start cell (`:1795`) and
-`r1_numbers` (`:1924`, at most 0.997 C). The pipe never stands over a message plus F·J, nor over what the link
-carries over the least, `STANDING` and a packet. One low edge reads over C: at 150 ms the invariant
-cell ends on its deadline, and a floor's low is the best round's delivered rate (`Train::round_rates`),
-not J. It read 1.001 C.
+80, 150 and 250 ms in the invariant cell (`agents/roomlerd/src/media_train/beside/machine.rs:1823`), the start cell (`:1853`) and
+`r1_numbers` (`:1982`, at most 0.997 C). The pipe never stands over a message plus F·J, nor over what the link
+carries over the least, `STANDING` and a packet. Before D97 one low edge read over C: at 150 ms the invariant
+cell ends on its deadline, and a floor's low was the best round's delivered rate (`Train::round_rates`),
+not J. It read 1.001 C. Since D97 every end's low edge is the probe's proof (D97, below).
 
 ### Probes in a session (P3-3)
 
@@ -4801,7 +4801,7 @@ association, or the least moved by more than 20 %; a lowered edge leaves it
 `agents/roomlerd/src/media_probe/session.rs:398`). **The minute's budget:** a probe starts only if its
 padding budget and what the probes wrote in the last minute fit in 3 % of the bytes the
 association delivered in it (D41: a constant). The budget (R2: `padding_budget`,
-`agents/roomlerd/src/media_train/beside.rs:1044`) plans each pipe's padding until that pipe is
+`agents/roomlerd/src/media_train/beside.rs:1283`) plans each pipe's padding until that pipe is
 judged, from the start's pipe at F a judgement up to the top, and `PLATEAU_ROUNDS` times the last
 surplus, 512 KiB at most: about 270 kB at 80 ms and 512 KiB at 150 on the harness's relay, and
 129 kB and 270 kB toward a top 1.22 times the rate. The quarter-a-round plan it replaces was one
@@ -4836,7 +4836,7 @@ its first round, after 6 to 10 messages.
 (`agents/roomlerd/src/media_probe/session.rs:1400`): the window lowered toward the
 snapshot, then the pacer off, on every path, a session's end included (one try). The span ends
 once all the association was offered up to the probe's last step, its padding among it, is
-acknowledged (R4: `Beside::written_through`, `agents/roomlerd/src/media_train/beside.rs:510`,
+acknowledged (R4: `Beside::written_through`, `agents/roomlerd/src/media_train/beside.rs:600`,
 against the clock's acknowledged count, `agents/roomlerd/src/media_probe/session.rs:1373`), or at
 its bound (5 s). Only a probe that never stepped falls back to the floor before it: nothing
 pending, and no more in flight than a frame or a message. Beside a stream whose pipe holds more
@@ -4929,7 +4929,7 @@ pending read in spans before R7. Dated from its chunks, a frame's pending in a s
 4.0 ms at the median, and at most 6.1 ms.
 
 `a_frame_is_dated_from_its_own_chunks`
-(`agents/roomlerd/src/media_probe/session/harness.rs:1885`) checks the
+(`agents/roomlerd/src/media_probe/session/harness.rs:1938`) checks the
 dating on the 4 Mbit/s relay with no probe, for 30 s. Every frame is dated. For each frame,
 `written` ≤ `left` ≤ `acked`, and `acked` − `left` is at least the least sample delay less one
 message. From 5 s on, nothing holds a frame 1 ms or more on its way to the link. Its first chunk
@@ -4955,7 +4955,7 @@ the cell was red: 549 of 747 frames read 1 ms or more, and 1 % read about a fram
 | `e3_aimd_decreases_with_the_pump_in_the_loop` | 4 Mbit/s, budget `on`, `session` then `open`, 60 s each | green ×2: no AIMD decrease in either arm, no hold inside a span, 72 and 71 holds outside, each heard as the budget's hold (D51 B4a-1) |
 | `a_probe_with_room_reads_past_its_start` | 8 Mbit/s (C is 7.818 Mbit/s of payload), the relay's stream about half of it | no probe plateaus under 0.95 C. A cell run by hand: on master red in 2 runs of 7; with D96 green in 6 of 7, each on its budget at 80 ms or its deadline at 150 ms, N 1.92 to 2.29 ms; the red run is D96's residual (below) |
 | `a_probe_with_room_reads_past_its_start_on_a_spread_path` | the same link, each delivery up to 2 ms late each way (`Shape::Spread`, seeded) | the same assertion, D96's gate: on master red 4 of 4; with D96 green 4 of 4, at 80 ms on its budget (low 0.725 and 0.786 C, N 3.61 and 3.20 ms) and at 150 ms on its deadline (low 0.612 and 0.665 C, N 2.79 and 2.65 ms) |
-| `a_probe_beside_a_stream_near_c_reads_the_link` | 8 Mbit/s, the relay at a 6 Mbit/s ceiling: the stream at 0.77 C, W-rate's top 8 Mbit/s, over C | no plateau under the link, and a probe that read it: a plateau with its high edge 0.95 C or over, or a low edge there. Each probe's cost is printed, not asserted (D96, below). With D96 green 9 of 9; on master 5 of 6, red at 150 ms on two plateaus after one round, at 0.824 and 0.840 C |
+| `a_probe_beside_a_stream_near_c_reads_the_link` | 8 Mbit/s, the relay at a 6 Mbit/s ceiling: the stream at 0.77 C, W-rate's top 8 Mbit/s, over C | no plateau under the link, and a probe that read it: a plateau with its high edge 0.95 C or over, or a low edge there. Each probe's cost is printed, not asserted (D96, below). With D96 green 9 of 9; on master 5 of 6, red at 150 ms on two plateaus after one round, at 0.824 and 0.840 C. With D97 green 2 of 2 at 80 ms and 5 of 6 at 150 ms, every probe on its budget with a floor, the probe's proof, of 0.950 to 0.994 C; the red run's 0.950 C is the climb's reach, not its edge (D97, below) |
 
 **A frame's delay during a probe.** The bar is the design's: the least, 10 ms, one packet on the
 link and two of the probe task's steps for the grain. A frame written during a probe waits behind
@@ -4990,7 +4990,7 @@ a run, bars 100.5 to 101.2 ms) and 4 of 4 at 150 ms (164.8 to 165.9 ms, bars 171
 A sample beside a stream stands within the slack or over it. Within it, the sample is clean: its
 packet waited in no queue, and it starts a full judgement again. Over it, the sample counts toward
 a full judgement, if its packet left within the pipe (`Beside::judge`,
-`agents/roomlerd/src/media_train/beside.rs:620`, the slack at `:635`). As P3-3 built it, the slack
+`agents/roomlerd/src/media_train/beside.rs:774`, the slack at `:790`). As P3-3 built it, the slack
 was one message at the most of the probe's start rate and its estimate: 1.2 ms at 8 Mbit/s. A
 sample whose packet never waited at the bottleneck still stands over the least by the path's own
 noise, and on the harness that noise is its timers' grain: at rest the least sample of a span
@@ -5002,22 +5002,22 @@ the link: on master the harness's 8 Mbit/s cells (above) did so in 4 runs of 4 w
 0.39 ms.
 
 D96 gives the slack the path's noise, N, as the session read it at rest before the probe
-(`Beside::slack`, `agents/roomlerd/src/media_train/beside.rs:559`):
+(`Beside::slack`, `agents/roomlerd/src/media_train/beside.rs:691`):
 
 ```
 slack = max(one message, min(N, STANDING / 2))
 ```
 
 The plateau's high edge reads the slack too: it is the full pipe's offered rate over the least and
-the slack (`Beside::edge`, `agents/roomlerd/src/media_train/beside.rs:540`).
+the slack (`Beside::edge`, `agents/roomlerd/src/media_train/beside.rs:631`).
 
 | Part | As built | Where |
 |---|---|---|
 | N | the median of the last 64 spans at rest (`NOISE_SPANS`): each span's least sample less the session's least, the lower of the two middle ones | `RestNoise::noise`, `agents/roomlerd/src/media_probe/session.rs:695`; `NOISE_SPANS` `:615` |
-| A span | max(least/2, `EARLY_SPAN`), the span a full judgement's samples stand over | `judged_span`, `agents/roomlerd/src/media_train/beside.rs:151` |
+| A span | max(least/2, `EARLY_SPAN`), the span a full judgement's samples stand over | `judged_span`, `agents/roomlerd/src/media_train/beside.rs:204` |
 | Too few spans | under 16 (`NOISE_SPANS_MIN`) there is no N: the slack is one message, and the line says `noise=none` | `NOISE_SPANS_MIN`, `agents/roomlerd/src/media_probe/session.rs:618` |
-| The cap | N over `STANDING`/2, 5 ms (`NOISE_CAP`): the slack takes the cap, and the line says `noise=capped`. A slack near `STANDING` would count a sample that stood a queue as clean and keep a plateau from ever being reached. What `follow` does with a capped probe is P3-4's ruling | `NOISE_CAP`, `agents/roomlerd/src/media_train/beside.rs:158`; `Noise::of` `:171` |
-| Fixed for the probe's life | N is read as the probe starts and handed to it (`Given::noise`). The span open then is cut, and the first take after the probe only opens a span, so neither the probe's samples nor its drain's feed N | `agents/roomlerd/src/media_probe/session.rs:1184`, `:1187`; `RestNoise::took` `:660`; `Given::noise`, `agents/roomlerd/src/media_train/beside.rs:145` |
+| The cap | N over `STANDING`/2, 5 ms (`NOISE_CAP`): the slack takes the cap, and the line says `noise=capped`. A slack near `STANDING` would count a sample that stood a queue as clean and keep a plateau from ever being reached. What `follow` does with a capped probe is P3-4's ruling | `NOISE_CAP`, `agents/roomlerd/src/media_train/beside.rs:211`; `Noise::of` `:224` |
+| Fixed for the probe's life | N is read as the probe starts and handed to it (`Given::noise`). The span open then is cut, and the first take after the probe only opens a span, so neither the probe's samples nor its drain's feed N | `agents/roomlerd/src/media_probe/session.rs:1184`, `:1187`; `RestNoise::took` `:660`; `Given::noise`, `agents/roomlerd/src/media_train/beside.rs:198` |
 | A carrier move | forgets every span | `RestNoise::carrier`, `agents/roomlerd/src/media_probe/session.rs:679`, read at `:1162` |
 
 **N's source: the gauges' span word.** The vendored gauges keep a second word beside
@@ -5055,7 +5055,7 @@ and N a little low, which errs toward a message's slack.
 
 **The line.** Each ran line carries `noise` (`emit`,
 `agents/roomlerd/src/media_probe/session.rs:1062`; `Noise`,
-`agents/roomlerd/src/media_train/beside.rs:163`, its word at `:180`), in one of three forms:
+`agents/roomlerd/src/media_train/beside.rs:216`, its word at `:233`), in one of three forms:
 
 | `noise=` | When | The slack |
 |---|---|---|
@@ -5075,10 +5075,13 @@ probe plateaued after 5 rounds (473 ms, high 1.065 C). At 150 ms, N 2.039 over a
 1.641 ms, it ended on `budget` after 11 rounds (1870 ms), its low edge 1.003 C. Master plateaued
 in every run, after 4 to 8 rounds (409 to 807 ms at 80, 1233 to 1440 ms at 150; high 1.022 to
 1.121 C), but at 150 ms one run first plateaued twice after a single round, at 0.824 and 0.840 C:
-the defect D96 removes. A budget end there still reads the link. Its low edge stands within 2.3 %
-of C and within 1.15x of W-rate's top, so the scheduler wants no probe after it, as after a
-plateau. The frames' most in the probes' spans was, in the first 7 runs, 95.6 against master's
-95.8 ms at 80 and 165.3 against 164.7 at 150, none over the bar. In the later run at 150 ms, the
+the defect D96 removes. Under D96 a budget end there still read the link. Its low edge stood
+within 2.3 % of C and within 1.15x of W-rate's top, so the scheduler wanted no probe after it, as
+after a plateau. That low edge was the best round's raw delivery, which is no proof. Since D97
+it is the probe's proof, and near C at 150 ms D97's budget ends read 0.950 to 0.975 C, one run in
+six under the cell's bar by 0.013 % of C (D97, below). The frames' most in the probes' spans was,
+in the first 7 runs, 95.6 against master's 95.8 ms at 80 and 165.3 against 164.7 at 150, none over
+the bar. In the later run at 150 ms, the
 longest probe yet (1870 ms of padding at the link), one frame of 61 stood over the bar by under
 0.1 ms (168.8 ms, the bar 168.8): the first over it in the cell's 15 runs, D96's and master's. The
 cell does not assert the bar; the frames cell, which does, read green 8 of 8 under D96. The
@@ -5112,6 +5115,231 @@ before, and the session runs only under `session` (`train_then_line`, `:2683`; `
 | `…::the_noise_is_the_median_of_the_last_sixty_four_spans_the_oldest_out` | the lower middle one of the last 64, over the least the probe is given; the oldest goes out first |
 | `…::at_rest_the_task_takes_the_span_word_once_a_span` | on a paused clock, 40 spans in 2 s at 80 ms and 26 at 150, one take a span; no take or peek of the gauges' least at rest; no least, no take; after a probe the first take counts nothing |
 | the vendored gauges' `span_word_test` | the least across SACKs lands in each word, whole; a take of either word leaves the other |
+
+#### The plateau's edges and the slack's message (D97)
+
+Beside a stream each edge of the bracket claims only what the probe showed. Under `follow` the plan
+acts on the bracket, so each edge's assumption is checked on the sample that carries it. D97
+changes four readings of the probe beside a stream (`Beside`,
+`agents/roomlerd/src/media_train/beside.rs`) and nothing else.
+
+| Reading | Before D97 | Since D97 | Where |
+|---|---|---|---|
+| The slack's message | one message at the most of the probe's start rate and the train's estimate | one message at `shown`, the path's shown delivery; the slack stays the most of it and N (D96) | `Beside::slack`, `agents/roomlerd/src/media_train/beside.rs:691`; `shown` `:477`, `:514`, `:943`, `:1111` |
+| The plateau | `PLATEAU_ROUNDS` full judgements in a row | the same, while the last `FULL_ROUNDS` (2) closed rounds stalled: the link shown full | `Beside::judge` `:774`, `:805`; `Beside::note_round` `:1110`; `FULL_ROUNDS` `:106` |
+| The pipe's growth | F = (least + `STANDING`)/s, for a sample's carried rate J/s | F = (least + `STANDING`)/(s + N), for J/(s + N) | `:781`, `:782`; `factor_of` `:1214`; `NOISE_CAP` `:211` |
+| The low edge, at every end | a plateau's: the best carried rate J/s; a floor's (a `budget`, `deadline` or `stall` end) and a delay stop's: the best closed round's delivery, raw (`Train::best`) | the best proof the probe holds: the most of J/(s + N)'s best and `shown` | `Beside::low` `:649`; `Beside::end` `:1145`, `:1165` |
+| The plateau's high edge | the full pipe's offered rate over the least and the slack | unchanged, at the slack above, and never under the low | `Beside::edge` `:631`; `:1167` |
+
+**The slack's message.** A sample within the slack is clean and starts a full judgement again; one
+over it counts toward one. The slack's one message was timed at the most of the probe's start rate
+and the train's estimate. Beside a stream the estimate is the most, over the probe, of the rate
+over the newest 4 SACKs and 10 ms (`Train::disperse`, `agents/roomlerd/src/media_train.rs:966`):
+an upper bound that one bunch of SACKs lifts over the link, 1.19 to 1.39 C on the harness, so the
+message came out up to 28 % short. The start rate is the in-flight budget's held rate: 0.96 to
+0.995 C on the harness where the stream delivered 0.77 C, a rate no delivery showed. A sample that
+waited behind one message at the link read over such a slack, and counted toward the plateau.
+
+The message is now timed at `shown`, the most of two figures, each a rate the link was shown to
+carry: the stream's figure over the acknowledgement clock's newest window less two messages,
+(B − 2·msg)/W, the one `start_pipe` proves (D95, above), and each closed round's bytes less the
+same two messages over its own span. A round's delivery is taken between two SACKs, so its raw
+bytes hold the message the bottleneck began before the first and the one the receiver held at the
+last. At a short least the raw figure reads over the link: in the 20 ms model cell a round's raw
+delivery read 1.017 C and showed 0.947 C. With nothing shown, a still screen whose stream delivered
+two messages or less over the window, the message is timed at `time_of`'s floor of 1 B/s, so no
+sample judges full until a round closes and shows a delivery.
+
+**The plateau: the link shown full.** A frame's packets queue behind their own frame, so two full
+judgements of them read full while the link idles between frames. On the harness such plateaus came
+in a probe's first three rounds, the link 78 to 83 % busy, their high edge 0.83 to 0.94 C: on
+master, 17 of 55 plateaus of the two true-plateau cells. D97 asks the closed rounds to show the
+link full as well, by BBR's full-pipe rule read delivery against delivery
+(`Beside::note_round`):
+
+- The reading is what the association delivered over a closed round and the one before it, raw. D
+  is the same reading at the last growth.
+- Two rounds answer what the two before them offered and what the pipe let through then. So E is
+  the two pipes at the closes before over the two that the reading at the last growth answered. It
+  is never under 1, since the pipe never shrinks.
+- A growth reaches D·(1 + max((E − 1)/2, g)) (`growth_bar`, `:1237`): half the growth the pipe
+  offered since, and the grain g alone once the pipe stopped. D then takes the reading, but never
+  more than D·E, except past D·E·(1 + g), which shows D was under the pipe's delivery.
+- Short of a growth, the round stalled if the two rounds it answers offered D within g. After an
+  offer under D it counts for nothing (BBR's app-limited round).
+
+The first round answers what the stream had in flight before the probe. So the first reading is
+over the second and third rounds, and the link shows full at the fifth round's close at the
+earliest.
+
+```mermaid
+flowchart TB
+  S["a step's sample: s and lo"] --> G["J/(s + N): a proof for the low edge, and the pipe grows to msg + F·J"]
+  S --> Q{"s over the least by more than the slack?"}
+  Q -->|no| C["clean: the full judgements start again"]
+  Q -->|yes, its packet left within the pipe| F["counts: ROUND_SAMPLES over a span make a full judgement"]
+  R["a round closes"] --> N{"the delivery over two rounds reaches D·(1 + max((E − 1)/2, g))?"}
+  N -->|yes| U["a growth: D moves, the stalls start again"]
+  N -->|no, the rounds it answers offered D within g| T["a stall"]
+  N -->|no, an offer under D| A["app-limited: counts for nothing"]
+  F --> P{"PLATEAU_ROUNDS full judgements in a row, and FULL_ROUNDS stalls?"}
+  T -.->|the count| P
+  P -->|yes| E["plateau: high the full pipe's offered rate, never under the low"]
+  R --> SH["shown: the round's bytes less two messages over its span"]
+  G -.-> L["every end's low edge: the most of J/(s + N)'s best and shown"]
+  SH -.-> L
+```
+
+**Why growth against the pipe's own, and g at 3 %.** Near the link the pipe grows at most
+F_max = (least + `STANDING`)/(least + N) a round, and a delivery the pipe holds grows no faster:
+4.5 % at 150 ms with N 3 ms, 3.2 % with N at the cap, 4.0 % at 250 ms with no N and 2.7 % with N
+3 ms. The rule as first built read a round's own delivery against a fixed 4 % grain. A delivery
+still growing under 4 % a round read as stalls, and the plateau rested on the full judgements
+alone: on the harness's spread path at 154 ms with N 3.1 ms one plateau came at 0.944 C, 902 ms
+in. Relays at long leasts, P3-4's target, are where a fixed grain fails: every fixed grain is too
+coarse at one least and inside the noise at another. g (`GRAIN`, `:129`) is 2.5 times the
+reading's noise at the link. Its 90th percentile, against the link's own payload rate in rounds
+whose link was busy, is 1.20 % (94 rounds). A round's own delivery reads 2.67 %, and a
+least-squares slope over its steps 1.57 %. Replayed offline on 79 probes traced on the harness,
+`FULL_ROUNDS` at 2 refuses the 10 plateaus under the link and keeps the 59 at it: 4 at their own
+round, the rest 2.2 rounds later on average (4.0 at most), none past the deadline. It shows the
+link full in 0 of 85 rounds with room at 150 ms, 2 of 99 at 80 ms and 2 of 68 at 8 Mbit/s, none of
+them with two full judgements standing.
+
+**The stall leg's limit.** Beside a stream of big frames near the link the pipe climbs under the
+grain. On the harness's near-C cell at 150 ms it climbed 2.10 and 2.16 % a round against an F_max
+of 5.3 %: the stream's frames queue behind themselves (about 9.4 ms on average, which `STANDING`
+pays), and the best sample's queue already holds the path's noise, which s + N counts again (−0.6
+points a round, measured). There the stall leg read two stalls at rounds 6 and 7 in each of three
+runs, the delivery over two rounds at 0.88 to 0.89 C. Only the full judgements, which wait for the
+queue at the pipe to stand over the slack, kept a plateau off: two in a row never came in two of
+the runs, and in the third they came at round 11, after a round that grew 3.3 % had started the
+stalls again. So the plateau rests on both legs, and neither alone is enough: the full judgements
+alone misread a stream's own queue, the stalls alone a slow climb. `FULL_ROUNDS` and `GRAIN` stay.
+The model cannot show this: its link and its frames are deterministic and its samples carry no
+noise, so near the link its pipe climbs 2.4 to 2.9 % a round, and two stalls come only at the link
+(0.997 to 1.000 C). The harness's near-C cell carries it.
+
+**The low edge.** Every end's low edge is the best proof the probe holds (`Beside::low`): the most
+of the best carried rate over the probe's samples, J/(s + N) (O33), and `shown`, what the path was
+shown to deliver (above). Each is a rate the link carried, so their most is one, and the low edge
+only rises, and only by proof. `Beside::end` reads it once for every end: the plateau, a floor (a
+`budget`, `deadline` or `stall` end, or an event the writer saw) and a delay or loss stop alike.
+The sample kept is the least delay among a step's SACKs, the one whose SACK came back fastest, so
+where the return path spreads, its s reads short of the time J stood. Replayed on 32 true plateaus
+traced on the harness before D97, J/s passed C in 10, by at most 1.2 %, and J/(s + N) in none. On
+D97's own runs J/(s + N) read over C at 2 of 20 plateaus, 1.002 and 1.010 C (below), which O33's
+lab read rules on. With no N (`noise=none`) it is J/s. The same carried rate grows the pipe, so a probe on a noisier path grows its pipe more
+slowly.
+
+Before D97 a floor's low edge and a delay stop's were the best closed round's raw delivery
+(`Train::best`), which is no proof either way. A round's raw bytes hold the two messages its span
+cuts, so at a short least it read over C (1.001 C on the model, above; 1.003 C on the harness
+under D96). Beside a bursty stream near C its best round read under what the samples proved: 0.943
+to 0.966 C on the harness, where the same probes' J/(s + N) read 0.961 to 0.970 C. A plateau's low
+edge was J/(s + N)'s best alone, or the start rate where no sample came. `Train::best` stays the
+open train's low and its estimate's input, and is no edge of a probe beside a stream. A plateau's
+high edge is the full pipe's offered rate, never under the low. A delay or loss stop's high edge is
+the train's, the offered rate of the round or the run that pushed back, raw, kept where it passes
+the low, as before. A raw offer makes no allowance for the two messages its span cuts: O36 records
+the proven high, the offer plus two messages over its span, for its own step, red cell first.
+
+**What it costs.** On the harness (D44), each run alone on an idle host, D97 was green in 21 of 22
+runs. Each cell's runs stand beside D96's: its idle runs, every run on master for the true-plateau
+cells, and D96's record above for the link with room. Where they ran idle, D97's runs with raw
+floors stand there too: the full-pipe rule built, but a floor's low edge still the best round's raw
+delivery. A probe's stops (its rounds), its padding, its low and high edges against C, and, where
+the cell prints it, the frames' most in a probe's span against the bar:
+
+| Cell | Code | Runs | Stops (rounds a probe) | Padding a probe | Low; high | Frames' most (bar) |
+|---|---|---|---|---|---|---|
+| `a_true_plateau_beside_a_stream_reads_the_link`, 150 ms | D97 | 3, green 3 | 9 plateaus (11.8) | 175.1 kB | 0.981 to 1.002 C; 1.043 to 1.065 C | |
+| | D97, raw floors | 2, green 2 | 6 plateaus (11.0) | 161.8 kB | 0.987 to 0.992 C; 1.050 to 1.055 C | |
+| | D96 | red | 26 plateaus (4.9), 10 under 0.95 C | 69.0 kB | the 16 at the link 7.0 rounds and 104.2 kB | |
+| `…_on_a_spread_path`, 150 ms | D97 | 3, green 3 | 2 plateaus, 7 deadline ends (13.9) | 186.5 kB | 0.942 to 0.988 C; the plateaus' 1.019 and 1.028 C | |
+| | D96 | red 4 of 9 | 32 probes, 29 plateaus (6.5), 7 under 0.95 C | 89.9 kB | the 22 at the link 8.95 rounds and 126.6 kB | |
+| `the_bracket_converges_on_c`, 80 ms | D97 | 2, green 2 | 5 plateaus (9.0) | 83.0 kB | 0.927 to 0.992 C; 1.034 to 1.104 C | |
+| | D96 | 2, green 2 | 6 plateaus (5.0) | 43.8 kB | 0.938 to 1.012 C; 1.047 to 1.133 C | |
+| 150 ms | D97 | 2, green 2 | 2 plateaus (10.0) | 148.2 kB | 0.990 and 0.998 C; 1.053 and 1.061 C | |
+| | D97, raw floors | 2, green 2 | 2 plateaus (13.0) | 193.8 kB | 1.003 C; 1.066 and 1.067 C | |
+| | D96 | 1, green | 1 plateau (7) | 111.6 kB | 1.001 C; 1.069 C | |
+| `a_frames_delay_during_a_probe`, 80 ms | D97 | 1, green | 1 plateau (10) | 97.2 kB | 0.996 C; 1.110 C | 93.2 ms (101.0) |
+| | D97, raw floors | 1, green | 1 plateau (10) | 94.8 kB | 0.991 C; 1.105 C | 93.5 ms (101.2) |
+| 150 ms | D97 | 1, green | 1 plateau (11) | 171.6 kB | 1.010 C; 1.074 C | 166.4 ms (171.1) |
+| | D97, raw floors | 1, green | 1 plateau (12) | 178.8 kB | 0.998 C; 1.061 C | 166.3 ms (171.3) |
+| | D96 | 3, green 3 | 3 plateaus (6.3) | 88.4 kB | 0.953 to 0.996 C; 1.018 to 1.064 C | 164.8 to 167.5 ms (171.0 to 171.5) |
+| `a_probe_beside_a_stream_near_c_reads_the_link`, 150 ms | D97 | 6, green 5 | 6 budget ends (11.8) | 318.6 kB | 0.950 to 0.975 C; none | 162.9 to 164.9 ms (168.4 to 168.5) |
+| | D97, raw floors | 2, green 1 | 2 budget ends (12) | 317.4 kB | 0.943 and 0.966 C raw; none | 165.5 and 167.3 ms (168.4 and 168.6) |
+| | D96 | 1, green | 1 budget end (10) | 319.2 kB | 0.968 C raw; none | 166.2 ms (168.5) |
+| 80 ms | D97 | 2, green 2 | 2 budget ends (11) | 192.0 kB | 0.970 and 0.994 C; none | 92.8 and 95.5 ms (98.1 and 98.2) |
+| `a_probe_with_room_reads_past_its_start_on_a_spread_path`, 80 ms | D97 | 2, green 2 | 4 budget ends (13) | 270.3 kB | 0.633 to 0.659 C; none | |
+| | D97, raw floors | 2, green 2 | 4 budget ends (13) | 270.3 kB | 0.630 to 0.658 C raw; none | |
+| | D96 | 2, green 2 | budget ends | | 0.725 and 0.786 C raw; none | |
+
+No plateau came under 0.95 C on D97, where D96 had 17 of 55 on the two true-plateau cells. Every
+end's low edge was the probe's proof: J/(s + N)'s best in 37 of the 39 ends and `shown` in 2,
+where the best round's raw delivery read over C in 10 of them, up to 1.012 C. J/(s + N) itself read
+over C at 2 of the 20 plateaus, 1.002 and 1.010 C, with N at 1.42 and 1.31 ms (O33's lab read
+rules on it). The frames' most stayed under the bar in every probe's span.
+
+The delay is D97's cost. A true plateau on the plain cell takes 11.8 rounds and 175.1 kB of
+padding, against D96's 7.0 rounds and 104.2 kB and the fixed grain's 11.0 rounds and 157.4 kB.
+Over D97's 20 plateaus a probe took 10.95 rounds and 144.8 kB: the second full judgement came at
+round 11.55 on average and the second stall at 10.55, and the full judgements were the slower leg
+in 14 of the 20. Probes that ended on the budget or the deadline with no high edge: near C 8 of 8,
+the spread true-plateau cell 7 of 9, the link with room 4 of 4 (where it is expected), and none of
+the other cells'. On the link with room the floors read 0.633 to 0.659 C, where D96's read 0.725
+and 0.786 C raw: with N at 3.0 to 3.6 ms there, s + N slows the pipe's growth.
+
+**Near C at 150 ms: the floor is a proof, and its reach falls short one run in six.** Each probe
+ended on its budget with a floor, 6 runs of 6, and none plateaued. The floors, each J/(s + N)'s
+best: 0.975, 0.951, 0.950, 0.969, 0.964 and 0.969 C, mean 0.963 C. The third is the cell's one
+red run: 12 rounds, no full judgement standing and two stalls, its low edge 928,207 B/s. It prints
+0.950 C and sits 132 B/s (0.013 % of C) under the cell's bar; `shown` read 0.933 C and the raw
+round 0.948 C, both under the proof. The edge is right; the climb's reach fell short. The floors
+spread around the bar, about one run in six under it, by under 0.1 %. The reach is what the stall
+leg's limit (above) measured: the stream's own queue and N counted twice hold the climb to about
+2.1 % a round, against an F_max of 5.3 %. O35 settles N's part with the lab read's N. Under
+`follow`, P3-4 carries the session past a floor: a floor that raised the low keeps its want, so the
+next probe climbs from it. D97's harness is accepted with near C at 150 ms at 5 of 6, the miss
+recorded, and the cell and its bar stay as they are. In a later harness batch a near-C floor at
+150 ms under 0.95 C is red until it is attributed. It counts as this reach only where its low is
+the probe's proof, at or over D97's least floor here (928,207 B/s), and every other condition
+holds; a floor under that is a regression.
+
+**Why the budget ends a probe there.** The padding budget is unchanged. It plans each pipe at F
+for a sample that stood one message over the least (`padding_budget`,
+`agents/roomlerd/src/media_train/beside.rs:1283`), with neither the stream's own queue nor N. So
+beside a stream of big frames near the link the climb spends it before the link shows full: 318.0
+to 319.2 kB at 150 ms. A budget planned at the climb's own growth would raise every probe's: N alone
+makes 9 pipes, 390 to 399 kB at 150 ms, 22 to 25 % more. A longer probe would also spend the
+frames' margin under their bar, 1.3 ms at its thinnest on the harness, for one cell. And at 250 ms
+the deadline stops the climb first, so no budget reaches the link there. A probe near the link at
+a relay least ends on its budget by design, with a proven floor.
+
+**Unchanged:** the open train (`Train`, its estimate, its best round, `Train::standing`), the pipe
+and its bound (D95), `PLATEAU_ROUNDS`, `ROUND_SAMPLES`, `STANDING`, `DEADLINE`, the padding budget,
+the frames' bar, a push-back's high edge, θ, D96's N and the slack's form, the most of one message
+and N.
+
+**What runs by default.** D97 has no switch of its own: it lives in P3-3's probes, whose kill is
+`path_probe=open`. Under `path_probe=off`, the default, and under `open`, no probe session starts
+(D96's "What runs by default", above), and nothing of D97 runs.
+
+| Test | Shows |
+|---|---|
+| `media_train::beside::machine::the_slack_holds_one_message_at_the_link_whatever_the_estimate_reads` | red first: with the estimate at 1.33 C and N under a message, samples within one message at the link are clean, and no plateau comes |
+| `…::the_slack_s_message_is_timed_at_the_path_s_shown_delivery` | the message at the stream's shown delivery (4,846 µs at 247,600 B/s, where the held rate read 1.2 ms); a round's shown delivery lifts it, and a lower one lowers nothing |
+| `…::a_round_read_over_the_link_shows_the_link_at_most` | rounds that read 1.12 C raw show the link at most: the slack stays one message at it |
+| `…::with_nothing_shown_no_sample_judges_full_until_a_round_shows_a_delivery` | beside a still screen no sample counts until the first round closes, and the plateau still comes |
+| `…::a_plateau_waits_for_the_delivery_to_stop_growing` | no plateau while each round delivers 5 % more, nor where a stream short of offer stops it growing |
+| `…::a_plateau_comes_once_the_delivery_stops_growing` | a true plateau at the second full judgement where the delivery never grows, at the third where it grows 5 % a round for eight rounds. Those rounds show at most 766,450 B/s, under the full pipe's offer of 1,163,398 B/s, as a link's do: rounds of twice the bytes showed 1,652,900 B/s, a delivery over the offer, and once every end's low edge read what the rounds showed, the bracket closed on it. So the readings are halved, and every asserted number is kept |
+| `…::a_sample_s_carried_rate_counts_the_path_s_noise` | J/(s + N) for the low edge and the pipe, J/s with no N, the cap with N over it |
+| `…::a_link_with_room_is_never_shown_full_while_its_pipe_grows` | on the noisy paths (`NOISY_PATHS`, `agents/roomlerd/src/media_train/beside/machine.rs:2389`), a stream at 0.5 and 0.7 of the link: no round under 0.95 C stalls twice in a row, and no plateau under 0.95 C |
+| `…::a_full_link_is_shown_full_within_three_rounds_of_its_pipe_s_stop` | at 0.8 and 0.9 of the link: shown full from the third round after the pipe's last growth of 2 % or more, and the probe ends at the link |
+| `…::a_least_shorter_than_the_frame_interval_still_reads_the_link` | 8 Mbit/s at 20 ms, 30 frames a second at 0.7 C: the plateau in round 6, 191 ms in, low 0.99 C and high 1.42 C |
+| `…::a_probe_s_low_edge_is_the_best_proof_it_holds_at_every_end` | red first: at the budget, deadline, stall, viewer, loss, delay and plateau ends, on a link shown full at C and on one whose samples prove 0.944 C, the low edge is the most of J/(s + N)'s best and `shown`, never a round's raw delivery (1.12 C) and never over C |
+| `media_probe::session::harness::a_true_plateau_beside_a_stream_reads_the_link`, `…_on_a_spread_path` | ignored, a measurement (D44), red first: every plateau's high edge at 0.95 C or over. On master red, 17 of 55 plateaus under it; with D97 green 3 of 3 and 3 of 3, none of 11 under it (above) |
 
 ## Path numbers and their provenance (FR-148 P0) — how each was obtained, and how old it is
 
@@ -8644,7 +8872,7 @@ still counts: it came whole off the wire, though the order drops it
 ([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)).
 The worker's stats carry the pair on a framed session alone (`rc-dc-worker.ts:483`), and `rc:decodestat`
 carries it as `kf` when it is two non-negative integers (`decodeStatWireMessage`,
-`ui/src/composables/useRemoteControl.ts:2671`). The agent keeps the newest under `shadow` and `on`, and
+`ui/src/composables/useRemoteControl.ts:2693`). The agent keeps the newest under `shadow` and `on`, and
 a report without it leaves the last in place.
 
 **How P4b-5 read O20.** At a session's last line, `kf_written.1 − viewer_kf.1`, less the key frames

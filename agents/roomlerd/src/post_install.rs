@@ -3980,10 +3980,20 @@ mod tests {
         );
     }
 
+    /// #4889 — how long a note waits for the record's lock in a test that is not
+    /// about that wait: long enough that only a hang fails it. The module's other
+    /// tests write records of their own under the same process-wide lock, on
+    /// parallel threads, and on a loaded host one held it past
+    /// [`CONSOLE_NOTE_WAIT`]: the note gave up, and the test of what it writes
+    /// failed.
+    const TEST_NOTE_WAIT: Duration = Duration::from_secs(30);
+
     /// #4302 — the handler's note lands in the record on disk: after a note the
     /// watcher already wrote, before or after the verdict as the record stands.
     /// A log-off leaves the record as it was, and with no record nothing is
-    /// written.
+    /// written. Each note waits [`TEST_NOTE_WAIT`] for the lock, so a `false` is
+    /// the event's or the record's own, never a busy lock's: the handler's bound
+    /// has a test of its own.
     #[test]
     fn a_console_stop_is_noted_in_the_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -3996,15 +4006,11 @@ mod tests {
         assert!(!note_console_event_at(
             &path,
             CTRL_LOGOFF_EVENT,
-            CONSOLE_NOTE_WAIT
+            TEST_NOTE_WAIT
         ));
         assert_eq!(read_outcome_at(&path).unwrap(), waiting);
 
-        assert!(note_console_event_at(
-            &path,
-            CTRL_C_EVENT,
-            CONSOLE_NOTE_WAIT
-        ));
+        assert!(note_console_event_at(&path, CTRL_C_EVENT, TEST_NOTE_WAIT));
         let o = read_outcome_at(&path).unwrap();
         assert_eq!(o.status, InstallStatus::InProgress);
         assert_eq!(
@@ -4018,7 +4024,7 @@ mod tests {
         assert!(note_console_event_at(
             &path,
             CTRL_CLOSE_EVENT,
-            CONSOLE_NOTE_WAIT
+            TEST_NOTE_WAIT
         ));
         let o = read_outcome_at(&path).unwrap();
         assert_eq!(o.status, InstallStatus::SucceededVerified);
@@ -4026,12 +4032,41 @@ mod tests {
         assert_eq!(names_in(dir.path()), ["last-install.json"]);
 
         let none = dir.path().join("absent").join("last-install.json");
-        assert!(!note_console_event_at(
-            &none,
-            CTRL_C_EVENT,
-            CONSOLE_NOTE_WAIT
-        ));
+        assert!(!note_console_event_at(&none, CTRL_C_EVENT, TEST_NOTE_WAIT));
         assert!(!none.exists());
+    }
+
+    /// #4302, #4889 — the handler's bound: while another thread holds the
+    /// record's lock, a note with [`CONSOLE_NOTE_WAIT`] gives up once that wait is
+    /// over, and the record stays as it was. The holder lets go once the note has
+    /// returned, or after [`TEST_NOTE_WAIT`], so a note that never gives up fails
+    /// here instead of hanging.
+    #[test]
+    fn a_console_note_gives_up_while_another_thread_holds_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last-install.json");
+        let waiting = unreported("agent-v0.4.300", 1000);
+        write_outcome_at(&path, &waiting).unwrap();
+
+        let (noted, took) = std::thread::scope(|s| {
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            s.spawn(move || {
+                let _held = record_lock();
+                held_tx.send(()).unwrap();
+                let _ = done_rx.recv_timeout(TEST_NOTE_WAIT);
+            });
+            held_rx.recv().unwrap();
+            let start = Instant::now();
+            let noted = note_console_event_at(&path, CTRL_C_EVENT, CONSOLE_NOTE_WAIT);
+            let took = start.elapsed();
+            drop(done_tx);
+            (noted, took)
+        });
+        assert!(!noted, "noted while another thread held the record");
+        assert!(took >= CONSOLE_NOTE_WAIT, "gave up after {took:?}");
+        assert_eq!(read_outcome_at(&path).unwrap(), waiting);
+        assert_eq!(names_in(dir.path()), ["last-install.json"]);
     }
 
     /// #4302 — a settled record keeps the note its watcher wrote, first, on both

@@ -898,9 +898,9 @@ writer busy. The rule was written before the counted runs, and it and every run 
 notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11065`) was lost, and nothing the agent
 sent on the control channel after it was read. On this guest a locked session sends no video.
 The viewer's media watchdog spares only an agent that said it cannot capture or that it waits
-(`ui/src/composables/useRemoteControl.ts:5893`), and no such word could arrive. So it asked
-for a keyframe 6 s after the last picture and built a new connection at 10 s (`:323-325`,
-`:684-686`): 15.5 s after the lock. The new connection showed "Host locked".
+(`ui/src/composables/useRemoteControl.ts:5968`), and no such word could arrive. So it asked
+for a keyframe 6 s after the last picture and built a new connection at 10 s (`:345-347`,
+`:706-708`): 15.5 s after the lock. The new connection showed "Host locked".
 
 **The defect needs three things at once**, which is why it was rare, and why a one-way test
 never shows it:
@@ -908,7 +908,7 @@ never shows it:
 | Condition | Why | Anchor |
 |---|---|---|
 | the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4390`, `:5370`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2642` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7401`, `:2256`, `agents/roomlerd/src/peer.rs:11730`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7556`, `:2278`, `agents/roomlerd/src/peer.rs:11730`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
 | the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1572`, `:6404`, `agents/roomlerd/src/lock_state.rs:1261` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
@@ -2317,6 +2317,15 @@ Locked by lib tests, each shown red with a one-line negative control:
    again, the device is taken out of every live policy's subjects and targets
    before its row comes back, because it comes back as a new device (#3627). A
    policy left naming nobody grants nothing and stays in the list to edit.
+   A destination host longer than 255 bytes is refused `acl_denied`, `destination host
+   longer than 255 bytes`, before any policy is matched, for TCP and UDP and from every
+   origin (`MAX_HOST_BYTES`, `crates/tunnel-core/src/policy.rs:207`, in
+   `check_forward_request`, `:272`), and a pass that decides a live flow
+   again applies the same rule: no name a resolver can resolve is that long, so each
+   flow the gate admits fits the flow table
+   ([below](#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)). Held by
+   `policy::tests::a_host_longer_than_the_bound_is_refused_and_one_of_the_bound_is_decided_as_before`
+   (`crates/tunnel-core/src/policy.rs:1525`).
 2. **Agent-local `forward_acl`** (config.toml): the exit machine's own last word —
    it survives a compromised server. Empty-but-enabled means "trust the server".
 
@@ -2456,10 +2465,11 @@ table holds at most 4096 flows of one session (`MAX_FLOWS_PER_SESSION`,
 `crates/tunnel-core/src/live_flows.rs:36`) and 262,144 in all (`MAX_FLOWS_PER_POD`,
 `flows.rs:80`). A flow past either bound is admitted as the gate decided and is not
 recorded, so no pass ends it: a session's bound is said once in a WARN (`flows.rs:246`),
-and the pod's at most once a minute (`:275`). A flow whose destination host is longer
-than 255 bytes, longer than any DNS name, is not recorded either and goes on as the gate
-decided (`MAX_HOST_BYTES`, `flows.rs:86`, looked at in `Flows::record`, `:223`), with a
-WARN at most once a minute (`:292`).
+and the pod's at most once a minute (`:275`). Every flow the gate admits fits the
+table's host bound, 255 bytes, since the gate refuses a longer destination host
+([above](#policy--two-independent-gates)); the table looks at the bound as well
+(`MAX_HOST_BYTES`, `flows.rs:86`, looked at in `Flows::record`, `:223`), with a WARN at
+most once a minute (`:292`).
 
 **The decision** (`decide`, `crates/modules/network/src/flows.rs:813`) reads durable
 state alone, each read on the primary whatever the connection string prefers, and
@@ -2470,7 +2480,7 @@ each once per pass (`Reads`, `flows.rs:606`):
 | a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:564`) |
 | a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:646`) |
 | the exit's row | the row is gone, deleted or quarantined | the devices' read above |
-| the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:220`) refuses the flow: no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
+| the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:230`) refuses the flow: its host is longer than 255 bytes, or no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
 | the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:879`) |
 | the owner's membership of that org, only when a live policy names the owner | as the row above: a `UserId` subject matches the owner only while a member ([above](#who-a-forward-is-matched-as-3635)) | `is_member_on_the_primary` |
 
@@ -2624,14 +2634,14 @@ does not depend on it.
 | `…::an_exit_without_the_word_is_sent_nothing` (`:408`) | an exit without `tunnel-flow-end` is sent nothing, and is counted once at each pass that refuses the flow, while the device origin, which has it, is sent its end once |
 | `…::with_the_switch_off_nothing_ends` (`:456`) | with `rc.device_access_ends` off, no flow is recorded and none ends, while the removal refuses the person's next forward |
 | `…::a_removal_closes_the_connection_the_holders_grant_admitted_and_no_other` (`:489`) | both devices' own signalling loops, over quic-v1: the connection a grant naming the owner admitted closes within 10 s of the removal, and one a grant to the device admits carries bytes on |
-| `flows::tests` (`crates/modules/network/src/flows/tests.rs:392`) | the table on each close path, its bounds and its host bound, a pass's scope and the sweep, which keeps a kept session's flows while its exit is away; the decision's outcomes, each read once per pass, a read that fails and its one WARN a pass; the subject the gate and a pass build alike, for each kind of subject; the end sent once per connection to the exit and a device origin, an exit without the verb, a device away; a report taken only from a kept session's exit, bounded, and decided by the gate |
+| `flows::tests` (`crates/modules/network/src/flows/tests.rs:392`) | the table on each close path, its bounds and its host bound, a pass's scope and the sweep, which keeps a kept session's flows while its exit is away; the decision's outcomes, each read once per pass, a read that fails and its one WARN a pass; the subject the gate and a pass build alike, for each kind of subject; a host longer than the bound refused by the gate and ended by a pass alike, TCP and UDP, and one of the bound admitted by both (`the_gate_and_a_pass_refuse_a_host_longer_than_the_bound_alike`, `:1401`); the end sent once per connection to the exit and a device origin, an exit without the verb, a device away; a report taken only from a kept session's exit, bounded, and decided by the gate |
 | `hub::access::tests::a_flow_is_told_once_per_connection` (`crates/modules/fleet/src/hub/access.rs:695`), `…::a_flow_whose_send_failed_is_told_at_the_next_pass` (`:768`) | the connection's memory of the flows it was told |
 | `dao::agent::tests::an_access_pass_reads_a_forwards_devices_on_the_primary`, `dao::tunnel_client::tests::an_access_pass_reads_a_forwards_tunnel_client_on_the_primary`, `dao::tenant::tests::an_access_pass_reads_a_membership_on_the_primary`, `dao::tunnel_policy::tests::an_access_pass_reads_an_orgs_policies_on_the_primary` | each of the pass's reads goes to the primary under a connection string that prefers otherwise |
 | `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2356`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4351`, `:4414`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
 | `udp::tests::an_origins_dc_udp_flow_ends_at_the_servers_end`, `…::an_origins_quic_udp_flow_ends_at_the_servers_end` (`crates/tunnel-core/src/udp.rs:685`, `:728`) | an origin's UDP flow ends at the server's end, with `server_terminated`, on both data planes |
-| `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:805`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
-| `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1055`, `:1150`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |
-| `tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed`, `…::a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1421`, `:1553`) | on webrtc-dc-v1, a flow whose end comes after its dial, while its handler waits for the pool, is refused when the pool opens and never accepted, and the TCP connection it dialed closes, while a flow not ended is accepted |
+| `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:985`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
+| `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1235`, `:1330`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |
+| `tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed`, `…::a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1601`, `:1733`) | on webrtc-dc-v1, a flow whose end comes after its dial, while its handler waits for the pool, is refused when the pool opens and never accepted, and the TCP connection it dialed closes, while a flow not ended is accepted |
 | `signaling::announce_tests::the_flow_end_word_follows_the_switch`, `…::a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off` (`agents/roomlerd/src/signaling.rs:15385`, `:15426`), `signaling::tests::tunnel_keep::a_resumed_session_that_goes_on_is_answered_with_its_exit_flows` (`:14071`) | the verb and its switch; the arm; the report after `rc:tunnel.resumed` |
 
 ### A retired agent-session grant is refused (FR-137)
