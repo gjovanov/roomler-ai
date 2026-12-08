@@ -2962,7 +2962,7 @@ from the top. A proven rate stays proven.
 ([`gate.rs:115`](../agents/roomlerd/src/capture/gate.rs#L115)), without which
 every Windows session ran at about 58 fps. An NVENC session holds the GPU clock
 pin, graphics and memory, from the moment the grant wants the rate
-([`gpu_clock.rs:506`](../agents/roomlerd/src/gpu_clock.rs#L506),
+([`gpu_clock.rs:534`](../agents/roomlerd/src/gpu_clock.rs#L534),
 [`peer.rs:8996`](../agents/roomlerd/src/peer.rs#L8996)). Under an encoder-only
 load the driver otherwise drops the memory clock, and NVENC's time per frame
 doubles.
@@ -4713,7 +4713,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   has an enrollment SYSTEM may run, the service host keeps its worker on the waiting arm: the signed-in person's
   own enrollment, as that person. A machine config that went missing beside its `config.toml.prev` ends that
   wait only when the copy passes every check the config itself would, as found and as it is, and holds an
-  enrollment ([`read_machine_copy`, `machine_tree.rs:1582`](../crates/agent-core/src/machine_tree.rs#L1582)).
+  enrollment ([`read_machine_copy`, `machine_tree.rs:1590`](../crates/agent-core/src/machine_tree.rs#L1590)).
   While only the copy is there, the repair leaves the tree as it found it unless the copy, the machine folder and
   its keys were the machine's as found. The order is the SYSTEM worker's ladder: the machine config, then the
   SYSTEM profile's own config, then the copy. The host asks that function third
@@ -4723,7 +4723,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   and logs why once.
 - **On a machine-wide install the keys share the machine config's check** (#3609). `peer-auth\` and each
   `<tenant>.json` and `<tenant>.controllers.json` the daemon loads are repaired to SYSTEM and Administrators
-  alone and checked with the config ([`repair`, `machine_tree.rs:848`](../crates/agent-core/src/machine_tree.rs#L848)),
+  alone and checked with the config ([`repair`, `machine_tree.rs:856`](../crates/agent-core/src/machine_tree.rs#L856)),
   so a key file another account owns keeps the service from running that enrollment as SYSTEM until it is
   fixed. Any other file in the folder (a backup, a temporary file) is neither repaired nor checked. #3666:
   outside a save the repair seals the keys folder and a key file only when they, with the rest of the tree, were the
@@ -4740,7 +4740,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
 - **Any other config an elevated or SYSTEM daemon runs, it seals itself.** On Windows, a daemon that runs
   elevated or as SYSTEM with a config outside the machine folder keeps `peer-auth\` sealed to SYSTEM and
   Administrators: owner Administrators, protected, nothing inherited, and every file read and written by handle
-  ([`seal`, `peer_auth.rs:1396`](../agents/roomlerd/src/peer_auth.rs#L1396)).
+  ([`seal`, `peer_auth.rs:1403`](../agents/roomlerd/src/peer_auth.rs#L1403)).
 
   | Who decides | Rule |
   |---|---|
@@ -9678,7 +9678,7 @@ is silent while it waits.
   a power loss could persist a NUL-filled file that no parser reads; one
   was seen, skipped at every start for two weeks. A sidecar that does
   not parse is now moved once into `crashes/malformed/`
-  (`crash_recorder.rs:726`), so it is kept but not re-warned.
+  (`crash_recorder.rs:729`), so it is kept but not re-warned.
 
 **What the first named stall found** (#2551). The first stall to name
 its stage came on 2026-10-22, under 0.4.151, and read
@@ -9749,7 +9749,7 @@ sequenceDiagram
 | The pump-stall exit records the same evidence, and now also drops its routes first | `force_exit_on_stall`, `watchdog.rs:826` |
 | The evidence runs on a thread of its own, for at most 10 s. Whatever the stuck threads hold (the pump lock, the log writer, a filesystem) can delay the exit by that much, never stop it | `leave_stall_evidence` `:774`, `within` `:811` |
 | Each pump's age and stage, read with `try_lock`: the thread that holds the pump lock may be one of the stuck ones | `pump_ages_now` `:441` |
-| Every thread's stack, read from outside the stuck code: `/usr/bin/sample` on macOS, `/proc/self/task` on Linux, nothing on Windows yet | `thread_dump::capture`, `agents/roomlerd/src/thread_dump.rs:63` |
+| Every thread's stack, read from outside the stuck code: `/usr/bin/sample` on macOS, `/proc/self/task` on Linux, nothing on Windows yet | `thread_dump::capture`, `agents/roomlerd/src/thread_dump.rs:67` |
 | Condensed per thread to the leaf end of its heaviest path, 16 frames, with identical stacks folded and a 24 KiB cap | `condense_sample` `:191`, `condense_procfs` `:412` |
 | Written after the log tail, because the 64 KiB envelope trims from the oldest log line, so the stacks survive whole | `record_with_appendix`, `crates/agent-core/src/crash_recorder.rs:150` |
 | The whole report stays beside the log as `stall-<unix>-<pid>.threads.txt`, the newest 3 | `FULL_REPORTS_KEPT`, `thread_dump.rs:46` |

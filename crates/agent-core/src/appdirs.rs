@@ -1014,21 +1014,21 @@ pub fn migrate_legacy_trees(
             None => {
                 if let Some((old, _)) = pairs.iter().find(|(o, _)| o.exists()) {
                     notes.push(match own_profile {
-                            _ if installer_step => in_an_installer_step(old),
-                            Some(profile) => format!(
-                                "legacy tree left in place: {} is not in this account's own profile {}",
-                                folders
-                                    .iter()
-                                    .find(|f| !in_folder(f, profile))
-                                    .unwrap_or(old)
-                                    .display(),
-                                profile.display()
-                            ),
-                            None => format!(
-                                "legacy tree left in place: {} (the system names no profile for this account)",
-                                old.display()
-                            ),
-                        });
+                        _ if installer_step => in_an_installer_step(old),
+                        Some(profile) => format!(
+                            "legacy tree left in place: {} is not in this account's own profile {}",
+                            folders
+                                .iter()
+                                .find(|f| !in_folder(f, profile))
+                                .unwrap_or(old)
+                                .display(),
+                            profile.display()
+                        ),
+                        None => format!(
+                            "legacy tree left in place: {} (the system names no profile for this account)",
+                            old.display()
+                        ),
+                    });
                 }
             }
         }

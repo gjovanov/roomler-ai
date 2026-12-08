@@ -4215,11 +4215,11 @@ pub fn describe_denied(path: &std::path::Path, reason: &str) -> String {
 
 /// #3609 — what to tell the person about a machine-global config that is not
 /// private to the computer's administrators ([`MergeBase::NotPrivate`]): it is
-/// set aside, and the enrollment is written fresh in its place.
+/// not carried over, and the enrollment is written fresh in its place.
 pub fn describe_not_private(path: &std::path::Path, reason: &str) -> String {
     format!(
-        "{} is set aside, because {reason}: a config that is not private to this computer's \
-         administrators is never carried over. A fresh config is written in its place, and this \
+        "{} is not carried over, because {reason}: a config that is not private to this \
+         computer's administrators never is. A fresh config is written in its place, and this \
          device's earlier settings (its private network, routes, lock policy …) do not carry over.",
         path.display()
     )

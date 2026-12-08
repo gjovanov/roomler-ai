@@ -165,6 +165,9 @@ the managed-role reconcile: `docs/permissions.md`. The rules that bind new code:
   (FR-145): each folder opened below the handle above it, never through a link, its
   final path checked; what it makes sealed when made; a write is a fresh file renamed in
   by handle; a removal deletes what the same walk opened. Never check a path, then act on it.
+  ⚠️ `machine_folder_gate` (a test in `crates/agent-core`) fails on a new write by path in
+  the machine folder; one that must stay by path gets a `BY_PATH` row naming its file, its
+  function, its writes and its reason, never a folder or a module (FR-145 D8).
   The agent's copy of this line is in `networking.md`, which loads with agent code.
 - **Push endpoints are SSRF-validated at subscribe time** — the server POSTs to a
   browser-supplied URL from inside the cluster on every fan-out.
