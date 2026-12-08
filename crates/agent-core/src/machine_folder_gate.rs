@@ -52,14 +52,20 @@
 //! covers a folder or a module. A failure names the file, the line and the
 //! way out. The gate prints its rows' count by reason on every run.
 //!
+//! **A glob import** (`use std::fs::*`, `use tempfile::*`) of a module whose
+//! writes the gate knows by their names ([`hides_writes`]) hides those
+//! names, so in a product build it fails the gate on its own, in any form,
+//! naming its line: import the names.
+//!
 //! **What it does not see**: a function its caller hands a machine-folder
 //! path that no row names (the rows name every such function known); a path
 //! that reaches a write through a method (`tree.folder()`: a parser does not
 //! know a receiver's type) or through a helper of a helper that is not a
 //! function returning a path; a write by a method whose name many types
 //! share (`open`, `create`) on an `OpenOptions` or a `DirBuilder` made in
-//! another function; and a process the roots do not link, such as the tray,
-//! which runs as the signed-in person.
+//! another function; a glob import that a macro builds from its input; and a
+//! process the roots do not link, such as the tray, which runs as the
+//! signed-in person.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -754,6 +760,15 @@ impl Imports {
             fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
                 self.0.tree(&i.tree, &mut Vec::new());
             }
+            // `extern crate tempfile as t;` renames a crate as `use … as`
+            // renames an item.
+            fn visit_item_extern_crate(&mut self, i: &'ast syn::ItemExternCrate) {
+                if let Some((_, alias)) = &i.rename {
+                    self.0
+                        .renamed
+                        .insert(alias.to_string(), i.ident.to_string());
+                }
+            }
         }
         let mut uses = Uses(Imports::default());
         uses.visit_file(file);
@@ -1393,6 +1408,207 @@ fn unmatched(
     lines
 }
 
+/// Whether the gate knows the writes by path of the module `module` by
+/// their names: `fs` ([`FS_WRITES`], `std`'s and `tokio`'s) and each module
+/// of [`TYPE_WRITES`] (`tempfile`, tracing-appender's `rolling`). A glob
+/// import of one hides those names from it.
+fn hides_writes(module: &str) -> bool {
+    module == "fs"
+        || TYPE_WRITES
+            .iter()
+            .any(|(of, _)| *of == module && of.starts_with(char::is_lowercase))
+}
+
+/// The glob imports of one file (`use m::*`), in order: the path each names
+/// as written, and whether a Windows product build compiles it. A `use` in a
+/// macro's arguments counts too.
+#[derive(Default)]
+struct Globs {
+    left_out: usize,
+    found: Vec<(Vec<String>, bool)>,
+}
+
+impl Globs {
+    /// `f` inside something with `attrs`, left out when they say so.
+    fn within(&mut self, attrs: &[syn::Attribute], f: impl FnOnce(&mut Self)) {
+        let out = usize::from(!product(attrs));
+        self.left_out += out;
+        f(self);
+        self.left_out -= out;
+    }
+
+    fn tree(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                self.tree(&p.tree, prefix);
+                prefix.pop();
+            }
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| self.tree(t, prefix)),
+            syn::UseTree::Glob(_) => self.found.push((prefix.clone(), self.left_out == 0)),
+            syn::UseTree::Name(_) | syn::UseTree::Rename(_) => {}
+        }
+    }
+
+    /// The `use` items written in a macro's arguments.
+    fn tokens(&mut self, tokens: TokenStream) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while at < trees.len() {
+            if let TokenTree::Group(group) = &trees[at] {
+                self.tokens(group.stream());
+            } else if matches!(&trees[at], TokenTree::Ident(word) if word == "use")
+                && let Some(end) = trees[at..]
+                    .iter()
+                    .position(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ';'))
+                && let Ok(item) =
+                    syn::parse2::<syn::ItemUse>(trees[at..=at + end].iter().cloned().collect())
+            {
+                self.tree(&item.tree, &mut Vec::new());
+                at += end;
+            }
+            at += 1;
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Globs {
+    fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
+        self.within(&i.attrs, |globs| globs.tree(&i.tree, &mut Vec::new()));
+    }
+    fn visit_macro(&mut self, i: &'ast syn::Macro) {
+        self.tokens(i.tokens.clone());
+    }
+    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        self.within(&i.attrs, |globs| visit::visit_item_mod(globs, i));
+    }
+    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+        self.within(&i.attrs, |globs| visit::visit_item_fn(globs, i));
+    }
+    fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
+        self.within(&i.attrs, |globs| visit::visit_impl_item_fn(globs, i));
+    }
+    fn visit_trait_item_fn(&mut self, i: &'ast syn::TraitItemFn) {
+        self.within(&i.attrs, |globs| visit::visit_trait_item_fn(globs, i));
+    }
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        self.within(&i.attrs, |globs| visit::visit_item_impl(globs, i));
+    }
+    fn visit_item_trait(&mut self, i: &'ast syn::ItemTrait) {
+        self.within(&i.attrs, |globs| visit::visit_item_trait(globs, i));
+    }
+    fn visit_item_macro(&mut self, i: &'ast syn::ItemMacro) {
+        self.within(&i.attrs, |globs| visit::visit_item_macro(globs, i));
+    }
+    fn visit_stmt_macro(&mut self, i: &'ast syn::StmtMacro) {
+        self.within(&i.attrs, |globs| visit::visit_stmt_macro(globs, i));
+    }
+}
+
+/// The lines of the glob imports of `module` (its last name as written:
+/// `fs` for `std::fs::*`, `std::{fs::*}` and `std::fs::{self, *}`) in
+/// `text`, in order: the line of each one's `*`, outside a `//` comment. Read
+/// from the text, as [`line_of`] reads a call's.
+fn glob_lines(text: &str, module: &str) -> Vec<usize> {
+    // The code, each character with its line; a `//` comment left out, and
+    // the end of each line a space.
+    let code: Vec<(usize, char)> = text
+        .lines()
+        .enumerate()
+        .flat_map(|(at, line)| {
+            let line = line.split_once("//").map_or(line, |(code, _)| code);
+            line.chars().chain([' ']).map(move |c| (at + 1, c))
+        })
+        .collect();
+    let char_at = |i: usize| code[i].1;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // The last character before `i`, and the first after it, that is not
+    // white space.
+    let before = |i: usize| (0..i).rev().find(|&j| !char_at(j).is_whitespace());
+    let after = |i: usize| (i + 1..code.len()).find(|&j| !char_at(j).is_whitespace());
+    // The name before the `::` whose second `:` is at `i`.
+    let named = |i: usize| -> Option<String> {
+        if i == 0 || char_at(i) != ':' || char_at(i - 1) != ':' {
+            return None;
+        }
+        let end = before(i - 1).filter(|&j| word(char_at(j)))?;
+        let start = (0..=end).rev().take_while(|&j| word(char_at(j))).last()?;
+        Some(code[start..=end].iter().map(|&(_, c)| c).collect())
+    };
+    let mut lines = Vec::new();
+    for (i, &(line, c)) in code.iter().enumerate() {
+        if c != '*' || !after(i).is_some_and(|j| matches!(char_at(j), ';' | ',' | '}')) {
+            continue;
+        }
+        let Some(last) = before(i) else {
+            continue;
+        };
+        let name = match char_at(last) {
+            // `m::*`.
+            ':' => named(last),
+            // A `*` in a group: the group's `m::{`.
+            '{' | ',' => {
+                let mut depth = 0usize;
+                let mut open = None;
+                for j in (0..=last).rev() {
+                    match char_at(j) {
+                        '}' => depth += 1,
+                        '{' if depth == 0 => {
+                            open = Some(j);
+                            break;
+                        }
+                        '{' => depth -= 1,
+                        ';' => break,
+                        _ => {}
+                    }
+                }
+                open.and_then(before).and_then(named)
+            }
+            _ => None,
+        };
+        if name.as_deref() == Some(module) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Each glob import, in a Windows product build, of a module whose writes by
+/// path the gate knows by their names ([`hides_writes`]): it hides those
+/// names, so a write made through it is not seen, and it is a finding of its
+/// own, with its file and line. The helper's own file is not checked.
+fn globbed(files: &[(String, &syn::File)], texts: &BTreeMap<String, String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (file, parsed) in files {
+        if file == HELD || !product(&parsed.attrs) {
+            continue;
+        }
+        let imports = Imports::of(parsed);
+        let mut globs = Globs::default();
+        globs.visit_file(parsed);
+        let text = texts.get(file).map_or("", String::as_str);
+        // The n-th glob of a name as written is that name's n-th `*` in the
+        // text.
+        let mut nth: BTreeMap<String, usize> = BTreeMap::new();
+        for (path, compiled) in globs.found {
+            let written = path.last().cloned().unwrap_or_default();
+            let n = nth.entry(written.clone()).or_default();
+            let at = *n;
+            *n += 1;
+            let module = imports.resolved(&path).last().cloned().unwrap_or_default();
+            if compiled && hides_writes(&module) {
+                let line = glob_lines(text, &written).get(at).copied().unwrap_or(0);
+                lines.push(format!(
+                    "{file}:{line}: use {}::* imports {module}'s writes by path without their \
+                     names, and the gate finds a write by its name: import the names",
+                    path.join("::")
+                ));
+            }
+        }
+    }
+    lines
+}
+
 /// The line the gate prints on every run: its rows, counted by reason.
 fn summary(rows: &[Row]) -> String {
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1442,7 +1658,8 @@ fn no_write_in_the_machine_folder_goes_by_path() {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{}", summary(BY_PATH));
     }
-    let lines = unmatched(&found, BY_PATH, &texts);
+    let mut lines = unmatched(&found, BY_PATH, &texts);
+    lines.extend(globbed(&files, &texts));
     assert!(
         lines.is_empty(),
         "a write by path in the machine folder (FR-145 D8): SYSTEM and an elevated process \
@@ -1455,9 +1672,12 @@ fn no_write_in_the_machine_folder_goes_by_path() {
 /// The gate on one made-up file, `m.rs` (or `file`), with `rows`.
 fn gate_on(file: &str, source: &str, rows: &[Row]) -> Vec<String> {
     let parsed = syn::parse_file(source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    let found = scan(&[(file.to_owned(), &parsed)]);
+    let files = [(file.to_owned(), &parsed)];
+    let found = scan(&files);
     let texts = BTreeMap::from([(file.to_owned(), source.to_owned())]);
-    unmatched(&found, rows, &texts)
+    let mut lines = unmatched(&found, rows, &texts);
+    lines.extend(globbed(&files, &texts));
+    lines
 }
 
 /// Each kind of write by path in an item that acts on the machine folder is
@@ -1852,4 +2072,93 @@ fn a_row_holds_exactly_its_writes() {
         summary(rows),
         "machine folder gate: 2 rows (D11 1, the kill switch's branch 1)"
     );
+}
+
+/// A glob import of a module whose writes by path the gate knows by their
+/// names (`fs`, `tempfile`, tracing-appender's `rolling`) hides those names
+/// from it, so in a Windows product build each one is a finding of its own,
+/// with its file and line, in every form: at the top, in braces, across
+/// lines, in a body or an inline module, `pub`, renamed, and in a macro's
+/// arguments. A glob of another module, one the build leaves out, and one in
+/// the helper's own file are not.
+#[test]
+fn a_glob_import_of_a_module_the_gate_reads_writes_from_is_a_finding() {
+    let mut missed = Vec::new();
+    // (source, the line flagged, the path as written)
+    for (source, line, path) in [
+        (
+            "use std::fs::*;\nfn f() {\n    write(machine_global_dir(), b\"\");\n}\n",
+            1,
+            "std::fs",
+        ),
+        ("use tokio::fs::*;\n", 1, "tokio::fs"),
+        (
+            "use tempfile::*;\nfn f() {\n    tempfile_in(machine_global_dir());\n}\n",
+            1,
+            "tempfile",
+        ),
+        ("use ::tempfile::*;\n", 1, "tempfile"),
+        (
+            "use tracing_appender::rolling::*;\n",
+            1,
+            "tracing_appender::rolling",
+        ),
+        ("pub(crate) use std::fs::*;\n", 1, "std::fs"),
+        ("use std::{fs::*, io};\n", 1, "std::fs"),
+        ("use std::fs::{self, *};\n", 1, "std::fs"),
+        ("use tempfile::{*};\n", 1, "tempfile"),
+        (
+            "use std::{\n    io,\n    fs::{\n        self,\n        *,\n    },\n};\n",
+            5,
+            "std::fs",
+        ),
+        (
+            "fn f() {\n    use std::fs::*;\n    write(machine_global_dir(), b\"\");\n}\n",
+            2,
+            "std::fs",
+        ),
+        ("mod m {\n    use tempfile::*;\n}\n", 2, "tempfile"),
+        ("use std::fs as f;\nuse f::*;\n", 2, "f"),
+        ("extern crate tempfile as t;\nuse t::*;\n", 2, "t"),
+        ("m! {\n    use std::fs::*;\n}\n", 2, "std::fs"),
+        (
+            "#[cfg(test)]\nuse std::fs::*;\nuse std::fs::*;\n",
+            3,
+            "std::fs",
+        ),
+    ] {
+        let want = format!("m.rs:{line}: use {path}::* ");
+        let lines = gate_on("m.rs", source, &[]);
+        if lines.len() != 1
+            || !lines[0].starts_with(&want)
+            || !lines[0].ends_with("import the names")
+        {
+            missed.push(format!("{want}\n  got {lines:?}\n  in {source}"));
+        }
+    }
+    for source in [
+        // A glob of a module whose writes the gate does not know by name
+        // alone: `std` itself (`fs::write` still names its module), another
+        // module, and the Win32 calls, known by their own names.
+        "use std::*;\n",
+        "use std::io::*;\n",
+        "use super::*;\n",
+        "use windows_sys::Win32::Storage::FileSystem::*;\n",
+        // Left out of a Windows product build.
+        "#[cfg(test)]\nmod tests {\n    use std::fs::*;\n}\n",
+        "#[cfg(unix)]\nuse std::fs::*;\n",
+        "#[cfg(test)]\nfn f() {\n    use tempfile::*;\n}\n",
+        // Names, and a comment.
+        "use std::fs::{self, write};\n",
+        "// use std::fs::*;\n",
+    ] {
+        let lines = gate_on("m.rs", source, &[]);
+        if !lines.is_empty() {
+            missed.push(format!("flagged: {lines:?}\n  in {source}"));
+        }
+    }
+    if !gate_on(HELD, "use std::fs::*;\n", &[]).is_empty() {
+        missed.push(format!("{HELD} is checked"));
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
