@@ -31,9 +31,9 @@
 //! tracing-appender's writer and every other writer by path, as before, with
 //! one WARN that names the switch. A process with no role holds nothing.
 //!
-//! FR-145 P3b-2 — with the switch on, a writer acts in the machine tree only
-//! through a hold: a file there that no hold of this process covers is
-//! neither written, renamed nor removed ([`not_by_path`]).
+//! FR-145 P3b-2 — with the switch on, a writer acts under the machine's
+//! `ProgramData` only through a hold: a file there that no hold of this
+//! process covers is neither written, renamed nor removed ([`not_by_path`]).
 //!
 //! The crash recorder's records and its verdicts ledger keep their own walk
 //! (FR-145 P1): already by handle, for each write.
@@ -310,11 +310,13 @@ fn in_machine_tree(dir: &Path) -> bool {
 
 /// FR-145 P3b-2 — the by-path branch of a writer whose `path` no hold covers
 /// ([`held_file`] found none): `true` when FR-145's switch is on and `path` is
-/// in the machine tree ([`in_machine_tree`]). There a file is written, renamed
-/// or removed only through a hold, so the writer does nothing and goes on as
-/// after a failed write. The first such path is said in one WARN a process.
-/// `false` with the switch at `0`, and for a path outside the machine tree (a
-/// person's daemon, a profile's folder): the writer acts by path, as before.
+/// under the machine's `ProgramData` ([`in_machine_tree`]), in the machine
+/// folder or not. There a file is written, renamed or removed only through a
+/// hold, so the writer leaves this one and goes on as after a failed write.
+/// The first such file is named in one WARN a process, which speaks of that
+/// file alone. `false` with the switch at `0`, and for a path not under
+/// `ProgramData` (a person's daemon, a profile's folder): the writer acts by
+/// path, as before.
 pub fn not_by_path(path: &Path) -> bool {
     if !in_machine_tree(path) || crate::machine_tree::held_switch_turned_off_by().is_some() {
         return false;
@@ -323,8 +325,8 @@ pub fn not_by_path(path: &Path) -> bool {
     if !SAID.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             path = %path.display(),
-            "logging: nothing is written, renamed or removed by path in the machine folder: no \
-             hold of this process covers the file"
+            "logging: this file is under ProgramData, and no hold of this process covers it, so \
+             it is not written, renamed or removed by path"
         );
     }
     true

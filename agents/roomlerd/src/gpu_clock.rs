@@ -427,9 +427,9 @@ fn marker_path() -> Option<PathBuf> {
 
 /// FR-145 P3b-2 — in a process that holds its `service-logs`, the marker is
 /// written there by handle (`logging::held_logs::held_file`). With the switch
-/// on, a marker in the machine folder that no hold covers is not written at
-/// all (`held_logs::not_by_path`). Anywhere else, and with the switch at 0,
-/// by path, as before.
+/// on, a marker under the machine's `ProgramData` that no hold covers is not
+/// written at all (`held_logs::not_by_path`). Anywhere else, and with the
+/// switch at 0, by path, as before.
 fn write_marker() {
     let Some(p) = marker_path() else {
         return;
@@ -447,8 +447,8 @@ fn write_marker() {
 }
 
 /// [`write_marker`]'s removal: by handle where the marker is written by
-/// handle, never through a link; never by path in the machine folder while
-/// the switch is on; by path otherwise.
+/// handle, never through a link; never by path under `ProgramData` while the
+/// switch is on; by path otherwise.
 fn remove_marker() {
     let Some(p) = marker_path() else {
         return;
@@ -815,9 +815,9 @@ mod tests {
     /// machine folder by path. Here a process with a service role names the
     /// marker in a stand-in machine folder's `service-logs` and holds none:
     /// neither that folder nor where a junction at its name leads gets a
-    /// marker, or loses one, and the process says so in one line, once. With
-    /// the switch at 0 the marker goes by path, as before. In a child; no
-    /// elevation.
+    /// marker, or loses one, and the process says so in one line, once,
+    /// naming the marker and that it is under `ProgramData`. With the switch
+    /// at 0 the marker goes by path, as before. In a child; no elevation.
     #[cfg(windows)]
     #[test]
     fn with_no_hold_the_marker_never_goes_by_path_in_the_machine_folder() {
@@ -880,11 +880,13 @@ mod tests {
         if switch_off {
             assert!(warned.is_empty(), "{text}");
         } else {
+            let marker = dir.join(MARKER).display().to_string();
             assert!(
-                matches!(warned[..], [line] if line.contains(
-                    "nothing is written, renamed or removed by path in the machine folder"
+                matches!(warned[..], [line] if line.contains(&marker) && line.contains(
+                    "this file is under ProgramData, and no hold of this process covers it, so \
+                     it is not written, renamed or removed by path"
                 )),
-                "one line, once: {text}"
+                "one line, naming the file, once: {text}"
             );
         }
         println!("{CHECKED}");

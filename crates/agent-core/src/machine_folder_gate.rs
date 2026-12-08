@@ -401,9 +401,9 @@ const BY_PATH: &[Row] = &[
         &["fs::write"],
         Why::Switch(HOLDS_NO_LOGS),
     ),
-    // With the switch on, its by-path branch leaves a file in the machine
-    // folder that no hold covers alone (`held_logs::not_by_path`), as the
-    // marker's two below do.
+    // With the switch on, its by-path branch leaves a file under
+    // `ProgramData` that no hold covers alone (`held_logs::not_by_path`), as
+    // the marker's two below do.
     (
         "agents/roomlerd/src/encode/caps_cache.rs",
         "write_atomic",
