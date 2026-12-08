@@ -24,11 +24,17 @@
 //! Every server here starts with `rc.agent_token_rotation` on, set by the
 //! cell although it is the default since P1f, except where a cell is about
 //! the switch, which sets it off itself.
+//!
+//! FR-162 AC7: each cell in which a rotation ends a device's sockets, or a
+//! registration of the generation before is refused, runs once more with the
+//! socket budget at `act` on every pod (`…_at_act`). The rotation ends what
+//! it ends there too, and the budget ends none of the cell's sockets.
 
 use crate::agent_presence_tests::{connect_agent, open_agent_socket, say_hello};
 use crate::agent_removal_tests::{Heard, listen, still_served, wait_registered};
 use crate::fixtures::test_app::TestApp;
 use crate::retired_key_tests::{self as rk, Ws};
+use crate::socket_budget_tests::{BudgetSettings, at_act, at_default, the_budget_ended_nothing};
 use crate::token_renewal_tests::{enroll, forge_agent_token, renew, self_devices, upgrade_status};
 use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
@@ -762,7 +768,22 @@ fn assert_ended(heard: Heard, place: &str) {
 /// registration's half is the next cell (P1d).
 #[tokio::test]
 async fn a_rotation_ends_the_connections_of_earlier_generations() {
-    let (a, b) = TestApp::spawn_pair(|s| s.rc.agent_token_rotation = true).await;
+    rotation_ends_the_connections_with(at_default).await;
+}
+
+/// FR-162 AC7: T4 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_rotation_ends_the_connections_of_earlier_generations_at_act() {
+    the_budget_ended_nothing(&rotation_ends_the_connections_with(at_act).await);
+}
+
+/// T4 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn rotation_ends_the_connections_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let (a, b) = TestApp::spawn_pair(move |s| {
+        s.rc.agent_token_rotation = true;
+        budget(s);
+    })
+    .await;
     let seeded = a.seed_tenant("fr155ends").await;
 
     // The pod the rotation reaches holds the socket.
@@ -797,7 +818,7 @@ async fn a_rotation_ends_the_connections_of_earlier_generations() {
 
     if a.state.redis_pubsub.is_none() {
         eprintln!("skipping the second pod: no Redis available");
-        return;
+        return vec![a, b];
     }
     // Another pod holds the socket.
     let (there, old) = enroll(&a, &seeded, "m-fr155-ends-there").await;
@@ -813,6 +834,7 @@ async fn a_rotation_ends_the_connections_of_earlier_generations() {
         "on another pod",
     );
     assert!(!b.state.fleet().rc_hub.is_agent_online(there_id));
+    vec![a, b]
 }
 
 /// The device's overlay node row, as its join writes it: what a DERP
@@ -951,7 +973,23 @@ pub(crate) async fn derp_relays(
 /// the new generation survives the rotation's event arriving late.
 #[tokio::test]
 async fn a_rotation_ends_the_derp_registrations_of_earlier_generations() {
-    let (a, b) = TestApp::spawn_pair(|s| s.rc.agent_token_rotation = true).await;
+    rotation_ends_the_derp_registrations_with(at_default).await;
+}
+
+/// FR-162 AC7: T4's DERP half with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_rotation_ends_the_derp_registrations_of_earlier_generations_at_act() {
+    the_budget_ended_nothing(&rotation_ends_the_derp_registrations_with(at_act).await);
+}
+
+/// T4's DERP half on two pods whose socket budget `budget` sets; it hands its
+/// pods back.
+async fn rotation_ends_the_derp_registrations_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let (a, b) = TestApp::spawn_pair(move |s| {
+        s.rc.agent_token_rotation = true;
+        budget(s);
+    })
+    .await;
     let seeded = a.seed_tenant("fr155derpends").await;
 
     // The pod the rotation reaches holds the registration.
@@ -997,7 +1035,7 @@ async fn a_rotation_ends_the_derp_registrations_of_earlier_generations() {
 
     if a.state.redis_pubsub.is_none() {
         eprintln!("skipping the second pod: no Redis available");
-        return;
+        return vec![a, b];
     }
     // Another pod holds the registration. Another org, so that every DERP
     // socket of its network is on that pod.
@@ -1023,6 +1061,7 @@ async fn a_rotation_ends_the_derp_registrations_of_earlier_generations() {
          before within 5 s"
     );
     wait_derp(&b, network, theirs, false).await;
+    vec![a, b]
 }
 
 /// Whether `ws` hears, within `wait`, a netmap delta that marks the node
@@ -1050,7 +1089,22 @@ async fn heard_unreachable(ws: &mut Ws, node: &str, wait: Duration) -> bool {
 /// key the device held, and the device's connection at G+1 is handed it.
 #[tokio::test]
 async fn a_rotation_takes_the_node_offline_and_orders_a_key() {
-    let app = spawn_on().await;
+    rotation_takes_the_node_offline_with(at_default).await;
+}
+
+/// FR-162 AC7: T5 with the socket budget at `act`.
+#[tokio::test]
+async fn a_rotation_takes_the_node_offline_and_orders_a_key_at_act() {
+    the_budget_ended_nothing(&rotation_takes_the_node_offline_with(at_act).await);
+}
+
+/// T5 on a server whose socket budget `budget` sets; it hands its pod back.
+async fn rotation_takes_the_node_offline_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let app = TestApp::spawn_with_settings(move |s| {
+        s.rc.agent_token_rotation = true;
+        budget(s);
+    })
+    .await;
     let seeded = app.seed_tenant("fr155node").await;
     let (agent_id, old) = enroll(&app, &seeded, "m-fr155-node").await;
     let (_, peer_token) = enroll(&app, &seeded, "m-fr155-node-peer").await;
@@ -1104,6 +1158,7 @@ async fn a_rotation_takes_the_node_offline_and_orders_a_key() {
         Some(request_id.as_str()),
         "{delivered}"
     );
+    vec![app]
 }
 
 /// With `rc.agent_token_rotation` off, set here since its default is on
@@ -1151,12 +1206,13 @@ const CHECK_SECS: u64 = 5;
 
 /// A pod over `db` with the rotation on and no Redis: the control event of a
 /// rotation it commits reaches no other pod. Its own check never runs within
-/// a cell.
-async fn spawn_without_redis(db: &str) -> TestApp {
-    spawn_sharing(db, "unheard", |s| {
+/// a cell. `budget` sets its socket budget.
+async fn spawn_without_redis(db: &str, budget: BudgetSettings) -> TestApp {
+    spawn_sharing(db, "unheard", move |s| {
         s.rc.agent_token_rotation = true;
         s.redis.url = String::new();
         s.rc.presence_sweep_secs = 3600;
+        budget(s);
     })
     .await
 }
@@ -1197,15 +1253,27 @@ fn assert_refused(heard: Heard, place: &str) {
 /// and hears no goodbye, and the second with none, leaving no entry.
 #[tokio::test]
 async fn a_registration_admits_only_the_current_generation() {
+    registration_admits_the_current_generation_with(at_default).await;
+}
+
+/// FR-162 AC7: T15 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_registration_admits_only_the_current_generation_at_act() {
+    the_budget_ended_nothing(&registration_admits_the_current_generation_with(at_act).await);
+}
+
+/// T15 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn registration_admits_the_current_generation_with(budget: BudgetSettings) -> Vec<TestApp> {
     let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
     // No round of this pod's own check runs within the cell: what refuses
     // here is the registration.
-    let here = spawn_sharing(&db, "here", |s| {
+    let here = spawn_sharing(&db, "here", move |s| {
         s.rc.agent_token_rotation = true;
         s.rc.presence_sweep_secs = 3600;
+        budget(s);
     })
     .await;
-    let rotating = spawn_without_redis(&db).await;
+    let rotating = spawn_without_redis(&db, budget).await;
     let seeded = here.seed_tenant("fr155hello").await;
     let (agent_id, old) = enroll(&here, &seeded, "m-fr155-hello").await;
     let (agent, tenant) = (oid(&agent_id), oid(&seeded.tenant_id));
@@ -1243,6 +1311,7 @@ async fn a_registration_admits_only_the_current_generation() {
         !hub.is_agent_online(agent),
         "a refused registration leaves no entry"
     );
+    vec![here, rotating]
 }
 
 /// T17 (P1c): every pod ends an entry below its row's generation within one
@@ -1254,13 +1323,25 @@ async fn a_registration_admits_only_the_current_generation() {
 /// through two periods.
 #[tokio::test]
 async fn every_pod_ends_an_entry_below_its_rows_generation() {
+    every_pod_ends_an_entry_below_with(at_default).await;
+}
+
+/// FR-162 AC7: T17 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn every_pod_ends_an_entry_below_its_rows_generation_at_act() {
+    the_budget_ended_nothing(&every_pod_ends_an_entry_below_with(at_act).await);
+}
+
+/// T17 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn every_pod_ends_an_entry_below_with(budget: BudgetSettings) -> Vec<TestApp> {
     let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
-    let here = spawn_sharing(&db, "here", |s| {
+    let here = spawn_sharing(&db, "here", move |s| {
         s.rc.agent_token_rotation = true;
         s.rc.presence_sweep_secs = CHECK_SECS;
+        budget(s);
     })
     .await;
-    let rotating = spawn_without_redis(&db).await;
+    let rotating = spawn_without_redis(&db, budget).await;
     let seeded = here.seed_tenant("fr155check").await;
     let (agent_id, old) = enroll(&here, &seeded, "m-fr155-check").await;
     let mut socket = connect_agent(&here, &old).await;
@@ -1286,6 +1367,7 @@ async fn every_pod_ends_an_entry_below_its_rows_generation() {
         still_served(&mut current).await,
         "an entry at the row's generation stays"
     );
+    vec![here, rotating]
 }
 
 /// T18 (P1c, T14's extension): on a pod with `rc.agent_token_rotation` off,
@@ -1302,7 +1384,7 @@ async fn a_pod_switched_off_ends_and_refuses_nothing_new() {
         s.rc.presence_sweep_secs = CHECK_SECS;
     })
     .await;
-    let rotating = spawn_without_redis(&db).await;
+    let rotating = spawn_without_redis(&db, at_default).await;
     let seeded = off.seed_tenant("fr155offnew").await;
     let tenant = oid(&seeded.tenant_id);
 
@@ -1358,15 +1440,29 @@ async fn a_pod_switched_off_ends_and_refuses_nothing_new() {
 /// unregistered.
 #[tokio::test]
 async fn a_derp_registration_admits_only_the_current_generation() {
+    derp_registration_admits_the_current_generation_with(at_default).await;
+}
+
+/// FR-162 AC7: T19 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_derp_registration_admits_only_the_current_generation_at_act() {
+    the_budget_ended_nothing(&derp_registration_admits_the_current_generation_with(at_act).await);
+}
+
+/// T19 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn derp_registration_admits_the_current_generation_with(
+    budget: BudgetSettings,
+) -> Vec<TestApp> {
     let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
     // No round of this pod's own check runs within the cell: what refuses
     // here is the registration.
-    let here = spawn_sharing(&db, "here", |s| {
+    let here = spawn_sharing(&db, "here", move |s| {
         s.rc.agent_token_rotation = true;
         s.rc.presence_sweep_secs = 3600;
+        budget(s);
     })
     .await;
-    let rotating = spawn_without_redis(&db).await;
+    let rotating = spawn_without_redis(&db, budget).await;
     let seeded = here.seed_tenant("fr155derphello").await;
     let (agent_id, old) = enroll(&here, &seeded, "m-fr155-derp-hello").await;
     let (peer_id, peer_token) = enroll(&here, &seeded, "m-fr155-derp-hello-peer").await;
@@ -1449,6 +1545,7 @@ async fn a_derp_registration_admits_only_the_current_generation() {
         !derp_registered(&here, network, mine),
         "a refused registration leaves the key unregistered"
     );
+    vec![here, rotating]
 }
 
 /// T21 (P1d): every pod ends a DERP registration below its row's generation
@@ -1460,13 +1557,25 @@ async fn a_derp_registration_admits_only_the_current_generation() {
 /// stays through two periods.
 #[tokio::test]
 async fn every_pod_ends_a_derp_registration_below_its_rows_generation() {
+    every_pod_ends_a_derp_registration_below_with(at_default).await;
+}
+
+/// FR-162 AC7: T21 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn every_pod_ends_a_derp_registration_below_its_rows_generation_at_act() {
+    the_budget_ended_nothing(&every_pod_ends_a_derp_registration_below_with(at_act).await);
+}
+
+/// T21 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn every_pod_ends_a_derp_registration_below_with(budget: BudgetSettings) -> Vec<TestApp> {
     let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
-    let here = spawn_sharing(&db, "here", |s| {
+    let here = spawn_sharing(&db, "here", move |s| {
         s.rc.agent_token_rotation = true;
         s.rc.presence_sweep_secs = CHECK_SECS;
+        budget(s);
     })
     .await;
-    let rotating = spawn_without_redis(&db).await;
+    let rotating = spawn_without_redis(&db, budget).await;
     let seeded = here.seed_tenant("fr155derpcheck").await;
     let (agent_id, old) = enroll(&here, &seeded, "m-fr155-derp-check").await;
     let mine = [0x61; 32];
@@ -1502,6 +1611,7 @@ async fn every_pod_ends_a_derp_registration_below_its_rows_generation() {
         derp_registered(&here, network, mine),
         "and stays registered"
     );
+    vec![here, rotating]
 }
 
 /// T22 (P1d, T18's extension to DERP): on a pod with
@@ -1518,7 +1628,7 @@ async fn a_pod_switched_off_ends_and_refuses_no_derp_registration() {
         s.rc.presence_sweep_secs = CHECK_SECS;
     })
     .await;
-    let rotating = spawn_without_redis(&db).await;
+    let rotating = spawn_without_redis(&db, at_default).await;
     let seeded = off.seed_tenant("fr155derpoff").await;
 
     // T21's setup: a registration at G, then a rotation.
@@ -1600,11 +1710,12 @@ const WORK_WAIT: Duration = Duration::from_secs(10);
 
 /// A pair of servers over one database for T24 and T25, with the rotation
 /// on. No pod's own check runs within a cell (`rc.presence_sweep_secs`), so
-/// only a commit's work ends a connection.
-async fn spawn_pair_on() -> (TestApp, TestApp) {
-    TestApp::spawn_pair(|s| {
+/// only a commit's work ends a connection. `budget` sets their socket budget.
+async fn spawn_pair_on(budget: BudgetSettings) -> (TestApp, TestApp) {
+    TestApp::spawn_pair(move |s| {
         s.rc.agent_token_rotation = true;
         s.rc.presence_sweep_secs = 3600;
+        budget(s);
     })
     .await
 }
@@ -1677,7 +1788,18 @@ where
 /// control event's end to the device's socket there.
 #[tokio::test]
 async fn the_work_a_commit_starts_runs_to_its_end_when_the_request_drops() {
-    let (a, b) = spawn_pair_on().await;
+    the_work_runs_to_its_end_with(at_default).await;
+}
+
+/// FR-162 AC7: T24 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn the_work_a_commit_starts_runs_to_its_end_when_the_request_drops_at_act() {
+    the_budget_ended_nothing(&the_work_runs_to_its_end_with(at_act).await);
+}
+
+/// T24 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn the_work_runs_to_its_end_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let (a, b) = spawn_pair_on(budget).await;
     let seeded = a.seed_tenant("fr155work").await;
     let (agent_id, old) = enroll(&a, &seeded, "m-fr155-work").await;
     // The device's socket, and its overlay join, are on the second server
@@ -1751,6 +1873,7 @@ async fn the_work_a_commit_starts_runs_to_its_end_when_the_request_drops() {
          `credential_rotation` order is queued; row {row}"
     );
     assert_ended(listen(&mut device, Duration::from_secs(5)).await, place);
+    vec![a, b]
 }
 
 /// T25 (P1e): an answer asked again waits for the work of its commit, on the
@@ -1761,7 +1884,7 @@ async fn the_work_a_commit_starts_runs_to_its_end_when_the_request_drops() {
 /// same, on either pod.
 #[tokio::test]
 async fn an_answer_asked_again_waits_for_the_work_of_its_commit() {
-    let (a, b) = spawn_pair_on().await;
+    let (a, b) = spawn_pair_on(at_default).await;
     let seeded = a.seed_tenant("fr155wait").await;
 
     for (place, asked, machine, seed) in [

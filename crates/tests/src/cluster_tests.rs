@@ -1483,6 +1483,22 @@ async fn a_close_answered_too_late_after_its_claim_went_is_no_failure() {
 /// and the surviving registration keeps its record.
 #[tokio::test]
 async fn derp_split_rehomes_toward_newest_registration() {
+    derp_split_rehomes_with(crate::socket_budget_tests::at_default).await;
+}
+
+/// FR-162 AC7: the same move to another pod with the socket budget at `act`
+/// on both pods. The rehome ends the parked socket, and the budget ends none.
+#[tokio::test]
+async fn derp_split_rehomes_toward_newest_registration_at_act() {
+    use crate::socket_budget_tests::{at_act, the_budget_ended_nothing};
+    the_budget_ended_nothing(&derp_split_rehomes_with(at_act).await);
+}
+
+/// The rehome cell on two pods whose socket budget `budget` sets; it hands
+/// its pods back.
+async fn derp_split_rehomes_with(
+    budget: crate::socket_budget_tests::BudgetSettings,
+) -> Vec<TestApp> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use futures::{SinkExt, StreamExt};
     use roomler_ai_api::cluster::directory::derp_key;
@@ -1490,10 +1506,10 @@ async fn derp_split_rehomes_toward_newest_registration() {
     use roomler_ai_remote_control::models::NodeRef;
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-    let (app1, app2) = TestApp::spawn_pair(|_| {}).await;
+    let (app1, app2) = TestApp::spawn_pair(budget).await;
     let Some(d1) = app1.state.cluster_directory.clone() else {
         eprintln!("skipping: no Redis available");
-        return;
+        return vec![app1, app2];
     };
     let tenant = app1.seed_tenant("derpc5").await;
     let tid = bson::oid::ObjectId::parse_str(&tenant.tenant_id).unwrap();
@@ -1606,6 +1622,7 @@ async fn derp_split_rehomes_toward_newest_registration() {
     );
 
     ws_b.close(None).await.ok();
+    vec![app1, app2]
 }
 
 // ── C-6: shutdown sweep for all classes + metrics + status route ────
