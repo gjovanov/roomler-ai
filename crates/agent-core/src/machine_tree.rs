@@ -1379,7 +1379,34 @@ fn adopt_machine_folder_unless(
 /// this.
 #[cfg(windows)]
 pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
-    adopt_machine_parent_under(tree, &Closed::nothing())
+    adopt_machine_parent_under(tree, &Closed::nothing()).map_err(|e| e.to_string())
+}
+
+/// FR-145 P3b-3 — why a take of the parent ([`adopt_machine_parent_under`])
+/// did not finish. Its text names the parent and why.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTaken {
+    /// Administrators own the parent, but the DACL write that follows the
+    /// owner's failed, and the DACL still reads as it did before that write
+    /// (or could not be read again): the account that owned it keeps the
+    /// rights its entries give it there, inherited ones included. Nothing
+    /// after the take takes an inherited one away, so the machine tree's
+    /// check refuses the parent.
+    OwnerOnly(String),
+    /// Anything else: nothing was written, or the DACL was written although
+    /// its write answered an error (as when only a hand-down below the parent
+    /// failed), which leaves the parent as a take that finished leaves it.
+    Other(String),
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnerOnly(why) | Self::Other(why) => f.write_str(why),
+        }
+    }
 }
 
 /// [`adopt_machine_parent`] in a save that may hold the parent ([`Closed`]):
@@ -1387,48 +1414,93 @@ pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
 /// DACL as found. A DACL it writes is the save's to keep: it is told so
 /// (`Closed::wrote`), whatever the protection. A seal that follows plans
 /// from what the take left, in a close of its own.
+///
+/// FR-145 P3b-3 — the owner and the DACL are two writes on the one handle,
+/// the owner first: a write that inherits derives what the parent inherits
+/// for the owner at that moment (`%ProgramData%`'s CREATOR OWNER entry). A
+/// DACL write that fails after the owner's is told apart by the DACL read
+/// through that handle before and after it: unchanged, or unreadable, is
+/// [`NotTaken::OwnerOnly`]; changed, the DACL was written, and the take
+/// answers [`NotTaken::Other`] with the DACL the save's to keep, as when it
+/// finishes.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_parent_under(
     tree: &MachineTree,
     closed: &Closed,
-) -> Result<bool, String> {
+) -> Result<bool, NotTaken> {
     let parent = tree.parent();
-    let Some(entry) = open_by_walk(tree.program_data(), parent, win::Kind::Dir, true)? else {
+    let Some(entry) =
+        open_by_walk(tree.program_data(), parent, win::Kind::Dir, true).map_err(NotTaken::Other)?
+    else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Parent) {
         Some(sd) => sd.clone(),
-        None => win::read_sd(&entry.file)
-            .map_err(|e| format!("{}: reading its security: {e}", parent.display()))?,
+        None => win::read_sd(&entry.file).map_err(|e| {
+            NotTaken::Other(format!("{}: reading its security: {e}", parent.display()))
+        })?,
     };
     if trusted(&sd.owner) {
         return Ok(false);
     }
     if !entry.writable {
-        return Err(format!(
+        return Err(NotTaken::Other(format!(
             "{} is not taken for Administrators: this process may not change its owner",
             parent.display()
-        ));
+        )));
     }
     let taking =
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", parent.display());
     // The owner first: what is inherited is then derived for Administrators.
-    win::set_sd(&entry.file, true, None).map_err(taking)?;
-    if !win::is_administrator(&sd.owner) {
-        win::set_sd(&entry.file, false, Some((&taken_dacl(&sd), sd.protected))).map_err(taking)?;
-        closed.wrote(Closes::Parent);
+    win::set_sd(&entry.file, true, None).map_err(|e| NotTaken::Other(taking(e)))?;
+    let dacl: Vec<Ace> = if !win::is_administrator(&sd.owner) {
+        taken_dacl(&sd)
     } else if !sd.protected {
-        let own: Vec<Ace> = sd
-            .dacl
+        sd.dacl
             .iter()
             .flatten()
             .filter(|ace| ace.flags & INHERITED == 0)
             .cloned()
-            .collect();
-        win::set_sd(&entry.file, false, Some((&own, false))).map_err(taking)?;
+            .collect()
+    } else {
+        return Ok(true);
+    };
+    let before = win::read_sd(&entry.file).ok();
+    if let Err(e) = write_the_parents_dacl(&entry.file, &dacl, sd.protected) {
+        let now = win::read_sd(&entry.file).ok();
+        let written = matches!(
+            (&before, &now),
+            (Some(before), Some(now)) if before.dacl != now.dacl || before.protected != now.protected
+        );
+        if !written {
+            return Err(NotTaken::OwnerOnly(taking(e)));
+        }
         closed.wrote(Closes::Parent);
+        return Err(NotTaken::Other(taking(e)));
     }
+    closed.wrote(Closes::Parent);
     Ok(true)
+}
+
+/// The DACL write of a take of the parent ([`adopt_machine_parent_under`]),
+/// its owner left as it is. FR-145 P3b-3 — a test stands in here for a
+/// refusal of this write that the system gives
+/// (`test_support::fail_the_parents_dacl_write`).
+#[cfg(windows)]
+fn write_the_parents_dacl(
+    file: &std::fs::File,
+    dacl: &[Ace],
+    protected: bool,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(written) = test_support::the_parents_dacl_write_fails() {
+        if written {
+            win::set_sd(file, false, Some((dacl, protected)))?;
+        }
+        // ERROR_ACCESS_DENIED.
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    win::set_sd(file, false, Some((dacl, protected)))
 }
 
 /// #4488 — Setup's seal of the parent, `%ProgramData%\roomler`, after its take
@@ -3918,6 +3990,30 @@ pub mod test_support {
         if let Some(f) = f {
             f();
         }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// What [`fail_the_parents_dacl_write`] left on this thread.
+        static PARENTS_DACL_WRITE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// FR-145 P3b-3 — the next DACL write of a take of the machine folder's
+    /// parent on this thread (`adopt_machine_parent_under`, after its owner
+    /// write) answers `ERROR_ACCESS_DENIED`, once: having written the DACL
+    /// when `written`, having written nothing otherwise. A test's stand-in for
+    /// a refusal it cannot make the system give on a handle that holds
+    /// `WRITE_DAC`, right after the owner write on it succeeded.
+    #[cfg(test)]
+    pub fn fail_the_parents_dacl_write(written: bool) {
+        PARENTS_DACL_WRITE.with(|it| it.set(Some(written)));
+    }
+
+    /// What [`fail_the_parents_dacl_write`] left for this write, once.
+    #[cfg(test)]
+    pub fn the_parents_dacl_write_fails() -> Option<bool> {
+        PARENTS_DACL_WRITE.with(|it| it.take())
     }
 
     #[cfg(test)]

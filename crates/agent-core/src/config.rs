@@ -5635,7 +5635,8 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
     }
     // FR-145 P3b — the parent is taken first, so the machine folder is never
     // made in a parent another account owns.
-    let parent = crate::machine_tree::adopt_machine_parent_under(&tree, &closed);
+    let parent =
+        crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(|e| e.to_string());
     let made = if held {
         make_machine_folder(&tree)
     } else {
@@ -5711,8 +5712,18 @@ fn make_machine_parent(parent: &std::path::Path) -> std::result::Result<(), Stri
 /// have made it. An `Err` for a parent that is
 /// not a plain folder. `Ok(false)` at any other path, when there was nothing to
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
+///
+/// FR-145 P3b-3 — a take that wrote the parent's owner but not its DACL
+/// (`machine_tree::NotTaken::OwnerOnly`) is [`Untaken::Stopped`]:
+/// Administrators own the parent, so the look before the token passes it,
+/// but the account that owned it keeps the rights its entries give it there.
+/// The save after the enroll takes nothing from an inherited entry, and the
+/// machine tree's check then refuses the parent. The words say what to do: reset
+/// its permissions, which derives what it inherits for Administrators, then
+/// run Setup again. Any other failure of the take is [`Untaken::Failed`].
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
+    use crate::machine_tree::NotTaken;
     let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)?
     else {
         return Ok(false);
@@ -5720,7 +5731,15 @@ pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, 
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
-    crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(Untaken::Failed)
+    crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(|e| match e {
+        NotTaken::OwnerOnly(why) => Untaken::Stopped(format!(
+            "{why}: Administrators own it now, but its permissions still give the account that \
+             owned it its rights there, so the install stops. From an elevated prompt, reset its \
+             permissions (icacls \"{}\" /reset), then run Setup again.",
+            tree.parent().display()
+        )),
+        NotTaken::Other(why) => Untaken::Failed(why),
+    })
 }
 
 /// rc.52, #4488 — Setup's seal of `%ProgramData%\roomler`, the folder two
@@ -6327,8 +6346,9 @@ pub enum Untaken {
     /// that is not a folder, one that ends elsewhere, or a folder an account
     /// other than an administrator still owns stands at the parent or at the
     /// machine folder (the text names it and what to do), or one of the first
-    /// three at `%ProgramData%` itself (the text says what was found there):
-    /// the writer stops before it spends anything.
+    /// three at `%ProgramData%` itself (the text says what was found there),
+    /// or the parent's take wrote its owner but not its DACL (the text says
+    /// what to do): the writer stops before it spends anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),
@@ -11163,6 +11183,108 @@ tenant_id = "tid2"
                 assert!(!names(found, GUESTS), "no entry for Guests: {found}");
             }
             assert_eq!(held, alone, "the parent, the folder and what it holds");
+        }
+
+        /// FR-145 P3b-3 — Setup's take of a parent another account made, below
+        /// a `%ProgramData%` that hands the creator of what is made in it full
+        /// control (its CREATOR OWNER entry), when the take's owner write
+        /// succeeds and its DACL write is refused: Administrators own the
+        /// parent, and its DACL reads as found, with the full control it
+        /// inherited for that account. The look judges the owner alone and
+        /// passes it, the save after the enroll writes nothing over an
+        /// inherited entry, and a start's check refuses the parent. So the take
+        /// stops Setup before the token, saying what to do. A DACL write that
+        /// wrote and then answered an error leaves the parent as the take
+        /// wrote it: a warning, and the start's check passes. Each with and
+        /// without a machine folder, whose close holds the parent while the
+        /// take runs. The refusal is stood in for at the one call
+        /// (`fail_the_parents_dacl_write`).
+        #[test]
+        fn a_take_that_wrote_only_the_parents_owner_stops_setup_before_the_token() {
+            use crate::machine_tree::{Refusal, private_machine_config};
+            if !elevated_or_skip("a take that wrote only the parent's owner") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for folder in [false, true] {
+                for written in [false, true] {
+                    let case = format!("a machine folder: {folder}; the DACL written: {written}");
+                    let root = tempfile::tempdir().unwrap();
+                    let pd = program_data(root.path());
+                    set_dacl(
+                        &pd,
+                        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)\
+                         (A;CI;0x116;;;BU)",
+                    );
+                    let parent = pd.join("roomler");
+                    std::fs::create_dir(&parent).unwrap();
+                    assert!(icacls(&parent, &["/setowner", &format!("*{GUESTS}")]));
+                    assert!(icacls(&parent, &["/reset"]), "the parent inherits");
+                    let tree = MachineTree::under(&parent);
+                    if folder {
+                        std::fs::create_dir(tree.folder()).unwrap();
+                        assert!(icacls(tree.folder(), &["/reset"]), "the folder inherits");
+                    }
+                    let at = [parent.clone()];
+                    let found = sddls("P3b3-HT-found", &at).remove(0);
+                    assert!(
+                        owner(&found) == "BG"
+                            && aces(&found).iter().any(|ace| ace == "A;ID;FA;;;BG"),
+                        "{case}: Guests own the parent, and inherit full control there: {found}"
+                    );
+                    stand_in(&tree);
+                    fail_the_parents_dacl_write(written);
+                    let took = take_machine_parent(&tree.config());
+                    if the_parents_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    let reset = format!("icacls \"{}\" /reset", parent.display());
+                    let answered = match &took {
+                        Err(Untaken::Stopped(why)) => {
+                            !written && why.contains(&reset) && why.contains("the install stops")
+                        }
+                        Err(Untaken::Failed(_)) => written,
+                        Ok(_) => false,
+                    };
+                    if !answered {
+                        wrong.push(format!("{case}: the take answered {took:?}"));
+                    }
+                    let taken = sddls("P3b3-HT-taken", &at).remove(0);
+                    if owner(&taken) != "BA" {
+                        wrong.push(format!("{case}: Administrators do not own it: {taken}"));
+                    }
+                    if !written
+                        && (aces(&taken) != aces(&found) || protected(&taken) != protected(&found))
+                    {
+                        wrong.push(format!("{case}: its DACL is not as found: {taken}"));
+                    }
+                    if written && names(&taken, GUESTS) {
+                        wrong.push(format!("{case}: an entry for Guests is left: {taken}"));
+                    }
+                    let look = check_machine_folder_before_the_token(&tree.config());
+                    if look.is_err() {
+                        wrong.push(format!("{case}: the look answered {look:?}"));
+                    }
+                    if let Err(e) = take_machine_folder(&tree.config()) {
+                        wrong.push(format!("{case}: the take after the enroll: {e}"));
+                    }
+                    if let Err(e) = save_fresh(&tree.config(), &test_fixture()) {
+                        wrong.push(format!("{case}: the save after the enroll: {e:#}"));
+                        continue;
+                    }
+                    let _host_tick = private_machine_config(&tree, Switches::ON);
+                    let start = private_machine_config(&tree, Switches::ON);
+                    let ends = if written {
+                        start == Ok(())
+                    } else {
+                        matches!(start, Err(Refusal::NotPrivate(_)))
+                    };
+                    if !ends {
+                        wrong.push(format!("{case}: a start's check answered {start:?}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
         }
     }
 
