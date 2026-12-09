@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use super::{Below, HeldPath, Seal, Why};
 use crate::machine_tree::test_support::{
-    between_check_and_use, elevated_or_skip, icacls, junction, local_guest, owner, protected, sddl,
-    sealed,
+    between_check_and_use, elevated_or_skip, icacls, junction, local_guest, owner, protected,
+    same_account, sddl, sealed,
 };
 
 const CHECKED: &str = "held-path case: checked";
@@ -442,7 +442,7 @@ fn a_leaf_another_account_owns_is_moved_aside() {
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(names_in(&moved[0]), ["keep.txt"]);
     let kept = owner(&sddl(&moved[0]));
-    assert!(kept == guest || kept == "LG", "its owner is kept: {kept}");
+    assert!(same_account(&kept, &guest), "its owner is kept: {kept}");
     let shape = sddl(&crashes);
     assert!(sealed(&shape, true) && owner(&shape) == "BA", "{shape}");
     assert!(names_in(&crashes).is_empty());

@@ -2737,6 +2737,34 @@ mod win {
         Ok(s)
     }
 
+    /// FR-145 P3b-3 — the SID `text` names, in full (`S-1-…`): `text` is a SID
+    /// string or one of SDDL's aliases for one (`BA`, `SY`, `LA`, …), each
+    /// turned by the system (`ConvertStringSidToSidW`, then
+    /// `ConvertSidToStringSidW`). `None` for text that names no SID. The
+    /// tests' helpers (`test_support::sid`) read accounts through it.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(super) fn sid_in_full(text: &str) -> Option<String> {
+        let wide_sid = wide(text);
+        let mut psid: PSID = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated string; on success `psid` is LocalAlloc'd,
+        // freed below.
+        if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut psid) } == 0 {
+            return None;
+        }
+        let full = sid_string(psid).ok();
+        // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+        unsafe { LocalFree(psid as _) };
+        full
+    }
+
+    /// FR-145 P3b-3 — whether `a` and `b`, each a SID string or an SDDL alias,
+    /// name one SID: compared as SIDs, never as spellings. `false` where
+    /// either names none.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(super) fn same_sid(a: &str, b: &str) -> bool {
+        matches!((sid_in_full(a), sid_in_full(b)), (Some(a), Some(b)) if a == b)
+    }
+
     /// The owner and DACL of the entry behind `file`, read through its handle.
     pub(super) fn read_sd(file: &std::fs::File) -> std::io::Result<Sd> {
         read_sd_of(file.as_raw_handle() as HANDLE, SE_FILE_OBJECT)
@@ -3588,19 +3616,30 @@ pub mod test_support {
             .collect()
     }
 
-    /// Whether any ACE of `sddl` names `sid` (a SID string, or SDDL's
-    /// two-letter alias for it).
+    /// FR-145 P3b-3 — the SID `text` names, in full (`S-1-…`): `text` is a
+    /// SID string or one of SDDL's aliases for one (`BA`, `SY`, `LA`, `LG`,
+    /// …). `None` for text that names no SID. SDDL text spells some
+    /// accounts with an alias where `whoami` and a SID read through the
+    /// system spell them in full, so a test compares accounts through this
+    /// ([`same_account`]), never spellings.
+    pub fn sid(text: &str) -> Option<String> {
+        super::win::sid_in_full(text)
+    }
+
+    /// Whether `a` and `b`, each a SID string or an SDDL alias, are one
+    /// account ([`sid`]).
+    pub fn same_account(a: &str, b: &str) -> bool {
+        super::win::same_sid(a, b)
+    }
+
+    /// Whether any ACE of `sddl` names `sid`: the account, whichever way
+    /// either spells it ([`same_account`]).
     pub fn names(sddl: &str, sid: &str) -> bool {
-        let alias = match sid {
-            GUESTS => "BG",
-            USERS => "BU",
-            super::SYSTEM => "SY",
-            super::ADMINISTRATORS => "BA",
-            other => other,
-        };
-        aces(sddl)
-            .iter()
-            .any(|a| a.rsplit(';').next() == Some(alias) || a.ends_with(&format!(";{sid}")))
+        aces(sddl).iter().any(|a| {
+            a.rsplit(';')
+                .next()
+                .is_some_and(|named| same_account(named, sid))
+        })
     }
 
     /// Run `icacls <path> <args>`; whether it succeeded.
@@ -6006,7 +6045,7 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn an_entry_names_its_account_whatever_the_spelling() {
-        use super::test_support::{GUESTS, local_guest, names};
+        use super::test_support::{GUESTS, local_guest, names, same_account};
         let Some(guest) = local_guest() else {
             panic!("this test needs an account of this computer: this process runs as none");
         };
@@ -6020,6 +6059,14 @@ pub(crate) mod tests {
             names(&format!("D:(A;;FA;;;{GUESTS})"), "BG"),
             "Guests in full is BG"
         );
+        // A runner that runs as this computer's built-in Administrator owns
+        // what it makes as `LA` in SDDL, and as its SID in `whoami`.
+        let (domain, _) = guest.rsplit_once('-').unwrap();
+        assert!(
+            same_account("LA", &format!("{domain}-500")),
+            "LA is RID 500"
+        );
+        assert!(!same_account("LA", &guest), "and not the Guest account");
     }
 
     #[cfg(windows)]

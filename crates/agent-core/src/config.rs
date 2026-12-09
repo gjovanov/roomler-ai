@@ -11118,7 +11118,10 @@ tenant_id = "tid2"
             assert!(icacls(tree.folder(), &["/setowner", &format!("*{me}")]));
             assert_eq!(take_existing_machine_folder(&tree.config()), Ok(false));
             let mine = sddls("P3b2-R8-2c-mine", &folder).remove(0);
-            assert_eq!(owner(&mine), me, "an administrator's own account keeps it");
+            assert!(
+                same_account(&owner(&mine), &me),
+                "an administrator's own account keeps it: {mine}"
+            );
             assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
             assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
             let taken = sddls("P3b2-R8-2c-taken", &folder).remove(0);
