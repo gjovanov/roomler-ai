@@ -266,7 +266,10 @@ acts below the machine's `%ProgramData%\roomler` only through `machine_tree::Hel
 each folder opened below the handle above it, never through a link, its final path
 checked; what it makes sealed when made; a write is a fresh file renamed in by handle;
 a removal deletes what the same walk opened. ⚠️ Never check a path, then act on it.
-The walk, the seals and the leaf policy: `docs/security-baseline.md`.
+⚠️ `machine_folder_gate` (a test in `crates/agent-core`) fails on a new write by path in the
+machine folder; one that must stay by path gets a `BY_PATH` row naming its file, its function,
+its writes and its reason, never a folder or a module (FR-145 D8).
+The walk, the seals, the leaf policy and the gate: `docs/security-baseline.md`.
 
 ⚠️ **Every request the daemon's crate and the tunnel CLI send has a bound, and the one builder sets
 it (#4865, #4869).** `roomler_node_core::http::builder` takes a `Bound` (the whole request, and its

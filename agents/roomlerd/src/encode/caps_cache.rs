@@ -342,11 +342,25 @@ pub(crate) fn store(path: &Path, file: &CacheFile) -> std::io::Result<()> {
 }
 
 /// [`store`]'s write, for the cache or a file beside it (FR-135 R17's
-/// `gpu-cross.json`).
+/// `gpu-cross.json`). FR-145 P3b-2: with the switch on, a file under the
+/// machine's `ProgramData` that no hold covers, in the machine folder or not,
+/// is not written by path, an error its callers take as any failed write
+/// (`logging::held_logs::not_by_path`).
 pub(crate) fn write_atomic(path: &Path, json: &[u8]) -> std::io::Result<()> {
     #[cfg(windows)]
     if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
         return held.write_file(name, json);
+    }
+    #[cfg(windows)]
+    if crate::logging::held_logs::not_by_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: under ProgramData, and no hold of this process covers it, so it is not \
+                 written by path",
+                path.display()
+            ),
+        ));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -665,6 +679,109 @@ mod tests {
             matches!(load_matching(&at, &key(), 1_060), Err(Miss::NoFile)),
             "read where the junction leads"
         );
+        println!("{CHECKED}");
+    }
+
+    /// FR-145 P3b-2 — with the switch on, a process that holds no
+    /// `service-logs` never writes in the machine folder by path through
+    /// the cache's write, which `gpu-cross.json` and the rate-class verdicts
+    /// share. Here a process with a service role names the cache in a
+    /// stand-in machine folder's `service-logs` and holds none: the write
+    /// fails, and makes no folder, writes nothing in one and nothing where a
+    /// junction at its name leads; the process says so in one line, once,
+    /// naming the cache and that it is under `ProgramData`. A file under
+    /// `ProgramData` outside the machine folder is refused the same way. Not
+    /// under `ProgramData`, and with the switch at 0, the cache goes by path,
+    /// as before. In a child; no elevation.
+    #[cfg(windows)]
+    #[test]
+    fn with_no_hold_the_cache_never_goes_by_path_in_the_machine_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, run_in_child, test_path,
+        };
+        const CASE: &str = "with_no_hold_the_cache_never_goes_by_path_in_the_machine_folder";
+        let Some(Case {
+            root,
+            dir,
+            elsewhere,
+        }) = child(false)
+        else {
+            let test = test_path(module_path!(), CASE);
+            for env in [&[][..], &[("ROOMLERD_MACHINE_TREE_HELD", "0")][..]] {
+                let root = tempfile::tempdir().unwrap();
+                run_in_child(root.path(), &test, env);
+            }
+            return;
+        };
+        crate::logging::set_service_logging(crate::logging::ServiceLogRole::Worker);
+        // The stand-in machine folder's `service-logs`, with no hold. A child
+        // with no role would name its profile's folder instead, so this comes
+        // before any write.
+        let at = path().expect("service-logs in the machine folder");
+        assert_eq!(at, dir.join(FILE_NAME));
+        let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
+        // The switch as the code reads it: its alias and its off words too.
+        let switch_off = roomler_node_core::machine_tree::held_switch_turned_off_by().is_some();
+        let file = CacheFile::new(key(), 1_000, 3986, hw_caps(), None);
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
+            .with_target(false)
+            .without_time()
+            .finish();
+        // Under `ProgramData`, outside the machine folder, as a by-hand
+        // `gpu-cross-smoke --write` may name.
+        let other = roomler_node_core::appdirs::machine_program_data()
+            .join("other")
+            .join(FILE_NAME);
+        roomler_log_capture::with_default(subscriber, || {
+            if switch_off {
+                store(&at, &file).unwrap();
+                assert!(at.is_file(), "by path, as before");
+                write_atomic(&other, b"{}").unwrap();
+                assert!(other.is_file(), "under ProgramData, by path as before");
+                return;
+            }
+            assert!(store(&at, &file).is_err(), "stored by path");
+            assert!(
+                !dir.exists(),
+                "service-logs made by path in the machine folder"
+            );
+            std::fs::create_dir(&dir).unwrap();
+            assert!(write_atomic(&at, b"{}").is_err(), "written by path");
+            assert!(empty(&dir), "written by path in the machine folder");
+            std::fs::remove_dir(&dir).unwrap();
+            roomler_node_core::machine_tree::test_support::junction(&dir, &elsewhere);
+            assert!(write_atomic(&at, b"{}").is_err(), "written by path");
+            assert!(empty(&elsewhere), "written where the junction leads");
+            assert!(
+                write_atomic(&other, b"{}").is_err(),
+                "written by path under ProgramData"
+            );
+            assert!(
+                !other.parent().unwrap().exists(),
+                "made by path under ProgramData"
+            );
+            let outside = root.join("profile").join(FILE_NAME);
+            store(&outside, &file).unwrap();
+            assert!(
+                outside.is_file(),
+                "not under ProgramData, by path as before"
+            );
+        });
+        let text = log.text();
+        let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+        if switch_off {
+            assert!(warned.is_empty(), "{text}");
+        } else {
+            let cache = at.display().to_string();
+            assert!(
+                matches!(warned[..], [line] if line.contains(&cache) && line.contains(
+                    "this file is under ProgramData, and no hold of this process covers it, so \
+                     it is not written, renamed or removed by path"
+                )),
+                "one line, naming the file, once: {text}"
+            );
+        }
         println!("{CHECKED}");
     }
 }

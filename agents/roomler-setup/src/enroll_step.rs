@@ -128,9 +128,9 @@ pub struct Existing {
 /// which is per platform.
 ///
 /// #3609 — at the machine-global location a config that is not private to the
-/// computer's administrators, once the machine tree is repaired, is set aside:
-/// `cfg` is `None`, so a fresh config is written in its place, and the warning
-/// says so.
+/// computer's administrators, once the machine tree is repaired, is not
+/// carried over: `cfg` is `None`, so a fresh config is written in its place,
+/// and the warning says so.
 ///
 /// At the machine-global location on Windows, a file in the machine folder
 /// that was not the machine's as found and could not be kept aside is
@@ -166,7 +166,7 @@ pub fn read_existing(path: &Path) -> Result<Existing, NotRead> {
             Err(NotRead::Stopped(format!("{reason}.")))
         }
         MergeBase::NotPrivate { reason } => {
-            tracing::warn!(path = %path.display(), %reason, "the existing config is not private to this computer's administrators; it is set aside");
+            tracing::warn!(path = %path.display(), %reason, "the existing config is not private to this computer's administrators; it is not carried over");
             Ok(Existing {
                 cfg: None,
                 warning: Some(roomlerd::config::describe_not_private(path, &reason)),

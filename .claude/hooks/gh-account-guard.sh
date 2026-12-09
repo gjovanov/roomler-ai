@@ -150,6 +150,30 @@ case "$URL" in
 esac
 [ -n "$OWNER" ] || OWNER="gjovanov"     # public, and the answer when there is no remote
 
+# ── 3b. which account writes there? ────────────────────────────────────────
+# For a repository a person owns, that person: the invariant above. An
+# ORGANISATION owns nothing through a login of its own -- nobody can be signed
+# in as one -- so for its repositories "write as the owner" names an account
+# that does not exist, and the comparison in section 5 is false for everybody.
+#
+# ⚠️ That is not the guard holding. It is the guard refusing the RIGHT account
+# too, which is what happened on 2026-12-08: this repository was transferred
+# from `gjovanov` to the `roomler` organisation, `origin` followed, OWNER became
+# `roomler`, and from that minute no session could push, merge or comment, and
+# the selftest's correct account was refused in CI as well. A guard that blocks
+# everything is one somebody switches off -- see the header.
+#
+# So the account that writes to an organisation's repositories is SAID here,
+# not derived. Asking GitHub who belongs to an organisation would be a network
+# round-trip on every Bash call, and it answers a different question: a member
+# is not necessarily who should be writing here. An owner that is not listed
+# keeps its own name, which no account carries when it is an organisation, so a
+# list that is incomplete still blocks. That is the safe way for it to be wrong.
+WRITER="$OWNER"
+case "$OWNER" in
+  (roomler) WRITER="gjovanov" ;;
+esac
+
 # ── 4. an explicit token override cannot be attributed ────────────────────
 # The command carries its own credential, so the config below says nothing
 # about who the write would be from. Refuse rather than guess: this is the one
@@ -200,11 +224,15 @@ if [ -z "$ACTIVE" ]; then
   exit 0
 fi
 
-[ "$ACTIVE" = "$OWNER" ] && exit 0
+[ "$ACTIVE" = "$WRITER" ] && exit 0
+
+# Who the repository belongs to, said only when that is not the account itself.
+if [ "$WRITER" = "$OWNER" ]; then OF="the owner of the repository this session is in"
+else OF="the account that writes to '$OWNER', which owns the repository this session is in"; fi
 
 cat >&2 <<EOF
 BLOCKED: this is a GitHub WRITE, and the active gh account is '$ACTIVE', not
-'$OWNER' -- the owner of the repository this session is in.
+'$WRITER' -- $OF.
 
 This is the exact failure the guard exists for: on 2026-09-05 an audit found
 one issue and three comments on this PUBLIC repo authored by a second account
@@ -215,7 +243,7 @@ An issue or a comment CANNOT be reattributed afterwards. The only remedy is to
 delete and recreate it, which loses the thread's identity and dangles every
 reference to its number.
 
-Switch back in a terminal (\`gh auth switch --user $OWNER\`), or set
+Switch back in a terminal (\`gh auth switch --user $WRITER\`), or set
 GH_CONFIG_DIR for this session to a config holding only that account -- see
 scripts/gh-scoped-config.sh.
 EOF

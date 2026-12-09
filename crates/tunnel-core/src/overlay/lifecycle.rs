@@ -268,7 +268,7 @@ pub(crate) const NETCHANGE_POKE_QUIET: Duration = Duration::from_secs(60);
 /// PathMonitor strike or penalty, so the tier stays eligible), whereas a *late*
 /// conviction is 100 % packet loss for its whole duration. Degrade beats
 /// blackhole. It is also bounded: only ESTABLISHED **direct** carriers are
-/// armed on a net-change, and `netstate` publishes at most one material Major
+/// armed on a net-change, and `netstate` publishes at most two material Majors
 /// per `MAJOR_PUBLISH_COOLDOWN` (120 s), so this cannot become a churn engine.
 pub(crate) const MAJOR_POKE_DEADLINE: Duration = Duration::from_secs(2);
 

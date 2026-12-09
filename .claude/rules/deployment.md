@@ -27,11 +27,17 @@ the media-path rules: **`docs/deployment.md`** + `docs/multi-pod-scale-out.md`.
 Release, signing and promotion mechanics: the **`ship-it` skill**.
 
 - **Pipeline (FR-73)**: Actions builds
-  `ghcr.io/gjovanov/roomler-ai:hosted-<YYYYMMDD>-<sha7>` on every merge to master
+  `ghcr.io/roomler/roomler-ai:hosted-<YYYYMMDD>-<sha7>` on every merge to master
   that can change the image; **`gh workflow run promote.yml -f tag=…`** bumps the
   deploy repo and ArgoCD (Automated + selfHeal + prune, webhook) rolls it within
   ~5 s. ⚠️ **Build ≠ deploy — nothing rolls until someone promotes.** ⚠️ The lane
   never writes `latest`; that is the self-host `full` image (no `saas`).
+- ⚠️ **Two packages since 2026-12-08.** The repository moved to the `roomler` organisation and
+  GHCR keeps a package with its owner: a tag built since then is only in
+  `ghcr.io/roomler/roomler-ai`, an older one only in `ghcr.io/gjovanov/roomler-ai`. `promote`
+  finds the package that holds the tag and writes it as `newName` in the same commit as
+  `newTag`. By hand, never change one of the two lines without the other: either alone points
+  the cluster at an image that does not exist.
 - **Pods**: namespace `roomler-ai`, deployment **`roomler2`** (not `roomler-ai`), 2
   replicas forced apart by `podAntiAffinity`, hostNetwork, RollingUpdate
   maxSurge 0 / maxUnavailable 1 (surge 0 because hostNetwork can't double-bind).
