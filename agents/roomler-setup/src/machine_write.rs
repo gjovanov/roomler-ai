@@ -1084,8 +1084,8 @@ mod tests {
         use super::*;
         use roomler_node_core::machine_tree::test_support::{
             GUESTS, MissingConfig, USERS, aces, another_account, elevated_or_skip, icacls,
-            junction, local_guest, me, missing_config, names, owner, protected, sddl, sealed,
-            set_dacl,
+            junction, local_guest, me, missing_config, names, owner, protected, same_account, sddl,
+            sealed, set_dacl,
         };
         use roomler_node_core::machine_tree::{self, MachineTree};
 
@@ -1107,6 +1107,8 @@ mod tests {
         const NOT_TAKEN_TEST: &str = "machine_write::tests::on_ntfs::a_machine_folder_another_account_still_owns_stops_setup_before_the_token";
         const LOOK_TEST: &str = "machine_write::tests::on_ntfs::the_look_stops_setup_before_the_token_at_a_parent_its_save_would_refuse";
         const BASE_TEST: &str = "machine_write::tests::on_ntfs::a_program_data_that_is_a_link_no_folder_or_ends_elsewhere_stops_setup_before_the_token";
+        const PARENT_KEPT_OUT_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_parent_that_keeps_administrators_out_before_the_token";
+        const FOLDER_KEPT_OUT_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_machine_folder_that_keeps_administrators_out_before_the_token";
         /// A config with a key no build writes, planted in the machine folder.
         const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
                                agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
@@ -2256,8 +2258,10 @@ mod tests {
 
         /// FR-145 P3b-3 — Setup where an account that is not an administrator
         /// (Guests) owns the machine folder, and no take of it runs before the
-        /// token: its DACL lets Administrators read it and nothing more, so
-        /// this process may not change its owner (`untakeable`), or
+        /// token: its DACL lets Administrators read it and nothing more, and
+        /// this process does not hold the right to restore files (the child
+        /// removes it, as a policy that takes it from Administrators does), so
+        /// it may not change the folder's owner (`untakeable`), or
         /// `ROOMLERD_MACHINE_TREE_REPAIR=0` turns the take off (`repair-off`).
         /// The save after the enroll would refuse such a folder, so Setup
         /// stops before the enroll spends the token, saying that the folder
@@ -2312,7 +2316,10 @@ mod tests {
             assert!(config_path.starts_with(root), "{}", config_path.display());
             let folder = config_path.parent().unwrap().to_path_buf();
             let why = match std::env::var(CASE).as_deref() {
-                Ok("untakeable") => "it could not be taken for Administrators",
+                Ok("untakeable") => {
+                    remove_the_restore_privilege();
+                    "it could not be taken for Administrators"
+                }
                 Ok("repair-off") => {
                     "ROOMLERD_MACHINE_TREE_REPAIR=0 turns off its take for Administrators"
                 }
@@ -2337,6 +2344,167 @@ mod tests {
             println!("{CHECKED}");
         }
 
+        /// FR-145 P3b-3 — Setup where an account that is not an administrator
+        /// (Guests) owns the parent, `%ProgramData%\roomler`, and its protected
+        /// DACL keeps Administrators from changing its owner and permissions:
+        /// it lets them and SYSTEM read it and nothing more (`read`), or names
+        /// neither (`none`), and no machine folder is there. An elevated Setup
+        /// may take such a folder: before the enroll spends the token,
+        /// Administrators own it, no entry on it names Guests, and Setup goes
+        /// on. No machine folder is made.
+        #[test]
+        fn setup_takes_a_parent_that_keeps_administrators_out_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_take_before_the_token(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's take of a parent that keeps Administrators out") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in ["read", "none"] {
+                let root = tempfile::tempdir().unwrap();
+                let parent = stand_in(root.path()).join("roomler");
+                std::fs::remove_dir(parent.join("roomler")).unwrap();
+                keep_administrators_out(&parent, case);
+                if let Err(said) =
+                    the_child_said(PARENT_KEPT_OUT_TEST, root.path(), &[(CASE, case)])
+                {
+                    failed.push(format!("{case}: {said}"));
+                    continue;
+                }
+                let taken = sddl(&parent);
+                println!("SDDL P3b3-T75-{case} {taken}");
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) {
+                    failed.push(format!(
+                        "{case}: Administrators own it, and no entry names Guests: {taken}"
+                    ));
+                }
+                if std::fs::symlink_metadata(parent.join("roomler")).is_ok() {
+                    failed.push(format!("{case}: no machine folder is made"));
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// FR-145 P3b-3 — the same at an existing machine folder, below a
+        /// parent Administrators own: Guests own the folder, and its
+        /// protected DACL lets Administrators and SYSTEM read it and nothing
+        /// more (`read`), or names neither (`none`). Before the enroll spends
+        /// the token, Administrators own it, no entry on it names Guests, and
+        /// Setup goes on. Nothing is made in it.
+        #[test]
+        fn setup_takes_a_machine_folder_that_keeps_administrators_out_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_take_before_the_token(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's take of a machine folder that keeps Administrators out") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in ["read", "none"] {
+                let root = tempfile::tempdir().unwrap();
+                let folder = stand_in(root.path()).join("roomler").join("roomler");
+                keep_administrators_out(&folder, case);
+                if let Err(said) =
+                    the_child_said(FOLDER_KEPT_OUT_TEST, root.path(), &[(CASE, case)])
+                {
+                    failed.push(format!("{case}: {said}"));
+                    continue;
+                }
+                let taken = sddl(&folder);
+                println!("SDDL P3b3-T76-{case} {taken}");
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) {
+                    failed.push(format!(
+                        "{case}: Administrators own it, and no entry names Guests: {taken}"
+                    ));
+                }
+                if !names_in(&folder).is_empty() {
+                    failed.push(format!("{case}: nothing is made in it"));
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// Give `dir` to Guests, with a protected DACL that keeps
+        /// Administrators from changing its owner and permissions: full
+        /// control for Guests, and for Administrators and SYSTEM read only
+        /// (`read`) or no entry at all (`none`).
+        fn keep_administrators_out(dir: &Path, case: &str) {
+            assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+            set_dacl(
+                dir,
+                match case {
+                    "read" => "D:P(A;OICI;FA;;;BG)(A;OICI;0x1200a9;;;BA)(A;OICI;0x1200a9;;;SY)",
+                    "none" => "D:P(A;OICI;FA;;;BG)",
+                    other => panic!("no such case: {other}"),
+                },
+            );
+        }
+
+        /// FR-145 P3b-3 — this process's token without the right to restore
+        /// files, as on a computer whose policy takes "Restore files and
+        /// directories" from Administrators: Setup's take may then not open
+        /// an entry whose DACL keeps Administrators out. Removed, not
+        /// disabled, so that no thread may turn it on again. Only in a child
+        /// process that runs one case.
+        fn remove_the_restore_privilege() {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+            use windows_sys::Win32::Security::{
+                AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+                SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+                TOKEN_QUERY,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: this process's pseudo-handle; `token` is written on
+            // success and closed below.
+            let opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                )
+            };
+            assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+            let mut luid = LUID {
+                LowPart: 0,
+                HighPart: 0,
+            };
+            // SAFETY: a NUL-terminated name, and a LUID to write.
+            let found =
+                unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) };
+            assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
+            let state = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_REMOVED,
+                }],
+            };
+            // SAFETY: a token opened for TOKEN_ADJUST_PRIVILEGES, one entry,
+            // and no previous state asked for.
+            let adjusted = unsafe {
+                AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &state,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            // Read before CloseHandle, which may set it again.
+            let said = std::io::Error::last_os_error();
+            // SAFETY: the handle OpenProcessToken gave, closed once.
+            unsafe { CloseHandle(token) };
+            // ERROR_NOT_ALL_ASSIGNED: the token held no such privilege.
+            assert!(
+                adjusted != 0 && said.raw_os_error() != Some(1300),
+                "removing SeRestorePrivilege: {said}"
+            );
+        }
+
         /// FR-145 P3b-3 — Setup's look before the token at the parent,
         /// `%ProgramData%\roomler`, runs whatever the parent's take and seal
         /// answered, and stops the install before the enroll spends the token
@@ -2349,8 +2517,10 @@ mod tests {
         /// - `denied-link`: a junction this process may not open as itself:
         ///   the folder above lists it as a link;
         /// - `untaken`: a folder another account owns whose DACL lets
-        ///   Administrators read it and nothing more, so its take fails: it is
-        ///   still that account's;
+        ///   Administrators read it and nothing more, in a child that does not
+        ///   hold the right to restore files (removed, as a policy that takes
+        ///   it from Administrators does), so its take fails: it is still that
+        ///   account's;
         /// - `file`: a file at the parent's name;
         /// - `short-name`: a folder whose short name is the parent's name, so
         ///   that the name ends elsewhere.
@@ -2445,6 +2615,9 @@ mod tests {
             let program_data = root.join("ProgramData");
             let parent = program_data.join("roomler");
             let case = std::env::var(CASE).unwrap();
+            if case == "untaken" {
+                remove_the_restore_privilege();
+            }
             if matches!(case.as_str(), "swapped" | "untaken")
                 && let Err(failure) = prepare(&config_path)
             {

@@ -4057,6 +4057,34 @@ pub mod test_support {
 
     #[cfg(test)]
     thread_local! {
+        /// Whether a [`refuse_the_restore`] answer lives on this thread.
+        static RESTORE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// FR-145 P3b-3 — while the answer lives, a take on this thread may not
+    /// turn on the right to restore files, as where a policy takes "Restore
+    /// files and directories" from Administrators: a test's stand-in, on its
+    /// own thread, for a token that does not hold the privilege. The process
+    /// token, which the tests beside it share, is never changed.
+    #[cfg(test)]
+    pub fn refuse_the_restore() -> RestoreRefused {
+        RESTORE_REFUSED.with(|it| it.set(true));
+        RestoreRefused(())
+    }
+
+    /// [`refuse_the_restore`]'s answer: the refusal ends when it is dropped.
+    #[cfg(test)]
+    pub struct RestoreRefused(());
+
+    #[cfg(test)]
+    impl Drop for RestoreRefused {
+        fn drop(&mut self) {
+            RESTORE_REFUSED.with(|it| it.set(false));
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
         /// The path [`opens_of`] counts the opens of on this thread, and its count.
         static COUNTED: std::cell::RefCell<Option<(PathBuf, usize)>> =
             const { std::cell::RefCell::new(None) };

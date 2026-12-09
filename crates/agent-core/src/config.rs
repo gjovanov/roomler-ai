@@ -11134,6 +11134,45 @@ tenant_id = "tid2"
             );
         }
 
+        /// FR-145 P3b-3 — the look before the token stops at a machine folder
+        /// this process may not open once its take could not run: Guests own
+        /// it, its protected DACL names neither Administrators nor SYSTEM, and
+        /// the take may not turn on the right to restore files (a stand-in for
+        /// a policy that takes it from Administrators). The take answers a
+        /// warning, and the look stops, saying that the folder could not be
+        /// taken for Administrators: the save after the enroll could not
+        /// write there. Taken once the right may be had.
+        #[test]
+        fn the_look_stops_at_a_machine_folder_this_process_may_not_open() {
+            if !elevated_or_skip("the look at a machine folder this process may not open") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+            set_dacl(tree.folder(), "D:P(A;OICI;FA;;;BG)");
+            let refused = refuse_the_restore();
+            let took = take_existing_machine_folder(&tree.config());
+            let look = check_machine_folder_before_the_token(&tree.config());
+            drop(refused);
+            let folder = tree.folder().display().to_string();
+            assert!(matches!(&took, Err(Untaken::Failed(_))), "{took:?}");
+            match &look {
+                Err(Untaken::Stopped(why)) => assert!(
+                    why.contains(&folder) && why.contains("could not be taken for Administrators"),
+                    "{why}"
+                ),
+                other => panic!("the look stops before the token: {other:?}"),
+            }
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
+            let taken = sddl(tree.folder());
+            assert!(
+                same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                "{taken}"
+            );
+        }
+
         /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
         /// the close of a hold of its own, leave the tree as the same takes
         /// and seal leave it with nothing held: a machine folder another
