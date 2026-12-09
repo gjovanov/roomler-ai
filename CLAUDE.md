@@ -339,7 +339,7 @@ origin. Topology and media-path rules: **`docs/deployment.md`** +
 `docs/multi-pod-scale-out.md`, in full in `.claude/rules/deployment.md`. Release,
 signing and promote: the **`ship-it` skill**.
 
-- **Build ≠ deploy.** Merges build `ghcr.io/gjovanov/roomler-ai:hosted-<YYYYMMDD>-<sha7>`.
+- **Build ≠ deploy.** Merges build `ghcr.io/roomler/roomler-ai:hosted-<YYYYMMDD>-<sha7>`.
   Nothing rolls until `gh workflow run promote.yml -f tag=…`; ArgoCD then rolls it in
   ~5 s. The lane never writes `latest`, which is the self-host `full` image.
 - **Pods**: namespace `roomler-ai`, deployment **`roomler2`**, 2 replicas, hostNetwork,
