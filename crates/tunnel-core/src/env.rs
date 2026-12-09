@@ -318,11 +318,19 @@ pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 /// lookup and the uplink beneath an exit.
 pub const UPDATE_SERVER_ROUTE: &str = "UPDATE_SERVER_ROUTE";
 
-/// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
+/// FR-165 P1's switch, by suffix: on (the default), netstate's flap cooldown
+/// spends the window a real move needs only on a Major that moved the control
+/// path and is not only our own exit's capture, so a container's, a pod's or
+/// a WSL adapter's end no longer demotes a full-tunnel VPN's connect after it
+/// (`netstate::spends_real_window`). `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0`
+/// spends it on every Major but our own exit's capture, as before.
+pub const OVERLAY_NETMON_PATH_COOLDOWN: &str = "OVERLAY_NETMON_PATH_COOLDOWN";
+
+/// The device switches, by suffix: FR-156 P1's [`crate::liveness::SWITCH`]
 /// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], P2b1b's
-/// [`UPDATE_SERVER_ROUTE`], and P2-P4 add theirs here. Each is a default-ON
-/// kill switch, read with [`flag`]`(suffix, true)` and turned off by
-/// `ROOMLERD_<suffix>=0`.
+/// [`UPDATE_SERVER_ROUTE`], P2b's [`UPDATE_DEADLINE`] and FR-165 P1's (D5)
+/// [`OVERLAY_NETMON_PATH_COOLDOWN`]. Each is a default-ON kill switch, read with
+/// [`flag`]`(suffix, true)` and turned off by `ROOMLERD_<suffix>=0`.
 ///
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
@@ -335,6 +343,7 @@ pub const LIVE_WORK_SWITCHES: &[&str] = &[
     UPDATE_CONTROL_PATH_MOVE,
     UPDATE_SERVER_ROUTE,
     UPDATE_DEADLINE,
+    OVERLAY_NETMON_PATH_COOLDOWN,
 ];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
@@ -1248,6 +1257,29 @@ mod tests {
         assert_eq!(got.unwrap(), "as before");
         assert!(!tried_handing_on.get(), "a start with nothing to hand on");
         assert_eq!(logs.warns(), Vec::<String>::new());
+    }
+
+    /// FR-165 D5 — the path cooldown's switch is handed on with FR-156's, by its
+    /// own constant and as the service reads it: on Windows the worker the
+    /// service starts as the person runs netstate, so a service's
+    /// `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` has to reach it there.
+    #[test]
+    fn the_switches_handed_on_include_the_path_cooldown() {
+        assert!(LIVE_WORK_SWITCHES.contains(&OVERLAY_NETMON_PATH_COOLDOWN));
+        assert_eq!(OVERLAY_NETMON_PATH_COOLDOWN, "OVERLAY_NETMON_PATH_COOLDOWN");
+        let handed = |value: &str| {
+            worker_switches(|suffix| {
+                (suffix == OVERLAY_NETMON_PATH_COOLDOWN).then(|| value.to_string())
+            })
+        };
+        let named = |value: &str| {
+            vec![(
+                "ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN".to_string(),
+                value.to_string(),
+            )]
+        };
+        assert_eq!(handed("0"), named("0"));
+        assert_eq!(handed("1"), named("1"));
     }
 }
 

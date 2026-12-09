@@ -1,9 +1,10 @@
 # FR-165: A network change off the control path wakes no control-path lane and hides no real move
 
-**Issue:** [#4904](https://github.com/gjovanov/roomler-ai/issues/4904) · **Status:** claimed 2026-12-08. Nothing is
-built. The design below is read from master `8f2bbfbdc`, and every `file:line` in it is at that commit. P0's read on
-production comes first: it names what ends on the device that races, and each later phase is held to it. The
-evidence issue is [#4755](https://github.com/gjovanov/roomler-ai/issues/4755).
+**Issue:** [#4904](https://github.com/gjovanov/roomler-ai/issues/4904) · **Status:** claimed 2026-12-08. P0's line
+(`lost=`) and P1 are built, in review. P0's read on production is still owed, and no acceptance criterion is met. The
+design below is read from master `8f2bbfbdc`, and every `file:line` in it is at that commit. P0's read on production
+comes first: it names what ends on the device that races, and each later phase is held to it. The evidence issue is
+[#4755](https://github.com/gjovanov/roomler-ai/issues/4755).
 
 Paths: `netstate.rs`, `runtime.rs`, `lifecycle.rs`, `dns_probe.rs`, `dialer.rs`, `netcheck.rs`, `path.rs` and
 `tun.rs` are under `crates/tunnel-core/src/overlay/`, with `establish.rs` under its `runtime/`. `signaling.rs`,
@@ -140,6 +141,26 @@ This keeps the purpose of the flap guard (`netstate.rs:86-95`):
 P1 changes no severity, no control-path stamp and no gate input. The lanes still see an off-path Major until P3 to P5
 move them.
 
+**Edge cases P1 keeps.** P1 changes which window a Major spends, and not how a Major is classified. The independent
+review of P1 found these cases, and the field read expects them:
+
+- **Our own capture and an off-path loss in one burst are a real move, as before P1.** `own_capture_only` is false
+  whenever any address was lost (FR-97 N14's `removed == 0`). So when an exit comes or goes in the same 0.75 to 3 s
+  burst in which a veth or the WSL switch ends, the burst spends the real window, and a full-tunnel VPN that connects
+  in the next 120 s is demoted.
+- **An off-path end is damped by any recent Major, so P1 demotes some ends that were published before it.**
+  - Our own capture at 0 s, an off-path end at 10 s: before P1 the end was published, and P1 demotes it.
+  - An off-path end at 0 s, a real move at 10 s, an off-path end at 125 s: P1 publishes the move and demotes the
+    second end. Before P1 the move was demoted and the second end published.
+- **A real move can take the window from a later real move.** An off-path end at 0 s, a real move at 10 s, a real
+  move at 121 s: P1 publishes the move at 10 s and demotes the one at 121 s. Before P1 it was the reverse.
+- **Under both kinds of churn at once, two Majors per 120 s can go on for as long as the churn does.** The review's
+  model ran a route war (a real flip every 7 s) beside a pod veth ending every 11 s, for 20 minutes. Before P1 that
+  published 10 Majors, and P1 publishes 15, in pairs such as an off-path end at 124 s and a real move at 126 s. The
+  heavy lanes then fire up to twice per 120 s. That is the host class of the first flap incident, a corporate-VPN
+  laptop with WSL or Hyper-V. It is P1's intended trade, since a real flip is no longer hidden, and the field read
+  looks for it.
+
 ### P2: the control socket's own interface, and an unknown path
 
 - **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:411-427`). It is
@@ -202,7 +223,7 @@ Each cell fails on master first. The netstate cells use the module's own helpers
 | Phase | Cells |
 |---|---|
 | P0 | `a_change_names_the_interfaces_that_lost_an_address`: a veth and the WSL switch ending name themselves in `lost=`, and a lookup move names none |
-| P1 | `an_interface_ending_off_the_control_path_does_not_spend_the_cooldown_a_real_move_needs` (pure, beside `:1904-1920`). The cell at `:2935` inverted and renamed `a_containers_major_does_not_spend_the_cooldown_a_real_move_needs`. `a_storm_of_container_ends_publishes_one_major_a_window_and_a_real_move_still_publishes`. `a_flapping_default_route_still_publishes_one_major_a_window` (green on master: a guard). With the switch off, master's demotion |
+| P1 | `an_interface_ending_off_the_control_path_does_not_spend_the_cooldown_a_real_move_needs` (pure, beside `:1904-1920`). The cell at `:2935` inverted and renamed `a_containers_major_does_not_spend_the_cooldown_a_real_move_needs`. `a_storm_of_container_ends_publishes_one_major_a_window_and_a_real_move_still_publishes`. `a_flapping_default_route_still_publishes_one_major_a_window` (green on master: a guard). With the switch off, master's demotion: `with_the_path_cooldown_switch_off_a_containers_major_demotes_a_real_move_as_before`, through the monitor. `each_line_says_whether_its_change_is_a_real_move`: the line's `real_move`, and AC2's read |
 | P2 | `an_address_lost_on_the_control_sockets_own_interface_is_a_control_path_move`. `a_new_control_socket_records_its_interface_as_a_baseline`. `with_the_server_route_switch_off_the_control_path_is_unknown`. `a_control_path_major_is_seen_and_a_containers_is_not`. `a_connected_socket_notes_its_local_address` (`ws_connect.rs:433`) |
 | P3 | `a_containers_major_does_not_probe_the_control_socket` (master returns the first, off-path summary). `a_major_with_the_control_path_unknown_still_probes`. `a_ladder_wait_is_not_ended_by_a_change_from_before_it`. Run with `cargo test -p roomlerd --lib --features overlay-l3` |
 | P4 | `the_major_lane_runs_for_a_control_path_move_or_a_plane_address_and_not_for_a_containers_end`. `a_containers_major_does_not_kick_the_dns_probe` |
@@ -223,8 +244,8 @@ Each switch is also shown to restore master's lines.
 
 | Phase | What | Kill switch (proposed names, D5) |
 |---|---|---|
-| P0 | the read on the current deploy, and `lost=` on the line | none: log text only |
-| P1 | the cooldown spends the real window only on a real move | `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` restores master's split |
+| P0 | the read on the current deploy, and `lost=` on the line. **The line is built, in review:** `diff`'s summary ends with the interfaces that `lost_ifaces` (`netstate.rs`) finds, two named and then a count, and `lost_on_control_path` reads the same list. **The read is still owed** | none: log text only |
+| P1 | the cooldown spends the real window only on a real move. **Built, in review:** `spends_real_window` decides it after `diff` and before the cooldown, and `major_demoted` damps a real Major by the last real one and any other by any recent one (`netstate.rs`). The pure cell, the inverted cell, the storm's and the switch's failed on master first, and the flapping default route's passes on both, as a guard. The cell the inverted one replaces keeps its name and FR-156 D6's point, with our own exit's capture as the move the cooldown demotes: a demoted move of the control path still stamps it. Both of the monitor's lines say `real_move`, the window the change spends under the switch as set, so AC2's read tells our own capture's demotion from a real move's. The monitor is handed the switch, and a cell runs it off end to end | `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` restores master's split (`path_cooldown_enabled`; the suffix is `OVERLAY_NETMON_PATH_COOLDOWN` in `crates/tunnel-core/src/env.rs`). It is read from the process's environment, and a Windows service does not hand it on to its worker (D5) |
 | P2 | the control socket's own interface, and `control_known` | `ROOMLERD_OVERLAY_NETMON_CONTROL_IFACE=0` (also off with `ROOMLERD_UPDATE_SERVER_ROUTE=0`); off makes `control_known` false, which reverts P3 to P5's narrowing at once |
 | P3 | the control loop and its ladder read control-path Majors | `ROOMLERD_CONTROL_NETCHANGE_PATH=0` |
 | P4 | the overlay's DNS kick and Major fast lane | `ROOMLERD_OVERLAY_NETCHANGE_MAJOR_PATH=0` |
@@ -242,9 +263,15 @@ Each switch is also shown to restore master's lines.
   - a flapping default route still publishes one Major per 120 s;
   - with the switch off, master's demotion.
 
-  On the fleet, after the roll: no `severity=Minor control_path=true … [major demoted: flap cooldown]` line follows a
-  published `control_path=false` Major. On a full-tunnel corporate laptop that also runs containers or WSL, a VPN
-  connect publishes `severity=Major control_path=true`.
+  On the fleet, after the roll, on netstate's `network changed` lines:
+  - every `severity=Minor … real_move=true … [major demoted: flap cooldown]` line has a published `real_move=true`
+    Major in the 120 s before it. Published means `severity=Major` with no demotion suffix. Allow a second for the
+    time a line takes to write. `real_move` names the window the cooldown read, so a line demoted with
+    `control_path=true real_move=false`, our own exit's capture after another Major, is not counted;
+  - no line says `control_path=false real_move=true`. One that does runs with the switch off, where `real_move` reads
+    the split from before P1;
+  - on a full-tunnel corporate laptop that also runs containers or WSL, a VPN connect publishes
+    `severity=Major control_path=true real_move=true`.
 - [ ] **AC3 (P2).** An address lost on the control socket's own interface is a control-path move. On a docked Windows
   laptop whose Wi-Fi ends after Ethernet took over, the line reads `control_path=true`, where master's reads false.
   `control_path=true` lines per day on the same hosts barely move.
@@ -277,9 +304,16 @@ Each switch is also shown to restore master's lines.
 - **D4.** On a cluster node, the overlay's roam lane pokes every direct carrier at each container delta with no quiet
   gate, and each re-arm postpones the verdicts on dead carriers (`lifecycle.rs:240-244`). Is that part of this FR, or
   an issue of its own?
-- **D5.** The switches: their names, and whether remote config reaches them as well as the environment.
+- **D5.** The switches: their names, and whether remote config reaches them as well as the environment. **Decided
+  2026-12-08 by the operator, as recommended:** P1's `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN` is handed on with
+  `LIVE_WORK_SWITCHES` (`crates/tunnel-core/src/env.rs:341`), as FR-156's `UPDATE_SERVER_ROUTE` is: on Windows netstate
+  runs in the worker the service starts as the person, whose environment holds none of the service's, so a switch set
+  on the service reaches it only that way. Remote config reaching FR-165's switches is a phase of its own, before P3
+  changes the control loop. A later phase's switch is named when that phase is built.
 - **D6.** Which production devices P0 reads, and when. The racing device's owner is not the operator, so its own lines
-  are read from what it uploaded, by bounded reads on the production database.
+  are read from what it uploaded, by bounded reads on the production database. **Decided 2026-12-08 by the operator:**
+  reading what the racing device uploaded is approved. P0 reads it and one cluster node, one Docker host and one WSL
+  host, in a slot the release owner names.
 
 ## Out of scope
 
@@ -301,3 +335,6 @@ Each switch is also shown to restore master's lines.
 |---|---|---|
 | 2026-12-06 | production | FR-22's 7-day read: one Windows device made most of the Windows races, one every 6 to 9 minutes, each replacement socket closed unused 0.26 s after its upgrade while the old one stayed up (#4755) |
 | 2026-12-08 | — | Claimed. Nothing is built and nothing is measured |
+| 2026-12-08 | — | P0's line and P1 built, in review. The P0 cell and P1's pure, inverted, storm and switch cells failed on master's code, each on its own assertion (the pure and the switch cells through `spends_real_window` giving master's split), and pass with the change. The flapping default route's cell passes on both, as the guard it is. On no device yet, and P0's read is still owed |
+| 2026-12-08 | — | The independent review's round (MERGE-WITH-NITS). Both of netstate's lines say `real_move=`, and AC2's fleet clause reads it: our own capture, demoted after a published off-path Major, read like the demotion AC2 forbade. The monitor is handed the switch, and the inverted cell's sequence runs with it off and reads master's demotion. Each new cell failed without its change first: the line's cell without the field, and the switch's with the monitor reading the environment in place of the switch it is handed. The edge cases P1 keeps are named under P1. On no device yet. D5 stays open |
+| 2026-12-08 | — | The operator decided D5 and D6, as recommended. P1's switch is handed on to the worker with FR-156's (`LIVE_WORK_SWITCHES`), so a Windows service's `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` reaches the netstate its worker runs, as `UPDATE_SERVER_ROUTE`'s does. The new cell failed without the entry first. On no device yet |
