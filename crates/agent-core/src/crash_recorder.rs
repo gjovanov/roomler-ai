@@ -465,18 +465,21 @@ fn in_machine_tree(dir: &Path) -> bool {
 }
 
 /// FR-145's kill switch (`ROOMLERD_MACHINE_TREE_HELD=0`): off, the records are
-/// written and read by path as before, with one WARN naming the switch.
+/// written and read by path as before, with one WARN naming the variable that
+/// turned it off ([`crate::machine_tree::held_switch_turned_off_by`]).
 #[cfg(windows)]
 fn held_switch_on() -> bool {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let on = crate::machine_tree::Switches::from_env().held;
-    if !on && !WARNED.swap(true, Ordering::Relaxed) {
+    let by = crate::machine_tree::held_switch_turned_off_by();
+    if let Some(by) = &by
+        && !WARNED.swap(true, Ordering::Relaxed)
+    {
         tracing::warn!(
-            "crash_recorder: ROOMLERD_MACHINE_TREE_HELD=0: crash records in the machine folder \
-             are written and read by path, not by handle"
+            "crash_recorder: {by}: crash records in the machine folder are written and read by \
+             path, not by handle"
         );
     }
-    on
+    by.is_none()
 }
 
 /// A pending sidecar: its name and the folder it was read from, so the
@@ -2133,6 +2136,56 @@ mod tests {
     /// which is process-wide. Making a sealed folder and writing into it
     /// takes SYSTEM's or an elevated administrator's token, so a case says so
     /// and stops unelevated, and fails in CI's elevated lane.
+    /// FR-145 — the switch's WARN names the variable that turned it off, as
+    /// [`crate::machine_tree::held_switch_on`]'s does: here the alias
+    /// `ROOMLER_NODE_MACHINE_TREE_HELD=0`, with `ROOMLERD_MACHINE_TREE_HELD`
+    /// unset, in a child process (the WARN is said once a process).
+    #[cfg(windows)]
+    #[test]
+    fn the_switch_warn_names_the_variable_that_turned_it_off() {
+        const CHILD: &str = "ROOMLER_NODE_TEST_SWITCH_WARN";
+        const CHECKED: &str = "switch warn case: checked";
+        if std::env::var_os(CHILD).is_some() {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
+                .with_target(false)
+                .finish();
+            let on = roomler_log_capture::with_default(subscriber, held_switch_on);
+            assert!(!on, "the alias turned the switch off");
+            let text = log.text();
+            let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+            assert!(
+                matches!(
+                    warned[..],
+                    [line] if line.contains("crash_recorder: ROOMLER_NODE_MACHINE_TREE_HELD=0")
+                        && !line.contains("ROOMLERD_")
+                ),
+                "{text}"
+            );
+            println!("{CHECKED}");
+            return;
+        }
+        let module = module_path!();
+        let test = format!(
+            "{}::the_switch_warn_names_the_variable_that_turned_it_off",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("ROOMLER_NODE_MACHINE_TREE_HELD", "0")
+            .env_remove("ROOMLERD_MACHINE_TREE_HELD")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the case: {said}");
+    }
+
     #[cfg(windows)]
     mod in_the_machine_folder {
         use std::path::{Path, PathBuf};

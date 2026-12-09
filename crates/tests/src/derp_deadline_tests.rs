@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::test_app::TestApp;
 use crate::retired_key_tests::Ws;
+use crate::socket_budget_tests::{BudgetSettings, at_act, at_default, the_budget_ended_nothing};
 use crate::token_rotation_tests::{
     derp_registered, derp_relays, open_derp, seed_node, send_registration, wait_derp,
 };
@@ -493,10 +494,33 @@ async fn a_socket_that_never_sends_its_registration_is_dropped_within_the_deadli
 /// two members or more): the deadline is the only end in play.
 #[tokio::test]
 async fn the_end_of_a_silent_socket_leaves_a_newer_registration_of_its_key_on_its_pod_or_another() {
-    let (app1, app2) = TestApp::spawn_pair(short_keepalive).await;
+    a_silent_sockets_end_leaves_the_newer_registration_with(at_default).await;
+}
+
+/// FR-162 AC7: the same move to another pod with the socket budget at `act`
+/// on both pods. The deadline ends each silent socket, and the budget ends
+/// none.
+#[tokio::test]
+async fn the_end_of_a_silent_socket_leaves_a_newer_registration_of_its_key_on_its_pod_or_another_at_act()
+ {
+    the_budget_ended_nothing(
+        &a_silent_sockets_end_leaves_the_newer_registration_with(at_act).await,
+    );
+}
+
+/// The cell above on two pods whose socket budget `budget` sets; it hands its
+/// pods back.
+async fn a_silent_sockets_end_leaves_the_newer_registration_with(
+    budget: BudgetSettings,
+) -> Vec<TestApp> {
+    let (app1, app2) = TestApp::spawn_pair(move |s| {
+        short_keepalive(s);
+        budget(s);
+    })
+    .await;
     let Some(dir) = app1.state.cluster_directory.clone() else {
         eprintln!("skipping: no Redis available");
-        return;
+        return vec![app1, app2];
     };
     let seeded = app1.seed_tenant("derpnewer").await;
     let (agent_id, token) = enroll(&app1, &seeded, "derpnewer-machine").await;
@@ -599,4 +623,5 @@ async fn the_end_of_a_silent_socket_leaves_a_newer_registration_of_its_key_on_it
         !read.ended,
         "the server ended the newest socket, which read all along"
     );
+    vec![app1, app2]
 }

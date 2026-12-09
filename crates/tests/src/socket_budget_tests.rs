@@ -1655,3 +1655,53 @@ async fn at_act_the_relays_registration_in_place_stays_while_sockets_with_no_fra
         "the registration is still the first socket's"
     );
 }
+
+// ---------------------------------------------------------------------------
+// AC7's last code clause: the cells of the relay's move to another pod
+// (`cluster_tests.rs`, `derp_deadline_tests.rs`) and of the rotation of a
+// device's credential (`token_rotation_tests.rs`) run as they always have, at
+// the budget a server starts with (`at_default`), and once more at `act`
+// (`at_act`). Each run at `act` also reads that the budget ended none of its
+// sockets (`the_budget_ended_nothing`).
+// ---------------------------------------------------------------------------
+
+/// How a cell's servers set the socket budget: [`at_default`] or [`at_act`].
+pub(crate) type BudgetSettings = fn(&mut roomler_ai_config::Settings);
+
+/// The budget as a server starts with it: `shadow`, a device's number of 4
+/// and no other number, so it ends no socket.
+pub(crate) fn at_default(_: &mut roomler_ai_config::Settings) {}
+
+/// The budget at `act` with the numbers production is to run, set on
+/// 2026-12-07: a device's 4 sockets, a person's 12 seats, a tunnel client's
+/// 8 sockets and a device's 4 on the relay, the last two each with a wait of
+/// 30 s.
+pub(crate) fn at_act(s: &mut roomler_ai_config::Settings) {
+    s.ws.socket_budget = "act".to_string();
+    s.ws.socket_budget_device = 4;
+    s.ws.socket_budget_person = Some(12);
+    s.ws.socket_budget_tunnel_client = Some(8);
+    s.ws.socket_budget_tunnel_client_wait_secs = Some(30);
+    s.ws.socket_budget_relay = Some(4);
+    s.ws.socket_budget_relay_wait_secs = Some(30);
+}
+
+/// What a cell run [`at_act`] reads beside its own assertions: each of its
+/// pods ran at `act`, and the budget ended no socket there, of any role,
+/// over a number or at the end of a wait. The ends the cell reads are the
+/// relay's own and the rotation's own, and the budget counts none of them.
+pub(crate) fn the_budget_ended_nothing(pods: &[TestApp]) {
+    for app in pods {
+        let budget = &app.state.socket_budget;
+        assert_eq!(budget.level(), Level::Act, "the pod runs at act");
+        for role in Role::ALL {
+            let now = budget.gauges(role);
+            assert_eq!(
+                (now.ended_total, now.waited_out_ended_total),
+                (0, 0),
+                "the budget ended a {} socket: {now:?}",
+                role.word()
+            );
+        }
+    }
+}

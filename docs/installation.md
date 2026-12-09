@@ -162,7 +162,7 @@ step's words (`steps.rs:305`); the download's ticks and a script's lines have
 panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
-in a person's words (`label_existing`, `orchestrator_agent.rs:1807`,
+in a person's words (`label_existing`, `orchestrator_agent.rs:1798`,
 `orchestrator_unix.rs:1592`; `orchestrator_tunnel.rs:452`), for example
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
@@ -446,13 +446,13 @@ new name. Two changes close it:
 | Where | What it does |
 |---|---|
 | the daemon's start (`agents/roomlerd/src/app.rs:4293`, `crates/agent-core/src/config.rs:4954`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
-| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1018`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
+| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1009`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
 administrator.** Once that config is there, the daemon keeps its folder to
 SYSTEM and Administrators (#3073, #3609), and a wizard that is not elevated
 cannot open it. The wizard says so on its first page, before a token is pasted
-or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1319`), and the
+or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1310`), and the
 install refuses it before anything is downloaded (`:299`). Before the enroll it
 also stops on a config it may not read (`agents/roomler-setup/src/machine_write.rs:186`,
 never reported as a damaged config) or a folder it may not write (`:192`). The
@@ -638,10 +638,10 @@ sequenceDiagram
 | | What it does |
 |---|---|
 | the channel (`crates/roomler-setup-core/src/step_channel.rs:166`) | a named pipe the wizard makes before the prompt, named after the step's random stage folder: the first and only instance, local clients only, and SYSTEM and Administrators alone may open it. The wizard takes one connection, the step's: its process id must be the one the shell returned (`:188`). The step opens it with identification as its security quality of service (`:255`), so the wizard can tell who connected and never act as it |
-| what crosses | the server's answer to the enroll (`Issued`, `crates/agent-core/src/enrollment.rs:257`: the server, the device and organization ids, the agent token, the machine id and name, ephemeral) and the five Advanced options, nothing else. The step builds the config with the one literal `enroll` uses (`Issued::into_config`), folds it into the machine config it read itself, and writes only the machine path: no path and no other key is on the wire (`machine_write.rs:595`, `:733`) |
+| what crosses | the server's answer to the enroll (`Issued`, `crates/agent-core/src/enrollment.rs:257`: the server, the device and organization ids, the agent token, the machine id and name, ephemeral) and the five Advanced options, nothing else. The step builds the config with the one literal `enroll` uses (`Issued::into_config`), folds it into the machine config it read itself, and writes only the machine path: no path and no other key is on the wire (`machine_write.rs:620`, `:754`) |
 | who writes | `ConfigWriter::new` (`machine_write.rs:323`): the step's channel when there is one; an elevated wizard in its own process; and a limited wizard never, which stops the install instead (nothing enrolled, the token unused) |
 | a wizard that goes away | the step reads the end of the channel and exits without writing. The service is installed and waits for a machine enrollment ([the SystemContext checklist](operator-systemcontext-smoke.md), step 2a); Setup run again writes it |
-| a step that does not finish | it ends itself after 20 minutes, never in the middle of the write (`machine_write.rs:529`) |
+| a step that does not finish | it ends itself after 20 minutes, never in the middle of the write (`machine_write.rs:554`) |
 | the step's exit codes after the install | `0x5245_0001`-`0x5245_0004` (`agents/roomler-setup/src/package_step.rs:112`): the installer ran and the enrollment was not written, so Setup says to run it again with the same token |
 
 **The enroll says how it was installed** (FR-102 P3, the install trace in
@@ -756,8 +756,8 @@ So removing `config.toml` alone does not make a device forget its enrollment: re
 restores its missing machine config the same way (#4176), with one rule more: only from a copy that passes every check the config itself
 would. That is the machine tree's check, and the rule that `%PROGRAMDATA%\roomler`, the machine folder and the copy were the machine's
 as found (#3609, #3666, [below](#windows)), read through one function
-(`crates/agent-core/src/machine_tree.rs:1582`). While only the copy is there, the repair leaves the tree as it found it unless the
-copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:952`). The service host
+(`crates/agent-core/src/machine_tree.rs:1590`). While only the copy is there, the repair leaves the tree as it found it unless the
+copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:960`). The service host
 asks that function after the machine config and the SYSTEM profile's own config, the order of the worker's ladder
 (`agents/roomlerd/src/win_service/supervisor.rs:990`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
 that passes, it starts the SYSTEM worker, whose start restores the file as above: written from the bytes the check judged, and put in
@@ -1055,10 +1055,10 @@ Details worth knowing:
   the tree as it found it, a replace right on `%PROGRAMDATA%\roomler` included,
   unless that file, the folder and its keys were the machine's as found,
   inherited entries counted, and a `.prev` beside a config inherited no right for
-  another account to change it (`machine_tree.rs:952`). With neither file, it
+  another account to change it (`machine_tree.rs:960`). With neither file, it
   leaves the tree as it is (above, #4485). It repairs the attempt
   record in every case, and what was not closed stays refused at every start and
-  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4051`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:4027`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
+  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4051`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:4035`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
   machine's is never run, never folded into (below), and `roomlerd re-enroll` and `roomlerd
   org` refuse it with nothing sent (they load only the config file they judged, read through
   the same open file). Such a device stays without SYSTEM mode until the entry is removed and
@@ -1115,10 +1115,10 @@ Details worth knowing:
   received files before the service ever ran. The folder's owner and nothing
   else; for `%PROGRAMDATA%\roomler` its owner, and what it inherits derived
   again for that owner, so the entry `%PROGRAMDATA%` hands whoever made it
-  names Administrators (`machine_tree.rs:1284`). A link is refused, never taken
+  names Administrators (`machine_tree.rs:1292`). A link is refused, never taken
   over. What that person made below them stays theirs. Setup also seals
   `%PROGRAMDATA%\roomler` (rc.52), through one handle to it, the one on which
-  it was judged a plain folder (#4488, `machine_tree.rs:1349`): no step after
+  it was judged a plain folder (#4488, `machine_tree.rs:1357`): no step after
   that check names it by path. Its new DACL is planned before anything is
   written; then Administrators are made its owner, and that DACL, protected,
   with full control for SYSTEM and Administrators, is written in one call. The
@@ -1128,10 +1128,10 @@ Details worth knowing:
   warns. And with
   `roomlerd adopt-enrollment` they carry an
   existing machine config over only when it is private to the computer's
-  administrators once the repair has run (`machine_tree.rs:1762`), and was the
+  administrators once the repair has run (`machine_tree.rs:1770`), and was the
   machine's as found before it (#3666; Setup reads it before it seals
-  `%PROGRAMDATA%\roomler`): one that is not is set aside, and a fresh one is
-  written in its place, keeping no `.prev` and no key this build does not know
+  `%PROGRAMDATA%\roomler`): one that is not is not carried over, and a fresh one
+  is written in its place, keeping no `.prev` and no key this build does not know
   from the files it replaces.
 - **The private network is on by default for the two machine roles** (FR-84 S2):
   the Advanced **overlay** box follows the role — checked for *Daemon — system* and
@@ -2072,7 +2072,7 @@ by the updater, where msiexec runs as LocalSystem, was not run. Each step now lo
 own log (`ServiceLogRole::Installer`, `crates/agent-core/src/logging.rs:134`). Since FR-145 P2
 a step writes it as the service writes its own: below `service-logs`, held by handle for the
 step's whole run and never reached through a link
-(`crates/agent-core/src/logging/held_logs.rs:302`). A link above `service-logs` sends the
+(`crates/agent-core/src/logging/held_logs.rs:339`). A link above `service-logs` sends the
 step's log to LocalSystem's profile instead, its first line naming the link (#3073). The steps:
 
 | Custom action | The verb | When it runs |
@@ -2269,7 +2269,7 @@ names: a daemon on the service account takes its folders from the system whateve
 entry says. A process on any other account keeps what its entry gives it.
 
 **The gate.** A source test, `folder_gate::only_appdirs_reads_a_folder_variable`
-(`crates/agent-core/src/folder_gate.rs:1294`), holds the daemon's code to this: a read of a
+(`crates/agent-core/src/folder_gate.rs:1308`), holds the daemon's code to this: a read of a
 folder variable outside `appdirs.rs` carries a row that says why it is there. Whatever the
 test's name says, `appdirs.rs` is not the only reader: Windows has a few reads outside it, and
 Linux and macOS have many, of `HOME`, the XDG folder variables and the lookups that read them.
@@ -2278,15 +2278,15 @@ It scans every package of this repository that `roomlerd` links, so a crate is s
 it is linked. It takes them from the link graph with no network:
 `cargo metadata --no-deps --offline` reads the workspace members' manifests, and `Cargo.lock`
 gives the edges through the packages that are not members (`Graph::read`,
-`crates/agent-core/src/folder_gate.rs:1826`). In each package it reads the files its library
+`crates/agent-core/src/folder_gate.rs:1840`). In each package it reads the files its library
 compiles, and the daemon's binary too, through every `mod` the build keeps
-(`crates/agent-core/src/folder_gate.rs:1166`), once as a Windows, once as a Linux and once as a
+(`crates/agent-core/src/folder_gate.rs:1168`), once as a Windows, once as a Linux and once as a
 macOS non-test build (`crates/agent-core/src/folder_gate.rs:369`). A `mod` whose file is moved
 by `#[path]`, or by a `cfg_attr` that applies one, fails the gate, which does not follow it
-(`moves_file`, `crates/agent-core/src/folder_gate.rs:1123`, refused at
-`crates/agent-core/src/folder_gate.rs:1145-1149`). The vendored forks are linked and not
-scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1790`);
-`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1954`) fails on a
+(`moves_file`, `crates/agent-core/src/folder_gate.rs:1125`, refused at
+`crates/agent-core/src/folder_gate.rs:1147-1151`). The vendored forks are linked and not
+scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1804`);
+`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1976`) fails on a
 linked package of this repository that is neither scanned nor listed.
 
 A function, `const`, `static` or macro outside `appdirs.rs` counts as a read when it reads the
@@ -2311,24 +2311,24 @@ Each of these shapes counts:
 - a read through a system call such as `GetEnvironmentVariableW`, `ExpandEnvironmentStringsW`
   or `getenv` (`crates/agent-core/src/folder_gate.rs:116`);
 - a call of a helper of the scanned code that reads by a name its caller gives it
-  (`crates/agent-core/src/folder_gate.rs:582`);
+  (`crates/agent-core/src/folder_gate.rs:584`);
 - the name in a literal, alone or inside a longer string such as `%APPDATA%\roomler` or
   `$HOME/.config` (`TEMP` and `TMP` inside a longer string only as `%TEMP%` or `$env:TEMP`,
-  `crates/agent-core/src/folder_gate.rs:632`);
-- the name in a macro's arguments (`crates/agent-core/src/folder_gate.rs:690`);
-- the name held by a `const` or `static` (`crates/agent-core/src/folder_gate.rs:584`).
+  `crates/agent-core/src/folder_gate.rs:634`);
+- the name in a macro's arguments (`crates/agent-core/src/folder_gate.rs:692`);
+- the name held by a `const` or `static` (`crates/agent-core/src/folder_gate.rs:586`).
 
 Two lookups count as a read on their own. A call of `std::env::home_dir`, by its path, imported
-or renamed (`crates/agent-core/src/folder_gate.rs:560`), counts on every build: it takes `HOME`
+or renamed (`crates/agent-core/src/folder_gate.rs:562`), counts on every build: it takes `HOME`
 on Linux and macOS and `USERPROFILE` on Windows (`crates/agent-core/src/folder_gate.rs:106-108`).
 A `directories` lookup (`ProjectDirs`, `BaseDirs`, `UserDirs`), which takes its folders from
 `HOME` and the XDG variables, counts on Linux and macOS
 (`crates/agent-core/src/folder_gate.rs:131`); on Windows `directories` asks the system for the
-folders, so there it is no read (`crates/agent-core/src/folder_gate.rs:1049-1056`).
-`the_gate_sees_what_it_is_for` (`crates/agent-core/src/folder_gate.rs:1430`) holds a case for
+folders, so there it is no read (`crates/agent-core/src/folder_gate.rs:1051-1058`).
+`the_gate_sees_what_it_is_for` (`crates/agent-core/src/folder_gate.rs:1444`) holds a case for
 each shape, `std::env::home_dir` on Windows among them
-(`crates/agent-core/src/folder_gate.rs:1743-1751`), and cases for names that are no read, such
-as `XDG_CURRENT_DESKTOP` and `HOME` on Windows (`crates/agent-core/src/folder_gate.rs:1590-1596`).
+(`crates/agent-core/src/folder_gate.rs:1757-1765`), and cases for names that are no read, such
+as `XDG_CURRENT_DESKTOP` and `HOME` on Windows (`crates/agent-core/src/folder_gate.rs:1604-1610`).
 
 Every read outside `appdirs.rs` has a row for each build that flags it
 (`crates/agent-core/src/folder_gate.rs:159`), of one of two kinds
@@ -2338,21 +2338,21 @@ platform, the account that runs that entry point and the folder the read returns
 names the issue that removes it. A row also names the reads it covers: the set of folder
 variables and lookups its function reads on that build
 (`crates/agent-core/src/folder_gate.rs:147-156`), the functions of one name in one file counted
-together (`crates/agent-core/src/folder_gate.rs:1208-1213`). The gate compares the two sets
-(`crates/agent-core/src/folder_gate.rs:1224-1239`): a read of a variable or lookup the row does
+together (`crates/agent-core/src/folder_gate.rs:1222-1227`). The gate compares the two sets
+(`crates/agent-core/src/folder_gate.rs:1238-1253`): a read of a variable or lookup the row does
 not name fails, added beside the row's or in place of one of them, and so does a name of the
 row that the function no longer reads; a second read of a variable the function already reads
 changes nothing. A row whose function reads none of them any more fails as stale, of either
-kind (`crates/agent-core/src/folder_gate.rs:1258`). A function has one row for a build: a second
-row for it, of either kind, fails (`crates/agent-core/src/folder_gate.rs:1241-1248`). Every run
+kind (`crates/agent-core/src/folder_gate.rs:1272`). A function has one row for a build: a second
+row for it, of either kind, fails (`crates/agent-core/src/folder_gate.rs:1255-1262`). Every run
 prints how many tracked rows there are and the issues they name
-(`crates/agent-core/src/folder_gate.rs:1315`), so the number is in the log of every run.
+(`crates/agent-core/src/folder_gate.rs:1329`), so the number is in the log of every run.
 
 The gate does not see a helper called with method syntax, a helper of a helper (a function that
 passes the name its caller gives it on to a helper), a helper outside the scanned code, or a
 name put together at run time (`crates/agent-core/src/folder_gate.rs:52-56`). It does not count
 `std::env::temp_dir()` either, though that takes the temp folder from the environment
-(`crates/agent-core/src/folder_gate.rs:1597-1598`).
+(`crates/agent-core/src/folder_gate.rs:1611-1612`).
 
 ## Linux
 
@@ -2499,7 +2499,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3283-3294`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3286-3297`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -4973,7 +4973,7 @@ SIGPIPE, and the failed pipe read as "idle", as did a print that failed.
 container: a case for each reading, one where launchctl writes its answer in
 pieces, and a daemon that hangs on shutdown. CI's "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3281-3282`), and "macOS overlay
+macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3284-3285`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1585-1590`).
 
