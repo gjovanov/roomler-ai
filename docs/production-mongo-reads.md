@@ -996,13 +996,16 @@ and writes its record once its facts settle it, so the record comes as long afte
 the race ran: 0.2 s when the old socket's pong answers at once, 17 s after a hand-over at 2 s, 30 s
 when the old socket stays silent. The read takes that time from the record's own fields
 (`dial_ms`, `answer_ms`, `pong_ms`, `end_ms`, `at_ms`, `acted`) with FR-22's rule, as
-`Facts::settles_at` decides it (`raceRanMs`, `scripts/netchange-read.cjs:307`). It
-pairs the race with the probe nearest the start that gives, within 2 s, the nearest pairs
-first. A probe pairs with one race at most: a device in two orgs probes and races once in each
-loop, and a probe written while a race runs starts none. The probe's field `change` is the
-summary of the published Major that started it, and the read joins the probe to the netstate
-line with that summary, at most 40 s before it. No other line stands in for one the read does
-not hold, so each race and each probe falls in one of four classes:
+`Facts::settles_at` decides it (`raceRanMs`, `scripts/netchange-read.cjs:326`). It
+pairs the race with the probe nearest the start that gives, from 2 s before it to 0.25 s after
+it, the nearest pairs first. That start is the record's time less a run timed by the race's own
+clock, both to the millisecond, so it can come a moment before the race's own probe; a probe
+written more than 0.25 s after it is another change's, and never this race's. A probe pairs with
+one race at most: a device in two orgs probes and races once in each loop, and a probe written
+while a race runs starts none. The probe's field `change` is the summary of the published Major
+that started it, and the read joins the probe to the netstate line with that summary, at most
+40 s before it. No other Major stands in for the one a probe names, so each race and each probe
+falls in one of four classes:
 
 | Class | What it means |
 |---|---|
@@ -1019,9 +1022,11 @@ would say `by time`.
 
 ⚠️ **A race is `missing` where the read cannot see its start.** Its probe line is written
 before the ping goes out, and the race starts once it has: a send that took over 2 s (a socket
-whose send buffer is full) leaves its race `missing`, never paired with another probe. So does
-a race at the window's start whose probe was stored before it; start the window a minute early
-to read it.
+whose send buffer is full) leaves its race `missing`, or paired with another change's probe when
+one was written in the 2 s before the race began, and the read cannot tell the two apart. So a
+race whose own probe line was dropped on upload can pair with such a probe too: read its hour's
+`dropped=`. A race at the window's start whose probe was stored before it is `missing`; start
+the window a minute early to read it.
 
 ⚠️ **The drop note counts only the lines the uploader's channel dropped.** A batch the server
 refused with 401 or 403, and the older half of a full buffer shed after failed uploads, leave
@@ -1029,12 +1034,16 @@ no note (`crates/agent-core/src/logs_upload.rs:381`, `:459`).
 
 ⚠️ **The summary is stored under the field name `delta.summary`**, a name with a dot in it.
 A path reads it as `delta`, then `summary`, and finds nothing, so the read takes it with
-`$getField` (`pipelineFor`, `scripts/netchange-read.cjs:528`).
+`$getField` (`pipelineFor`, `scripts/netchange-read.cjs:549`).
 
 ⚠️ **A line's time is the device's clock, and a batch's is the server's.** The window is by
 the batches' store time. The `hour` lines count a line in the hour of its own time and a batch
 in the hour it was stored. A line written before the window's hours and uploaded inside them
-is counted on `device` as `outside-the-hours`.
+is counted on `device` as `outside-the-hours`. A step of the device's wall clock while a race
+runs (rare, but it comes at boot and on resume, when a laptop's network also changes) moves the
+race's start, its record's time less a run timed by the daemon's own clock, by the step: back
+more than 0.25 s and the race misses its own probe, forward and it can pair with a probe
+written while it ran.
 
 From the build that carries #4908 (FR-165 P1) the netstate line also says `real_move`, and its
 summary ends with ` lost=<iface>[,<iface>][,+n]`, before a demotion's suffix. The read prints
@@ -1048,7 +1057,7 @@ file, so a count read there states the time it covers.
 scripts/prod-mongo-read.sh --mars --yes --env NETCHANGE_MODE=plan --env NETCHANGE_TENANT=HEX --env NETCHANGE_AGENTS=HEX \
   --env NETCHANGE_SINCE=ISO --env NETCHANGE_UNTIL=ISO scripts/netchange-read.cjs | grep -o 'OUT .*'   # each device's plan, and nothing read
 # the same with --env NETCHANGE_MODE=read: the read
-node scripts/netchange-read.cjs --self-test                   # the fold, the joins, the plan lines, the bounds and the masking, on invented lines and the cases its first review raised (161 checks)
+node scripts/netchange-read.cjs --self-test                   # the fold, the joins, the plan lines, the bounds and the masking, on invented lines and the cases its two reviews raised (173 checks)
 node scripts/netchange-read.cjs --fixtures --base ISO         # four invented devices' lines as `agent_logs` batches: a rehearsal's seed
 node scripts/netchange-read.cjs --window --base ISO --uri URI # the settings that read that seed on the rehearsal's server (never loopback's port 27017)
 node scripts/netchange-read.cjs --want --base ISO             # the lines a read of that seed prints, the timed ones aside
@@ -1065,11 +1074,11 @@ script has no plan gate of its own: a read outside the kit runs its `plan` step 
 
 | Bound | Value | Where |
 |---|---|---|
-| the window | 24 h, both ends in the past. Anything else is refused before any query | `settingsOf`, `scripts/netchange-read.cjs:611` |
-| the devices | 4 at most, one query each | `MAX_DEVICES`, `scripts/netchange-read.cjs:87` |
-| a device's rows | 100 000: one for each matching line and one for each batch with none. Over it the read ends with `OUT STOPPED`: the devices before it are folded, and that device and the ones after it are not | `MAX_ROWS`, `scripts/netchange-read.cjs:90` |
-| the query | 120 s (`maxTimeMS`), `allowDiskUse: false`, on `tenant_id_1_agent_id_1_created_at_-1` by hint, never a `$text` phrase | `mongoMain`, `scripts/netchange-read.cjs:642` |
-| `stats` | only with `NETCHANGE_URI`, and never on loopback's port 27017, where the runner forwards production | `namesTheForward`, `scripts/netchange-read.cjs:598` |
+| the window | 24 h, both ends in the past. Anything else is refused before any query | `settingsOf`, `scripts/netchange-read.cjs:691` |
+| the devices | 4 at most, one query each | `MAX_DEVICES`, `scripts/netchange-read.cjs:89` |
+| a device's rows | 100 000: one for each matching line and one for each batch with none. Over it the read ends with `OUT STOPPED`: the devices before it are folded, and that device and the ones after it are not | `MAX_ROWS`, `scripts/netchange-read.cjs:92` |
+| the query | 120 s (`maxTimeMS`), `allowDiskUse: false`, on `tenant_id_1_agent_id_1_created_at_-1` by hint, never a `$text` phrase | `mongoMain`, `scripts/netchange-read.cjs:722` |
+| `stats` | only with `NETCHANGE_URI`, and never on loopback's port 27017, where the runner forwards production: loopback in any spelling a resolver takes (a name, a short or numeric IPv4 address, IPv4 in IPv6, `::`, percent-encoded), a socket path and an SRV name are refused | `namesTheForward`, `scripts/netchange-read.cjs:670` |
 
 **What it prints**, each line behind `OUT ` and scrubbed. What leaves, and what it leaves as:
 
@@ -1078,7 +1087,7 @@ script has no plan gate of its own: a read outside the kit runs its `plan` step 
 | a 24-hex id (a device, an org, a batch) | `…` and its last 4 |
 | an IPv4 or IPv6 address, with a port or a prefix | `<ip>` |
 | a race's org | its loop's order on the device, `loop1`, `loop2` |
-| an interface's name, in `lost=` and `v4_default=` | its kind, read off the name: `wsl` (a Hyper-V switch, `vEthernet …`), `container` (a veth, a bridge, a CNI's or a VM's interface), `tunnel`, `wifi`, `wired`, `other` (`kindOf`, `scripts/netchange-read.cjs:201`). A Mac names its Wi-Fi `en0`, so there `wired` may be Wi-Fi |
+| an interface's name, in `lost=` and `v4_default=` | its kind, read off the name: `wsl` (a Hyper-V switch, `vEthernet …`), `container` (a veth, a bridge, a CNI's or a VM's interface), `tunnel`, `wifi`, `wired`, `other` (`kindOf`, `scripts/netchange-read.cjs:220`). A kind is a guess from the name: a Mac names its Wi-Fi `en0`, and on Windows a hotspot's or Wi-Fi Direct's adapter (`Local Area Connection* N`) and a TAP VPN adapter that kept its default name read `wired` too |
 | an interface index (Windows) | as it is: a number names no one |
 | the summary's server and capture notes | `server=yes`, `lan_capture=on` or `clear` |
 
@@ -1118,18 +1127,26 @@ an employer, so no name leaves, and the summary itself is never printed.
 and fail when a word moves on one side alone: the race's and the hold's lines, the race's fields
 and the rule's times it times a race by (`agents/roomlerd/src/handover.rs:2562`, `:2614`),
 the probe's line, its `change` and the arm that starts the race
-(`agents/roomlerd/src/signaling.rs:13455`), and the drop note
-(`crates/agent-core/src/logs_upload.rs:621`). netstate's line and its summary are read from
-netstate's source by the self-test alone, run inside the repository (`sourcePins`,
-`scripts/netchange-read.cjs:1480`). A Rust test in netstate's own file is owed once #4908
-merges, to pin its `real_move` and ` lost=` with the rest.
+(`agents/roomlerd/src/signaling.rs:13455`), the drop note
+(`crates/agent-core/src/logs_upload.rs:621`), and netstate's two lines
+(`crates/tunnel-core/src/overlay/netstate.rs:4439`). netstate's test runs the monitor through
+three changes and reads each line as the uploader stores it: its message, each field the read
+reads (the flags as bools, `real_move` among them), a published Major's word, and the summary,
+word for word as the read holds it in `SUMMARY_LOST`, `SUMMARY_DEMOTED` and `SUMMARY_ROUTE`
+(`lost=` naming two and counting the rest, before a demotion's suffix), the summary of the delta
+the monitor published. The self-test parses those three, and reads the same words from the
+daemon's source when it runs inside the repository (`sourcePins`,
+`scripts/netchange-read.cjs:1646`).
 
 **Not yet rehearsed on a server.** The self-test evaluates the read's own pipeline in process,
 with an evaluator that refuses any stage or operator it does not know (`serverRows`,
-`scripts/netchange-read.cjs:899`), and runs the cases its first review raised through
-`mongoMain` against a stand-in of mongosh. A rehearsal on a throwaway server seeded with
-`--fixtures`, as §9's and §11's readers had, is owed before its first read on production. Its
-`stats` step should show the plan step's index scan with no SORT stage, and `examined` as many
-keys as documents: the device's batches in the window. The pipeline has the six stages it had
-before that review, and its last `$project` carries six fields more (five times of the race's
-record, and the drop note's count), which change no index use.
+`scripts/netchange-read.cjs:979`), and runs the cases its reviews raised through `mongoMain`
+against a stand-in of mongosh. A rehearsal on a throwaway server seeded with `--fixtures`, as
+§9's and §11's readers had, is owed before its first read on production. Its `stats` step
+should show the plan step's index scan with no SORT stage, and `examined` as many keys as
+documents: the device's batches in the window. The pipeline has the six stages it had before
+its first review. Two of them changed after it, both after the fetch, on documents already
+read: the first `$project`'s line filter also keeps the uploader's drop note, and the last
+`$project` names that note as a kind (`dropped`) and carries six fields more (five times of the
+race's record, and the note's count). Neither changes the index use, and the second review
+changed no stage.

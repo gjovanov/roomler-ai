@@ -31,8 +31,9 @@
 // A race is paired with its probe by when it started: its record's time less how long it ran,
 // which its own times say (`raceRanMs`, after handover.rs's `settles_at`). Its probe is the one
 // nearest that start, a moment before it, and not the latest one before the record: a race outlives
-// a probe written while it ran. A race whose probe, or whose probe's Major, is not in the read is
-// `missing`: no other line stands in for it.
+// a probe written while it ran, and a probe written after the race began is never its own. A race
+// with no probe line in the 2 s before its start is `missing`, and so is one whose probe's Major
+// is not in the read: no other Major stands in for the one its probe names.
 //
 //   scripts/prod-mongo-read.sh --mars --yes --env NETCHANGE_MODE=plan --env NETCHANGE_TENANT=HEX --env NETCHANGE_AGENTS=HEX \
 //     --env NETCHANGE_SINCE=ISO --env NETCHANGE_UNTIL=ISO scripts/netchange-read.cjs | grep -o 'OUT .*'
@@ -77,8 +78,9 @@
 //
 // The daemon's words this read depends on are pinned by Rust tests that include this file, in the
 // files that write them: handover.rs (the race and the hold, their fields, the rule's times),
-// signaling.rs (the probe and its `change`) and logs_upload.rs (the drop note). netstate's lines
-// are pinned by the self-test's `sourcePins` alone, run inside the repository.
+// signaling.rs (the probe and its `change`), logs_upload.rs (the drop note) and netstate.rs (its
+// two lines, their fields as the uploader stores them, a Major's word, and the summary's words,
+// as `SUMMARY_LOST`, `SUMMARY_DEMOTED` and `SUMMARY_ROUTE` hold them).
 //
 // ⚠️ The runner hands mongosh this file whole. Fed on stdin instead, mongosh reads it as a REPL,
 // so a line that parses alone runs alone.
@@ -99,16 +101,32 @@ const DIAL_FACTOR = 2;
 const WRONG_WITHIN_MS = 15000;
 const WATCH_MS = 30000;
 const PONG_GRACE_MS = 5000;
-// The longest a race runs: a frame at the end of the watch, and its grace.
+// The longest a race runs: a frame at the end of the watch, and its grace. No fold reads it: the self-test's
+// bound and handover.rs's pin do.
 const SETTLES_WITHIN_MS = 35000;
-// A race is paired with the probe nearest the start its record gives, this far from it at the most.
+// A race is paired with the probe nearest the start its record gives, this far before it at the most: the probe
+// line is written, its ping sent, and then the race starts.
 const START_WITHIN_MS = 2000;
+// ...and this far after it at the most. The start is the record's time (the wall clock) less a run timed by the
+// race's own clock, both to the millisecond, so it can come a little before the race's own probe. A probe written
+// later than this after it is another change's, and never the race's own.
+const START_SLEW_MS = 250;
 // A probe follows the Major that started it at once. It is joined to a Major this far before it at the most.
 const PAIR_WITHIN_MS = 40000;
 const HINT = { tenant_id: 1, agent_id: 1, created_at: -1 };
 const HINT_NAME = 'tenant_id_1_agent_id_1_created_at_-1';
 const SUMMARY_FIELD = 'delta.summary';
 const DEMOTED = '[major demoted: flap cooldown]';
+// The severity a published Major's netstate line says (`?delta.severity`).
+const MAJOR = 'Major';
+// Three summaries word for word as netstate writes them (`diff`, `lost_suffix` and the flap cooldown's demotion,
+// crates/tunnel-core/src/overlay/netstate.rs): three interfaces off the control path end, two named and the rest
+// counted; then one more, with a LAN capture, damped by the first; then the route to the server alone moves.
+// netstate.rs's test `the_netchange_reader_reads_the_netstate_lines` writes these three from its own snapshots and
+// pins them here, and the self-test parses them.
+const SUMMARY_LOST = 'default_moved=false v4_default=eth0 addrs +0/-4 ifaces=3 (was 6, addrs 8→4) lost=vEthernet (WSL),veth1a2b,+1';
+const SUMMARY_DEMOTED = 'default_moved=false v4_default=eth0 addrs +0/-1 ifaces=2 (was 3, addrs 4→3) lan_capture=192.0.2.0/24 via tun0 lost=veth5e6f [major demoted: flap cooldown]';
+const SUMMARY_ROUTE = 'default_moved=false v4_default=eth0 addrs +0/-0 ifaces=2 (was 2, addrs 3→3) server=203.0.113.80 via tun0';
 // The kinds of line, by the start of their message. The probe's dash is matched as `\S+` so that
 // no byte of the server's regex depends on how this file's text was encoded on its way.
 const KINDS = [
@@ -189,7 +207,8 @@ function scrub(s) {
 
 // An interface's kind, read off its name alone, the first that matches: a Hyper-V switch (WSL's or
 // another, `vEthernet …`) before a container's `veth`, a tunnel (a VPN's adapter, ours among them)
-// before Wi-Fi and wired. A Mac names its Wi-Fi `en0`, so on a Mac `wired` may be its Wi-Fi.
+// before Wi-Fi and wired. A guess: a Mac's Wi-Fi (`en0`), a Windows hotspot's or Wi-Fi Direct's
+// adapter (`Local Area Connection* N`) and a TAP adapter left as `Ethernet N` all read `wired`.
 const IFACE_KINDS = [
   ['wsl', /^vethernet/],
   ['container', /^(veth|cali|cni|flannel|docker|br-|kube-|cilium|lxc|vxlan|weave|podman|virbr)/],
@@ -278,7 +297,7 @@ function addrsOf(s) {
 
 // A published Major: severity Major on the line. A demoted one says Minor and carries the suffix.
 function isMajor(n) {
-  return n.sev === 'Major';
+  return n.sev === MAJOR;
 }
 
 // Where a netstate line says the change was: off the control path, on it, or unsaid (a build
@@ -401,11 +420,13 @@ function foldDevice(label, rows, window) {
       races.push({ r, ran, start: ran === null ? null : r.t.getTime() - ran, probe: null });
     }
   });
-  // Each race and the probe nearest its start, within START_WITHIN_MS, the nearest pairs first:
-  // the probe line is written a moment before its race starts (signaling.rs: the probe's `info!`,
-  // its ping, then `handover.probe`). A ping that took longer than that to send leaves its race
-  // `missing`, never paired with another probe. A probe pairs with one race at the most: a device
-  // in two orgs probes and races once in each loop, and a probe written while a race runs starts none.
+  // Each race and the probe nearest its start, from START_WITHIN_MS before it to START_SLEW_MS
+  // after it, the nearest pairs first: the probe line is written a moment before its race starts
+  // (signaling.rs: the probe's `info!`, its ping, then `handover.probe`). A ping that took longer
+  // than START_WITHIN_MS to send leaves its race `missing` when no other probe line lies in that
+  // span, and paired with that other line when one does: the read cannot tell the two apart. A
+  // probe pairs with one race at the most: a device in two orgs probes and races once in each
+  // loop, and a probe written while a race runs starts none.
   const at = probes.map((p) => p.r.t.getTime());
   const near = [];
   races.forEach((x, i) => {
@@ -417,7 +438,7 @@ function foldDevice(label, rows, window) {
       if (at[mid] < x.start - START_WITHIN_MS) lo = mid + 1;
       else hi = mid;
     }
-    for (let j = lo; j < at.length && at[j] <= x.start + START_WITHIN_MS; j++) near.push([Math.abs(at[j] - x.start), i, j]);
+    for (let j = lo; j < at.length && at[j] <= x.start + START_SLEW_MS; j++) near.push([Math.abs(at[j] - x.start), i, j]);
   });
   near.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
   const taken = new Set();
@@ -497,7 +518,7 @@ function foldDevice(label, rows, window) {
     // A Major the probe names was published: never a demoted one. A join by summary is the rule, and a join by time says so.
     if (x.m.line) major = x.m.line.n.sev + ' ' + secs(x.r.t - x.m.line.t) + ' before' + (x.m.by === 'time' ? ', by time' : '') + ': control_path=' + x.m.line.n.cp + ' real_move=' + x.m.line.n.real + ' ifaces=' + ifacesOf(x.m.line.n.s) + ' addrs=' + addrsOf(x.m.line.n.s) + ' ' + lostOf(x.m.line.n);
     else if (x.ran === null) major = 'missing: its record says no dial_ms';
-    else if (!x.probe) major = 'missing: no probe line within ' + START_WITHIN_MS / 1000 + ' s of its start';
+    else if (!x.probe) major = 'missing: no probe line in the ' + START_WITHIN_MS / 1000 + ' s before its start';
     else if (x.m.by === 'missing') major = 'missing: no Major line says its change';
     else major = 'missing: no Major within ' + PAIR_WITHIN_MS / 1000 + ' s';
     out.push('pair ' + label + ' ' + x.r.t.toISOString() + ' ' + race.join(' ') + ' | ' + ran + ', ' + probe + ' | ' + major);
@@ -593,17 +614,76 @@ function planLines(label, plan, stats) {
   return out;
 }
 
+// An IPv4 address in any form a resolver's `inet_aton` takes (`127.0.0.1`, `127.1`, `2130706433`,
+// `0x7f.1`, `0177.0.0.1`), as a number, or null.
+function ipv4Of(h) {
+  const parts = h.split('.');
+  if (parts.length > 4 || !parts.every((p) => /^(0x[0-9a-f]+|0[0-7]*|[1-9]\d*)$/.test(p))) return null;
+  const nums = parts.map((p) => (p.startsWith('0x') ? parseInt(p.slice(2), 16) : p.length > 1 && p.startsWith('0') ? parseInt(p, 8) : Number(p)));
+  const last = nums.pop();
+  if (nums.some((n) => n > 255) || last >= 2 ** (8 * (4 - nums.length))) return null;
+  return nums.reduce((a, n, i) => a + n * 2 ** (8 * (3 - i)), 0) + last;
+}
+
+// An IPv6 address as its eight 16-bit words (a dotted IPv4 tail as the last two), or null.
+function ipv6Of(h) {
+  const halves = h.split('::');
+  if (!h.includes(':') || halves.length > 2) return null;
+  const words = (s) => {
+    const out = [];
+    const parts = s === '' ? [] : s.split(':');
+    for (let i = 0; i < parts.length; i++) {
+      const v4 = i === parts.length - 1 && /^\d{1,3}(\.\d{1,3}){3}$/.test(parts[i]) ? parts[i].split('.').map(Number) : null;
+      if (v4 && v4.every((n) => n <= 255)) out.push(v4[0] * 256 + v4[1], v4[2] * 256 + v4[3]);
+      else if (/^[0-9a-f]{1,4}$/.test(parts[i])) out.push(parseInt(parts[i], 16));
+      else return null;
+    }
+    return out;
+  };
+  const head = words(halves[0]);
+  const tail = halves.length === 2 ? words(halves[1]) : [];
+  if (!head || !tail) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const fill = 8 - head.length - tail.length;
+  return fill >= 1 ? head.concat(Array(fill).fill(0), tail) : null;
+}
+
+// Is a host (lower case, its brackets and an IPv6 zone off) loopback, or the unspecified address a
+// connect reaches loopback by? By name, an IPv4 address in 127/8 or 0, `::1`, `::`, or an IPv4
+// one of those carried in IPv6 (`::ffff:127.0.0.1`, `::127.0.0.1`).
+function isLoopback(host) {
+  const h = host.replace(/^\[|\]$/g, '').replace(/%.*$/, '').replace(/\.$/, '');
+  if (['localhost', 'localhost.localdomain', 'localhost6', 'localhost6.localdomain6', 'ip6-localhost', 'ip6-loopback'].includes(h) || h.endsWith('.localhost')) return true;
+  const loop4 = (n) => n === 0 || Math.floor(n / 2 ** 24) === 127;
+  const v4 = ipv4Of(h);
+  if (v4 !== null) return loop4(v4);
+  const v6 = ipv6Of(h);
+  if (v6 === null) return false;
+  if (v6.slice(0, 7).every((w) => w === 0) && v6[7] <= 1) return true;
+  return v6.slice(0, 5).every((w) => w === 0) && (v6[5] === 0xffff || v6[5] === 0) && loop4(v6[6] * 65536 + v6[7]);
+}
+
 // Does a URI reach loopback's port 27017, where scripts/prod-mongo-read.sh forwards production?
-// A port left out is 27017, and a URI this cannot read counts as one that does.
+// A port left out is 27017. A host is read as a resolver reads it (`isLoopback`), percent-decoded,
+// after the last `@`. A socket path, an SRV name (whose record names the hosts) and a URI this
+// cannot read count as one that does.
 function namesTheForward(uri) {
-  const m = /^mongodb(?:\+srv)?:\/\/(?:[^@/]*@)?([^/?]*)/i.exec(String(uri).trim());
-  if (!m || !m[1]) return true;
-  return m[1].split(',').some((hostPort) => {
+  const m = /^mongodb(\+srv)?:\/\/([^/?]*)/i.exec(String(uri).trim());
+  if (!m || m[1]) return true;
+  const hosts = m[2].slice(m[2].lastIndexOf('@') + 1);
+  if (!hosts) return true;
+  return hosts.split(',').some((hostPort) => {
     const hp = /^(\[[^\]]*\]|[^:]*)(?::(\d+))?$/.exec(hostPort.trim());
     if (!hp) return true;
-    const host = hp[1].toLowerCase().replace(/^\[|\]$/g, '');
+    let host;
+    try {
+      host = decodeURIComponent(hp[1]).toLowerCase();
+    } catch (e) {
+      return true;
+    }
+    if (!host || host.includes('/') || host.endsWith('.sock')) return true;
     const port = hp[2] === undefined ? 27017 : Number(hp[2]);
-    return port === 27017 && (host === 'localhost' || host === '::1' || host === '0.0.0.0' || /^127\./.test(host));
+    return port === 27017 && isLoopback(host);
   });
 }
 
@@ -1233,6 +1313,76 @@ function reviewCases(check) {
     check('review 12: the last $project adds the race times and the drop count', () => Object.keys(q.pipeline[4].$project.f).filter((k) => /_ms$|^dropped$/.test(k)).join(','), 'dial_ms,answer_ms,pong_ms,end_ms,at_ms,dropped');
     check('review 12: plan mode explains once a device and reads nothing', () => planned.map((c) => c.call + (c.verbosity ? '(' + c.verbosity + ')' : '')).join(','), 'estimatedDocumentCount,explain(queryPlanner),explain(queryPlanner)');
   }
+
+  // The second review's cases (round 3).
+  const OFF = 'default_moved=false v4_default=12 addrs +0/-2 ifaces=6 (was 7, addrs 11→9)';
+  const REAL = 'default_moved=true v4_default=4 addrs +1/-1 ifaces=6 (was 6, addrs 9→9)';
+  const silent = { old: 'silent', handover: true, at_ms: N(2000), wrong: false };
+  // 13. N-1, its case C2: the race's own probe line was dropped on upload, and another Major's probe was written 1.5 s
+  // after the race began. A probe written after its race began is never its own: the race is missing.
+  {
+    const t = base + 600e3;
+    const b = [
+      batch(A1, '0.4.247', t + 1000, [line(t, NC_MSG, nc('Major', false, OFF, { real_move: false }))]),
+      batch(A1, '0.4.247', t + 3000, [line(t + 1500, NC_MSG, nc('Major', true, REAL, { real_move: true })), line(t + 1504, PROBE_MSG, { change: REAL })]),
+      batch(A1, '0.4.247', t + 31000, [line(t + 4 + 30000, RACE_MSG, race('primary', silent)), line(t + 30500, DROPPED_MSG, { dropped: N(1) })]),
+    ];
+    const r = run(b, [A1]);
+    const races = first(r.out, 'races …a11c');
+    check('review C2: a probe written 1.5 s after the race began is not its own', () => count(races, 'with control_path=true') + ' ' + count(races, 'missing'), '0 1');
+    check('review C2: its pair line says why', () => first(r.out, 'pair …a11c').replace(/^.*\| /, ''), 'missing: no probe line in the 2 s before its start');
+    check('review C2: that probe started no race', () => first(r.out, 'probes …a11c').replace(/^.*; /, ''), 'with a race 0, without 1');
+  }
+  // 14. N-1: the window's edges, by how far the race's start (as its record gives it) is after its probe: 2 s pairs,
+  // 2.001 s does not (a send that slow); 0.25 s before the probe pairs (the clock's slew), 0.251 s before does not.
+  {
+    const edge = (gap) => {
+      const t = base + 600e3;
+      const b = [batch(A1, '0.4.247', t + 33000, [line(t, NC_MSG, nc('Major', false, OFF, { real_move: false })), line(t + 4, PROBE_MSG, { change: OFF }), line(t + 4 + gap + 30000, RACE_MSG, race('primary', silent))])];
+      const races = first(run(b, [A1]).out, 'races …a11c');
+      return gap + ':' + count(races, 'with control_path=false') + '/' + count(races, 'missing');
+    };
+    check('review N-1: a probe from 2 s before the start to 0.25 s after it', () => [2000, 2001, -250, -251].map(edge).join(' '), '2000:1/0 2001:0/1 -250:1/0 -251:0/1');
+  }
+  // 15. N-5: stats refuses loopback's port 27017 in every spelling the second review listed, and their kin, and takes
+  // a rehearsal's port, on loopback or not.
+  {
+    const stats = (uri) => {
+      try {
+        settingsOf({ NETCHANGE_MODE: 'stats', NETCHANGE_SINCE: iso(base - HOUR), NETCHANGE_UNTIL: iso(base), NETCHANGE_TENANT: TEN, NETCHANGE_AGENTS: A1, NETCHANGE_URI: uri }, base + HOUR);
+        return 'taken';
+      } catch (e) {
+        return 'refused';
+      }
+    };
+    const loopback = [
+      'mongodb://[::ffff:127.0.0.1]',
+      'mongodb://0',
+      'mongodb://localhost.localdomain',
+      'mongodb://ip6-localhost',
+      'mongodb://%2Ftmp%2Fmongodb-27017.sock',
+      'mongodb://[::ffff:7f00:1]:27017',
+      'mongodb://[0:0:0:0:0:0:0:1]',
+      'mongodb://[::]',
+      'mongodb://[::127.0.0.1]',
+      'mongodb://[::1%25lo]',
+      'mongodb://0.0',
+      'mongodb://2130706433',
+      'mongodb://0x7f.1',
+      'mongodb://0177.0.0.1:27017',
+      'mongodb://ip6-loopback',
+      'mongodb://localhost6.localdomain6',
+      'mongodb://db.localhost',
+      'mongodb://LOCALHOST.:27017',
+      'mongodb://%6c%6fcalhost',
+      'mongodb:///tmp/mongodb-27017.sock',
+      'mongodb://u:p@ss@127.0.0.1',
+      'mongodb://rehearsal.example.org:41234,127.0.0.1',
+      'mongodb+srv://cluster.example.org',
+    ];
+    check('review N-5: stats refuses every spelling of the forward', () => loopback.filter((u) => stats(u) !== 'refused').join(' ') || 'all refused', 'all refused');
+    check('review N-5: and takes a rehearsal', () => ['mongodb://127.0.0.1:41234', 'mongodb://[::1]:41234', 'mongodb://localhost:41234/?directConnection=true', 'mongodb://u:p@10.0.0.7:27017/?authSource=admin', 'mongodb://rehearsal.example.org'].map(stats).join(' '), 'taken taken taken taken taken');
+  }
 }
 
 function selfTest() {
@@ -1301,7 +1451,7 @@ function selfTest() {
   check('s: the device', lineOf(out, 'device …d44f'), 'device …d44f batches 10 versions 0.4.242=3 0.4.247=7 lines nc=5 route=0 probe=6 race=6 hold=1 drop_notes=0 loops 2 outside-the-hours 1');
   check('s: AC1', lineOf(out, 'races …d44f'), 'races …d44f 6: after a Major with control_path=false 4, with control_path=true 0, control_path unsaid 1, missing 1; joined by summary 5, by time 0; real_move true 0, false 4, unsaid 1');
   check('s: probes', lineOf(out, 'probes …d44f'), 'probes …d44f 6: after a Major with control_path=false 4, with control_path=true 1, control_path unsaid 1, missing 0; with a race 5, without 1');
-  check('s: a race whose probe is before the window', pairs(out, '…d44f')[0], 'pair …d44f 2026-12-08T09:00:04.007Z loop1 shadow dial=ready old=silent handover=true acted=false | ran 30.0 s, probe none | missing: no probe line within 2 s of its start');
+  check('s: a race whose probe is before the window', pairs(out, '…d44f')[0], 'pair …d44f 2026-12-08T09:00:04.007Z loop1 shadow dial=ready old=silent handover=true acted=false | ran 30.0 s, probe none | missing: no probe line in the 2 s before its start');
   check('s: a 0.4.242 race, control_path unsaid', pairs(out, '…d44f')[1], 'pair …d44f 2026-12-08T10:10:00.178Z loop1 shadow dial=ready old=answered handover=false acted=false | ran 0.2 s, probe 0.2 s before | Major 0.2 s before: control_path=- real_move=- ifaces=-1 addrs=+0/-1 lost=-');
   check('s: the slow loop pairs with its own probe, not the one 12 s in', pairs(out, '…d44f')[3], 'pair …d44f 2026-12-08T10:25:20.015Z loop1 shadow dial=ready old=ended handover=true acted=false | ran 20.0 s, probe 20.0 s before | Major 20.0 s before: control_path=false real_move=false ifaces=-1 addrs=+0/-3 lost=wsl');
   check('s: a frame with no pong, 5 s on', pairs(out, '…d44f')[5], 'pair …d44f 2026-12-08T10:40:05.409Z loop2 shadow dial=failed old=answered handover=false acted=false | ran 5.4 s, probe 5.4 s before | Major 5.4 s before: control_path=false real_move=false ifaces=-1 addrs=+0/-2 lost=wsl');
@@ -1356,6 +1506,22 @@ function selfTest() {
   check('summary: 0.4.246 names nothing', String(parseSummary(OFF7).lost), 'null');
   check('summary: an uplink note and a capture', JSON.stringify(((s) => [s.v4_default, s.capture, s.added])(parseSummary('default_moved=true v4_default=31 uplink=4 addrs +1/-0 ifaces=8 (was 7, addrs 11→12) lan_capture=10.0.0.0/8 via Ethernet'))), '["31","on",1]');
   check('summary: none', String(parseSummary(undefined)), 'null');
+  // The three summaries netstate.rs's test writes and pins to this file, as the read takes them.
+  const named2 = parseSummary(SUMMARY_LOST);
+  check('summary as netstate writes it: lost= names two and counts the rest', [named2.default_moved, named2.v4_default, named2.added, named2.removed, named2.ifaces, named2.was, named2.before, named2.after, named2.lost, lostWord(named2.lost), named2.demoted].join(' | '), 'false | eth0 | 0 | 4 | 3 | 6 | 8 | 4 | vEthernet (WSL),veth1a2b,+1 | wsl,container,+1 | false');
+  const damped = parseSummary(SUMMARY_DEMOTED);
+  check("summary as netstate writes it: lost= before the demotion's suffix, after a capture", [damped.removed, damped.ifaces, damped.was, damped.capture, damped.lost, damped.demoted, damped.server].join(' | '), '1 | 2 | 3 | on | veth5e6f | true | false');
+  const routed = parseSummary(SUMMARY_ROUTE);
+  check('summary as netstate writes it: the route to the server alone', [routed.server, String(routed.lost), routed.demoted, routed.added, routed.removed, routed.capture].join(' | '), 'true | null | false | 0 | 0 | -');
+  check('summary as netstate writes it: the three as the read prints them', () => {
+    const at = (sec) => new Date(base + sec * 1000);
+    const row = (sec, k, sev, flags, summary) => ({ b: 'b' + sec, c: at(sec + 1), v: '0.4.247', t: at(sec), k, f: { severity: sev, control_path: flags[0], real_move: flags[1], server_route: flags[2], absorbed: 0, summary } });
+    const rows = [row(600, 'nc', 'Major', [false, false, false], SUMMARY_LOST), row(601, 'nc', 'Minor', [false, false, false], SUMMARY_DEMOTED), row(602, 'route', 'Minor', [true, true, true], SUMMARY_ROUTE)];
+    return foldDevice('…x', rows, { since: base, until: base + HOUR })
+      .filter((l) => /^(nc|route|lost) /.test(l))
+      .map((l) => l.replace(/ \S+Z /, ' '))
+      .join(' | ');
+  }, 'lost …x 2 of 2 netstate lines name an interface: container=2 +more=1 wsl=1 | nc …x Major control_path=false real_move=false demoted=no ifaces=-3 addrs=+0/-4 server_route=false absorbed=0 default_moved=false v4_default=wired after=- lost=wsl,container,+1 | nc …x Minor control_path=false real_move=false demoted=yes ifaces=-1 addrs=+0/-1 server_route=false absorbed=0 default_moved=false v4_default=wired lan_capture=on after=1s lost=container | route …x Minor control_path=true real_move=true demoted=no ifaces=0 addrs=+0/-0 server_route=true absorbed=0 default_moved=false v4_default=wired server=yes after=1s lost=-');
 
   // How long a race ran, by each of the rule's ways to settle it.
   const L = (n) => ({ toNumber: () => n });
@@ -1456,7 +1622,7 @@ function selfTest() {
   check('the seed: 0.4.242 writes no control_path and no server_route', Object.keys(old).join(','), 'severity,absorbed,sample_ms,delta.summary');
   check('the seed: one batch can hold several lines, and its count says so', JSON.stringify(ej[0].lines.map((l) => l.target)) + ' ' + ej[0].line_count, '["tunnel_core::overlay::netstate","roomlerd::app","roomlerd::signaling","roomlerd::handover"] 4');
   check('the seed: a batch stored before the window, which the read never sees', String(ej.some((b) => Date.parse(b.created_at.$date) < base - HOUR)), 'true');
-  check('the seed: every race starts within 2 s of its own probe', () => {
+  check('the seed: every race starts within 10 ms of its own probe', () => {
     const lines = [];
     ej.forEach((b) => b.lines.forEach((l) => lines.push({ d: b.agent_id.$oid, t: Date.parse(l.ts.$date), msg: l.msg, f: fromEjson(l.fields || {}) })));
     return lines.filter((l) => l.msg === RACE_MSG).every((r) => lines.some((p) => p.d === r.d && p.msg === PROBE_MSG && Math.abs(r.t - raceRanMs(r.f) - p.t) <= 10)) ? 'yes' : 'no';
@@ -1475,8 +1641,8 @@ function selfTest() {
 }
 
 // What the daemon writes, read from its source when this file is in its repository. The Rust
-// tests that include this file pin the race, the hold, the probe and the drop note in CI;
-// netstate's line is pinned here alone.
+// tests that include this file pin the race, the hold, the probe, the drop note and netstate's
+// lines in CI; these read the same words by hand.
 function sourcePins() {
   let fs;
   let path;
@@ -1513,6 +1679,8 @@ function sourcePins() {
       ['the summary is the field delta.summary', has(netstate, '%delta.summary,')],
       ['the summary counts as this read parses them', has(netstate, 'addrs +{added}/-{removed} ifaces={} (was {}, addrs {}→{})')],
       ['a demotion appends its suffix', has(netstate, '"{} ' + DEMOTED + '"')],
+      ['the lines say real_move', has(netstate, 'real_move = ')],
+      ['the summary ends naming the interfaces that lost an address', String(netstate.includes('format!(" lost={named}")') && netstate.includes('format!(" lost={named},+{more}")'))],
       ['the published delta is the one the line names', String(/%delta\.summary,[\s\S]{0,1600}delta_tx\.send\(delta\)/.test(netstate))],
       ['the probe line is the one matched', has(signaling, 'info!(change = %summary, "' + PROBE_MSG + '");')],
       ['the probe says the published Major\'s summary', has(signaling, 'Ok(d) if d.material && d.severity == Severity::Major => return d.summary,')],
