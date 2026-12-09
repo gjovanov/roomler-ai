@@ -4236,4 +4236,329 @@ sockaddrs: <DST,GATEWAY>
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    // ── FR-165 P0: the read that sets each race against its netstate line ────
+
+    /// What FR-165 P0's read (`scripts/netchange-read.cjs`) names `name`: the
+    /// rest of the one line its `const` is written on, without the `;`.
+    fn netchange_named(name: &str) -> &'static str {
+        let start = format!("const {name} = ");
+        include_str!("../../../../scripts/netchange-read.cjs")
+            .lines()
+            .find_map(|line| line.strip_prefix(start.as_str()))
+            .and_then(|rest| rest.strip_suffix(';'))
+            .unwrap_or_else(|| panic!("the reader names {name}"))
+    }
+
+    /// A string the reader names, as it writes it: in single quotes, with no
+    /// escape.
+    fn netchange_text(name: &str) -> &'static str {
+        let quoted = netchange_named(name);
+        let text = quoted
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+            .unwrap_or_else(|| panic!("{name} is a string in single quotes: {quoted}"));
+        assert!(
+            !text.contains(['\\', '\'']),
+            "{name} holds no escape: {text}"
+        );
+        text
+    }
+
+    /// The pattern the reader's filter finds a kind of line by (`KINDS`).
+    fn netchange_kind(kind: &str) -> &'static str {
+        let start = format!("['{kind}', '^");
+        include_str!("../../../../scripts/netchange-read.cjs")
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(start.as_str()))
+            .and_then(|rest| rest.strip_suffix("'],"))
+            .unwrap_or_else(|| panic!("the reader has the kind {kind}"))
+    }
+
+    /// A field's value as the log uploader stores it (`FieldVisitor`,
+    /// `crates/agent-core/src/logs_upload.rs`): a bool as a bool, a number as
+    /// a number, and a `?` or `%` field as its text.
+    #[derive(Debug)]
+    enum Stored {
+        Bool(bool),
+        Number,
+        Text(String),
+    }
+
+    /// One line as the uploader stores it: its message and its other fields.
+    #[derive(Debug, Default)]
+    struct StoredLine {
+        msg: String,
+        fields: Vec<(&'static str, Stored)>,
+    }
+
+    impl StoredLine {
+        fn get(&self, name: &str) -> Option<&Stored> {
+            self.fields.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+        }
+
+        fn text(&self, name: &str) -> &str {
+            match self.get(name) {
+                Some(Stored::Text(text)) => text,
+                _ => "",
+            }
+        }
+
+        fn flag(&self, name: &str) -> Option<bool> {
+            match self.get(name) {
+                Some(Stored::Bool(flag)) => Some(*flag),
+                _ => None,
+            }
+        }
+
+        /// The first `message` is the line's text, as the uploader keeps it.
+        fn put(&mut self, field: &tracing::field::Field, value: Stored) {
+            match value {
+                Stored::Text(text) if field.name() == "message" && self.msg.is_empty() => {
+                    self.msg = text;
+                }
+                value => self.fields.push((field.name(), value)),
+            }
+        }
+    }
+
+    impl tracing::field::Visit for StoredLine {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.put(field, Stored::Text(format!("{value:?}")));
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.put(field, Stored::Text(value.to_string()));
+        }
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.put(field, Stored::Bool(value));
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, _: u64) {
+            self.put(field, Stored::Number);
+        }
+        fn record_i64(&mut self, field: &tracing::field::Field, _: i64) {
+            self.put(field, Stored::Number);
+        }
+    }
+
+    /// The lines `netstate` writes at INFO while the scope [`Self::start`]
+    /// returns lives, each as the uploader stores it. A `#[tokio::test]` runs
+    /// the monitor on the test's own thread.
+    #[derive(Clone, Default)]
+    struct StoredLines(Arc<std::sync::Mutex<Vec<StoredLine>>>);
+
+    impl StoredLines {
+        /// The capture, through the one capture helper (#3403).
+        fn start() -> (Self, roomler_log_capture::Scope) {
+            use tracing_subscriber::layer::SubscriberExt;
+            let lines = Self::default();
+            let subscriber = tracing_subscriber::registry().with(lines.clone());
+            (lines, roomler_log_capture::set_default(subscriber))
+        }
+
+        /// The lines written since the last take.
+        fn take(&self) -> Vec<StoredLine> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StoredLines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if *meta.level() != tracing::Level::INFO
+                || Some(meta.target()) != module_path!().strip_suffix("::tests")
+            {
+                return;
+            }
+            let mut line = StoredLine::default();
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    /// The host of FR-165 P0's pin at `step`: Ethernet, a split tunnel, the
+    /// WSL switch and three containers' veths, with the far lookup and the
+    /// route to the server by Ethernet, named alike on every OS. From 1 the
+    /// switch and two veths are gone; from 2 the third veth too, and a LAN
+    /// capture through the tunnel is up; from 3 the route to the server leaves
+    /// by the tunnel.
+    fn netchange_host(step: usize) -> NetSnapshot {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10"], 1),
+            ("tun0", 7, &["10.8.0.2"], 0),
+            ("vEthernet (WSL)", 41, &["172.20.0.1"], 1),
+            ("veth1a2b", 9, &[], 1),
+            ("veth3c4d", 10, &[], 1),
+            ("veth5e6f", 11, &[], 1),
+        ];
+        let by = |name: &str| {
+            Some(DefaultRoute {
+                ifref: name.to_string(),
+                gateway: None,
+            })
+        };
+        let mut s = host(nics, ("eth0", 2));
+        s.default_v4 = by("eth0");
+        s.uplink_v4 = by("eth0");
+        s.server_routes
+            .insert(server(), by(if step >= 3 { "tun0" } else { "eth0" }));
+        if step >= 1 {
+            for name in ["vEthernet (WSL)", "veth1a2b", "veth3c4d"] {
+                s.ifaces.remove(name);
+            }
+        }
+        if step >= 2 {
+            s.ifaces.remove("veth5e6f");
+            s.lan_captures.push(LanCapture {
+                prefix: "192.0.2.0/24".into(),
+                owner: "eth0".into(),
+                via_ifref: "tun0".into(),
+                via_name: Some("tun0".into()),
+            });
+        }
+        s
+    }
+
+    /// FR-165 P0's read (`scripts/netchange-read.cjs`) finds netstate's two
+    /// lines by the start of their messages and reads each by its fields'
+    /// names, as the uploader stores them: a published Major by its
+    /// severity's word, the flags as bools, and the summary under the one name
+    /// `delta.summary`. It parses the summary's words: the counts, the
+    /// capture's and the server's notes, the interfaces that lost an address
+    /// (`lost=`, two by name and then how many more) and, after them, a
+    /// demotion's suffix. It joins a probe to the line whose summary is the
+    /// probe's `change`, the summary of the delta published after that line.
+    /// Here three interfaces off the control path end, then one more with a
+    /// LAN capture, damped by the first, then the route to the server alone
+    /// moves. A word changed here alone would leave that read setting races
+    /// against no Major, or naming the wrong kinds of interface.
+    #[tokio::test]
+    async fn the_netchange_reader_reads_the_netstate_lines() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            netchange_host(0)
+        }
+        fn sampled() -> NetSnapshot {
+            netchange_host(STEP.load(Ordering::SeqCst))
+        }
+        let (stored, _lines) = StoredLines::start();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(before()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let monitor = tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(before()),
+            sampled,
+            ServerRoutes::new,
+            path_cooldown_on,
+            stop_rx,
+            own_stamps(),
+        ));
+        let (nc, route) = (netchange_text("NC_MSG"), netchange_text("ROUTE_MSG"));
+        let summary_field = netchange_text("SUMMARY_FIELD");
+        let major = netchange_text("MAJOR");
+        let read: Vec<&str> = netchange_named("NC_FIELDS")
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .map(|field| field.trim_matches('\''))
+            .collect();
+        // Each step's burst, the line the reader finds it by, the summary the
+        // reader holds for it, and whether it is a published Major.
+        let steps = [
+            (RawSignal::Iface, nc, "SUMMARY_LOST", true),
+            (RawSignal::Iface, nc, "SUMMARY_DEMOTED", false),
+            (RawSignal::Route, route, "SUMMARY_ROUTE", false),
+        ];
+        let mut wrong: Vec<String> = Vec::new();
+        for (n, (signal, msg, held, published)) in steps.into_iter().enumerate() {
+            let step = n + 1;
+            STEP.store(step, Ordering::SeqCst);
+            raw_tx.send((signal, String::new())).unwrap();
+            let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+                .await
+                .unwrap_or_else(|_| panic!("step {step} is published within 10 s"))
+                .expect("a delta");
+            let lines = stored.take();
+            let [line] = lines.as_slice() else {
+                wrong.push(format!(
+                    "step {step}: {} lines, wanted one: {lines:#?}",
+                    lines.len()
+                ));
+                continue;
+            };
+            if line.msg != msg {
+                wrong.push(format!(
+                    "step {step}: the line says {:?}, the reader finds {msg:?}",
+                    line.msg
+                ));
+            }
+            // Every field the reader reads, as it reads it.
+            for name in read.iter().copied().chain([summary_field]) {
+                let as_read = match (name, line.get(name)) {
+                    (_, None) => false,
+                    ("severity", Some(Stored::Text(severity))) => (severity == major) == published,
+                    ("control_path" | "real_move" | "server_route", Some(Stored::Bool(_))) => true,
+                    ("absorbed", Some(Stored::Number)) => true,
+                    (field, Some(Stored::Text(_))) => field == summary_field,
+                    _ => false,
+                };
+                if !as_read {
+                    wrong.push(format!(
+                        "step {step}: {name} is not on the line as the reader reads it: {line:?}"
+                    ));
+                }
+            }
+            // The summary, word for word as the reader holds it.
+            let summary = line.text(summary_field);
+            let holds = netchange_text(held);
+            if summary != holds {
+                wrong.push(format!(
+                    "step {step}: the line's summary is {summary:?}; {held} is {holds:?}"
+                ));
+            }
+            // The delta published is the one the line names.
+            if d.summary != summary
+                || format!("{:?}", d.severity) != line.text("severity")
+                || line.flag("control_path") != Some(d.control_path_moved)
+                || line.flag("server_route") != Some(d.server_route_moved)
+            {
+                wrong.push(format!(
+                    "step {step}: the line is not the published delta's: {line:?} {d:?}"
+                ));
+            }
+        }
+        stop_tx.send_replace(true);
+        drop(raw_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
+        // The server's filter finds each line by its own start, and not the other.
+        let (by_nc, by_route) = (netchange_kind("nc"), netchange_kind("route"));
+        if !(nc.starts_with(by_nc) && route.starts_with(by_route))
+            || nc.starts_with(by_route)
+            || route.starts_with(by_nc)
+        {
+            wrong.push(format!(
+                "the kinds {by_nc:?} and {by_route:?} do not find {nc:?} and {route:?} apart"
+            ));
+        }
+        // A demotion's suffix, as the reader's `DEMOTED` says it, ends the
+        // summary, after `lost=`.
+        let damped = netchange_text("SUMMARY_DEMOTED");
+        let suffix = format!(" {}", netchange_text("DEMOTED"));
+        if !damped
+            .strip_suffix(suffix.as_str())
+            .is_some_and(|rest| rest.contains(" lost="))
+        {
+            wrong.push(format!(
+                "{damped:?} does not end with lost= and then {suffix:?}"
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

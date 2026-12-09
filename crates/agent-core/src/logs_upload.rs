@@ -612,6 +612,43 @@ mod tests {
         assert!(buf.len() <= MAX_BATCH_LINES);
     }
 
+    /// FR-165 P0's read (`scripts/netchange-read.cjs`) finds this note by the
+    /// start of its message and counts the lines a device dropped by its one
+    /// field. A race whose lines were dropped reads `missing` there, and the
+    /// note, in its hour, is what says why. A rename here alone would leave
+    /// the read counting no drop.
+    #[test]
+    fn the_netchange_reader_reads_the_drop_note() {
+        let reader = include_str!("../../../scripts/netchange-read.cjs");
+        let named = |name: &str| {
+            let start = format!("const {name} = ");
+            reader
+                .lines()
+                .find_map(|line| line.strip_prefix(start.as_str()))
+                .and_then(|rest| rest.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("the reader names {name}"))
+        };
+        let dropped = AtomicU64::new(3);
+        let mut buf = Vec::new();
+        note_dropped_lines(&mut buf, &dropped);
+        let [note] = buf.as_slice() else {
+            panic!("one note: {buf:?}")
+        };
+        assert_eq!(named("DROPPED_MSG").trim_matches('\''), note.msg);
+        let fields: Vec<&str> = note.fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            named("DROPPED_FIELDS"),
+            format!("['{}']", fields.join("', '"))
+        );
+        assert_eq!(note.fields.get_i64("dropped"), Ok(3));
+        let kind = reader
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("['dropped', '^"))
+            .and_then(|rest| rest.strip_suffix("'],"))
+            .expect("the reader has the kind dropped");
+        assert!(note.msg.starts_with(kind), "{kind:?} finds {:?}", note.msg);
+    }
+
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 

@@ -13443,6 +13443,70 @@ mod tests {
         assert!(logs.lines_with(TUNNELS_TORN_DOWN).is_empty());
     }
 
+    /// FR-165 P0's read (`scripts/netchange-read.cjs`) finds a probe by the
+    /// start of its line and joins it to the netstate line of the Major that
+    /// started it by its one field, `change`: the summary that Major was
+    /// published with, which that line names as `delta.summary`. It pairs a
+    /// race with the probe written a moment before the race began. A line
+    /// reworded here alone, its field renamed, or a probe that says another
+    /// summary would leave that read joining races to nothing, or to another
+    /// change.
+    #[test]
+    fn the_netchange_reader_reads_the_probe_and_its_change() {
+        let reader = include_str!("../../../scripts/netchange-read.cjs");
+        let named = |name: &str| {
+            let start = format!("const {name} = ");
+            reader
+                .lines()
+                .find_map(|line| line.strip_prefix(start.as_str()))
+                .and_then(|rest| rest.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("the reader names {name}"))
+        };
+        let probe = named("PROBE_MSG").trim_matches('\'');
+        let shipped = include_str!("signaling.rs")
+            .split("mod tests {")
+            .next()
+            .unwrap_or_default();
+        // The line, whole, with its one field, written in one place.
+        let line = format!("info!(change = %summary, \"{probe}\");");
+        assert_eq!(shipped.matches(line.as_str()).count(), 1, "{line}");
+        assert_eq!(named("PROBE_FIELDS"), "['change']");
+        // The server's filter finds it with its dash matched as `\S+`.
+        let kind = reader
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("['probe', '^"))
+            .and_then(|rest| rest.strip_suffix("'],"))
+            .expect("the reader has the kind probe");
+        let (before, after) = kind
+            .split_once("\\\\S+")
+            .unwrap_or_else(|| panic!("{kind:?} matches the dash as \\S+"));
+        let dash = probe
+            .strip_prefix(before)
+            .and_then(|rest| rest.strip_suffix(after))
+            .unwrap_or_else(|| panic!("{kind:?} finds {probe:?}"));
+        assert!(
+            !dash.is_empty() && !dash.contains(char::is_whitespace),
+            "{dash:?}"
+        );
+        // `change` is the summary of the Major that was published.
+        assert!(shipped.contains("summary = next_major_netchange(&mut net_rx) =>"));
+        assert!(
+            shipped.contains(
+                "Ok(d) if d.material && d.severity == Severity::Major => return d.summary,"
+            )
+        );
+        // The race starts in the probe's own arm, after its line: one call.
+        assert_eq!(shipped.matches("ctx.handover.probe(").count(), 1);
+        let arm = &shipped[shipped.find(line.as_str()).unwrap_or_default()..];
+        let race = arm
+            .find("ctx.handover.probe(")
+            .expect("a race after the line");
+        let next_arm = arm
+            .find("offer = ctx.handover.offered()")
+            .expect("the arm after the probe's");
+        assert!(race < next_arm, "the race starts in the probe's arm");
+    }
+
     // ─── #4719: every way out of R3's stash ends the peer ───────────────
 
     /// #4719 — R3's stash ([`TUNNEL_QUIC_SURVIVAL`]): every way a peer leaves
