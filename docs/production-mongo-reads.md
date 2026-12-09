@@ -1138,15 +1138,15 @@ the monitor published. The self-test parses those three, and reads the same word
 daemon's source when it runs inside the repository (`sourcePins`,
 `scripts/netchange-read.cjs:1646`).
 
-**Not yet rehearsed on a server.** The self-test evaluates the read's own pipeline in process,
-with an evaluator that refuses any stage or operator it does not know (`serverRows`,
-`scripts/netchange-read.cjs:979`), and runs the cases its reviews raised through `mongoMain`
-against a stand-in of mongosh. A rehearsal on a throwaway server seeded with `--fixtures`, as
-§9's and §11's readers had, is owed before its first read on production. Its `stats` step
-should show the plan step's index scan with no SORT stage, and `examined` as many keys as
-documents: the device's batches in the window. The pipeline has the six stages it had before
-its first review. Two of them changed after it, both after the fetch, on documents already
-read: the first `$project`'s line filter also keeps the uploader's drop note, and the last
-`$project` names that note as a kind (`dropped`) and carries six fields more (five times of the
-race's record, and the note's count). Neither changes the index use, and the second review
-changed no stage.
+**Rehearsed, then run once on production (2026-12-09).** The self-test evaluates the read's own
+pipeline in process, with an evaluator that refuses any stage or operator it does not know
+(`serverRows`, `scripts/netchange-read.cjs:979`), and runs its reviews' cases through
+`mongoMain` against a stand-in of mongosh. The rehearsal's throwaway `mongo:7` (7.0.31) held
+`--fixtures`' 43 batches under the six `agent_logs` indexes: each device's plan was a backward
+index scan on `tenant_id_1_agent_id_1_created_at_-1` with no SORT stage, `stats` examined as
+many keys as documents, `read` equalled `--want` line for line, and `stats` refused loopback's
+27017 in both forms. On production, over the 24 h to 2026-12-09 15:59Z, the plan step showed
+the same scan, and its four reads took 985 to 7558 batches a device; FR-165's field log has
+the result. The pipeline has the six stages it had before its first review. Two changed after
+it, both after the fetch (the drop note is kept, then named `dropped`, with six fields more).
+Neither changes the index use, and the second review changed no stage.
