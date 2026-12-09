@@ -5998,6 +5998,30 @@ pub(crate) mod tests {
         assert!(said.contains(CHECKED), "the child ran the case: {said}");
     }
 
+    /// FR-145 P3b-3 — the tests compare accounts, never spellings. SDDL text
+    /// spells some accounts with a two-letter alias (`LG` for this computer's
+    /// built-in Guest, `LA` for its built-in Administrator, `BG`, `BA`, `SY`,
+    /// …), where `whoami` and a SID read through the system spell them in
+    /// full: an entry names an account whichever way either side spells it.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_names_its_account_whatever_the_spelling() {
+        use super::test_support::{GUESTS, local_guest, names};
+        let Some(guest) = local_guest() else {
+            panic!("this test needs an account of this computer: this process runs as none");
+        };
+        for spelled in ["LG", guest.as_str()] {
+            let found = format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{spelled})");
+            assert!(names(&found, &guest), "{found} names {guest}");
+            assert!(!names(&found, GUESTS), "{found} names no entry for Guests");
+        }
+        assert!(names("D:(A;;FA;;;BG)", GUESTS), "BG is Guests");
+        assert!(
+            names(&format!("D:(A;;FA;;;{GUESTS})"), "BG"),
+            "Guests in full is BG"
+        );
+    }
+
     #[cfg(windows)]
     pub(crate) mod on_ntfs {
         use super::super::test_support::*;
