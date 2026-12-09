@@ -132,7 +132,7 @@ pub(crate) struct Rule {
     /// A frame can have been on its way before the change. The pong cannot.
     pub pong_grace: Duration,
     /// The least time between two races of one loop. The network monitor
-    /// already damps its MAJORs, and this does not rest on that.
+    /// already damps its MAJORs (two in 120 s at most), and this does not rest on that.
     pub min_gap: Duration,
     /// This many wrong hand-overs inside [`Self::wrong_span`] hold the loop's
     /// hand-overs for [`Self::hold`]: today's rule decides meanwhile, as

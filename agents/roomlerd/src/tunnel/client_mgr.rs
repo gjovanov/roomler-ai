@@ -2014,7 +2014,7 @@ async fn run_flow_supervisor(
     // that earned it (the old path is gone; the new one is untested) — cut
     // the wait and retry at the floor, exactly the control-WS reconnect
     // ladder's shape (`signaling.rs`). Guards against a flap pinning the
-    // floor: netstate damps to ≤1 material Major / 120 s (#506), and the
+    // floor: netstate damps to ≤2 material Majors / 120 s (#506), and the
     // `session_ran` threshold (#602) still governs post-session resets.
     let mut net_rx = super::netwatch::subscribe();
     // R4 — is QUIC-over-TURN failing on this path? Set from what actually
