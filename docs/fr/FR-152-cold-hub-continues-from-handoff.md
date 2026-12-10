@@ -394,5 +394,7 @@ with links to FR-131 and FR-136. `agent-hub.md` already has its `docs/README.md`
 
 FR-131 (#3127, the hub) · FR-136 (#3457, hub-guard; #4284 moved the idle handoff into hub-guard 0.5.0) · FR-161
 (#4573: the same gate for every other kind of session, and the login in condition 4, in
-[`agent-hub.md` §12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace)) · Cache Keeper, the hold
-for a person's cold prompt.
+[`agent-hub.md` §12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace)) · FR-154 (#4443: the
+session tools' journal, on the model of this FR's `events.log`, in
+[`agent-hub.md` §12.7](../agent-hub.md#127-the-session-tools-journal)) · Cache Keeper, the hold for a person's cold
+prompt.
