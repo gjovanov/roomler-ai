@@ -9,12 +9,14 @@ paths:
   - ".githooks/**"
   - ".claude/hooks/**"
   - "scripts/gh-*.sh"
+  - "files/security-headers.conf"
+  - "files/nginx-*.conf"
 ---
 
 # Security baseline — the rules that bind new code, with the why
 
 <!-- Moved verbatim from CLAUDE.md on 2026-10-28, when that file had grown to 58 KB and was
-     loaded on every prompt and into every subagent. CLAUDE.md keeps one line per rule. This file loads only when Claude reads
+     loaded on every prompt and into every subagent. docs/development.md keeps one line per rule, and CLAUDE.md the first of them, the one on managed roles and the one on publishing identity. This file loads only when Claude reads
      or edits a file matching `paths:` (Claude Code path-scoped rules). Keep it under 40,000
      characters: from Claude Code 2.1.309 an on-demand file is cut there. Block HTML comments like
      this one are stripped before the model sees the file. -->
@@ -97,7 +99,10 @@ the managed-role reconcile: `docs/permissions.md`. The rules that bind new code:
   ⚠️⚠️ `EXEC_DEVICE`/`SSH_DEVICE` are in no row below the `ADMINISTRATOR` bypass:
   `DEFAULT_ADMIN |= EXEC_DEVICE` — a one-token edit that reads as tidying — would
   open exec-as-SYSTEM deployment-wide at the next boot, with no migration to review
-  and no admin action to audit.
+  and no admin action to audit. `RECORD_REMOTE_SCREEN` is in none of them either: a
+  recording is a copy that outlives the session (FR-85).
+  `no_managed_role_below_administrator_seeds_a_root_shell` (`crates/db/src/models/role.rs`)
+  checks all three.
 - **`users.email` holds an address only if that account PROVED it.** It is a UNIQUE
   index, so it is a *reservation*, not a contact field, and it is what
   account-linking keys off. An unverified provider assertion takes a `.invalid`
@@ -113,7 +118,7 @@ the managed-role reconcile: `docs/permissions.md`. The rules that bind new code:
   only for an address with an account. Detaching just the mail is not enough, because
   a known address also costs more Mongo round trips.
 - **Agent tokens are status-checked on every use** via
-  `crates/api/src/extractors/agent.rs::AuthAgent`. ⚠️ A lookup **failure is 500, not
+  `crates/modules/fleet/src/auth_agent.rs::AuthAgent`. ⚠️ A lookup **failure is 500, not
   401** — a Mongo blip must not tell a healthy fleet its credentials were revoked,
   turning a database wobble into an enrollment storm. ⚠️ **Deletion wins over
   status**: an Online-looking tombstone still refuses.
@@ -177,8 +182,18 @@ the managed-role reconcile: `docs/permissions.md`. The rules that bind new code:
 - **The message-HTML allowlist is a security control** —
   `ui/src/composables/useMarkdown.ts` deliberately excludes `style`, and it is the
   ONLY XSS boundary for message content.
-- **The CSP allowlist contains loopback origins on purpose** (`http://127.0.0.1:*`)
-  — the RC viewer probes the local agent's loopback-TURN relay and clipboard bridge.
+- **The CSP allowlist names each loopback origin the RC viewer probes, port by port**
+  (`http://127.0.0.1:<port>` and `http://localhost:<port>`) — the viewer probes the local
+  agent's loopback-TURN relay and clipboard bridge on the two bands of
+  `LOCAL_RELAY_PROBE_PORTS` (`ui/src/composables/useRemoteControl.ts`), which mirror
+  `PROBE_PORT`, `PROBE_PORT_FALLBACK` and `PROBE_PORT_BAND` in
+  `agents/roomlerd/src/rc_local_turn.rs`. The policy is `files/security-headers.conf`,
+  which `files/nginx-pod.conf` and `files/nginx-blog.conf` include at server level; an
+  `add_header` in a location drops every one of these headers there.
+  ⚠️ Never `:*`: a wildcard lets any XSS on the origin port-scan the user's whole
+  loopback, and `the_deployed_csp_permits_every_port_we_serve_on` in `rc_local_turn.rs`
+  fails on it. ⚠️ A missed port is silent: the probe times out and the viewer falls back
+  to the far coturn, so the bands, the CSP and both sources change together.
   ⚠️ When touching CSP, exercise the remote-control page, not just the main SPA.
 - **Publishing identity is an allowlist at four layers.** This repo is **public**,
   and a commit's author email and a GitHub account login leak *who* rather than

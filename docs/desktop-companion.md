@@ -2051,7 +2051,7 @@ flowchart LR
   runtime stays on time while prompts ask, and asks at once and in a row share one start. Each OS
   keeps its control, `a_start_in_time_works_as_today` (the systemd-run argv, the start's context,
   path and arguments, the launchctl argv). Linux's tests keep their names. They run in "Windows
-  agent unit tests" (the whole `--lib` suite), in the macOS job's "cargo check + test the agent's
+  agent unit tests" (the whole `--lib` suite), in the macOS job's "cargo test the agent's
   Mac-only units" (`companion::tray_start_tests::`), and on Linux as in §10.2. Field cells: the
   control on a per-Machine Windows lab guest and a lab Mac, and a start held there (a thread frozen
   at `CreateProcessAsUserW`, a stopped `opendirectoryd`).
@@ -2142,7 +2142,7 @@ window runs from the request").
   the start is held gets no notification
   ([`:3501`](../agents/roomlerd/src/companion.rs#L3501)). They run in rust-agent's "Test agent
   under vp9-444", in "Agent unit tests on Windows (the whole --lib suite)" and in the macOS job's
-  "cargo check + test the agent's Mac-only units" (`companion::tray_start_tests::`).
+  "cargo test the agent's Mac-only units" (`companion::tray_start_tests::`).
 - **Field cells:** a Linux system install whose tray start is held by a paused logind, where the
   first ask is `no_prompt_surface` and an ask 5 s later shows the question; two viewers asking at
   once while the start is held, the second request handled at once; and both on the release
@@ -2422,10 +2422,10 @@ sequenceDiagram
 
   These run in rust-agent's "Test agent under vp9-444" and in "Agent unit tests on Windows (the whole --lib suite)",
   but for the real socket path's, which Windows does not build. `consent_relay::` and the real socket path's run in the
-  macOS job's "cargo check + test the agent's Mac-only units" too, as the runner. Run as root, the real socket path's
+  macOS job's "cargo test the agent's Mac-only units" too, as the runner. Run as root, the real socket path's
   also reads a socket root serves: one that never answers is no answer, and one that answers is read.
   The root's verdict is `companion::tray_start_tests::a_one_row_tray_is_the_surface_only_while_its_road_is_open`, which
-  also runs in the macOS job's "cargo check + test the agent's Mac-only units". So does #3983's
+  also runs in the macOS job's "cargo test the agent's Mac-only units". So does #3983's
   `companion::tray_start_tests::a_slow_start_and_then_a_slow_road_is_still_the_surface`: a start of about 2.1 s and
   a road of about 0.95 s, each within its own wait, are a surface on one row and on two, and a road that never
   answers after that start is no surface within the budget and the road's 1 s. The LocalAPI's views are
@@ -2572,7 +2572,7 @@ sequenceDiagram
   These run in rust-agent's "Test agent under vp9-444" and in windows-agent-sessions' "Agent unit
   tests on Windows (the whole --lib suite)".
   - The root half's verdict is `companion::tray_start_tests::a_two_row_tray_is_the_surface_only_while_its_per_user_half_announces`.
-    It runs in those two steps too, and in the macOS job's "cargo check + test the agent's Mac-only
+    It runs in those two steps too, and in the macOS job's "cargo test the agent's Mac-only
     units".
   - The verb and its hold are `tests::a_relay_announcement_is_held_for_its_connections_life` in
     `roomler-localapi`. That runs in "LocalAPI on Windows — clippy + unit tests", in rust-unit's "Run
@@ -2687,7 +2687,7 @@ flowchart TD
       the app beside the other verdicts.
 
     These run in rust-agent's "Test agent under vp9-444", in windows-agent-sessions' "Agent unit tests on Windows (the
-    whole --lib suite)" and in the macOS job's "cargo check + test the agent's Mac-only units".
+    whole --lib suite)" and in the macOS job's "cargo test the agent's Mac-only units".
   - the net, in `indicator::exit_net::tests`, each exit played by a copy of the test binary:
     `an_exit_inside_our_call_that_we_did_not_choose_leaves_with_its_own_code` (32, where the net's first code was the
     requested restart's 9); `an_exit_the_net_leaves_alone_keeps_its_code` (outside a call, after one, a chosen exit,
@@ -2828,7 +2828,7 @@ sequenceDiagram
     with `indicator::tests::a_busy_own_panel_is_the_callers_cause`.
 
   They run in rust-agent's "Test agent under vp9-444", in windows-agent-sessions' "Agent unit tests on Windows (the
-  whole --lib suite)", and in the macOS job's "cargo check + test the agent's Mac-only units". The worker's AppKit side
+  whole --lib suite)", and in the macOS job's "cargo test the agent's Mac-only units". The worker's AppKit side
   compiles in the macOS job's "cargo check agent (viewer-indicator-macos — the AppKit panel + the main-thread swap)".
 - **Field cells**, on a one-row Mac, from the spec (C4–C10): after a reboot and after a log-out, a question on the
   session panel (`native=true panel=session`), Approve and Deny, with the root daemon's pid unchanged; over a
@@ -4382,7 +4382,7 @@ session's `DISPLAY`, as it does from a sign-in start.
   install. The companion the daemon starts names `DISPLAY=:0` in its `/proc/<pid>/environ` (read as
   root), its cgroup is a `system.slice/run-…service`, and its prompt opens where §10.9.1 places it,
   not at the work area's top-left.
-- **Tested** in "Agent tests (vp9-444, overlay, kernel TUN)", step "Test agent under vp9-444":
+- **Tested** in "Agent tests (vp9-444) N/3", step "Test agent under vp9-444":
   `a_prompts_start_on_wayland_gives_the_companion_the_sessions_display`
   ([`companion.rs:3702`](../agents/roomlerd/src/companion.rs#L3702): the start for a prompt, its
   whole argv, for a root and a per-user daemon),

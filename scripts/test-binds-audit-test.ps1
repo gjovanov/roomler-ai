@@ -19,6 +19,8 @@
     no-end      the log does not hold the end canary, bound after the
                 tests, so it may lack the tests' last binds too            -> 2
     not-run     no event from a process the pattern names                 -> 1
+    none-ok     the same, with -MayBindNothing                            -> 0
+    none-ok-any -MayBindNothing, and a UDP bind on 0.0.0.0                -> 1
 
   Every other case holds the end canary, which a live `report` binds for
   itself and a made-up run names in its state (`end`, `endPid`).
@@ -61,7 +63,9 @@ $cases = @(
     @{ Name = 'other-proc'; Events = $canaries + $loopbackRun + @(Ev 5158 '0.0.0.0' 40400 17 '\device\harddiskvolume1\windows\system32\svchost.exe' 4); Want = 0; Says = 'Every UDP bind and every TCP listen was on loopback' },
     @{ Name = 'no-canary'; Events = @($canaries[1], $canaries[2]) + $loopbackRun; Want = 2; Says = 'measured nothing' },
     @{ Name = 'no-end'; Events = @($canaries[0], $canaries[1]) + $loopbackRun; Want = 2; Says = 'measured nothing to the end' },
-    @{ Name = 'not-run'; Events = $canaries; Want = 1; Says = 'it never ran under the audit' }
+    @{ Name = 'not-run'; Events = $canaries; Want = 1; Says = 'it never ran under the audit' },
+    @{ Name = 'none-ok'; Events = $canaries; Extra = @('-MayBindNothing'); Want = 0; Says = 'may bind nothing' },
+    @{ Name = 'none-ok-any'; Events = $canaries + @(Ev 5158 '0.0.0.0' 5353 17); Extra = @('-MayBindNothing'); Want = 1; Says = 'bind UDP 0.0.0.0:5353' }
 )
 
 $failed = 0
@@ -73,7 +77,8 @@ try {
         $eventsPath = Join-Path $dir "$($c.Name)-events.json"
         $state | ConvertTo-Json | Set-Content -Path $statePath -Encoding utf8
         ConvertTo-Json -InputObject @($c.Events) -Depth 3 | Set-Content -Path $eventsPath -Encoding utf8
-        $out = & pwsh -NoProfile -File $script report -Image 'roomlerd-*.exe' -State $statePath -Events $eventsPath 2>&1 | Out-String
+        $extra = @(if ($c.ContainsKey('Extra')) { $c.Extra })
+        $out = & pwsh -NoProfile -File $script report -Image 'roomlerd-*.exe' -State $statePath -Events $eventsPath @extra 2>&1 | Out-String
         $code = $LASTEXITCODE
         $says = $out.Contains($c.Says)
         if ($code -eq $c.Want -and $says) {

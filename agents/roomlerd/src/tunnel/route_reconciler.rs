@@ -314,7 +314,7 @@ impl RouteReconciler {
             // described a network that no longer exists. The clear is what
             // makes the wake-up effective: `reconcile_pass` gates creation
             // on `now >= next_retry`, so a bare kick would still see the
-            // route as not-due. Damped upstream (≤1 material Major/120 s).
+            // route as not-due. Damped upstream (≤2 material Majors/120 s).
             let mut net_rx = super::netwatch::subscribe();
             loop {
                 let revision = this.reconcile_pass().await;

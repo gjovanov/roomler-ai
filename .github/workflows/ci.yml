@@ -35,8 +35,8 @@ concurrency:
 jobs:
   # ─── What a pull request changed (FR-6 wave 35, #773, 2026-10-30) ─────────
   #
-  # A pull request that touches only docs skips the fourteen heavy jobs: the
-  # six Rust lanes, both macOS jobs, the three Windows jobs, both FFmpeg
+  # A pull request that touches only docs skips the sixteen heavy jobs: the
+  # seven Rust lanes, both macOS jobs, the four Windows jobs, both FFmpeg
   # jobs and the profiles build. "Docs" is `docs/**`, a top-level
   # `*.md` and `.claude/**`. No Rust build, test or link reads them. The jobs
   # that do read them run on every PR: frontend builds the docs site and
@@ -78,7 +78,7 @@ jobs:
           # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind
           # can change: the two crates, the TURN-over-TCP crate, the vendored forks
           # (webrtc-rs gathers), the workspace's dependency versions, the bind audit's
-          # scripts and this file. windows-agent-sessions runs those suites under the
+          # scripts and this file. windows-agent-extras runs those suites under the
           # bind audit only when one of these changed, and on every master push.
           bindsrc='^(crates/(tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
@@ -644,7 +644,13 @@ jobs:
           exact: ${{ steps.seed.outputs.exact }}
 
   rust-agent:
-    name: Agent tests (vp9-444, overlay, kernel TUN)
+    # FR-166 (#4928): the agent's vp9-444 suite in three shards, each on a
+    # runner of its own (scripts/test-shard.sh says how a shard is planned and
+    # held to it). Shard 1 runs the real-time tcp_shape cells, which shape a
+    # real link for up to ~220 s, and the other two split the rest. The lane's
+    # other steps run in rust-agent-overlay, at the end of this file. As one
+    # job, the lane took 17.5 to 19.7 min on master.
+    name: Agent tests (vp9-444) ${{ matrix.shard }}/${{ strategy.job-total }}
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     timeout-minutes: 30
@@ -654,6 +660,11 @@ jobs:
       contents: write
     env:
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each shard's result is its own: a red shard cancels no other.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
@@ -685,11 +696,6 @@ jobs:
       # composite carries the full history of why each guard exists.
       - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
         uses: ./.github/actions/ci-linux-system-deps
-
-      # `vp9-444-bindgen`, and why Linux needs the pair: see the note on
-      # rust-lint's "Clippy agent --features full" step.
-      - name: Check agent --features vp9-444
-        run: cargo check -p roomlerd --features vp9-444,vp9-444-bindgen
 
       - name: Test agent under vp9-444
         # Runs the full `--features vp9-444` lib test suite:
@@ -747,79 +753,21 @@ jobs:
         #     the agent WITH it, but only as a dependency, and a dependency's
         #     own tests never run. opaque-ke and argon2 are pure Rust; the suite
         #     takes ~20 s.
+        # FR-166: this job's shard of the suite. Every shard lists the suite
+        # and plans the same three from that listing; the run fails unless the
+        # test binary's own filters partition the suite as planned and the
+        # shard ran exactly the tests it was handed.
         env:
           ROOMLERD_TEST_XKB: "1"
-        run: cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: >-
+          bash scripts/test-shard.sh "$SHARD" --slow media_delivery::shaped_link::tcp_shape::
+          -- cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib
 
-      - name: Test tunnel-core --features overlay-l3,overlay-netstack
-        # WG handshake (direct + RelayConn) + the TUN↔WG bridge loopback
-        # test — all in-process over 127.0.0.1, no real device.
-        # `--test-threads=1`: several tests each stand up a full loopback
-        # WebRTC/QUIC peer PAIR (ICE + SCTP 8-DC pool). Run in parallel on a
-        # 2-core CI runner they starve each other and intermittently blow the
-        # pool-open timeout (`Elapsed`) — flaky on master + PRs alike. Serial
-        # execution keeps at most one peer-pair up at a time; the tests are
-        # individually fast (<1s), so the whole step stays well under a minute.
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
-
-      - name: Test the tunnel CLI (roomler-cli --lib)
-        # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
-        # self-update (the artifact picked per host, the version an archive
-        # names inside its signed bytes, the dpkg owner, the atomic swap) was
-        # covered by nothing. The release-signature check those rest on is
-        # tunnel-core's `pgp_verify`, tested in the step above.
-        run: cargo test -p roomler-cli --lib
-
-      - name: Overlay TUN against real kernel networking (tun_kernel_tests)
-        # A real TUN, brought up as the daemon brings it up: its descriptor
-        # is close-on-exec, and neither a plain child nor an exec-engine
-        # command holds it (`agents/roomlerd/src/overlay.rs`,
-        # `tun_kernel_tests`). The shared-TUN mux this step was made for went
-        # with #516, and the step then ran no test at all
-        # (docs/multi-org.md §12). It now fails unless the test RAN.
-        #
-        # Needs CAP_NET_ADMIN, hence sudo + the env opt-in (the test says by
-        # name that it skipped everywhere else, including developer machines).
-        # Built as the normal user and only RUN under sudo, so root never
-        # takes ownership of the shared cargo cache.
-        run: |
-          set -o pipefail
-          sudo modprobe tun || true
-          # Build FIRST with human diagnostics. The json pass below would
-          # otherwise swallow a compile error into records jq drops, leaving
-          # only an empty $BIN and "sudo: : command not found".
-          cargo test -p roomlerd --features overlay-l3 --lib --no-run
-          BIN=$(cargo test -p roomlerd --features overlay-l3 --lib \
-                  --no-run --message-format=json \
-                | jq -r 'select(.profile.test == true) | .executable' | head -1)
-          echo "test binary: $BIN"
-          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" tun_kernel_tests \
-            --test-threads=1 --nocapture 2>&1 | tee tun-kernel-tests.txt
-          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' tun-kernel-tests.txt \
-             || grep -q 'SKIPPED' tun-kernel-tests.txt; then
-            echo "::error::tun_kernel_tests did not run against the kernel"
-            exit 1
-          fi
-
-      - name: DERP dialer — unit tests (#2512)
-        # `derp.rs` compiles only under an overlay feature. Its suite already
-        # runs in "Test agent under vp9-444" (`ssh-server` enables
-        # `overlay-netstack`); this runs it under `overlay-l3` too, on the build
-        # the step above makes. #2512's tests hold the dialer while the control
-        # socket's verdict on the token is "refused", and pin that its OWN 401
-        # never parks it (`/derp` answers 401 for any lookup error). They bind
-        # loopback only; no sudo. The build is the step above's, so this costs
-        # only the run. A filter that matches nothing passes too, hence the
-        # count check.
-        run: |
-          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: > derp-tests.txt 2>&1 \
-            || { cat derp-tests.txt; exit 1; }
-          cat derp-tests.txt
-          grep -E 'test result: ok\. [1-9][0-9]* passed' derp-tests.txt
-
-      # FR-6 wave 34: the job's LAST step; see rust-lint's.
+      # FR-6 wave 34: the job's LAST step; see rust-lint's. FR-166: shard 1
+      # publishes the family for the three, which build the same.
       - name: Publish the cargo cache (release-asset store)
-        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success' && matrix.shard == 1
         continue-on-error: true
         uses: ./.github/actions/ci-seed-save
         env:
@@ -1511,7 +1459,8 @@ jobs:
           exact: ${{ steps.seed.outputs.exact }}
 
   rust:
-    # The name the five lanes above shared when they were one job. It builds
+    # The name the five lanes above shared when they were one job, and since
+    # FR-166 also rust-agent-overlay's, at the end of this file. It builds
     # nothing: it fails unless every lane succeeded, so this one check still
     # answers "is Rust green?" for people, `gh pr checks`, and the autopilot
     # board. `!cancelled()` rather than `always()`: a superseded PR run that
@@ -1521,7 +1470,7 @@ jobs:
     # the lanes' skips green.
     name: Rust checks
     if: ${{ !cancelled() }}
-    needs: [changes, rust-lint, rust-unit, rust-agent, rust-recorder, rust-recorder-audio]
+    needs: [changes, rust-lint, rust-unit, rust-agent, rust-agent-overlay, rust-recorder, rust-recorder-audio]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1561,7 +1510,19 @@ jobs:
     # A cheap `cargo check` on the overlay features closes it. Check only,
     # not a full build — the goal is "does the cfg tree compile on this
     # target", which is the entire class of break this catches.
-    name: macOS overlay compile check
+    #
+    # FR-166 (#4928): the lane in three parts, each a job on a runner of its
+    # own. Each step runs in one part (`matrix.part`), grouped by the builds the
+    # steps share, measured per step on master run 48643081444:
+    #   1. the agent's Mac-only units, in one test build: about 515 s;
+    #   2. the agent's feature sets, each checked: about 420 s;
+    #   3. tunnel-core, the LocalAPI, the companion, the wizard, node-core, the
+    #      packaging and the utun: about 320 s.
+    # Each part has a cargo cache family of its own, and each restores this
+    # lane's `macos-overlay-check` until its first master run publishes its own
+    # (ci-seed-restore's `fallback-family`). As one job, the lane took 13.8 to
+    # 21.9 min on master.
+    name: macOS overlay compile check ${{ matrix.part }}/${{ strategy.job-total }} (${{ matrix.what }})
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: macos-latest
@@ -1580,9 +1541,24 @@ jobs:
     env:
       # rust-cache set this for the job; with it gone, set it here.
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each part's result is its own: a red part cancels no other.
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1
+            what: "Mac-only units"
+            family: macos-overlay-check
+          - part: 2
+            what: "agent feature checks"
+            family: macos-agent-check
+          - part: 3
+            what: "tunnel-core, LocalAPI, companion, wizard, node-core, packaging"
+            family: macos-crates
     steps:
       - uses: actions/checkout@v4
       - name: The post-install script parses under this Mac's /bin/bash (#3783)
+        if: matrix.part == 3
         # Its shebang names /bin/bash, Apple's bash 3.2. The macOS post-install
         # roads job runs its cases under a Linux build of the same version.
         run: |
@@ -1601,11 +1577,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          family: macos-overlay-check
+          family: ${{ matrix.family }}
+          fallback-family: macos-overlay-check
           # Its pruned target measured 3,038 MB on the first publish (#1954),
           # too close to the default 4000 to leave room for accretion.
           max-target-mb: "6000"
       - name: cargo check tunnel-core (overlay-l3 + overlay-netstack)
+        if: matrix.part == 3
         run: cargo check -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack
 
       # This job checked tunnel-core ONLY, so `roomlerd`'s `cfg(unix)` code
@@ -1622,6 +1600,7 @@ jobs:
       # (`src/pty.rs`, `exec.rs`'s privilege drop); check-only, so it costs a
       # compile and not a link.
       - name: cargo check agent (ssh-server — the raw-libc surface)
+        if: matrix.part == 2
         run: cargo check -p roomlerd --lib --features ssh-server
 
       # The capture path is the OTHER macOS-only surface, and until rc.454 it
@@ -1631,6 +1610,7 @@ jobs:
       # target. `scrap-capture` also pulls in the quartz backend itself, so
       # this is the only lane that type-checks the fork at all.
       - name: cargo check agent (scrap-capture — the macOS capture surface)
+        if: matrix.part == 2
         run: cargo check -p roomlerd --lib --features scrap-capture
 
       # FR-27 — the native AppKit consent panel. `--bins` as well as `--lib`,
@@ -1643,6 +1623,7 @@ jobs:
       # `full` below has `enigo-input` without this one: nothing else would
       # compile them before a release build does.
       - name: cargo check agent (viewer-indicator-macos — the AppKit panel + the main-thread swap)
+        if: matrix.part == 2
         run: cargo check -p roomlerd --lib --bins --features viewer-indicator-macos,enigo-input
 
       # `--bins`, because `--lib` alone was not enough. main.rs is a SEPARATE
@@ -1653,7 +1634,15 @@ jobs:
       # Same "invisible until a Mac compiles it" class this whole job exists
       # for, one crate root over.
       - name: cargo check agent BINARY (macOS cfg arms in main.rs)
+        if: matrix.part == 2
         run: cargo check -p roomlerd --bins --features scrap-capture
+
+      # FR-166 (#4928): the agent's lib and bins with no features (its default
+      # set is empty), checked in a step of its own. The Mac-only units' step
+      # below ran this check before its tests, and now runs in another part.
+      - name: cargo check agent (lib and bins, no features)
+        if: matrix.part == 2
+        run: cargo check -p roomlerd --lib --bins
 
       # The agent's unit tests that only a Mac can run, in one test build.
       # FR-97 P6e-2: `macos_supervisor::` rides it. Its crash
@@ -1695,9 +1684,9 @@ jobs:
       # `live-work` verb (H6 runs here alone: the child's socket folder). #4053: and `indicator::panel_gate::` (the panel's gate, on the Mac it serves) with `indicator::console_watch::` (the console-session reader on a real notify(3), a name of its own). #4119: and `indicator::exit_net::` (the panel's exit net, in copies of the test binary: an exit inside a marked call leaves with its own code, 32, never the requested restart's 9, and every other keeps its code, on the libc whose `exit` it hooks). #4071: and `daemon_error::` with `app::no_enrollment_exit_tests::`: a `run --supervised` with no config leaves with 78 on a Mac, the one platform where `detect_here` answers FR-43's supervisor. #4157: and `app::config_at_start::`, with `app::no_enrollment_exit_tests::` above (what a root daemon's `run` does with a missing config: an enrolled copy is restored, and with none it ends with `NoConfig` as before). FR-149 P1: and `indicator::session_panel::` (a one-row Mac's questions on the screen worker's panel: the chain, the worker's gate, a late `shown` taken down, D4's two cases, with stood-in readers and the real delegation channel), which compiles in every build, the panel's own `mac` half only with `viewer-indicator-macos` (the check above), with P1's three cells in other modules: the frames and the word (`delegate::tests::`) and the click on the app's road (`localapi_state::tests::`). Its C2 cell is `indicator::panel_gate::`'s. #3559: and `consent::tests::` (the prompt wait on paused time). And `instance_lock::`: the single-instance lock on a Mac's own file system. A fresh path and a file already there are taken; a FIFO or a folder at the lock's path is refused and left as it is.
       # FR-155 P3-2: and `credential_rotation::`, root's daemon carrying the re-key on the platform that runs it: the look's order, its stops and the server's answers, on paused time with stood-in records, config and server, and one cell on a real config file.
       # FR-155 P3-3: and `key_order::` with `signaling::key_order_tests::` and M16 (`remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry`): a key order on an `[[orgs]]` entry of root's daemon on a Mac waits for live work while the entry's overlay is off, and these cells run on the platform whose daemon waits.
-      - name: cargo check + test the agent's Mac-only units
+      - name: cargo test the agent's Mac-only units
+        if: matrix.part == 1
         run: |
-          cargo check -p roomlerd --lib --bins
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry
 
       # #3813 — the real clipboard on a Mac. A test that writes it replaces
@@ -1717,6 +1706,7 @@ jobs:
       # #3876 — one test at a time. A skip line is written in pieces; on several
       # threads another test's line can land between them, and grep misses it.
       - name: The real clipboard on a Mac — untouched without the opt-in, its tests run with it (#3813)
+        if: matrix.part == 1
         run: |
           set -euo pipefail
           SENTINEL="roomler-3813-sentinel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -1737,6 +1727,7 @@ jobs:
       # the root test must run and pass (ROOMLERD_TEST_REQUIRE_ROOT: no skip).
       # #3876 — one test at a time, or another test's output can split `... ok`.
       - name: cargo test the files channel on a Mac's root daemon (#3757)
+        if: matrix.part == 1
         run: |
           set -eu
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- peer::files_channel_tests:: encode::caps::tests::a_macs_root_half_still_offers_file_transfer files::drawer_edges:: --nocapture
@@ -1756,6 +1747,7 @@ jobs:
       # tunnel cell of the agent, so without this step a green Mac lane would
       # say only that P3a compiles here. In the step above's build.
       - name: cargo test the exit's kept tunnel sessions on a Mac (FR-158 P3a)
+        if: matrix.part == 1
         run: |
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::kept:: tunnel::reap:: signaling::tests::tunnel_keep:: signaling::announce_tests::the_hello_says_tunnel_resume_exactly_while_the_switch_is_on
 
@@ -1768,6 +1760,7 @@ jobs:
       # named one by one: they share no module of their own. In the step
       # above's build.
       - name: cargo test the client's kept tunnel sessions on a Mac (FR-158 P3b)
+        if: matrix.part == 1
         run: |
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::client_mgr::tests::a_kept_ tunnel::client_mgr::tests::a_session_opened_as_its_socket_dropped_is_not_kept tunnel::client_mgr::tests::a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live tunnel::client_mgr::tests::a_terminal_exit_ends_the_kept_client_sessions tunnel::client_mgr::tests::a_stranded_exit_ends_the_client_sessions_its_loss_kept tunnel::client_mgr::tests::the_hub_claims_its_kept_sessions_with_role_client tunnel::client_mgr::tests::resumed_is_consumed_by_the_hub_only_for_a_session_it_holds tunnel::client_mgr::tests::the_client_keeps_only_with_the_switch_on_and_a_window tunnel::client_mgr::tests::every_way_out_of_the_clients_kept_table_ends_its_session tunnel::client_mgr::tests::a_quic_session_ tunnel::client_mgr::tests::a_session_outside_fr_158
 
@@ -1776,6 +1769,7 @@ jobs:
       # only when its own account or root serves it (getpeereid), and the
       # whole crate's Unix tests run against the Mac's arms.
       - name: cargo test the LocalAPI on a real Mac (#3736)
+        if: matrix.part == 3
         run: cargo test -p roomler-localapi --lib
 
       # FR-85 — the release feature set (`full`, less the vendored FFmpeg
@@ -1785,6 +1779,7 @@ jobs:
       # `record` subcommand in main.rs) keep compiling here, and never for
       # the first time at TAG time, even if it is held out of `full` again.
       - name: cargo check agent with the release feature set (FR-85 — `full`, recording included)
+        if: matrix.part == 2
         # `full` carries `audio`, and audiopus_sys builds its bundled libopus
         # with CMake, whose CMakeLists declares a minimum below 3.5 that
         # current CMake refuses. The release builds set the same variable on
@@ -1798,6 +1793,7 @@ jobs:
       # remote screen is blank. Its macOS arms (the TCC probes, `open` for the
       # Settings pane) exist on exactly this target.
       - name: cargo check the desktop companion
+        if: matrix.part == 3
         run: cargo check -p roomler-desktop
 
       # #4020 — the companion's enrollment status on a real Mac. A one-row Mac
@@ -1808,6 +1804,7 @@ jobs:
       # on Linux and Windows (rust-unit, and the Windows job's #3940 step);
       # only these run here.
       - name: cargo test the companion's enrollment status on a real Mac (#4020)
+        if: matrix.part == 3
         run: |
           cargo test -p roomler-desktop --bins -- commands::tests::enrollment::
 
@@ -1819,6 +1816,7 @@ jobs:
       # `/api/setup/macos` serving the previous wizard. Check only, `--bins` for
       # main.rs's window guard.
       - name: cargo check the setup wizard (the macOS daemon install)
+        if: matrix.part == 3
         run: cargo check -p roomler-setup --lib --bins
 
       # FR-129 B2 — the macOS root half's machine id comes from the hardware
@@ -1827,6 +1825,7 @@ jobs:
       # every lane against a Mac's output; only a Mac runs the real commands,
       # and this runner is itself a VM, so it reads the virtual-Mac branch. #3934: and the host name a crash record carries, which the OS gives (`machine::hostname`): a Mac has no /etc/hostname, and only a Mac shows a reader of that file reading nothing.
       - name: cargo test the root half's machine id and a crash record's host name on a real Mac (FR-129 B2, #3934)
+        if: matrix.part == 3
         run: cargo test -p roomler-node-core --lib -- machine::tests crash_recorder::tests::a_crash_record_names_its_host_from_the_os --nocapture
 
       # #3802 — a roomlerd process on a Mac takes its folders from the account
@@ -1835,9 +1834,11 @@ jobs:
       # with another `HOME`; the rule's other tests run on every lane, and only
       # a Mac runs the macOS rule against a real account database. #4157: and the restore of a missing config, which a root daemon's start now runs through. #4379: and the load with no restore that the macOS supervisor's enrolled worker now runs on.
       - name: cargo test the agent's folders and its config restore on a real Mac (#3802, #4157)
+        if: matrix.part == 3
         run: cargo test -p roomler-node-core --lib -- appdirs::tests config::tests::a_missing_config_is_restored_from_prev_and_logged_as_missing config::tests::a_restored_config_brings_no_crash_to_the_next_start config::tests::a_missing_config_with_a_copy_that_does_not_load_leaves_nothing_written config::tests::previous_copy_reads_the_copy_and_writes_nothing config::tests::load_without_restore_never_reads_or_writes_the_prev
 
       - name: Lint the macOS packaging
+        if: matrix.part == 3
         # A malformed plist or postinstall only fails at INSTALL time, on
         # someone's Mac, with launchctl's famously unhelpful diagnostics.
         # Both checks are free here.
@@ -1888,6 +1889,7 @@ jobs:
           done
 
       - name: macOS overlay against a real utun
+        if: matrix.part == 3
         # The macOS arms of add_address_sync / add_peer_route /
         # add_cidr_route / assign_derived_v6 were no-ops until now, so none
         # of them had ever run anywhere. Compiling them is not evidence —
@@ -1906,8 +1908,9 @@ jobs:
             --test-threads=1 --nocapture
 
       - name: The route monitor's supervisor (#4382) and the liveness clock (FR-156) on macOS
+        if: matrix.part == 3
         # #1867's respawn and #4382's stop cells, and FR-156's C1 (the clock a liveness age
-        # reads counts the host's sleep), run on Linux in rust-agent's tunnel-core step. The
+        # reads counts the host's sleep), run on Linux in rust-agent-overlay's tunnel-core step. The
         # step above runs only the utun tests, so on a Mac, the platform of `route -n monitor`
         # and of CLOCK_MONOTONIC's sleep, nothing ran them. The same build as the step above,
         # run as the normal user: the cells start `sh` stand-ins, never `route`.
@@ -1915,6 +1918,7 @@ jobs:
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
+      # FR-166: each part publishes its own family.
       - name: Publish the cargo cache (release-asset store)
         if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
         continue-on-error: true
@@ -1922,7 +1926,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          family: macos-overlay-check
+          family: ${{ matrix.family }}
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
 
@@ -1939,7 +1943,19 @@ jobs:
     # mirror the Linux feature lanes and the local dev gates exactly.
     # `--all-targets`/`--tests` included: test-only code is where the
     # first fix wave's lints lived (constant asserts, guard-across-await).
-    name: Windows overlay clippy
+    #
+    # FR-166 (#4928): the lane in three parts, each a job on a runner of its
+    # own. Each step runs in one part (`matrix.part`), grouped by the builds the
+    # steps share, measured per step on run 48637958652:
+    #   1. tunnel-core, roomlerd, the launcher, the LocalAPI, the MSI's DLL and
+    #      the companion: 317 s of steps;
+    #   2. the setup wizard and its EXE: 357 s;
+    #   3. the overlay and the privacy curtain: 279 s.
+    # Each part has a cargo cache family of its own, and each restores this
+    # lane's `windows-clippy` until its first master run publishes its own
+    # (ci-seed-restore's `fallback-family`). As one job, the lane took 12.8 to
+    # 21.1 min on master.
+    name: Windows overlay clippy ${{ matrix.part }}/${{ strategy.job-total }} (${{ matrix.what }})
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
@@ -1962,6 +1978,20 @@ jobs:
       contents: write
     env:
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each part's result is its own: a red part cancels no other.
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1
+            what: "tunnel-core, roomlerd, launcher, LocalAPI, MSI DLL, companion"
+            family: windows-clippy
+          - part: 2
+            what: "setup wizard"
+            family: windows-setup
+          - part: 3
+            what: "overlay and privacy curtain"
+            family: windows-viewer
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -1980,7 +2010,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          family: windows-clippy
+          family: ${{ matrix.family }}
+          fallback-family: windows-clippy
           # #3116's wizard step took its pruned target to 4,440 MB, over the
           # default 4000: every restore dropped it and every run built cold.
           # #3940 — from 2026-11-03 a cold build pruned to 6,248-6,510 MB, over
@@ -1988,6 +2019,7 @@ jobs:
           # companion's step adds its own Tauri tree: 2,686 MB pruned at most.
           max-target-mb: "11000"
       - name: Clippy tunnel-core (overlay-l3 + overlay-netstack, all targets)
+        if: matrix.part == 1
         run: cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings
       # `ssh-server` is in the set because this is the ONLY lane that lints the
       # Windows ConPTY implementation — it is `#[cfg(windows)]` AND behind that
@@ -1999,6 +2031,7 @@ jobs:
       # into errors that have nothing to do with the change under test.
       # `system-context` too, so this lints what the Windows release ships.
       - name: Clippy roomlerd (overlay-l3 + ssh-server + system-context, incl. tests)
+        if: matrix.part == 1
         run: cargo clippy -p roomlerd --features overlay-l3,ssh-server,system-context --tests -- -D warnings
       # FR-92 P10b — the LocalAPI crate's Windows half ran in NO lane: its
       # tests run on Linux, where every `#[cfg(windows)]` test compiles out,
@@ -2018,12 +2051,12 @@ jobs:
       # ran only on Linux.
       # #4058 — and the config load's line for a missing live file, told from an unreadable one (a refused read on NTFS among them). #4157 — and a restore that clears the run marks, a copy that does not load leaving nothing written, and the copy a start reads. #4379 — and the load that restores no copy.
       - name: The per-user launcher and its stderr on Windows — clippy + unit tests (#3292)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cargo clippy -p roomlerdw -p roomler-node-core --all-targets -- -D warnings; cargo test -p roomlerdw
           cargo test -p roomler-node-core --lib -- logging::tests::stderr_capture logging::tests::installer_log appdirs::tests logs_upload::tests config::tests::only_a_read_that_found_no_file_is_missing config::tests::a_missing_config_is_restored_from_prev_and_logged_as_missing config::tests::a_config_that_does_not_parse_keeps_the_unreadable_line config::tests::a_config_whose_read_is_refused_keeps_the_unreadable_line config::tests::a_restored_config_brings_no_crash_to_the_next_start config::tests::a_missing_config_with_a_copy_that_does_not_load_leaves_nothing_written config::tests::previous_copy_reads_the_copy_and_writes_nothing config::tests::load_without_restore_never_reads_or_writes_the_prev
       - name: LocalAPI on Windows — clippy + unit tests (FR-92 P10b)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cargo clippy -p roomler-localapi --all-targets -- -D warnings
           cargo test -p roomler-localapi --lib
@@ -2033,7 +2066,7 @@ jobs:
       # carry's encoding and merge rule, and read the per-Machine wxs for the
       # entry points, the hidden properties and the order the carry needs.
       - name: The MSI's custom-action DLL on Windows — clippy + unit tests (#3375)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cargo clippy -p roomler-msi-ca --all-targets -- -D warnings
           cargo test -p roomler-msi-ca --lib
@@ -2051,7 +2084,7 @@ jobs:
       # crosses to) set owners, which takes this runner's elevated token: here
       # a runner that is not elevated fails them instead of skipping them.
       - name: The setup wizard on Windows — clippy + unit tests (#3116)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 2 }}
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
@@ -2061,7 +2094,7 @@ jobs:
       # person's Downloads, read back from the file the linker wrote: a string in
       # build.rs says nothing about the EXE. The release lane reads the signed one.
       - name: The setup wizard's EXE loads its imports from System32 alone
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 2 }}
         run: |
           cargo build -p roomler-setup --bin roomler-setup
           pwsh scripts/signing/pe-dependent-load-flags.ps1 -Path target/debug/roomler-setup.exe -Expect 0x800 -NotImported 'secur32.dll,wintrust.dll,wtsapi32.dll'
@@ -2078,7 +2111,7 @@ jobs:
       # owners and takes this runner's elevated token: here a runner that is
       # not elevated fails them instead of skipping them.
       - name: The desktop companion on Windows — clippy + unit tests (#3940)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
@@ -2094,13 +2127,14 @@ jobs:
       # it: a mistake there surfaced at TAG time. `privacy::` runs too, because
       # only this build has a curtain that can be possible.
       - name: The overlay and the privacy curtain — clippy + unit tests (FR-99 P1b)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 3 }}
         run: |
           cargo clippy -p roomlerd --lib --features viewer-indicator -- -D warnings
           cargo test -p roomlerd --lib --features viewer-indicator -- privacy:: indicator::
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
+      # FR-166: each part publishes its own family.
       - name: Publish the cargo cache (release-asset store)
         if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
         continue-on-error: true
@@ -2108,7 +2142,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          family: windows-clippy
+          family: ${{ matrix.family }}
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
 
@@ -2119,14 +2153,19 @@ jobs:
     # average over 13 master runs on 10-24 (max 13.3), 4.3-4.7 of it this one
     # step. Its own cache family, since it builds a test binary whose
     # dependencies the clippy job's check builds do not share.
-    name: Windows agent unit tests
+    #
+    # FR-166 (#4928): the whole --lib suite in three shards, each on a runner
+    # of its own (scripts/test-shard.sh), under the bind audit as before. The
+    # real clipboard and tunnel-core's and the CLI's audited runs run in
+    # windows-agent-extras, at the end of this file. As one job, the lane took
+    # 20.0 to 23.7 min on master.
+    name: Windows agent unit tests ${{ matrix.shard }}/${{ strategy.job-total }}
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
-    # #4550 — 50, not 40: the agent's steps took 16 min warm on master
-    # (2026-11-28), and tunnel-core's and the CLI's audited runs below may take
-    # up to 10 and 5 more, past their build.
-    timeout-minutes: 50
+    # A shard builds the suite (5.2 min warm on 2026-12-10) and runs at most
+    # about 4 min of it. 30 leaves a cold build room.
+    timeout-minutes: 30
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
       run:
@@ -2137,6 +2176,11 @@ jobs:
       contents: write
     env:
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each shard's result is its own: a red shard cancels no other.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
@@ -2199,42 +2243,21 @@ jobs:
       # worker on one config, the supervisor's open machine folder) set owners,
       # which takes this runner's elevated token: here a runner that is not
       # elevated fails them instead of skipping them.
+      # FR-166: this job's shard of the suite, planned and held to it as
+      # rust-agent's are. `--wrap 3` runs the shard under the bind audit and
+      # leaves the audit out of the listings.
       - name: Agent unit tests on Windows (the whole --lib suite)
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          # Shard 1 runs the slow set alone, the tcp_shape cells, which bind
+          # nothing. Shards 2 and 3 run the same binary under the same pattern,
+          # and there the audit still fails a pattern that made no bind (FR-166).
+          TEST_BINDS_MAY_BIND_NOTHING: ${{ matrix.shard == 1 && '1' || '' }}
         # #4500 — under the bind audit: every bind on loopback, or the step fails.
-        run: bash scripts/test-binds-run.sh 'roomlerd-*.exe' cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context --no-fail-fast
-
-      # #3813 — the real clipboard on Windows, where a developer's own native
-      # `cargo test` once replaced what they had copied. Each test that writes
-      # the real clipboard runs only under ROOMLERD_TEST_REAL_CLIPBOARD=1. A
-      # step of its own, with `clipboard` added to the features above, so the
-      # step above builds and runs as it did: this one builds roomlerd once
-      # more (its dependencies are the step above's), and runs the clipboard
-      # module twice from that build:
-      #   1. Without the opt-in: a sentinel goes on the clipboard, the module's
-      #      tests run, and the sentinel must still be there afterwards, with
-      #      the round trip saying it skipped.
-      #   2. With the opt-in, the round trip writes, reads back, and outlives a
-      #      clone's drop, and its line is grepped, so the step cannot pass by
-      #      skipping. A clipboard that does not open is then a failure.
-      # Before #3813 no Windows step built `clipboard`, so the round trip ran
-      # on Windows only on developers' own machines.
-      # #3876 — one test at a time. A skip line is written in pieces; on several
-      # threads another test's line can land between them, and grep misses it.
-      - name: The real clipboard on Windows — untouched without the opt-in, its test runs with it (#3813)
-        timeout-minutes: 20
-        run: |
-          F=overlay-l3,ssh-server,system-context,clipboard
-          SENTINEL="roomler-3813-sentinel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          holds() { [ "$(pwsh -NoProfile -Command Get-Clipboard | tr -d '\r')" = "$SENTINEL" ]; }
-          pwsh -NoProfile -Command "Set-Clipboard -Value '$SENTINEL'"
-          holds || { echo "::error::this runner's clipboard did not take the sentinel"; exit 1; }
-          env -u ROOMLERD_TEST_REAL_CLIPBOARD cargo test -p roomlerd --lib --features "$F" -- clipboard:: --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-plain.log"
-          holds || { echo "::error::a test replaced the clipboard without ROOMLERD_TEST_REAL_CLIPBOARD=1"; exit 1; }
-          grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
-          ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
-          grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+        run: >-
+          bash scripts/test-shard.sh "$SHARD" --slow media_delivery::shaped_link::tcp_shape:: --wrap 3
+          -- bash scripts/test-binds-run.sh 'roomlerd-*.exe' cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context --no-fail-fast
 
       # #4858 — the desktop-handle cells (`handle_cell` in
       # system_context/desktop_rebind.rs) count only where this test's user
@@ -2246,42 +2269,21 @@ jobs:
       # its test binary (its features: nothing builds), with their output, and
       # scripts/handle-cells-measured.sh fails the step on a skip or on a label
       # without its count. A leak stays each cell's own assert's to fail. After
-      # the clipboard step and with `!cancelled()`, so a red in one never hides
+      # the suite's shard and with `!cancelled()`, so a red in one never hides
       # another's evidence. The layout thread's cell needs `enigo-input`, so it
-      # runs in windows-recorder.
+      # runs in windows-recorder. FR-166: on shard 2 alone, which the replayed
+      # plan gives the least test time.
       - name: The desktop-handle cells measured, none skipped (#4858)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 2 }}
         run: |
           cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context -- system_context::desktop_rebind::tests::a_desktop_thread_leaves_no_handle_behind system_context::desktop_rebind::tests::winsta0_is_opened_once_a_process system_context::capture_pump::tests::a_capture_thread_closes_its_desktop_handle_as_it_ends system_context::cursor_follow::tests::a_following_thread_closes_its_desktop_handle_as_it_ends --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/handle-cells.log"
           bash scripts/handle-cells-measured.sh "$RUNNER_TEMP/handle-cells.log" 'desktop threads' 'WinSta0 attaches' 'capture threads' 'cursor threads'
 
-      # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
-      # bind audit, as the agent's suite above runs (docs/testing.md, "How tests
-      # bind"). No other lane runs them on Windows: windows-overlay-clippy only
-      # lints tunnel-core's tests, and rust-agent runs both suites on Linux, with
-      # these same commands. On a master push, and on a PR that changes what they
-      # are built from (the changes job's `binds`). After the agent's steps, with
-      # `!cancelled()`, so a red in one suite never hides another's report. Built
-      # first, outside the audit; each run is cut off by GNU `timeout`, by path
-      # (Windows has a timeout.exe that only waits), so the report still runs
-      # after a test that hangs on Windows.
-      - name: Build tunnel-core's and the CLI's tests (#4550)
-        id: binds-build
-        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
-        run: |
-          cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --no-run
-          cargo test -p roomler-cli --lib --no-run
-      - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
-        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
-      - name: The CLI's tests on Windows, every bind on loopback (#4550)
-        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
-
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
+      # FR-166: shard 1 publishes the family for the three, which build the same.
       - name: Publish the cargo cache (release-asset store)
-        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success' && matrix.shard == 1
         continue-on-error: true
         uses: ./.github/actions/ci-seed-save
         env:
@@ -2307,7 +2309,19 @@ jobs:
     # A job of its own (not a step of the one above) so the recorder's
     # openh264 build does not spend that job's timeout, and without `audio`:
     # audiopus pulls cmake, which is why the Windows lanes avoid it.
-    name: Windows recorder identity (FR-85)
+    #
+    # FR-166 (#4928): the lane in three parts, each a job on a runner of its
+    # own. Each step runs in one part (`matrix.part`), grouped by the builds the
+    # steps share, measured per step on master run 48643081444:
+    #   1. clippy and the identity rule's units (the recording build): 437 s;
+    #   2. the pointer and FR-135's capture cells (the capture build): 357 s;
+    #   3. the machine tree, the identity rule end to end, and keep busy's host
+    #      with its layout cell (the enigo-input build): 387 s.
+    # Each part has a cargo cache family of its own, and each restores this
+    # lane's `windows-recorder` until its first master run publishes its own
+    # (ci-seed-restore's `fallback-family`). As one job, the lane took 13.4 to
+    # 22.6 min on master.
+    name: Windows recorder identity (FR-85) ${{ matrix.part }}/${{ strategy.job-total }} (${{ matrix.what }})
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
@@ -2322,6 +2336,20 @@ jobs:
     env:
       ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each part's result is its own: a red part cancels no other.
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1
+            what: "clippy, identity units"
+            family: windows-recorder
+          - part: 2
+            what: "pointer, capture cells"
+            family: windows-recorder-capture
+          - part: 3
+            what: "machine tree, end to end, keep busy"
+            family: windows-recorder-host
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -2340,10 +2368,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          family: windows-recorder
+          family: ${{ matrix.family }}
+          fallback-family: windows-recorder
       - name: Clippy roomlerd (recording, incl. tests)
+        if: matrix.part == 1
         run: cargo clippy -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --tests -- -D warnings
       - name: The identity rule — unit tests (the table, argv, env, impersonation)
+        if: matrix.part == 1
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch --nocapture
       # #1727 — not the recorder, but this is the one lane that builds
       # roomlerd's lib tests on Windows, and `win_service` is Windows-only:
@@ -2351,7 +2382,7 @@ jobs:
       # above, so it costs seconds. What an MSI install with no
       # ENABLE_SYSTEM_CONTEXT does is decided here.
       - name: The installer's SystemContext record — unit tests (#1727)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- win_service::system_context_attempt --nocapture
       # FR-145 P3b — the unattended recording folder in the machine folder,
       # made and sealed by handle (`recording::folder::tests::in_the_machine_folder`):
@@ -2360,7 +2391,7 @@ jobs:
       # steps above. (The restart record's cases run in the daemon's whole
       # --lib step, which requires elevation too.)
       - name: The unattended recording folder by handle (FR-145)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::folder::tests::in_the_machine_folder --nocapture
       # #3609 — the machine tree's repair and check (`machine_tree::`, which
       # replaced the config save's `icacls` hardening) on real NTFS trees: an
@@ -2378,27 +2409,27 @@ jobs:
       # ⚠️ No `: ` in a plain YAML value (`machine_tree:: x` is a mapping, and
       # the whole workflow file fails to load), and no ` #` in a name.
       - name: "The machine tree is repaired and checked, the anchor key's check, and the machine folder by handle (#3073, #3609, #3737, FR-145)"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 3 }}
         run: cargo test -p roomler-node-core --lib -- machine_tree::tests machine_key::tests config::tests::a_save_never_writes_into_a_file_it_did_not_make config::tests::machine_merge_base config::tests::machine_copy config::tests::machine_load crash_recorder::tests machine_tree::held::tests logging::held_logs::tests machine::tests::a_windows_machine_ notify::tests::in_the_machine_folder machine_folder_gate --nocapture
-      # Runs even when the unit step failed: the two prove different halves (the child's integrity, the daemon's impersonation), and one red must not hide the other's evidence.
+      # Runs even when the unit step failed (since FR-166 it runs in another part): the two prove different halves (the child's integrity, the daemon's impersonation), and one red must not hide the other's evidence.
       - name: The identity rule — the recorder launched as the person, end to end
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 3 }}
         run: cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test recorder -- process::an_elevated process::the_manager_records_as_the_person --nocapture
       # FR-85 P1d — the pointer's Windows half sits in code no lane compiled: WGC, the live cursor tracker and scrap's DXGI path are built only by release-agent.yml, at tag time. `wgc-capture`, `mf-encoder` and `scrap-capture` bring them in.
       # The units: a recording's WGC session draws the pointer and the live one does not (unless ROOMLERD_WGC_CURSOR=1), and the pointer's placement. FR-118 P2-1 — and the GPU frame (`capture::gpu_frame`): a texture on a WARP device reads back the bytes it holds, once, on any thread, and goes back to its pool.
       # The same features compile it. #4813 — `system-context` (a marker, no dependencies) adds the SYSTEM service's capture arm, `system_context::dxgi_direct`, which no other PR lane compiles; its one test that needs a desktop is ignored.
       - name: The recorder's pointer — Windows capture compiles, lints, and its units pass
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 2 }}
         run: |
           cargo clippy -p roomlerd --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context --tests -- -D warnings
           cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::pointer capture::wgc_backend::tests::only_a_recording_or_the_escape_hatch_bakes_the_pointer capture::wgc_backend::tests::the_mta_outlives_a_wgc_worker capture::gpu_frame system_context::dxgi_direct
       # #4870 — FR-135's capture cells compile only with `system-context`, `mf-encoder` and `scrap-capture`, and the filter above names other modules, so no lane ran them: the same build runs them. One test at a time, with its output, so a cell that finds no D3D12 on WARP says so beside its name.
       - name: FR-135's capture cells — the CPU pool, D3D12, the gpu-cross child's rules and the COPY queue's readback (#4870)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 2 }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::cpu_pool system_context::d3d12 system_context::gpu_cross system_context::copy_readback --nocapture --test-threads=1
       # #4870 — keep busy's Windows host (`keep_busy::host_win`: FR-92, and FR-164's wait on a lock or a secure desktop) compiles only with `enigo-input`, which no other Windows test lane builds: the features above and `enigo-input`, so roomlerd's tests build once more, with enigo and its `windows` crate.
       - name: Keep busy's Windows host — its units, built with enigo-input (#4870)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 3 }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- keep_busy::host_win
       # #4858 — the layout thread's desktop-handle cell (`input::layout`) builds
       # only with `enigo-input` and `system-context`: of the Windows test lanes,
@@ -2409,13 +2440,14 @@ jobs:
       # step of its own, so a red here and one in keep busy's host each name
       # what failed, and neither hides the other.
       - name: The layout thread's desktop-handle cell measured, not skipped (#4858)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 3 }}
         run: |
           cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- input::layout::tests::a_layout_thread_closes_its_desktop_handle_as_it_ends --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/handle-cells-layout.log"
           bash scripts/handle-cells-measured.sh "$RUNNER_TEMP/handle-cells-layout.log" 'layout threads'
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
+      # FR-166: each part publishes its own family.
       - name: Publish the cargo cache (release-asset store)
         if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
         continue-on-error: true
@@ -2423,7 +2455,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          family: windows-recorder
+          family: ${{ matrix.family }}
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
 
@@ -3508,3 +3540,270 @@ jobs:
         run: node scripts/scoped-default-audit.cjs --selftest
       - name: No scoped default outside the capture helper and the listed callers
         run: node scripts/scoped-default-audit.cjs
+
+  rust-agent-overlay:
+    # FR-166 (#4928) — rust-agent's steps other than its suite, which runs there
+    # in three shards: the agent's vp9-444 check, tunnel-core's and the CLI's
+    # suites, the overlay's TUN against the kernel, and DERP's dialer. Each
+    # step is as it was in that job. Its cargo cache falls back to rust-agent's
+    # family `agent` until its first master run publishes `agent-overlay`, so
+    # it starts warm (ci-seed-restore's `fallback-family`). One of the lanes
+    # "Rust checks" needs.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Agent overlay tests (tunnel-core, CLI, kernel TUN) and the vp9-444 check
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    # FR-6 wave 34: the cargo cache publishes as a release asset; see rust-lint.
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        # Same pin as rust-lint (and rust-toolchain.toml). No rustfmt or
+        # clippy: this lane runs neither.
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Salt the cargo cache key with this job's definition
+        # FR-6 wave 16 (#773): rotates this job's cargo cache when its own
+        # steps change. After checkout, before the cache; see the action.
+        uses: ./.github/actions/cargo-cache-salt
+
+      - name: Restore the cargo cache (release-asset store)
+        # FR-6 wave 34: rust-lint's restore step carries the notes. The cap is
+        # rust-agent's, whose family this restores until its own is published.
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent-overlay
+          fallback-family: agent
+          max-target-mb: "7000"
+
+      # The GTK/WebKit and libvpx / xcb / alsa / cmake / libclang sets, as in
+      # rust-agent: the vp9-444 check needs bindgen and libvpx.
+      - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
+        uses: ./.github/actions/ci-linux-system-deps
+
+      # `vp9-444-bindgen`, and why Linux needs the pair: see the note on
+      # rust-lint's "Clippy agent --features full" step.
+      - name: Check agent --features vp9-444
+        run: cargo check -p roomlerd --features vp9-444,vp9-444-bindgen
+
+      - name: Test tunnel-core --features overlay-l3,overlay-netstack
+        # WG handshake (direct + RelayConn) + the TUN↔WG bridge loopback
+        # test — all in-process over 127.0.0.1, no real device.
+        # `--test-threads=1`: several tests each stand up a full loopback
+        # WebRTC/QUIC peer PAIR (ICE + SCTP 8-DC pool). Run in parallel on a
+        # 2-core CI runner they starve each other and intermittently blow the
+        # pool-open timeout (`Elapsed`) — flaky on master + PRs alike. Serial
+        # execution keeps at most one peer-pair up at a time; the tests are
+        # individually fast (<1s), so the whole step stays well under a minute.
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+
+      - name: Test the tunnel CLI (roomler-cli --lib)
+        # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
+        # self-update (the artifact picked per host, the version an archive
+        # names inside its signed bytes, the dpkg owner, the atomic swap) was
+        # covered by nothing. The release-signature check those rest on is
+        # tunnel-core's `pgp_verify`, tested in the step above.
+        run: cargo test -p roomler-cli --lib
+
+      - name: Overlay TUN against real kernel networking (tun_kernel_tests)
+        # A real TUN, brought up as the daemon brings it up: its descriptor
+        # is close-on-exec, and neither a plain child nor an exec-engine
+        # command holds it (`agents/roomlerd/src/overlay.rs`,
+        # `tun_kernel_tests`). The shared-TUN mux this step was made for went
+        # with #516, and the step then ran no test at all
+        # (docs/multi-org.md §12). It now fails unless the test RAN.
+        #
+        # Needs CAP_NET_ADMIN, hence sudo + the env opt-in (the test says by
+        # name that it skipped everywhere else, including developer machines).
+        # Built as the normal user and only RUN under sudo, so root never
+        # takes ownership of the shared cargo cache.
+        run: |
+          set -o pipefail
+          sudo modprobe tun || true
+          # Build FIRST with human diagnostics. The json pass below would
+          # otherwise swallow a compile error into records jq drops, leaving
+          # only an empty $BIN and "sudo: : command not found".
+          cargo test -p roomlerd --features overlay-l3 --lib --no-run
+          BIN=$(cargo test -p roomlerd --features overlay-l3 --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" tun_kernel_tests \
+            --test-threads=1 --nocapture 2>&1 | tee tun-kernel-tests.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' tun-kernel-tests.txt \
+             || grep -q 'SKIPPED' tun-kernel-tests.txt; then
+            echo "::error::tun_kernel_tests did not run against the kernel"
+            exit 1
+          fi
+
+      - name: DERP dialer — unit tests (#2512)
+        # `derp.rs` compiles only under an overlay feature. Its suite already
+        # runs in "Test agent under vp9-444" (`ssh-server` enables
+        # `overlay-netstack`); this runs it under `overlay-l3` too, on the build
+        # the step above makes. #2512's tests hold the dialer while the control
+        # socket's verdict on the token is "refused", and pin that its OWN 401
+        # never parks it (`/derp` answers 401 for any lookup error). They bind
+        # loopback only; no sudo. The build is the step above's, so this costs
+        # only the run. A filter that matches nothing passes too, hence the
+        # count check.
+        run: |
+          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: > derp-tests.txt 2>&1 \
+            || { cat derp-tests.txt; exit 1; }
+          cat derp-tests.txt
+          grep -E 'test result: ok\. [1-9][0-9]* passed' derp-tests.txt
+
+      # FR-6 wave 34: the job's LAST step; see rust-lint's.
+      - name: Publish the cargo cache (release-asset store)
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-save
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent-overlay
+          key: ${{ steps.seed.outputs.key }}
+          exact: ${{ steps.seed.outputs.exact }}
+
+  test-shard-plan:
+    # FR-166 (#4928) — the shard planner that rust-agent's shards run
+    # (scripts/test-shard-plan.cjs, through scripts/test-shard.sh), against
+    # planted suites: a prefix that other modules' names hold, a prefix inside
+    # another module's name, a test at the root, a slow set inside a module,
+    # more shards than units, and the faults its checks must catch. The job
+    # takes seconds, so it runs on every pull request with no `needs`: a
+    # change to the planner alone skips the heavy lanes that use it.
+    #
+    # Appended after the last job.
+    name: The shard plan holds each test once (FR-166)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the planner partitions every planted suite and its checks catch every planted fault
+        run: node scripts/test-shard-plan.cjs --selftest
+
+  windows-agent-extras:
+    # FR-166 (#4928): windows-agent-sessions' steps other than its suite,
+    # which runs there in three shards: the real clipboard (#3813), and
+    # tunnel-core's and the CLI's runs under the bind audit (#4550). Each step
+    # is as it was in that job. Its cargo cache falls back to that job's family
+    # `windows-sessions` until its first master run publishes
+    # `windows-agent-extras` (ci-seed-restore's `fallback-family`).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Windows agent tests (the real clipboard, tunnel-core, the CLI)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: windows-latest
+    # The clipboard build and runs took 4.7 min warm on master; tunnel-core's
+    # and the CLI's audited runs may take up to 10 and 5 more, past their build.
+    timeout-minutes: 40
+    # #3352 — the first failing command fails the step; see windows-overlay-clippy.
+    defaults:
+      run:
+        shell: bash
+    # A master push publishes this job's cargo cache as a release asset
+    # (ci-seed-save), which needs `contents: write`.
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: windows-agent-extras
+          fallback-family: windows-sessions
+
+      # #3813 — the real clipboard on Windows, where a developer's own native
+      # `cargo test` once replaced what they had copied. Each test that writes
+      # the real clipboard runs only under ROOMLERD_TEST_REAL_CLIPBOARD=1. A
+      # step of its own, with `clipboard` added to the suite's features
+      # (windows-agent-sessions), so the suite builds and runs as it did: this
+      # one builds roomlerd once more (its dependencies are the suite's), and
+      # runs the clipboard module twice from that build:
+      #   1. Without the opt-in: a sentinel goes on the clipboard, the module's
+      #      tests run, and the sentinel must still be there afterwards, with
+      #      the round trip saying it skipped.
+      #   2. With the opt-in, the round trip writes, reads back, and outlives a
+      #      clone's drop, and its line is grepped, so the step cannot pass by
+      #      skipping. A clipboard that does not open is then a failure.
+      # Before #3813 no Windows step built `clipboard`, so the round trip ran
+      # on Windows only on developers' own machines.
+      # #3876 — one test at a time. A skip line is written in pieces; on several
+      # threads another test's line can land between them, and grep misses it.
+      - name: The real clipboard on Windows — untouched without the opt-in, its test runs with it (#3813)
+        timeout-minutes: 20
+        run: |
+          F=overlay-l3,ssh-server,system-context,clipboard
+          SENTINEL="roomler-3813-sentinel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          holds() { [ "$(pwsh -NoProfile -Command Get-Clipboard | tr -d '\r')" = "$SENTINEL" ]; }
+          pwsh -NoProfile -Command "Set-Clipboard -Value '$SENTINEL'"
+          holds || { echo "::error::this runner's clipboard did not take the sentinel"; exit 1; }
+          env -u ROOMLERD_TEST_REAL_CLIPBOARD cargo test -p roomlerd --lib --features "$F" -- clipboard:: --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-plain.log"
+          holds || { echo "::error::a test replaced the clipboard without ROOMLERD_TEST_REAL_CLIPBOARD=1"; exit 1; }
+          grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
+          ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
+          grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+
+      # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
+      # bind audit, as windows-agent-sessions runs the agent's suite
+      # (docs/testing.md, "How tests bind"). No other lane runs them on
+      # Windows: windows-overlay-clippy only lints tunnel-core's tests, and
+      # rust-agent-overlay runs both on Linux, with these same commands. On a
+      # master push, and on a PR that changes what they are built from (the
+      # changes job's `binds`). After the clipboard step, with `!cancelled()`,
+      # so a red in one suite never hides another's report. Built first,
+      # outside the audit; each run is cut off by GNU `timeout`, by path
+      # (Windows has a timeout.exe that only waits), so the report still runs
+      # after a test that hangs on Windows.
+      - name: Build tunnel-core's and the CLI's tests (#4550)
+        id: binds-build
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
+        run: |
+          cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --no-run
+          cargo test -p roomler-cli --lib --no-run
+      - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+      - name: The CLI's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
+
+      # FR-6 wave 22 (#773): the job's LAST step. Only a master push
+      # publishes, and an unchanged cache is not re-uploaded; see the action.
+      - name: Publish the cargo cache (release-asset store)
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-save
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: windows-agent-extras
+          key: ${{ steps.seed.outputs.key }}
+          exact: ${{ steps.seed.outputs.exact }}

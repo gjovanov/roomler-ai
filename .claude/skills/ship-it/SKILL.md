@@ -16,7 +16,7 @@ The hosted image is built by GitHub Actions on **every merge to `master`** that
 can change it (`hosted-image.yml`: `crates/**`, `ui/**`, `files/**`, `config/**`,
 the two installer scripts, the Dockerfile, `Cargo.*`), smoke-booted with Mongo +
 Redis, attested, and pushed as
-`ghcr.io/gjovanov/roomler-ai:hosted-<YYYYMMDD>-<sha7>` plus the moving `hosted`
+`ghcr.io/roomler/roomler-ai:hosted-<YYYYMMDD>-<sha7>` plus the moving `hosted`
 pointer.
 
 **Nothing rolls until someone promotes.**
@@ -34,8 +34,19 @@ gh workflow run promote.yml -f tag=hosted-20260905-5ef0030   # empty tag = whate
 environment secret is invisible to a job that does not declare the environment,
 and the symptom is the job's "not set" branch, not an error.** Without it the job
 prints the exact manual bump.
-⚠️ It refuses anything that is not an existing `hosted-*` tag, and refuses while
-the deploy repo's `newName` is not `ghcr.io/gjovanov/roomler-ai`.
+⚠️ It refuses anything that is not an existing `hosted-*` tag.
+⚠️ **Two packages since 2026-12-08**, when the repository moved to the `roomler`
+organisation: GHCR keeps a package with its owner, so a tag built since then is only
+in `ghcr.io/roomler/roomler-ai` and an older one only in `ghcr.io/gjovanov/roomler-ai`.
+`promote` finds the package that holds the tag and writes it as `newName` in the same
+commit as `newTag`, so a roll back across that date works. It refuses while the deploy
+repo's `newName` is neither of the two.
+⚠️ `DEPLOY_REPO_TOKEN` is a fine-grained token, and such a token reaches only its one
+resource owner's repositories: it must be minted with resource owner `roomler`. One
+from another owner fails at the clone, and the job says so.
+⚠️ Neither the job nor a node of the cluster logs in to ghcr.io, so the package must be
+public. A new package starts private; `promote` asks the registry first, and when a tag
+cannot be read its error says the package is private and names its settings page.
 ⚠️ The e2e lane (`scripts/e2e-nightly.sh`, `e2e-run.sh`) reads the registry from
 the deploy repo's `newName` — a bare tag is resolved against it; a full reference
 containing `/` pins anything.
@@ -202,7 +213,8 @@ roomler peers
 ⚠️ An exec sweep is a **biased sample** — it only reaches devices that are
 online. Query the server for the denominator.
 ⚠️ `roomler exec` on a host that restarts its own service answers "no answer
-within 45 s" — the command ran.
+from the device within 45s" (the timeout, 30 s by default, plus 15 s of grace;
+80s where the device's exec consent mode is not `auto`) — the command ran.
 
 ## 6 · The wizard ships in lockstep (FR-84 S1)
 

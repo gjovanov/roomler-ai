@@ -289,8 +289,8 @@ impl PathShadow {
 
 /// #26 — WHY a sweep is arming forced revalidation pokes, which is also what
 /// decides the conviction window of the pokes it arms. The two net-change
-/// causes are deliberately NOT one flag: their rate limits differ (one Major
-/// per 120 s vs [`lifecycle::netchange_action`]'s addr/iface rules) and so does
+/// causes are deliberately NOT one flag: their rate limits differ (two Majors
+/// per 120 s at most vs [`lifecycle::netchange_action`]'s addr/iface rules) and so does
 /// what they imply about the carriers being judged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ForcedPoke {
@@ -312,7 +312,7 @@ pub(super) enum ForcedPoke {
     /// A material netstate **MAJOR** — the default route moved or addresses
     /// vanished. That is the VPN-transition signature, it is the class the
     /// measured 9-and-34-dropped-ping holes belong to, and `netstate` publishes
-    /// at most one per `MAJOR_PUBLISH_COOLDOWN` (120 s). Judged on
+    /// at most two per `MAJOR_PUBLISH_COOLDOWN` (120 s). Judged on
     /// [`lifecycle::MAJOR_POKE_DEADLINE`].
     Major,
 }
@@ -3653,7 +3653,7 @@ impl OverlayRuntime {
                             // connected, a new uplink) may send this host's
                             // lookups somewhere else: measure the OS path again
                             // rather than wait out a backed-off probe. netstate
-                            // publishes at most one such Major per 120 s.
+                            // publishes at most two such Majors per 120 s.
                             if delta.material
                                 && delta.severity == super::netstate::Severity::Major
                                 && let Some(p) = dns_probe.as_ref()
@@ -5517,7 +5517,7 @@ mod tests {
         // addr/iface signal fires up to once per 3 s (a Docker/WSL adapter
         // blinking, a lease renewal) against carriers that are usually
         // healthy, so judging it on one round trip would demote every direct
-        // pair on the box. Only the ≤1-per-120 s Major earns that.
+        // pair on the box. Only the damped Major (≤2 per 120 s) earns that.
         by_node.get_mut(&nid).unwrap().poke = None;
         rt.sweep_carrier_health(
             &mut wg,
