@@ -10,8 +10,8 @@
 //! | Step | What | A failure |
 //! |---|---|---|
 //! | (before) | binds `WinSta0` and the input desktop, which must be `Default`; reads the pair | could not try: `desktop`, a wait, when the desktop is not `Default`; `bind` when binding failed |
-//! | `duplicate` | a D3D11 device on the panel's adapter, `DuplicateOutput`, one frame within 5 s | could not try |
-//! | `reference` | D3D11's `CopyResource` and `Map` of that frame, which must hold two colours: a frame of one tells no copy from none | could not try |
+//! | `duplicate` | a D3D11 device on the panel's adapter, `DuplicateOutput`, a first frame within 5 s | could not try: `no frame in 5 s` |
+//! | `reference` | from the first frame on, within the same 5 s, frames until one can tell a copy (`encode::gpu_cross::pick`, #4921): D3D11's `CopyResource` and `Map` of each frame read, which must hold two colours, as a frame of one tells no copy from none. A later frame that only the pointer moved goes back unread | could not try, naming the frames seen |
 //! | `readback` | `copy_readback`: the panel adapter's COPY queue copies the frame to a READBACK buffer, after the D3D11 context's signal, and the bytes are compared | `copy_readback` refused, naming the D3D12 step. At `fence` or `fence_late` the copy may still run: no `carry`, every cell takes that refusal, and what the copy uses is kept until the child exits |
 //! | `carry` | with a second, NVIDIA adapter and NVENC cells to prove: the panel's COPY queue copies the frame into a buffer in a cross-adapter heap; the frame goes back once the CPU sees that fence; the NVIDIA adapter's COPY queue copies the buffer into a landing texture; the bytes are compared | every cell's `cross_adapter` refused, naming the step |
 //! | `encode:<cell>` | that cell, opened at even sides on the landing texture's device, takes landed frames as its GPU input and encodes two | that cell's `cross_adapter` refused |
@@ -51,15 +51,15 @@ use super::d3d12::{
 };
 use crate::encode::gpu_cross::trigger::{self, Host};
 use crate::encode::gpu_cross::{
-    self as verdict, ChildRun, CrossFile, CrossKey, Form, Line, Out, Pair, Seen, Source,
+    self as verdict, ChildRun, CrossFile, CrossKey, Form, Line, Out, Pair, Seen, Source, pick,
 };
 use crate::media_paths::MediaPaths;
 
 /// How long the CPU waits on one copy's fence. A session's readback allows 100 ms
 /// a frame (`super::copy_readback::FENCE_BOUND`); a proof run once allows more.
 const FENCE_WAIT: Duration = Duration::from_secs(1);
-/// How long the child waits for the duplication's first frame.
-const FRAME_WAIT: Duration = Duration::from_secs(5);
+/// One `AcquireNextFrame` wait: the pick's 5 s are read between two.
+const ACQUIRE_WAIT_MS: u32 = 100;
 /// The stand-in texture's size: even, as NVENC needs.
 const STAND_IN: (u32, u32) = (1280, 720);
 
@@ -184,24 +184,26 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
     // SAFETY: a live adapter from the enumeration above.
     let (device11, context) = unsafe { super::dxgi_direct::create_device_on(panel_adapter) }
         .map_err(|e| NotTried::call("duplicate", "D3D11CreateDevice", &e))?;
-    let mut held = match source {
-        Source::Duplicate => Held::duplicate(
-            adapters
+    // From the first frame on, the step is `reference` (`reference_step`).
+    let (mut held, reference) = match source {
+        Source::Duplicate => {
+            let output = adapters
                 .panel_output
                 .as_ref()
-                .ok_or_else(|| NotTried::at("duplicate", "no output at the desktop's origin"))?,
-            &device11,
-        )?,
-        Source::StandIn => Held::stand_in(&device11)?,
+                .ok_or_else(|| NotTried::at("duplicate", "no output at the desktop's origin"))?;
+            let mut duplicated = Duplicated::open(output, &device11, out)?;
+            let picked = take_one(out, &mut duplicated)?;
+            (
+                Held::kept(picked.frame, Some(duplicated.duplication)),
+                picked.reference,
+            )
+        }
+        Source::StandIn => {
+            let picked = take_one(out, &mut StandIn::new(&device11, out)?)?;
+            (Held::kept(picked.frame, None), picked.reference)
+        }
     };
     let (width, height) = held.dims;
-    out.step_done();
-
-    out.step("reference");
-    let reference =
-        crate::capture::gpu_frame::read_texture(&device11, &held.texture, width, height)
-            .map_err(|e| NotTried::any("reference", "D3D11's readback", &e))?;
-    can_tell(&reference)?;
     out.step_done();
 
     out.step("readback");
@@ -284,17 +286,6 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
 
 fn ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-/// F2: a frame that cannot tell a copy from no copy proves nothing, so no
-/// form is decided on it. `could_not_try:reference:...` is counted, as every
-/// try is.
-fn can_tell(reference: &[u8]) -> Result<(), NotTried> {
-    if verdict::tells_a_copy(reference) {
-        Ok(())
-    } else {
-        Err(NotTried::at(verdict::UNIFORM.0, verdict::UNIFORM.1))
-    }
 }
 
 /// N1: `carry` is skipped after a refusal that came once the readback's copy was
@@ -476,6 +467,252 @@ pub(crate) fn at_session_start(
     );
 }
 
+/// A frame's texture and its size.
+struct Surface {
+    texture: ID3D11Texture2D,
+    dims: (u32, u32),
+}
+
+/// The frame to prove on, from `source` (#4921, `encode::gpu_cross::pick`):
+/// within 5 s of its start, the first that can tell a copy, with D3D11's copy
+/// of it. The frames taken are said either way ([`Line::Frames`]).
+fn take_one<D>(out: &Out, source: &mut D) -> Result<pick::Picked<Surface>, NotTried>
+where
+    D: pick::Duplication<Frame = Surface, Error = NotTried>,
+{
+    let (picked, frames) = pick::pick(source, pick::FRAME_WAIT);
+    out.line(&Line::Frames(frames.clone()));
+    picked?.ok_or_else(|| not_picked(&frames))
+}
+
+/// No frame kept in 5 s: could not try at `duplicate` when none came, at
+/// `reference`, naming them, when none could tell a copy. Either is counted,
+/// and a still desktop of one colour (a blank lock screen) reads so too.
+fn not_picked(frames: &pick::Frames) -> NotTried {
+    let (step, why) = frames.could_not_try(pick::FRAME_WAIT);
+    NotTried::at(step, why)
+}
+
+/// The first frame came: the step moves from `duplicate` to `reference`, so
+/// that a death from here on names `reference`, as before #4921.
+fn reference_step(out: &Out) {
+    out.step_done();
+    out.step("reference");
+}
+
+/// D3D11's `CopyResource` and `Map` of `frame`: what every copy is compared
+/// with.
+fn read_reference(device: &ID3D11Device, frame: &Surface) -> Result<Vec<u8>, NotTried> {
+    let (width, height) = frame.dims;
+    crate::capture::gpu_frame::read_texture(device, &frame.texture, width, height)
+        .map_err(|e| NotTried::any("reference", "D3D11's readback", &e))
+}
+
+/// The panel's output, duplicated on the child's D3D11 device: the frames
+/// [`take_one`] picks from.
+struct Duplicated<'a> {
+    duplication: IDXGIOutputDuplication,
+    device: &'a ID3D11Device,
+    out: &'a Out,
+    started: Instant,
+}
+
+impl<'a> Duplicated<'a> {
+    /// `output` duplicated on `device`, which must be on the output's adapter.
+    fn open(
+        output: &IDXGIOutput,
+        device: &'a ID3D11Device,
+        out: &'a Out,
+    ) -> Result<Self, NotTried> {
+        let output: IDXGIOutput1 = output
+            .cast()
+            .map_err(|e| NotTried::call("duplicate", "IDXGIOutput1", &e))?;
+        // SAFETY: a live output and a device on its adapter.
+        let duplication = unsafe { output.DuplicateOutput(device) }
+            .map_err(|e| NotTried::call("duplicate", "DuplicateOutput", &e))?;
+        Ok(Self {
+            duplication,
+            device,
+            out,
+            started: Instant::now(),
+        })
+    }
+}
+
+impl pick::Duplication for Duplicated<'_> {
+    type Frame = Surface;
+    type Error = NotTried;
+
+    fn take(&mut self) -> Result<Option<(Surface, pick::Offered)>, NotTried> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: valid out-params; a frame acquired here goes back through
+        // `give_back`, or through `Held::release` once kept.
+        let acquired = unsafe {
+            self.duplication
+                .AcquireNextFrame(ACQUIRE_WAIT_MS, &mut info, &mut resource)
+        };
+        match acquired {
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(e) => return Err(NotTried::call("duplicate", "AcquireNextFrame", &e)),
+        }
+        let offered = pick::Offered {
+            presented: info.LastPresentTime != 0,
+            accumulated: info.AccumulatedFrames,
+        };
+        match surface_of(resource) {
+            Ok(surface) => Ok(Some((surface, offered))),
+            Err(not) => {
+                // SAFETY: pairs with the acquire above.
+                let _ = unsafe { self.duplication.ReleaseFrame() };
+                Err(not)
+            }
+        }
+    }
+
+    fn read(&mut self, frame: &Surface) -> Result<Vec<u8>, NotTried> {
+        read_reference(self.device, frame)
+    }
+
+    /// The frame goes back before its surface's reference does, as the
+    /// session's capture gives back a pointer-only frame and as [`Held`] does.
+    fn give_back(&mut self, _frame: Surface) {
+        // SAFETY: pairs with the acquire in `take`, once per frame.
+        let _ = unsafe { self.duplication.ReleaseFrame() };
+    }
+
+    fn first_came(&mut self) {
+        reference_step(self.out);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn rest(&mut self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
+}
+
+/// The texture of a frame the duplication handed out, which must be BGRA8.
+fn surface_of(resource: Option<IDXGIResource>) -> Result<Surface, NotTried> {
+    let texture: ID3D11Texture2D = resource
+        .and_then(|r| r.cast().ok())
+        .ok_or_else(|| NotTried::at("duplicate", "the frame is not a D3D11 texture"))?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a live texture and a valid out-param.
+    unsafe { texture.GetDesc(&mut desc) };
+    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+        return Err(NotTried::at(
+            "duplicate",
+            format!("the desktop is not BGRA8 (format {})", desc.Format.0),
+        ));
+    }
+    Ok(Surface {
+        texture,
+        dims: (desc.Width, desc.Height),
+    })
+}
+
+/// The diagnostic's source: a texture of the child's own, handed out once, as
+/// a presented frame, through the same pick as the duplication's frames.
+struct StandIn<'a> {
+    surface: Option<Surface>,
+    device: &'a ID3D11Device,
+    out: &'a Out,
+    started: Instant,
+}
+
+impl<'a> StandIn<'a> {
+    fn new(device: &'a ID3D11Device, out: &'a Out) -> Result<Self, NotTried> {
+        Ok(Self {
+            surface: Some(stand_in(device)?),
+            device,
+            out,
+            started: Instant::now(),
+        })
+    }
+}
+
+impl pick::Duplication for StandIn<'_> {
+    type Frame = Surface;
+    type Error = NotTried;
+
+    /// The stand-in, once; after it, no frame within a wait, as a still
+    /// desktop.
+    fn take(&mut self) -> Result<Option<(Surface, pick::Offered)>, NotTried> {
+        match self.surface.take() {
+            Some(surface) => Ok(Some((
+                surface,
+                pick::Offered {
+                    presented: true,
+                    accumulated: 1,
+                },
+            ))),
+            None => {
+                std::thread::sleep(Duration::from_millis(ACQUIRE_WAIT_MS.into()));
+                Ok(None)
+            }
+        }
+    }
+
+    fn read(&mut self, frame: &Surface) -> Result<Vec<u8>, NotTried> {
+        read_reference(self.device, frame)
+    }
+
+    fn give_back(&mut self, _frame: Surface) {}
+
+    fn first_came(&mut self) {
+        reference_step(self.out);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn rest(&mut self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
+}
+
+/// A texture of the child's own on `device`, shared as the duplication's
+/// surface is, holding a pattern no two rows of which are alike.
+fn stand_in(device: &ID3D11Device) -> Result<Surface, NotTried> {
+    let (width, height) = STAND_IN;
+    let bytes = verdict::stand_in_pattern(width, height);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bytes.as_ptr().cast(),
+        SysMemPitch: width * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture: Option<ID3D11Texture2D> = None;
+    // SAFETY: a full desc, initial data of `height` rows of `width * 4`
+    // bytes that outlives the call, and a valid out-param.
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
+        .map_err(|e| NotTried::call("duplicate", "CreateTexture2D, the stand-in", &e))?;
+    Ok(Surface {
+        texture: texture
+            .ok_or_else(|| NotTried::at("duplicate", "the stand-in texture: none made"))?,
+        dims: STAND_IN,
+    })
+}
+
 /// The frame the child proves on, held until both copies have read it.
 struct Held {
     texture: ID3D11Texture2D,
@@ -485,106 +722,19 @@ struct Held {
 }
 
 impl Held {
-    /// One frame of `output`, duplicated on `device`, which must be on the
-    /// output's adapter.
-    fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<Self, NotTried> {
-        let output: IDXGIOutput1 = output
-            .cast()
-            .map_err(|e| NotTried::call("duplicate", "IDXGIOutput1", &e))?;
-        // SAFETY: a live output and a device on its adapter.
-        let duplication = unsafe { output.DuplicateOutput(device) }
-            .map_err(|e| NotTried::call("duplicate", "DuplicateOutput", &e))?;
-        let deadline = Instant::now() + FRAME_WAIT;
-        loop {
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource: Option<IDXGIResource> = None;
-            // SAFETY: valid out-params; a frame acquired here is released by
-            // `release`.
-            match unsafe { duplication.AcquireNextFrame(100, &mut info, &mut resource) } {
-                Ok(()) => {
-                    let mut held = Self {
-                        texture: match resource.map(|r| r.cast::<ID3D11Texture2D>()) {
-                            Some(Ok(texture)) => texture,
-                            _ => {
-                                // SAFETY: pairs with the acquire above.
-                                let _ = unsafe { duplication.ReleaseFrame() };
-                                return Err(NotTried::at(
-                                    "duplicate",
-                                    "the frame is not a D3D11 texture",
-                                ));
-                            }
-                        },
-                        dims: (0, 0),
-                        duplication: Some(duplication),
-                    };
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    // SAFETY: a live texture and a valid out-param.
-                    unsafe { held.texture.GetDesc(&mut desc) };
-                    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                        return Err(NotTried::at(
-                            "duplicate",
-                            format!("the desktop is not BGRA8 (format {})", desc.Format.0),
-                        ));
-                    }
-                    held.dims = (desc.Width, desc.Height);
-                    return Ok(held);
-                }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if Instant::now() >= deadline {
-                        return Err(NotTried::at(
-                            "duplicate",
-                            format!("no frame in {} s", FRAME_WAIT.as_secs()),
-                        ));
-                    }
-                }
-                Err(e) => return Err(NotTried::call("duplicate", "AcquireNextFrame", &e)),
-            }
+    /// The frame [`take_one`] kept, from `duplication` (`None`: the stand-in).
+    fn kept(frame: Surface, duplication: Option<IDXGIOutputDuplication>) -> Self {
+        Self {
+            texture: frame.texture,
+            dims: frame.dims,
+            duplication,
         }
-    }
-
-    /// A texture of the child's own on `device`, shared as the duplication's
-    /// surface is, holding a pattern no two rows of which are alike.
-    fn stand_in(device: &ID3D11Device) -> Result<Self, NotTried> {
-        let (width, height) = STAND_IN;
-        let bytes = verdict::stand_in_pattern(width, height);
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
-                as u32,
-        };
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: bytes.as_ptr().cast(),
-            SysMemPitch: width * 4,
-            SysMemSlicePitch: 0,
-        };
-        let mut texture: Option<ID3D11Texture2D> = None;
-        // SAFETY: a full desc, initial data of `height` rows of `width * 4`
-        // bytes that outlives the call, and a valid out-param.
-        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
-            .map_err(|e| NotTried::call("duplicate", "CreateTexture2D, the stand-in", &e))?;
-        Ok(Self {
-            texture: texture
-                .ok_or_else(|| NotTried::at("duplicate", "the stand-in texture: none made"))?,
-            dims: STAND_IN,
-            duplication: None,
-        })
     }
 
     /// Give the frame back to the duplication, and the duplication up.
     fn release(&mut self) {
         if let Some(duplication) = self.duplication.take() {
-            // SAFETY: the frame acquired in `duplicate`, released once.
+            // SAFETY: the frame [`take_one`] kept, released once.
             let _ = unsafe { duplication.ReleaseFrame() };
         }
     }
@@ -935,18 +1085,121 @@ mod tests {
         }
     }
 
-    /// F2, red first: a uniform reference proves nothing, before any copy:
-    /// `could_not_try:reference:a uniform frame proves nothing`, which the
-    /// fold counts. The stand-in's pattern goes on.
+    /// F2 and #4921: with no frame kept in 5 s, no form is decided. With no
+    /// frame at all the child could not try at `duplicate`, in the words it
+    /// had before; with frames, none of two colours, at `reference`, naming
+    /// them: a still desktop of one colour reads so. The fold counts both.
     #[test]
-    fn a_uniform_reference_could_not_try_at_reference() {
-        for uniform in [vec![0u8; 1280 * 4], [0x30, 0x20, 0x10, 0xff].repeat(1280)] {
-            let not = can_tell(&uniform).expect_err("a uniform frame proves nothing");
-            assert_eq!(
-                (not.step, not.why.as_str()),
-                ("reference", "a uniform frame proves nothing")
-            );
+    fn no_frame_kept_in_5_s_could_not_try_naming_the_frames() {
+        let none = not_picked(&pick::Frames::default());
+        assert_eq!(
+            (none.step, none.why.as_str()),
+            ("duplicate", "no frame in 5 s")
+        );
+        let still = pick::Frames {
+            seen: 1,
+            pointer_only: 0,
+            uniform: 1,
+            kept: false,
+            first: Some(pick::Offered {
+                presented: false,
+                accumulated: 0,
+            }),
+            last: Some(pick::Offered {
+                presented: false,
+                accumulated: 0,
+            }),
+        };
+        let not = not_picked(&still);
+        assert_eq!(
+            (not.step, not.why.as_str()),
+            (
+                "reference",
+                "no frame in 5 s could tell a copy: 1 seen, 0 pointer-only, 1 uniform; last: \
+                 LastPresentTime=0, AccumulatedFrames=0"
+            )
+        );
+    }
+
+    thread_local! {
+        /// What a cell's [`recording`] `Out` said, on the cell's own thread.
+        static SAID: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(line: &str) {
+        SAID.with(|said| said.borrow_mut().push(line.to_string()));
+    }
+
+    /// The lines said since the last call.
+    fn said() -> Vec<String> {
+        SAID.with(|said| std::mem::take(&mut *said.borrow_mut()))
+    }
+
+    /// An `Out` whose lines a cell reads back ([`said`]).
+    fn recording() -> Out {
+        Out {
+            emit: record,
+            progress: "P:",
+            no_open: "-",
+            fault: None,
         }
-        assert!(can_tell(&verdict::stand_in_pattern(STAND_IN.0, STAND_IN.1)).is_ok());
+    }
+
+    fn warp() -> ID3D11Device {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        let mut device: Option<ID3D11Device> = None;
+        // SAFETY: valid out-params; WARP needs no adapter.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        }
+        .expect("a WARP device");
+        device.expect("a WARP device")
+    }
+
+    /// `result`'s value, or a panic naming the step and why it could not try.
+    fn tried<T>(result: Result<T, NotTried>) -> T {
+        result.unwrap_or_else(|not| panic!("{}: {}", not.step, not.why))
+    }
+
+    /// #4921, on WARP: the stand-in goes through the duplication's own pick,
+    /// and is kept as it comes, with D3D11's copy of it, its pattern, as the
+    /// reference. The step moves to `reference` as it comes, and the frames
+    /// line says one frame seen and kept.
+    #[test]
+    fn the_stand_in_is_kept_through_the_pick_on_warp() {
+        let device = warp();
+        let out = recording();
+        let mut stand_in = tried(StandIn::new(&device, &out));
+        let picked = tried(take_one(&out, &mut stand_in));
+        assert_eq!(picked.frame.dims, STAND_IN);
+        assert!(
+            picked.reference == verdict::stand_in_pattern(STAND_IN.0, STAND_IN.1),
+            "D3D11's copy is the stand-in's pattern"
+        );
+        let lines = said();
+        assert_eq!(lines[..2], ["P:-", "P:gpu-cross:reference"], "{lines:?}");
+        let frames = verdict::parse(&lines.join("\n")).frames;
+        assert_eq!(
+            frames.map(|f| f.words()).as_deref(),
+            Some(
+                "1 seen, 0 pointer-only, 0 uniform; kept the last: LastPresentTime!=0, \
+                 AccumulatedFrames=1"
+            )
+        );
     }
 }

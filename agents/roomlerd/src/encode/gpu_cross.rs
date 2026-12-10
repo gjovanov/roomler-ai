@@ -4,7 +4,8 @@
 //! proved, for which pair of adapters, and where that is kept.
 //!
 //! The child (`system_context::gpu_cross`) duplicates the panel's output and
-//! takes one frame. It proves two forms on that frame, each compared byte for
+//! takes one frame: within 5 s, the first that can tell a copy from none
+//! ([`pick`], #4921). It proves two forms on that frame, each compared byte for
 //! byte with D3D11's copy and `Map` of the same frame:
 //!
 //! | Form | Proven when |
@@ -42,7 +43,7 @@
 //! |---|---|
 //! | ran to its end | every form it printed; a form it left out is refused |
 //! | died of a fault (`caps::child::is_fault`), or ran out of time | the forms it printed; every other form refused, naming the step it was in |
-//! | could not try (`could_not_try:<step>:<why>`): a desktop it could not bind (`bind`), no hardware adapter owns the panel or another pair than the key's, no duplication, no frame, a desktop that is not BGRA8, or a frame of one colour | a count under the key: the third caches `could_not_try:<step>:<why>` until the key changes |
+//! | could not try (`could_not_try:<step>:<why>`): a desktop it could not bind (`bind`), no hardware adapter owns the panel or another pair than the key's, no duplication, no frame, a desktop that is not BGRA8, or no frame in 5 s that could tell a copy (`reference`, naming the frames seen) | a count under the key: the third caches `could_not_try:<step>:<why>` until the key changes |
 //! | could not try because the input desktop is not `Default` | nothing, and no count: waiting is not a try |
 //! | was stopped because its session ended first | nothing, and no count |
 //! | died any other way (a security product's kill, an OOM kill) | a count under the key: the third such death caches every form it left `refused: killed` |
@@ -75,6 +76,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// #4921: the frame the child proves on.
+pub(crate) mod pick;
 /// D19 = C: when a session runs the child.
 pub(crate) mod trigger;
 
@@ -114,9 +117,6 @@ pub(crate) const DESKTOP_STEP: &str = "desktop";
 /// to the input desktop for any other reason ([`Unbound::could_not_try`]). It
 /// is counted, as every step but the desktop's wait is.
 pub(crate) const BIND_STEP: &str = "bind";
-/// The `could_not_try` of a frame whose every pixel is the same: it cannot
-/// tell a copy from no copy ([`tells_a_copy`]).
-pub(crate) const UNIFORM: (&str, &str) = ("reference", "a uniform frame proves nothing");
 /// The steps the child announces, in order, as its `PROGRESS` lines and the
 /// planted fault name them. `encode:<cell>` is one step per NVENC cell.
 pub(crate) const STEPS: [&str; 5] = [
@@ -415,6 +415,9 @@ impl Form {
 pub(crate) enum Line {
     /// First: the pair the child resolved.
     Pair(Pair),
+    /// #4921: the frames the child took to find the one it proves on, said
+    /// once it kept one or gave up ([`pick::pick`]).
+    Frames(pick::Frames),
     /// A form decided, and how long its copies took.
     Form {
         form: Form,
@@ -548,6 +551,8 @@ pub(crate) struct CrossFile {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Said {
     pub(crate) pair: Option<Pair>,
+    /// The frames the child took (#4921), for the trigger's log line.
+    pub(crate) frames: Option<pick::Frames>,
     pub(crate) forms: Vec<(Form, Verdict)>,
     /// `(step, why)`.
     pub(crate) could_not_try: Option<(String, String)>,
@@ -565,6 +570,9 @@ pub(crate) fn parse(out: &str) -> Said {
         match serde_json::from_str::<Line>(json) {
             Ok(Line::Pair(pair)) => {
                 said.pair.get_or_insert(pair);
+            }
+            Ok(Line::Frames(frames)) => {
+                said.frames.get_or_insert(frames);
             }
             Ok(Line::Form { form, verdict, .. }) => {
                 if !said.forms.iter().any(|(f, _)| *f == form) {
@@ -1682,11 +1690,32 @@ pub(crate) mod tests {
         assert_eq!(even_dims(2560, 1600), (2560, 1600), "even sides stay");
     }
 
-    /// F2: the child's `could_not_try` for a frame of one colour is counted as
-    /// any other is, and it proves and refuses no form: the verdict on disk
-    /// under the key stays as it was.
+    /// The frames of a child that kept none: `pointer_only` passed over
+    /// unread and the rest uniform, the first with both fields zero and the
+    /// last presented, `accumulated` presents in it.
+    fn none_could_tell(seen: u32, pointer_only: u32, accumulated: u32) -> pick::Frames {
+        pick::Frames {
+            seen,
+            pointer_only,
+            uniform: seen - pointer_only,
+            kept: false,
+            first: Some(pick::Offered {
+                presented: false,
+                accumulated: 0,
+            }),
+            last: Some(pick::Offered {
+                presented: true,
+                accumulated,
+            }),
+        }
+    }
+
+    /// F2, and #4921: the child's `could_not_try` when no frame in 5 s could
+    /// tell a copy is counted as any other is, and it proves and refuses no
+    /// form: the verdict on disk under the key stays as it was. Its `frames`
+    /// line reaches the parent, for the trigger's log line.
     #[test]
-    fn a_uniform_frame_is_counted_and_keeps_the_verdict_on_disk() {
+    fn no_frame_that_could_tell_a_copy_is_counted_and_keeps_the_verdict_on_disk() {
         let before = stored(fold(
             &run(Ended::Clean, &all_proven(&pair(), &cells()), None),
             &key(),
@@ -1694,12 +1723,15 @@ pub(crate) mod tests {
             7,
             None,
         ));
-        let (step, why) = UNIFORM;
+        let frames = none_could_tell(3, 1, 1);
+        let (step, why) = frames.could_not_try(pick::FRAME_WAIT);
         let out = lines(&[
             Line::Pair(pair()),
+            Line::Frames(frames.clone()),
             Line::could_not_try(step, why),
             Line::Done,
         ]);
+        assert_eq!(parse(&out).frames, Some(frames), "the frames line");
         let folded = fold(
             &run(Ended::Clean, &out, None),
             &key(),
@@ -1709,11 +1741,50 @@ pub(crate) mod tests {
         );
         assert_eq!(
             folded.state,
-            "could_not_try:reference:a uniform frame proves nothing"
+            "could_not_try:reference:no frame in 5 s could tell a copy: 3 seen, 1 pointer-only, \
+             2 uniform; last: LastPresentTime!=0, AccumulatedFrames=1"
         );
         let after = stored(folded);
         assert_eq!(after.could_not_try, 1, "counted");
         assert_eq!(after.verdict, before.verdict, "no form proven or refused");
+    }
+
+    /// #4921: the third such `could_not_try` caches it, and the cached state
+    /// fits `rc:media-plan`'s line whole, though 5 s of a 240 Hz pointer and a
+    /// readback every `READ_GAP` name four-figure counts.
+    #[test]
+    fn the_cached_reference_could_not_try_fits_the_media_plan_s_line() {
+        let frames = none_could_tell(1250, 1200, 120);
+        let (step, why) = frames.could_not_try(pick::FRAME_WAIT);
+        let out = lines(&[
+            Line::Frames(frames),
+            Line::could_not_try(step, why),
+            Line::Done,
+        ]);
+        let mut previous: Option<CrossFile> = None;
+        for _ in 0..COULD_NOT_TRY_BEFORE_CACHED {
+            previous = Some(stored(fold(
+                &run(Ended::Clean, &out, None),
+                &key(),
+                &cells(),
+                7,
+                previous.as_ref(),
+            )));
+        }
+        let cached = cached_state(&previous.expect("three runs"));
+        assert!(
+            cached.starts_with(
+                "cached:could_not_try:reference:no frame in 5 s could tell a copy: 1250 seen, \
+                 1200 pointer-only, 50 uniform; last: "
+            ),
+            "{cached}"
+        );
+        assert!(cached.ends_with("AccumulatedFrames=120"), "{cached}");
+        assert!(
+            cached.chars().count() <= crate::media_plan::MAX_WHY,
+            "{} characters: {cached}",
+            cached.chars().count()
+        );
     }
 
     /// A file with `copy_readback`'s verdict, under [`key`], from a duplicated

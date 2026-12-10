@@ -199,10 +199,15 @@ pub(crate) fn run(host: &dyn Host, ended: &dyn Fn() -> bool, show: &dyn Fn(&str)
     {
         tracing::warn!(%e, "gpu-cross: the verdict could not be written; the next session asks again");
     }
+    // #4921: the frames the child took, which its stdout alone carries.
+    let frames = super::parse(&run.stdout)
+        .frames
+        .map_or_else(|| "not said".to_string(), |frames| frames.words());
     tracing::info!(
         state = %folded.state,
         child_ms = run.elapsed_ms,
         ?cells,
+        %frames,
         "gpu-cross: the proof ran"
     );
     show(&folded.state);

@@ -594,8 +594,8 @@ adapter. NVENC refuses them there (`input_reason=adapter_mismatch`), and the ses
 the CPU path. R17 copies the frame across with D3D12
 ([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#system-on-an-amd-panel--nvidia-the-cross-adapter-copy-d5--b)).
 Its PR 1 builds the proof and nothing a session sends: a fourth child phase, `gpu-cross`,
-which takes ONE frame the duplication hands out and proves two forms on it, each compared
-byte for byte with D3D11's `CopyResource` and `Map` of the same frame.
+which proves two forms on ONE frame the duplication hands out (the first in 5 s that can
+tell a copy, #4921), each compared byte for byte with D3D11's `CopyResource` and `Map` of it.
 
 | Form | Proven when |
 |---|---|
@@ -652,25 +652,25 @@ is announced as `ROOMLER_CAPS_PROGRESS:gpu-cross:<step>` before it runs, so a de
 | Step | What | A failure |
 |---|---|---|
 | (before) | binds `WinSta0` and the input desktop, which must be `Default`; enumerates the adapters | `could_not_try:desktop:…`, never counted, when the desktop is not `Default`, or refuses a process that is not SYSTEM; `could_not_try:bind:…`, counted, when the bind failed any other way (`Unbound::could_not_try`, `agents/roomlerd/src/encode/gpu_cross.rs:285`); `could_not_try:pair:…` |
-| `duplicate` | a D3D11 device on the panel's adapter (the DXGI-direct arm's rule, `find_primary_output`), `DuplicateOutput`, one BGRA8 frame within 5 s | `could_not_try:duplicate:<HRESULT> (<call>)` |
-| `reference` | D3D11's copy and `Map` of that frame. It must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:315`) | `could_not_try:reference:…`, a frame of one colour's included: `a uniform frame proves nothing` |
+| `duplicate` | a D3D11 device on the panel's adapter (the DXGI-direct arm's rule, `find_primary_output`), `DuplicateOutput`, and a first BGRA8 frame within 5 s | `could_not_try:duplicate:<HRESULT> (<call>)`; `could_not_try:duplicate:no frame in 5 s` when none came |
+| `reference` | from the first frame on, within the same 5 s, frames until one can tell a copy (#4921, `pick`, `agents/roomlerd/src/encode/gpu_cross/pick.rs:192`). The frame kept, read with D3D11's copy and `Map`, must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:315`). The first frame is read whatever its `DXGI_OUTDUPL_FRAME_INFO` says, as the session's capture reads it: a duplication's first acquire can say `LastPresentTime` 0 and still carry the image. A later frame whose `LastPresentTime` and `AccumulatedFrames` are both 0 (only the pointer moved) goes back unread. A frame of one colour goes back, and the next is taken 100 ms later (`READ_GAP`), so the readbacks beside the live session stay at ten a second at most. The child says the frames it took as its `frames` line, which the trigger's `gpu-cross: the proof ran` log line carries (`frames=…`) | `could_not_try:reference:no frame in 5 s could tell a copy: <n> seen, <n> pointer-only, <n> uniform; last: LastPresentTime=0, AccumulatedFrames=0`, which a still desktop of one colour (a blank lock screen) reads too; `could_not_try:reference:<HRESULT> (D3D11's readback)` |
 | `readback` | `copy_readback`: the panel's COPY queue waits on the D3D11 context's fence, copies to a READBACK buffer, and the rows are compared without their padding | `copy_readback` refused, naming the D3D12 step (`panel_device`, `surface_open`, `fence_late`, `bytes`, …) |
-| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:674`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
-| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:770`) | that cell's `cross_adapter` refused |
+| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:824`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
+| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:920`) | that cell's `cross_adapter` refused |
 
 **`carry` is the session's route** (R17 PR 3): the same `d3d12::Route` and `Landed::land`, a
 landing texture from a pool made by the session's `landing_maker` on the device the `gpu`
 phase proved NVENC on, and that device's `released` signal at the take (`carry`,
-`agents/roomlerd/src/system_context/gpu_cross.rs:674`). So the proof covers the code a session's
+`agents/roomlerd/src/system_context/gpu_cross.rs:824`). So the proof covers the code a session's
 frames take ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 
 **A copy that may still run is kept until the child exits.** After a fence refused or late
 (`fence`, `fence_late`), the readback's copy or `carry`'s may still run on the GPU, and D3D12
 leaves the lifetime of what a copy uses to the application: freed under a running copy, it can
 fault the device. So the child keeps those objects until it exits, a deliberate leak in a
-process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:317`),
+process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:308`),
 and nothing more goes on that device: after the readback's, `carry` does not run, and each cell
-takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:305`).
+takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:296`).
 Whether the copy was submitted is the refusal's own bit (`Refusal::in_flight`,
 `agents/roomlerd/src/system_context/d3d12.rs:201`): `fence_late`, or a `fence` at `done`'s signal
 or its wait, skips `carry`; a `fence` refused before the submission (the D3D11 signal, the queue's
@@ -704,13 +704,13 @@ with time, and the switches that pick a session's form are read by the session. 
 `gpu-cross.json`, beside `caps-cache.json`, written atomically (a temporary file, then a
 rename), so two workers that overlap at a session switch cannot tear it.
 
-**What a run leaves** (`fold`, `agents/roomlerd/src/encode/gpu_cross.rs:634`):
+**What a run leaves** (`fold`, `agents/roomlerd/src/encode/gpu_cross.rs:642`):
 
 | The child | Cached under the key |
 |---|---|
 | ran to its end | every form it printed; a form it left out is refused |
 | died of a fault (`is_fault`'s list, the planted fault's `0xC0000409` included), or ran out of time (`Hung`, a cut-off pipe, one that would not die) | the forms it printed; every other form refused at the step it was in: `fault (<status>) at carry`, `timeout at readback` |
-| could not try (a desktop it could not bind, no hardware adapter owns the panel, another pair than the key's, no duplication, no frame, not BGRA8, a frame of one colour) | a count: the third caches `could_not_try:<step>:<why>` until the key changes (`COULD_NOT_TRY_BEFORE_CACHED`, `agents/roomlerd/src/encode/gpu_cross.rs:108`) |
+| could not try (a desktop it could not bind, no hardware adapter owns the panel, another pair than the key's, no duplication, no frame, not BGRA8, no frame in 5 s that could tell a copy) | a count: the third caches `could_not_try:<step>:<why>` until the key changes (`COULD_NOT_TRY_BEFORE_CACHED`, `agents/roomlerd/src/encode/gpu_cross.rs:111`) |
 | could not try because the input desktop is not `Default`, or refuses a process that is not SYSTEM | nothing, and no count: a wait is not a try |
 | was never started, because the worker found no pair in ten reads of the key (the session shows `could_not_try:pair:<why>`) | nothing, and no count: there is no key to count under |
 | died any other way (an EDR's terminate, an OOM kill) | a count: the third caches every form it left `refused: killed` |
@@ -736,7 +736,7 @@ In the SYSTEM worker, at a consented session's start
   the input desktop's name only where WTS cannot answer), then the input desktop's name
   (`OpenInputDesktop` with `GENERIC_READ`, then its name and `CloseDesktop`, nothing bound), and
   waits while either says otherwise or neither can read the lock (`console_on_default`,
-  `agents/roomlerd/src/system_context/gpu_cross.rs:432`).
+  `agents/roomlerd/src/system_context/gpu_cross.rs:423`).
   WTS is there because, until the session's capture attaches the worker to `WinSta0`, the
   worker's own station is the service's, whose `Default` reads unlocked whatever the console
   shows (`lock_state.rs`, FR-34 P3b). While it waits the session shows
@@ -753,7 +753,7 @@ In the SYSTEM worker, at a consented session's start
   it (`waiting:child:another session's child is running`), then reads the verdict it left. Two
   workers that overlap at a session switch can each run one, and the file's atomic write keeps
   it whole;
-- only when no verdict holds for this boot's key (`needs_run`, `agents/roomlerd/src/encode/gpu_cross.rs:757`):
+- only when no verdict holds for this boot's key (`needs_run`, `agents/roomlerd/src/encode/gpu_cross.rs:765`):
   none yet, another key, a stand-in's, or an NVENC cell the `gpu` phase has proven since.
   One child at most per session.
 
