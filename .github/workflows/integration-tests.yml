@@ -33,7 +33,7 @@ on:
   # the lane found two real defects on day one and both would have been caught
   # a step earlier here.
   #
-  # Scoped by measurement rather than instinct, because this job is ~20 min.
+  # Scoped by measurement rather than instinct, because a run is ~13 min.
   # Over the last 90 days on master: these paths carry 170 of 1075 commits
   # (16%), against 447 (42%) for all of `crates/**`. So it fires on roughly one
   # commit in six — the ones touching what the suite actually exercises: the
@@ -103,7 +103,7 @@ on:
 permissions:
   contents: read
 
-# FR-6 wave 25 (#773): ci.yml's rule, since one run here is four jobs. A
+# FR-6 wave 25 (#773): ci.yml's rule, since one run here is eight jobs. A
 # newer push to a PR cancels its running suite. On master a running suite
 # always finishes (it publishes the cargo cache), and a newer push cancels
 # only the run still waiting behind it. A dispatch gets a group of its own,
@@ -128,9 +128,9 @@ jobs:
     # 2026-12-10: eight, not four. Four were sized against the 20 concurrent
     # jobs of the account the repository lived in until 2026-12-08; the
     # organisation's Enterprise pool starts every job of a run at once (a
-    # 34-job CI run waited at most 5 s for a runner). The four took 20-22 min
-    # a run, shard 1 always 5-6 min longer than the rest: it ran
-    # caps_probe_retry's one 374 s test after a full share of the others.
+    # 34-job CI run waited at most 5 s for a runner). Four took 20-22 min a
+    # run, shard 1 the longest by 0.7-5.4 min, as it ran caps_probe_retry's
+    # 374 s test after its share of the rest. Eight: 12.6 min (48632885685).
     # The shard count is the matrix's length (`strategy.job-total`), nothing
     # else; the job's name reads it too.
     strategy:
