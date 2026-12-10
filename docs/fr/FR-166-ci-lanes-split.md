@@ -1,10 +1,14 @@
 # FR-166: A warm CI run takes at most 12 minutes, its long lanes split over the organisation's runners
 
 **Issue:** [#4928](https://github.com/roomler/roomler-ai/issues/4928) · **Status:** claimed 2026-12-10, on the operator's
-word that evening ("do A"), after #4927 had moved the integration suite onto the organisation's runner pool. Nothing is
-built yet, and no acceptance criterion is met. The design below is read from master `ba3b4bb86`, and every `file:line` in
-it is at that commit. It follows [FR-6](FR-6-ci-release-build-speed-slo.md) (#773, closed 2026-10-30), whose goal for
-pull-request CI it takes up again on the pool the repository has had since 2026-12-08.
+word that evening ("do A"), after #4927 had moved the integration suite onto the organisation's runner pool. P0, the
+claim, is merged (#4929). P1 is built, in review: the shard planner and its runner, `fallback-family` on the cache
+restore, and the Linux agent lane as three shards beside a job of its other steps. No acceptance criterion is met yet. It
+follows [FR-6](FR-6-ci-release-build-speed-slo.md) (#773, closed 2026-10-30), whose goal for pull-request CI it takes up
+again on the pool the repository has had since 2026-12-08.
+
+**Anchors:** master `ba3b4bb86` (2026-12-10): the evidence and the design read the lanes as they were before P1. Where
+the docs say what a phase built, they anchor the code it left.
 
 Paths: `ci.yml` and `integration-tests.yml` are under `.github/workflows/`, `ci-seed-restore` and `ci-seed-save` under
 `.github/actions/`.
@@ -129,8 +133,8 @@ cold.
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
-| P0 | This spec, the registry row, #4928 | — | in review |
-| P1 | `fallback-family`, the planner and its self-test, the Linux agent lane | revert its PR | not started |
+| P0 | This spec, the registry row, #4928 | — | merged (#4929) |
+| P1 | `fallback-family`, the planner and its self-test, the Linux agent lane | revert its PR | built, in review |
 | P2 | The Windows agent lane | revert its PR | not started |
 | P3 | Windows overlay clippy, the Windows recorder | revert its PR | not started |
 | P4 | The macOS overlay check | revert its PR | not started |

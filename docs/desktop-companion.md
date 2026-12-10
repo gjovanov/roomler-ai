@@ -4382,7 +4382,7 @@ session's `DISPLAY`, as it does from a sign-in start.
   install. The companion the daemon starts names `DISPLAY=:0` in its `/proc/<pid>/environ` (read as
   root), its cgroup is a `system.slice/run-…service`, and its prompt opens where §10.9.1 places it,
   not at the work area's top-left.
-- **Tested** in "Agent tests (vp9-444, overlay, kernel TUN)", step "Test agent under vp9-444":
+- **Tested** in "Agent tests (vp9-444) N/3", step "Test agent under vp9-444":
   `a_prompts_start_on_wayland_gives_the_companion_the_sessions_display`
   ([`companion.rs:3702`](../agents/roomlerd/src/companion.rs#L3702): the start for a prompt, its
   whole argv, for a root and a per-user daemon),

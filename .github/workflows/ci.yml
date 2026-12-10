@@ -35,8 +35,8 @@ concurrency:
 jobs:
   # ─── What a pull request changed (FR-6 wave 35, #773, 2026-10-30) ─────────
   #
-  # A pull request that touches only docs skips the fourteen heavy jobs: the
-  # six Rust lanes, both macOS jobs, the three Windows jobs, both FFmpeg
+  # A pull request that touches only docs skips the fifteen heavy jobs: the
+  # seven Rust lanes, both macOS jobs, the three Windows jobs, both FFmpeg
   # jobs and the profiles build. "Docs" is `docs/**`, a top-level
   # `*.md` and `.claude/**`. No Rust build, test or link reads them. The jobs
   # that do read them run on every PR: frontend builds the docs site and
@@ -644,7 +644,13 @@ jobs:
           exact: ${{ steps.seed.outputs.exact }}
 
   rust-agent:
-    name: Agent tests (vp9-444, overlay, kernel TUN)
+    # FR-166 (#4928): the agent's vp9-444 suite in three shards, each on a
+    # runner of its own (scripts/test-shard.sh says how a shard is planned and
+    # held to it). Shard 1 runs the real-time tcp_shape cells, which shape a
+    # real link for up to ~220 s, and the other two split the rest. The lane's
+    # other steps run in rust-agent-overlay, at the end of this file. As one
+    # job, the lane took 17.5 to 19.7 min on master.
+    name: Agent tests (vp9-444) ${{ matrix.shard }}/${{ strategy.job-total }}
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     timeout-minutes: 30
@@ -654,6 +660,11 @@ jobs:
       contents: write
     env:
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each shard's result is its own: a red shard cancels no other.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
@@ -685,11 +696,6 @@ jobs:
       # composite carries the full history of why each guard exists.
       - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
         uses: ./.github/actions/ci-linux-system-deps
-
-      # `vp9-444-bindgen`, and why Linux needs the pair: see the note on
-      # rust-lint's "Clippy agent --features full" step.
-      - name: Check agent --features vp9-444
-        run: cargo check -p roomlerd --features vp9-444,vp9-444-bindgen
 
       - name: Test agent under vp9-444
         # Runs the full `--features vp9-444` lib test suite:
@@ -747,79 +753,21 @@ jobs:
         #     the agent WITH it, but only as a dependency, and a dependency's
         #     own tests never run. opaque-ke and argon2 are pure Rust; the suite
         #     takes ~20 s.
+        # FR-166: this job's shard of the suite. Every shard lists the suite
+        # and plans the same three from that listing; the run fails unless the
+        # test binary's own filters partition the suite as planned and the
+        # shard ran exactly the tests it was handed.
         env:
           ROOMLERD_TEST_XKB: "1"
-        run: cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: >-
+          bash scripts/test-shard.sh "$SHARD" --slow media_delivery::shaped_link::tcp_shape::
+          -- cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib
 
-      - name: Test tunnel-core --features overlay-l3,overlay-netstack
-        # WG handshake (direct + RelayConn) + the TUN↔WG bridge loopback
-        # test — all in-process over 127.0.0.1, no real device.
-        # `--test-threads=1`: several tests each stand up a full loopback
-        # WebRTC/QUIC peer PAIR (ICE + SCTP 8-DC pool). Run in parallel on a
-        # 2-core CI runner they starve each other and intermittently blow the
-        # pool-open timeout (`Elapsed`) — flaky on master + PRs alike. Serial
-        # execution keeps at most one peer-pair up at a time; the tests are
-        # individually fast (<1s), so the whole step stays well under a minute.
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
-
-      - name: Test the tunnel CLI (roomler-cli --lib)
-        # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
-        # self-update (the artifact picked per host, the version an archive
-        # names inside its signed bytes, the dpkg owner, the atomic swap) was
-        # covered by nothing. The release-signature check those rest on is
-        # tunnel-core's `pgp_verify`, tested in the step above.
-        run: cargo test -p roomler-cli --lib
-
-      - name: Overlay TUN against real kernel networking (tun_kernel_tests)
-        # A real TUN, brought up as the daemon brings it up: its descriptor
-        # is close-on-exec, and neither a plain child nor an exec-engine
-        # command holds it (`agents/roomlerd/src/overlay.rs`,
-        # `tun_kernel_tests`). The shared-TUN mux this step was made for went
-        # with #516, and the step then ran no test at all
-        # (docs/multi-org.md §12). It now fails unless the test RAN.
-        #
-        # Needs CAP_NET_ADMIN, hence sudo + the env opt-in (the test says by
-        # name that it skipped everywhere else, including developer machines).
-        # Built as the normal user and only RUN under sudo, so root never
-        # takes ownership of the shared cargo cache.
-        run: |
-          set -o pipefail
-          sudo modprobe tun || true
-          # Build FIRST with human diagnostics. The json pass below would
-          # otherwise swallow a compile error into records jq drops, leaving
-          # only an empty $BIN and "sudo: : command not found".
-          cargo test -p roomlerd --features overlay-l3 --lib --no-run
-          BIN=$(cargo test -p roomlerd --features overlay-l3 --lib \
-                  --no-run --message-format=json \
-                | jq -r 'select(.profile.test == true) | .executable' | head -1)
-          echo "test binary: $BIN"
-          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" tun_kernel_tests \
-            --test-threads=1 --nocapture 2>&1 | tee tun-kernel-tests.txt
-          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' tun-kernel-tests.txt \
-             || grep -q 'SKIPPED' tun-kernel-tests.txt; then
-            echo "::error::tun_kernel_tests did not run against the kernel"
-            exit 1
-          fi
-
-      - name: DERP dialer — unit tests (#2512)
-        # `derp.rs` compiles only under an overlay feature. Its suite already
-        # runs in "Test agent under vp9-444" (`ssh-server` enables
-        # `overlay-netstack`); this runs it under `overlay-l3` too, on the build
-        # the step above makes. #2512's tests hold the dialer while the control
-        # socket's verdict on the token is "refused", and pin that its OWN 401
-        # never parks it (`/derp` answers 401 for any lookup error). They bind
-        # loopback only; no sudo. The build is the step above's, so this costs
-        # only the run. A filter that matches nothing passes too, hence the
-        # count check.
-        run: |
-          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: > derp-tests.txt 2>&1 \
-            || { cat derp-tests.txt; exit 1; }
-          cat derp-tests.txt
-          grep -E 'test result: ok\. [1-9][0-9]* passed' derp-tests.txt
-
-      # FR-6 wave 34: the job's LAST step; see rust-lint's.
+      # FR-6 wave 34: the job's LAST step; see rust-lint's. FR-166: shard 1
+      # publishes the family for the three, which build the same.
       - name: Publish the cargo cache (release-asset store)
-        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success' && matrix.shard == 1
         continue-on-error: true
         uses: ./.github/actions/ci-seed-save
         env:
@@ -1511,7 +1459,8 @@ jobs:
           exact: ${{ steps.seed.outputs.exact }}
 
   rust:
-    # The name the five lanes above shared when they were one job. It builds
+    # The name the five lanes above shared when they were one job, and since
+    # FR-166 also rust-agent-overlay's, at the end of this file. It builds
     # nothing: it fails unless every lane succeeded, so this one check still
     # answers "is Rust green?" for people, `gh pr checks`, and the autopilot
     # board. `!cancelled()` rather than `always()`: a superseded PR run that
@@ -1521,7 +1470,7 @@ jobs:
     # the lanes' skips green.
     name: Rust checks
     if: ${{ !cancelled() }}
-    needs: [changes, rust-lint, rust-unit, rust-agent, rust-recorder, rust-recorder-audio]
+    needs: [changes, rust-lint, rust-unit, rust-agent, rust-agent-overlay, rust-recorder, rust-recorder-audio]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1907,7 +1856,7 @@ jobs:
 
       - name: The route monitor's supervisor (#4382) and the liveness clock (FR-156) on macOS
         # #1867's respawn and #4382's stop cells, and FR-156's C1 (the clock a liveness age
-        # reads counts the host's sleep), run on Linux in rust-agent's tunnel-core step. The
+        # reads counts the host's sleep), run on Linux in rust-agent-overlay's tunnel-core step. The
         # step above runs only the utun tests, so on a Mac, the platform of `route -n monitor`
         # and of CLOCK_MONOTONIC's sleep, nothing ran them. The same build as the step above,
         # run as the normal user: the cells start `sh` stand-ins, never `route`.
@@ -2258,7 +2207,7 @@ jobs:
       # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
       # bind audit, as the agent's suite above runs (docs/testing.md, "How tests
       # bind"). No other lane runs them on Windows: windows-overlay-clippy only
-      # lints tunnel-core's tests, and rust-agent runs both suites on Linux, with
+      # lints tunnel-core's tests, and rust-agent-overlay runs both on Linux, with
       # these same commands. On a master push, and on a PR that changes what they
       # are built from (the changes job's `binds`). After the agent's steps, with
       # `!cancelled()`, so a red in one suite never hides another's report. Built
@@ -3508,3 +3457,157 @@ jobs:
         run: node scripts/scoped-default-audit.cjs --selftest
       - name: No scoped default outside the capture helper and the listed callers
         run: node scripts/scoped-default-audit.cjs
+
+  rust-agent-overlay:
+    # FR-166 (#4928) — rust-agent's steps other than its suite, which runs there
+    # in three shards: the agent's vp9-444 check, tunnel-core's and the CLI's
+    # suites, the overlay's TUN against the kernel, and DERP's dialer. Each
+    # step is as it was in that job. Its cargo cache falls back to rust-agent's
+    # family `agent` until its first master run publishes `agent-overlay`, so
+    # it starts warm (ci-seed-restore's `fallback-family`). One of the lanes
+    # "Rust checks" needs.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Agent overlay tests (tunnel-core, CLI, kernel TUN) and the vp9-444 check
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    # FR-6 wave 34: the cargo cache publishes as a release asset; see rust-lint.
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        # Same pin as rust-lint (and rust-toolchain.toml). No rustfmt or
+        # clippy: this lane runs neither.
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Salt the cargo cache key with this job's definition
+        # FR-6 wave 16 (#773): rotates this job's cargo cache when its own
+        # steps change. After checkout, before the cache; see the action.
+        uses: ./.github/actions/cargo-cache-salt
+
+      - name: Restore the cargo cache (release-asset store)
+        # FR-6 wave 34: rust-lint's restore step carries the notes. The cap is
+        # rust-agent's, whose family this restores until its own is published.
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent-overlay
+          fallback-family: agent
+          max-target-mb: "7000"
+
+      # The GTK/WebKit and libvpx / xcb / alsa / cmake / libclang sets, as in
+      # rust-agent: the vp9-444 check needs bindgen and libvpx.
+      - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
+        uses: ./.github/actions/ci-linux-system-deps
+
+      # `vp9-444-bindgen`, and why Linux needs the pair: see the note on
+      # rust-lint's "Clippy agent --features full" step.
+      - name: Check agent --features vp9-444
+        run: cargo check -p roomlerd --features vp9-444,vp9-444-bindgen
+
+      - name: Test tunnel-core --features overlay-l3,overlay-netstack
+        # WG handshake (direct + RelayConn) + the TUN↔WG bridge loopback
+        # test — all in-process over 127.0.0.1, no real device.
+        # `--test-threads=1`: several tests each stand up a full loopback
+        # WebRTC/QUIC peer PAIR (ICE + SCTP 8-DC pool). Run in parallel on a
+        # 2-core CI runner they starve each other and intermittently blow the
+        # pool-open timeout (`Elapsed`) — flaky on master + PRs alike. Serial
+        # execution keeps at most one peer-pair up at a time; the tests are
+        # individually fast (<1s), so the whole step stays well under a minute.
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+
+      - name: Test the tunnel CLI (roomler-cli --lib)
+        # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
+        # self-update (the artifact picked per host, the version an archive
+        # names inside its signed bytes, the dpkg owner, the atomic swap) was
+        # covered by nothing. The release-signature check those rest on is
+        # tunnel-core's `pgp_verify`, tested in the step above.
+        run: cargo test -p roomler-cli --lib
+
+      - name: Overlay TUN against real kernel networking (tun_kernel_tests)
+        # A real TUN, brought up as the daemon brings it up: its descriptor
+        # is close-on-exec, and neither a plain child nor an exec-engine
+        # command holds it (`agents/roomlerd/src/overlay.rs`,
+        # `tun_kernel_tests`). The shared-TUN mux this step was made for went
+        # with #516, and the step then ran no test at all
+        # (docs/multi-org.md §12). It now fails unless the test RAN.
+        #
+        # Needs CAP_NET_ADMIN, hence sudo + the env opt-in (the test says by
+        # name that it skipped everywhere else, including developer machines).
+        # Built as the normal user and only RUN under sudo, so root never
+        # takes ownership of the shared cargo cache.
+        run: |
+          set -o pipefail
+          sudo modprobe tun || true
+          # Build FIRST with human diagnostics. The json pass below would
+          # otherwise swallow a compile error into records jq drops, leaving
+          # only an empty $BIN and "sudo: : command not found".
+          cargo test -p roomlerd --features overlay-l3 --lib --no-run
+          BIN=$(cargo test -p roomlerd --features overlay-l3 --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" tun_kernel_tests \
+            --test-threads=1 --nocapture 2>&1 | tee tun-kernel-tests.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' tun-kernel-tests.txt \
+             || grep -q 'SKIPPED' tun-kernel-tests.txt; then
+            echo "::error::tun_kernel_tests did not run against the kernel"
+            exit 1
+          fi
+
+      - name: DERP dialer — unit tests (#2512)
+        # `derp.rs` compiles only under an overlay feature. Its suite already
+        # runs in "Test agent under vp9-444" (`ssh-server` enables
+        # `overlay-netstack`); this runs it under `overlay-l3` too, on the build
+        # the step above makes. #2512's tests hold the dialer while the control
+        # socket's verdict on the token is "refused", and pin that its OWN 401
+        # never parks it (`/derp` answers 401 for any lookup error). They bind
+        # loopback only; no sudo. The build is the step above's, so this costs
+        # only the run. A filter that matches nothing passes too, hence the
+        # count check.
+        run: |
+          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: > derp-tests.txt 2>&1 \
+            || { cat derp-tests.txt; exit 1; }
+          cat derp-tests.txt
+          grep -E 'test result: ok\. [1-9][0-9]* passed' derp-tests.txt
+
+      # FR-6 wave 34: the job's LAST step; see rust-lint's.
+      - name: Publish the cargo cache (release-asset store)
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-save
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent-overlay
+          key: ${{ steps.seed.outputs.key }}
+          exact: ${{ steps.seed.outputs.exact }}
+
+  test-shard-plan:
+    # FR-166 (#4928) — the shard planner that rust-agent's shards run
+    # (scripts/test-shard-plan.cjs, through scripts/test-shard.sh), against
+    # planted suites: a prefix that other modules' names hold, a prefix inside
+    # another module's name, a test at the root, a slow set inside a module,
+    # more shards than units, and the faults its checks must catch. The job
+    # takes seconds, so it runs on every pull request with no `needs`: a
+    # change to the planner alone skips the heavy lanes that use it.
+    #
+    # Appended after the last job.
+    name: The shard plan holds each test once (FR-166)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the planner partitions every planted suite and its checks catch every planted fault
+        run: node scripts/test-shard-plan.cjs --selftest

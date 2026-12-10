@@ -18,6 +18,20 @@ inputs:
   family:
     description: Cache family name, unique per job (must match the ci-seed-save call)
     required: true
+  fallback-family:
+    description: >-
+      FR-166 (#4928): the family to restore while this job's own family has no
+      assets on the release, for a job split off a lane: the lane's family.
+      The release holds no family for a job that has not yet run on master,
+      and a pull request never publishes, so without it the new job's first
+      runs build cold. The key and `exact` stay this job's own (`exact` is
+      false after a fallback), so its first master run publishes its own
+      family, and the fallback is not read again while that family is there.
+      A job keeps its fallback: it also restores a family that was deleted.
+      A restored target over `max-target-mb` is dropped all the same, so a
+      split-off job's cap is at least its lane's.
+    required: false
+    default: ""
   max-target-mb:
     description: >-
       A restored `target` larger than this is dropped whole, and the run builds
@@ -44,6 +58,8 @@ runs:
       shell: bash
       env:
         FAM: ci-${{ inputs.family }}-${{ runner.os }}-${{ runner.arch }}
+        FALLBACK: ${{ inputs.fallback-family }}
+        FALLBACK_FAM: ci-${{ inputs.fallback-family }}-${{ runner.os }}-${{ runner.arch }}
         MAX_MB: ${{ inputs.max-target-mb }}
       run: |
         # GitHub runs this with `bash -e -o pipefail`. Every status below is checked by hand, and
@@ -90,35 +106,47 @@ runs:
         dl="$(mktemp -d)"
         # The target is one asset, or numbered parts when its archive is over the 2 GiB asset
         # cap (`<fam>-target.tar.zst.part00`, `.part01`, …; ci-seed-save, FR-6 wave 34).
-        parts=0
-        if gh release download seed-cache --repo "${GITHUB_REPOSITORY}" \
-              --pattern "${FAM}-*.tar.zst" --pattern "${FAM}-target.tar.zst.part*" \
-              --dir "$dl" 2>/dev/null; then
-          for p in "$dl/${FAM}-target.tar.zst.part"*; do [ -f "$p" ] && parts=$((parts + 1)); done
-        fi
-        if [ ! -f "$dl/${FAM}-target.tar.zst" ] && [ "$parts" -eq 0 ]; then
-          echo "no ${FAM} cache on the seed-cache release yet — building cold (a master run publishes it)"
-          rm -rf "$dl"
-          exit 0
+        # Fetches one family into an emptied $dl; true when its target is there.
+        fetch() {
+          rm -rf "$dl" && mkdir -p "$dl"
+          parts=0
+          if gh release download seed-cache --repo "${GITHUB_REPOSITORY}" \
+                --pattern "$1-*.tar.zst" --pattern "$1-target.tar.zst.part*" \
+                --dir "$dl" 2>/dev/null; then
+            for p in "$dl/$1-target.tar.zst.part"*; do [ -f "$p" ] && parts=$((parts + 1)); done
+          fi
+          [ -f "$dl/$1-target.tar.zst" ] || [ "$parts" -gt 0 ]
+        }
+        # The family this run restores: its own, or (FR-166) the lane it was split from.
+        fam="$FAM"
+        if ! fetch "$FAM"; then
+          if [ -n "$FALLBACK" ] && fetch "$FALLBACK_FAM"; then
+            fam="$FALLBACK_FAM"
+            echo "no ${FAM} cache on the seed-cache release yet — restoring ${fam}, the lane this job was split from (FR-166); a master run publishes ${FAM}"
+          else
+            echo "no ${FAM} cache on the seed-cache release yet — building cold (a master run publishes it)"
+            rm -rf "$dl"
+            exit 0
+          fi
         fi
         home="${CARGO_HOME:-$HOME/.cargo}"
         # Windows runners hand bash a `C:\...` CARGO_HOME.
         if command -v cygpath >/dev/null 2>&1; then home=$(cygpath -u "$home"); fi
         mkdir -p "$home"
-        if [ -f "$dl/${FAM}-cargo.tar.zst" ]; then
-          tar --zstd -xf "$dl/${FAM}-cargo.tar.zst" -C "$home" || echo "::warning::${FAM}: the cargo-home asset did not unpack"
+        if [ -f "$dl/${fam}-cargo.tar.zst" ]; then
+          tar --zstd -xf "$dl/${fam}-cargo.tar.zst" -C "$home" || echo "::warning::${fam}: the cargo-home asset did not unpack"
         fi
         # A whole asset wins over parts: while a publish switches form, the whole one is either
         # the new cache or a consistent old one. Parts from two publishes never unpack: zstd's
         # frame checksum fails, and a failure drops whatever was written.
-        if [ -f "$dl/${FAM}-target.tar.zst" ]; then
-          tar --zstd -xf "$dl/${FAM}-target.tar.zst"
+        if [ -f "$dl/${fam}-target.tar.zst" ]; then
+          tar --zstd -xf "$dl/${fam}-target.tar.zst"
         else
-          echo "${FAM}: the target comes in ${parts} parts"
-          cat "$dl/${FAM}-target.tar.zst.part"* | tar --zstd -xf -
+          echo "${fam}: the target comes in ${parts} parts"
+          cat "$dl/${fam}-target.tar.zst.part"* | tar --zstd -xf -
         fi
         if [ $? -ne 0 ]; then
-          echo "::warning::${FAM}: the target asset did not unpack — building cold"
+          echo "::warning::${fam}: the target asset did not unpack — building cold"
           rm -rf target "$dl"
           exit 0
         fi
@@ -130,7 +158,9 @@ runs:
           exit 0
         fi
         have=$(cat target/.ci-seed-key 2>/dev/null || true)
-        if [ "$have" = "$key" ]; then
+        if [ "$fam" != "$FAM" ]; then
+          echo "restored ${fam} for ${FAM}: target ${mb} MB (a master run publishes ${FAM})"
+        elif [ "$have" = "$key" ]; then
           exact=true
           echo "restored ${FAM}: target ${mb} MB, same key"
         else
