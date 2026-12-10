@@ -2,8 +2,9 @@
 
 **Issue:** [#4928](https://github.com/roomler/roomler-ai/issues/4928) · **Status:** claimed 2026-12-10, on the operator's
 word that evening ("do A"), after #4927 had moved the integration suite onto the organisation's runner pool. P0, the
-claim, is merged (#4929). P1 is built, in review: the shard planner and its runner, `fallback-family` on the cache
-restore, and the Linux agent lane as three shards beside a job of its other steps. No acceptance criterion is met yet. It
+claim, is merged (#4929), and P1 (#4930): the shard planner and its runner, `fallback-family` on the cache restore, and
+the Linux agent lane as three shards beside a job of its other steps. P2 is built, in review: the Windows agent lane
+the same way, its suite's shards under the bind audit. No acceptance criterion is met yet. It
 follows [FR-6](FR-6-ci-release-build-speed-slo.md) (#773, closed 2026-10-30), whose goal for pull-request CI it takes up
 again on the pool the repository has had since 2026-12-08.
 
@@ -120,9 +121,13 @@ cold.
   kernel TUN tests and DERP, with its own family falling back to `agent`. `Rust checks` (`ci.yml:1513-1550`) needs both.
   Expected: about 9 min a job (setup 2, build 3, tests 4).
 - **P2, the Windows agent lane.** The whole-suite step becomes three shards under the bind audit, family
-  `windows-sessions`. The desktop-handle cells run on shard 1, from the suite's binary as now. The real clipboard and
-  tunnel-core's and the CLI's audited runs move to a job of their own, falling back to `windows-sessions`. Expected:
-  about 10 min (setup 1.5, build 5.2, tests at most 3.7).
+  `windows-sessions`. The desktop-handle cells run on shard 2, from the suite's binary as now: replayed from run
+  48637958652's finish times, the plan gives shard 2 the least test time (about 115 s, against 239 for the slow set and
+  144 for the last shard). The real clipboard and tunnel-core's and the CLI's audited runs move to a job of their own,
+  falling back to `windows-sessions`. Expected: about 10 min (setup 1.5, build 5.2, tests at most 4).
+  The audit fails an image that made no bind, as a binary that never ran under it, and shard 1's `tcp_shape` cells
+  bind nothing: shard 1's audit takes `-MayBindNothing`, and shards 2 and 3, which run the same binary under the same
+  pattern, keep the rule.
 - **P3, Windows overlay clippy and the Windows recorder.** Each splits into two jobs by the builds its steps share,
   measured per step first, each new job falling back to its lane's family.
 - **P4, the macOS overlay check**, the same way.
@@ -134,8 +139,8 @@ cold.
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
 | P0 | This spec, the registry row, #4928 | — | merged (#4929) |
-| P1 | `fallback-family`, the planner and its self-test, the Linux agent lane | revert its PR | built, in review |
-| P2 | The Windows agent lane | revert its PR | not started |
+| P1 | `fallback-family`, the planner and its self-test, the Linux agent lane | revert its PR | merged (#4930) |
+| P2 | The Windows agent lane | revert its PR | built, in review |
 | P3 | Windows overlay clippy, the Windows recorder | revert its PR | not started |
 | P4 | The macOS overlay check | revert its PR | not started |
 | P5 | The 11 to 12 min jobs, if needed | revert its PR | not started |
@@ -176,3 +181,15 @@ FR-148 (the `tcp_shape` cells).
 
 - 2026-12-10: the baseline above, eight master runs. Against AC3 it fails: five jobs have medians of 17.7 to 22.7 min,
   three more of 11.0 to 11.1.
+- 2026-12-10, P1's PR run (48658558920): the Linux shards took 8.5, 6.8 and 19.5 min, and `rust-agent-overlay` 7.4.
+  Each shard's listings partitioned the 5,449 tests as planned (51 + 2,699 + 2,699), and each ran exactly the tests it
+  was handed. Shard 3 drew a slow runner: its build of the same 17 crates took 13 min 40 s, against 2 min 21 s and 3 min
+  25 s on the other two, while its 2,699 tests took 157 s. `rust-agent-overlay` restored `agent` through the fallback.
+- 2026-12-10, master run 48663282428 (P1's merge): the Linux shards took 8.2, 8.0 and 5.5 min and `rust-agent-overlay`
+  7.5. Shard 1 published `agent`, and `rust-agent-overlay` its own family, `agent-overlay`, on the `seed-cache` release.
+- 2026-12-10, P2's PR run (48663659790): shards 2 and 3 took 9.2 and 8.8 min, and `windows-agent-extras` 9.2, having
+  restored `windows-sessions` through the fallback. Each shard's listings partitioned the 5,194 tests as planned (51 +
+  2,572 + 2,571). Shard 1's 10 tests passed (41 ignored on Windows) in 241 s, and its audit failed it: "No bind and no
+  listen by a process named `roomlerd-*.exe`: it never ran under the audit". The report takes an image with no bind
+  for a binary that never ran, and the `tcp_shape` cells bind nothing: of the 109 events in the window, none was the
+  test binary's. Shard 1's audit now takes `-MayBindNothing`, under which a bind off loopback still fails.
