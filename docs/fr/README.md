@@ -3,8 +3,37 @@
 Every substantial feature or multi-step program gets an **FR**: a spec in this directory
 and a tracking issue in [`gjovanov/roomler-ai/issues`](https://github.com/gjovanov/roomler-ai/issues),
 modeled on [`gjovanov/lgr#21`](https://github.com/gjovanov/lgr/issues/21). The convention
-itself lives in `CLAUDE.md` (`## Functional Requirements (FR) workflow`) so that it loads
-in every session; **this file is the number registry.**
+itself is the next section, `## Functional Requirements (FR) workflow`, which stood in
+`CLAUDE.md` until 2026-12-10; `CLAUDE.md` keeps one line on opening an FR and one on
+closing it, so that both load in every session. **This file is the workflow and the number
+registry.**
+
+## Functional Requirements (FR) workflow — STANDING RULE (operator, 2026-08-27)
+
+Every substantial feature or multi-step program — a new capability, a performance
+arc, a protocol change, anything bigger than a one-PR fix — gets a **Functional
+Requirement** tracked in GitHub. **Creating the FR is a step of the PLAN**, not a
+write-up filed afterwards. Registry and protocol: **this file**; the
+measurements behind each step: `.claude/rules/fr-workflow.md`.
+
+0. **Open the issue BEFORE you implement.** It is the only collision guard that works
+   across parallel sessions. Re-fetch master and list open FR issues first.
+1. **Spec** `docs/fr/FR-N-<slug>.md`: goal, evidence, design with `file:line` anchors
+   verified against master, phases with kill switches, acceptance criteria as
+   checkboxes, open decisions, out-of-scope, field log. ⚠️ **Claim N by adding your row
+   to `docs/fr/README.md` in the same commit**, never by scanning the directory. On a
+   collision the **lower issue number keeps FR-N**.
+2. **Issue** `FR-N: <title>` linking the spec (Goal / Key design / Acceptance criteria /
+   Open decisions / Out of scope / Related).
+3. **Comment as you ship**: a `## Step log` row per merged PR, then
+   `## Result — field-verified on <version>`. ⚠️ **CI green is not a result.** Show the
+   field test FAILING on the current deploy first.
+4. **Close** only when the acceptance criteria are field-verified, and **tick the boxes
+   in the same breath** (`scripts/fr-verification-debt.sh` checks daily). A regression
+   reopens it.
+5. **Docs before close**: the docs for what it built, in house style (mermaid, tables,
+   `file:line` anchors, a `docs/README.md` row). Every spec carries this as a phase row
+   and an acceptance criterion.
 
 ## Claiming a number
 

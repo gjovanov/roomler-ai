@@ -14,7 +14,7 @@ paths:
 # Deployment — production topology and the media-path traps
 
 <!-- Moved verbatim from CLAUDE.md on 2026-10-28, when that file had grown to 58 KB and was
-     loaded on every prompt and into every subagent. CLAUDE.md keeps a compressed version; release and promote mechanics are the `ship-it` skill. This file loads only when Claude reads
+     loaded on every prompt and into every subagent. docs/development.md keeps a compressed version, and CLAUDE.md the line on build and deploy with the checks after a roll, and the media-path and tenant-affinity signatures; release and promote mechanics are the `ship-it` skill. This file loads only when Claude reads
      or edits a file matching `paths:` (Claude Code path-scoped rules). Keep it under 40,000
      characters: from Claude Code 2.1.309 an on-demand file is cut there. Block HTML comments like
      this one are stripped before the model sees the file. -->
