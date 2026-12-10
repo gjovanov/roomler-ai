@@ -53,7 +53,8 @@ Six commitments follow. All are load-bearing in the code today; don't regress th
    ACLs, and an agent-local gate that survives a compromised server. Every
    decision audited.
 6. **Field-validated, not CI-validated.** Proven on the real fleet across the
-   topologies above via `roomler exec` after every roll. **CI green ≠ done.**
+   topologies of the acceptance bar (`CLAUDE.md` §2) via `roomler exec` after every
+   roll. **CI green ≠ done.**
 
 ### Networking
 
@@ -206,8 +207,10 @@ decide what SYSTEM runs; `docs/fleet-rpc.md` § Privilege.
 `AgentCaps.rpc` containing `exec` (412 otherwise) — pushing to a pre-feature agent
 would hang the caller until its deadline.
 ⚠️ `roomler exec` **re-splits argv**: Windows targets need ONE quoted argument, and
-`;` never `&&`. On a host that restarts its own service it answers "no answer within
-45 s" — the command ran.
+`;` never `&&`. On a host that restarts its own service it answers "no answer from the
+device within 45s" (the timeout, 30 s by default, plus 15 s of grace, `RESULT_GRACE`;
+80s where the device's exec consent mode is not `auto`, which adds `CONSENT_GRACE`'s
+35 s; `crates/modules/fleet/src/agent_exec.rs`) — the command ran.
 
 **Remote configuration** (`docs/remote-config.md`) — the design constraint is **make
 the device remotely configurable without making it server-configurable**.
@@ -248,7 +251,7 @@ every one of them live. This once consumed the entire ephemeral port range and
 unresolvable, IPs fine — is socket exhaustion, **not** a DNS-server problem. Full
 note, with the diagnostic one-liner: `docs/tunnels.md`.
 
-**Overlay ACL** (the open Known Issue in CLAUDE.md, with its invariant):
+**Overlay ACL** (the open Known Issue in `docs/known-issues.md`, with its invariant):
 
 - **[LOW]** [2026-08-03] Overlay ACL is feature-complete but **not field-proven
   under `enforce`**. ⚠️ `ingress_rules` is `Option`: `None` = no ACL compiled (fall
@@ -266,7 +269,10 @@ acts below the machine's `%ProgramData%\roomler` only through `machine_tree::Hel
 each folder opened below the handle above it, never through a link, its final path
 checked; what it makes sealed when made; a write is a fresh file renamed in by handle;
 a removal deletes what the same walk opened. ⚠️ Never check a path, then act on it.
-The walk, the seals and the leaf policy: `docs/security-baseline.md`.
+⚠️ `machine_folder_gate` (a test in `crates/agent-core`) fails on a new write by path in the
+machine folder; one that must stay by path gets a `BY_PATH` row naming its file, its function,
+its writes and its reason, never a folder or a module (FR-145 D8).
+The walk, the seals, the leaf policy and the gate: `docs/security-baseline.md`.
 
 ⚠️ **Every request the daemon's crate and the tunnel CLI send has a bound, and the one builder sets
 it (#4865, #4869).** `roomler_node_core::http::builder` takes a `Bound` (the whole request, and its

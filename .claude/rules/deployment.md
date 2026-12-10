@@ -14,7 +14,7 @@ paths:
 # Deployment — production topology and the media-path traps
 
 <!-- Moved verbatim from CLAUDE.md on 2026-10-28, when that file had grown to 58 KB and was
-     loaded on every prompt and into every subagent. CLAUDE.md keeps a compressed version; release and promote mechanics are the `ship-it` skill. This file loads only when Claude reads
+     loaded on every prompt and into every subagent. docs/development.md keeps a compressed version, and CLAUDE.md the line on build and deploy with the checks after a roll, and the media-path and tenant-affinity signatures; release and promote mechanics are the `ship-it` skill. This file loads only when Claude reads
      or edits a file matching `paths:` (Claude Code path-scoped rules). Keep it under 40,000
      characters: from Claude Code 2.1.309 an on-demand file is cut there. Block HTML comments like
      this one are stripped before the model sees the file. -->
@@ -27,11 +27,17 @@ the media-path rules: **`docs/deployment.md`** + `docs/multi-pod-scale-out.md`.
 Release, signing and promotion mechanics: the **`ship-it` skill**.
 
 - **Pipeline (FR-73)**: Actions builds
-  `ghcr.io/gjovanov/roomler-ai:hosted-<YYYYMMDD>-<sha7>` on every merge to master
+  `ghcr.io/roomler/roomler-ai:hosted-<YYYYMMDD>-<sha7>` on every merge to master
   that can change the image; **`gh workflow run promote.yml -f tag=…`** bumps the
   deploy repo and ArgoCD (Automated + selfHeal + prune, webhook) rolls it within
   ~5 s. ⚠️ **Build ≠ deploy — nothing rolls until someone promotes.** ⚠️ The lane
   never writes `latest`; that is the self-host `full` image (no `saas`).
+- ⚠️ **Two packages since 2026-12-08.** The repository moved to the `roomler` organisation and
+  GHCR keeps a package with its owner: a tag built since then is only in
+  `ghcr.io/roomler/roomler-ai`, an older one only in `ghcr.io/gjovanov/roomler-ai`. `promote`
+  finds the package that holds the tag and writes it as `newName` in the same commit as
+  `newTag`. By hand, never change one of the two lines without the other: either alone points
+  the cluster at an image that does not exist.
 - **Pods**: namespace `roomler-ai`, deployment **`roomler2`** (not `roomler-ai`), 2
   replicas forced apart by `podAntiAffinity`, hostNetwork, RollingUpdate
   maxSurge 0 / maxUnavailable 1 (surge 0 because hostNetwork can't double-bind).

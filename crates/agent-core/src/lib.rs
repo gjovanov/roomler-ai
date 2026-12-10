@@ -49,6 +49,10 @@ pub mod http;
 pub mod logging;
 pub mod logs_upload;
 pub mod machine;
+/// FR-145 D8 — a write in the Windows machine folder goes through
+/// `machine_tree::HeldPath`, or has a row with its reason.
+#[cfg(test)]
+mod machine_folder_gate;
 /// #3737 — a machine registry key only SYSTEM and Administrators may change or
 /// read: where the Windows SYSTEM service keeps its anchor and SSH host key.
 pub mod machine_key;

@@ -662,6 +662,19 @@ async fn run_install_inner(
     // while it reads that config as found and seals its parent (`main.rs`'s
     // close guard): each runs to its end once begun. The guard ends before the
     // enroll; the write holds one of its own (`ConfigWriter::write`).
+    //
+    // rc.52: for the SystemContext flavour, %PROGRAMDATA%\roomler\ is locked
+    // down with an inheritable SYSTEM+Administrators DACL before the config is
+    // written, by `writer.prepare` here or in the step, once the config was
+    // read as found (#3666): #3609, the parent taken for Administrators by
+    // handle first (a person's daemon may have made it); #4488, then sealed
+    // through one handle to it, the one that judged it a plain folder.
+    // Best-effort: a failure is said, and the install goes on, unless what the
+    // machine folder holds could not be kept aside, or a folder could not be
+    // closed while the save judges what it holds, or (FR-145 P3b) a link, an
+    // entry that is not a folder, or one that ends elsewhere stands at the
+    // machine folder: then it stops here, before the enroll spends the token
+    // (`machine_write::seal_parent`), saying only that (P3b-2).
     #[cfg(target_os = "windows")]
     let running =
         (is_system_context && writer.is_local()).then(crate::unix_daemon::PrivilegedRunning::begin);
@@ -671,28 +684,6 @@ async fn run_install_inner(
         .map_err(crate::machine_write::Failure::fail)?;
     for message in prepared.warnings {
         emit(on_event, ProgressEvent::PreflightWarning { message });
-    }
-    // rc.52: for the SystemContext flavour, lock down %PROGRAMDATA%\roomler\
-    // with an inheritable SYSTEM+Administrators DACL before the config is
-    // written, here when this process writes it (the step does the same). #3609:
-    // the parent is taken for Administrators by handle first (a person's daemon
-    // may have made it); #4488: then sealed through one handle to it, the one
-    // that judged it a plain folder. #3666: only once the config was read
-    // as found (`writer.prepare`): sealed first, a parent another account made
-    // would read as the machine's, and a sealed folder moved into it would be
-    // folded. Best-effort: a failure is said, and the install goes on, unless
-    // what the machine folder holds could not be kept aside, or a folder could
-    // not be closed while the save judges what it holds, or (FR-145 P3b) a
-    // link, an entry that is not a folder, or one that ends elsewhere stands at
-    // the machine folder: then it stops here, before the enroll spends the
-    // token (`machine_write::seal_parent`).
-    #[cfg(target_os = "windows")]
-    if is_system_context && writer.is_local() {
-        let warnings = crate::machine_write::seal_parent(&config_path)
-            .map_err(crate::machine_write::Failure::fail)?;
-        for message in warnings {
-            emit(on_event, ProgressEvent::PreflightWarning { message });
-        }
     }
     #[cfg(target_os = "windows")]
     drop(running);

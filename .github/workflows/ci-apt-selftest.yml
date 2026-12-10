@@ -94,9 +94,11 @@ jobs:
     name: ci-apt fault cell (${{ matrix.cell }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
-      # 10 cells; at most 4 at a time, so the self-test never holds the
-      # account's runner slots.
-      max-parallel: 4
+      # 10 cells, all at once. Until 2026-12-10 at most 4 ran at a time, so
+      # that the self-test never held the 20 concurrent jobs of the account
+      # the repository lived in until 2026-12-08. The organisation's
+      # Enterprise pool has room for every cell; the last run under the cap
+      # (47251563968) took 20.4 min, its cells waiting up to 14.3 min.
       matrix:
         runner: [ubuntu-latest, ubuntu-22.04, ubuntu-22.04-arm]
         cell: [healthy, runner-dead, all-dead]

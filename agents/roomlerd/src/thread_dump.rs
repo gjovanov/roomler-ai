@@ -60,9 +60,14 @@ pub struct ThreadDump {
 /// Read every thread's stack, and keep the whole report in `dir`: the
 /// agent's log dir (see the module's ⚠️). Gives up after `deadline`. `None`
 /// where the OS offers no source, or the source failed.
+///
+/// FR-145 P3b-2 — the older reports are pruned only where a report is
+/// written (macOS, Linux). Elsewhere nothing in `dir` is removed: on Windows,
+/// in a process with a service role, it is the machine's `service-logs`.
 pub fn capture(dir: &Path, deadline: Duration) -> Option<ThreadDump> {
     let path = dir.join(report_name(unix_now(), std::process::id()));
     let dump = capture_os(&path, deadline);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     prune_reports(dir, FULL_REPORTS_KEPT);
     dump
 }
@@ -146,7 +151,9 @@ fn report_name(unix: u64, pid: u32) -> String {
     format!("{REPORT_PREFIX}{unix:010}-{pid}{REPORT_SUFFIX}")
 }
 
-/// Keep the newest `keep` whole reports in `dir`. Best effort.
+/// Keep the newest `keep` whole reports in `dir`. Best effort. Only where
+/// [`capture_os`] writes a report.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn prune_reports(dir: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -717,6 +724,7 @@ Binary Images:
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn report_names_sort_in_time_order_and_only_the_newest_are_kept() {
         assert_eq!(
@@ -749,6 +757,34 @@ Binary Images:
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FR-145 P3b-2 — where the OS offers no source, so no report is ever
+    /// written (Windows), a capture removes nothing from the folder it is
+    /// given: the log dir, which in a process with a service role is the
+    /// machine's `service-logs`. At its seam it prunes there as on Linux and
+    /// macOS.
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_that_writes_no_report_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names: Vec<String> = [100, 300, 200, 500, 400]
+            .into_iter()
+            .map(|unix| report_name(unix, 1))
+            .collect();
+        names.push("roomlerd.log.2026-10-28".to_string());
+        names.sort();
+        for name in &names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert!(capture(dir.path(), Duration::from_millis(10)).is_none());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, names, "a capture removed what the folder held");
     }
 
     #[test]

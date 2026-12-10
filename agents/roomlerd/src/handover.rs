@@ -132,7 +132,7 @@ pub(crate) struct Rule {
     /// A frame can have been on its way before the change. The pong cannot.
     pub pong_grace: Duration,
     /// The least time between two races of one loop. The network monitor
-    /// already damps its MAJORs, and this does not rest on that.
+    /// already damps its MAJORs (two in 120 s at most), and this does not rest on that.
     pub min_gap: Duration,
     /// This many wrong hand-overs inside [`Self::wrong_span`] hold the loop's
     /// hand-overs for [`Self::hold`]: today's rule decides meanwhile, as
@@ -2542,5 +2542,92 @@ mod tests {
             ms_of("SETTLES_WITHIN_MS"),
             (RULE.watch + RULE.pong_grace).as_millis()
         );
+    }
+
+    /// What FR-165 P0's read (`scripts/netchange-read.cjs`) names `name`: the
+    /// rest of the one line its `const` is written on, without the `;`.
+    fn netchange_named(name: &str) -> &'static str {
+        let start = format!("const {name} = ");
+        include_str!("../../../scripts/netchange-read.cjs")
+            .lines()
+            .find_map(|line| line.strip_prefix(start.as_str()))
+            .and_then(|rest| rest.strip_suffix(';'))
+            .unwrap_or_else(|| panic!("the reader names {name}"))
+    }
+
+    /// FR-165 P0's read finds a race and a hold by the start of their lines
+    /// and reads a race by its fields' names. A change here alone would leave
+    /// that read with no race to set against the change that started it.
+    #[test]
+    fn the_netchange_reader_finds_the_race_and_the_hold() {
+        // A string as the reader writes it: in one kind of quote, with no escape.
+        let text = |name: &str| {
+            let quoted = netchange_named(name);
+            let inner = quoted
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+                .or_else(|| {
+                    quoted
+                        .strip_prefix('"')
+                        .and_then(|rest| rest.strip_suffix('"'))
+                })
+                .unwrap_or_else(|| panic!("{name} is a string: {quoted}"));
+            assert!(!inner.contains('\\'), "{name} holds no escape: {inner}");
+            inner
+        };
+        // The pattern of a kind, as the server's filter matches it.
+        let kind = |name: &str| {
+            let start = format!("['{name}', '^");
+            include_str!("../../../scripts/netchange-read.cjs")
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(start.as_str()))
+                .and_then(|rest| rest.strip_suffix("'],"))
+                .unwrap_or_else(|| panic!("the reader has the kind {name}"))
+        };
+        // The lines, whole, and the starts the server finds them by.
+        assert_eq!(text("RACE_MSG"), RECORD_MSG);
+        assert_eq!(text("HOLD_MSG"), HOLD_MSG);
+        assert!(RECORD_MSG.starts_with(kind("race")), "{}", kind("race"));
+        assert!(HOLD_MSG.starts_with(kind("hold")), "{}", kind("hold"));
+        // Every field it reads is a field of the record's line.
+        let record = Facts::default().record(&RULE);
+        let writes = field_names(|| record.log("primary", Level::Shadow, true));
+        let reads: Vec<&str> = netchange_named("RACE_FIELDS")
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .map(|field| field.trim_matches('\''))
+            .collect();
+        for field in &reads {
+            assert!(
+                writes.iter().any(|name| name == field),
+                "the record writes {field}: {writes:?}"
+            );
+        }
+    }
+
+    /// FR-165 P0's read times a race from its record's own times with the
+    /// rule's numbers (`raceRanMs`, after [`Facts::settles_at`]): the race
+    /// began that long before its record, and the probe written then is the
+    /// one that started it. A rule changed here alone would leave that read
+    /// pairing a race with another change's probe, or with none.
+    #[test]
+    fn the_netchange_reader_times_a_race_by_the_rule() {
+        let ms_of = |name: &str| {
+            netchange_named(name)
+                .parse::<u128>()
+                .unwrap_or_else(|_| panic!("{name} is a number"))
+        };
+        assert_eq!(ms_of("FLOOR_MS"), RULE.floor.as_millis());
+        assert_eq!(ms_of("DIAL_FACTOR"), u128::from(RULE.dial_factor));
+        assert_eq!(ms_of("WRONG_WITHIN_MS"), RULE.wrong_within.as_millis());
+        assert_eq!(ms_of("WATCH_MS"), RULE.watch.as_millis());
+        assert_eq!(ms_of("PONG_GRACE_MS"), RULE.pong_grace.as_millis());
+        // And its bound: a frame at the end of the watch and its grace. A
+        // hand-over decided by the end of the window looks less long, and a
+        // dial is cut at its budget.
+        let longest = (RULE.watch + RULE.pong_grace)
+            .max(RULE.window + RULE.wrong_within)
+            .max(RULE.dial_budget);
+        assert_eq!(ms_of("SETTLES_WITHIN_MS"), longest.as_millis());
     }
 }

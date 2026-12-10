@@ -186,6 +186,40 @@ fn a_panic_file_is_written_below_the_held_folder() {
     println!("{CHECKED}");
 }
 
+/// FR-145 P3b-2 — a removal goes below the held folder by handle: a file
+/// there goes, a second removal finds nothing, and with the folder swapped
+/// for a junction, a file of the same name where it leads stays as it was.
+/// At its seam the removal goes by path.
+#[test]
+fn a_removal_goes_by_handle_never_where_a_junction_leads() {
+    let Some(Case { dir, elsewhere, .. }) = child(true) else {
+        return elevated("a_removal_goes_by_handle_never_where_a_junction_leads");
+    };
+    let logs = held_dir(&dir).expect("the folder is held");
+    logs.write_file("gpu-clock-pin.active", b"pinned\n")
+        .unwrap();
+    assert!(logs.remove_file("gpu-clock-pin.active").unwrap(), "removed");
+    assert!(!dir.join("gpu-clock-pin.active").exists());
+    assert!(
+        !logs.remove_file("gpu-clock-pin.active").unwrap(),
+        "not there"
+    );
+
+    swap_for_junction(&dir, &elsewhere);
+    std::fs::write(elsewhere.join("gpu-clock-pin.active"), b"theirs\n").unwrap();
+    let _ = logs.remove_file("gpu-clock-pin.active");
+    assert_eq!(
+        names_in(&elsewhere),
+        ["gpu-clock-pin.active"],
+        "the removal deleted where the junction leads"
+    );
+    assert_eq!(
+        std::fs::read(elsewhere.join("gpu-clock-pin.active")).unwrap(),
+        b"theirs\n"
+    );
+    println!("{CHECKED}");
+}
+
 /// AC3 — stderr goes to the day's log by handle (#3292, #3438): with the
 /// folder swapped for a junction, the next day's file is opened in a sealed
 /// `service-logs` made again, and nothing where the junction leads. Its
@@ -282,7 +316,8 @@ fn a_refused_hold_falls_back_and_says_why() {
 /// Only a role process holds its log folder, and only with the switch on. No
 /// role: today's writer, and no note. The switch at `0`: today's writer, and
 /// today's writers for every other file (nothing held), with one WARN that
-/// names the switch. No elevated token is needed.
+/// names the variable that turned the switch off: here the alias. No elevated
+/// token is needed.
 #[test]
 fn only_a_role_process_with_the_switch_on_holds_its_log_folder() {
     let Some(Case { dir, .. }) = child(false) else {
@@ -291,7 +326,11 @@ fn only_a_role_process_with_the_switch_on_holds_its_log_folder() {
             module_path!(),
             "only_a_role_process_with_the_switch_on_holds_its_log_folder",
         );
-        return run_in_child(root.path(), &test, &[("ROOMLERD_MACHINE_TREE_HELD", "0")]);
+        return run_in_child(
+            root.path(),
+            &test,
+            &[("ROOMLER_NODE_MACHINE_TREE_HELD", "0")],
+        );
     };
     assert!(
         open_writer(&dir, "roomlerd.log").unwrap().is_none(),
@@ -303,7 +342,9 @@ fn only_a_role_process_with_the_switch_on_holds_its_log_folder() {
     assert!(writer.is_none(), "the switch at 0");
     assert!(held_dir(&dir).is_none(), "nothing held");
     assert!(
-        switch_note().is_some_and(|n| n.contains("ROOMLERD_MACHINE_TREE_HELD=0")),
+        switch_note()
+            .is_some_and(|n| n.contains("logging: ROOMLER_NODE_MACHINE_TREE_HELD=0")
+                && !n.contains("ROOMLERD_")),
         "{:?}",
         switch_note()
     );

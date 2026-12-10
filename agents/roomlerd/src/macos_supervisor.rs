@@ -2760,7 +2760,7 @@ mod tests {
         for switch in tunnel_core::env::LIVE_WORK_SWITCHES {
             assert!(
                 !WORKER_ENV_FORWARD.contains(switch),
-                "{switch} is FR-156's: it reaches the worker from LIVE_WORK_SWITCHES"
+                "{switch} reaches the worker from LIVE_WORK_SWITCHES, not as a knob"
             );
         }
     }

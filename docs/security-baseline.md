@@ -782,25 +782,25 @@ the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
 (`crates/agent-core/src/config.rs:4051`; `open_config` and `may_fold`,
-`crates/agent-core/src/machine_tree.rs:1711`, `:1762`). A file it could not
+`crates/agent-core/src/machine_tree.rs:1719`, `:1770`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
 reads. A file that does not open for any other reason is still judged, by the
 same rule, and a refusal reads as a config that is not the machine's
-(`may_recover`, `crates/agent-core/src/machine_tree.rs:1787`).
+(`may_recover`, `crates/agent-core/src/machine_tree.rs:1795`).
 
 Each elevated save of the machine config, the service's own included, keeps
 aside each file in the machine folder that a reader loads and that was not the
 machine's as found, by the same rule: the `.prev`, each key file in
 `peer-auth\`, and a config it refuses or keeps nothing of. Each goes to a name
 no reader loads, and none is deleted (`keep_aside_what_was_not_the_machines`,
-`crates/agent-core/src/machine_tree.rs:4027`). While such a save reads the
+`crates/agent-core/src/machine_tree.rs:4035`). While such a save reads the
 machine folder, no other account can change what it holds: the folder, its
 parent and `peer-auth\` are closed to every account but SYSTEM and
 Administrators, each through its own handle and on that entry alone, and each
 is then set by the save's own writes as they always set it, or written back as
 it was found (`close_and_keep_aside`,
-`crates/agent-core/src/machine_tree.rs:4298`). One it cannot move stops the save
+`crates/agent-core/src/machine_tree.rs:4306`). One it cannot move stops the save
 with every owner and entry as found, and so does the parent or `peer-auth\` when
 it must close and this process may not change its DACL, or any of the three when
 the write that closes it fails; Setup, its seal of `%ProgramData%\roomler`
@@ -811,7 +811,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
 (`crates/agent-core/src/config.rs:5475`; `may_load`,
-`crates/agent-core/src/machine_tree.rs:1840`). The as-found rule reads the
+`crates/agent-core/src/machine_tree.rs:1848`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
 refused, or with `ROOMLERD_MACHINE_TREE_CHECK=0` logged and loaded. A link, a
@@ -874,8 +874,8 @@ flowchart TD
 
 | `Seal` | Owner and DACL | Used for |
 |---|---|---|
-| `Private` | owner Administrators; protected; SYSTEM and Administrators full control, handed down to what is made below | what only SYSTEM and Administrators read (P3) |
-| `Readable` | `Private`, plus Users read, list and traverse (`0x1200a9`) | `crashes`, which a worker running as the signed-in person drains; `service-logs` (P2) |
+| `Private` | owner Administrators; protected; SYSTEM and Administrators full control, handed down to what is made below | what only SYSTEM and Administrators read: the machine config's key files, the restart record, the companion's launch marker, the unattended `recordings` folder (P3) |
+| `Readable` | `Private`, plus Users read, list and traverse (`0x1200a9`) | `crashes`, which a worker running as the signed-in person drains; `service-logs` (P2); the SystemContext attempt record, the machine attention file and the peer-presence lock (P3) |
 
 What SYSTEM makes is owned by Administrators from its creation. A thread that acts as
 another account (it holds an impersonation token) never makes anything there: where that
@@ -905,44 +905,91 @@ The sites on it since P1:
 | Site | By handle | Code |
 |---|---|---|
 | A crash record SYSTEM writes: the supervisor's `crashes`, a SYSTEM worker's `service-logs\crashes` | `HeldPath::machine(.., Seal::Readable)`, then `write_file`. A link on the way leaves the crash unrecorded, never written anywhere else | `crates/agent-core/src/crash_recorder.rs:401` |
-| Reading the records, setting a malformed one aside, the uploader's delete | `below`, `entries`, `read_file`; `rename_file` into `malformed`; `remove_file` through the folder the record was read from | `crates/agent-core/src/crash_recorder.rs:654`, `crates/agent-core/src/crash_recorder.rs:541` |
-| The uploader's verdicts ledger in a SYSTEM worker's `service-logs` (`crash-verdicts.txt`) | `HeldPath::machine(.., Seal::Readable)`, then `append_file`; read with `read_file`. A link, or a file with more than one name, at its name is deleted as itself and the file made again | `crates/agent-core/src/crash_recorder.rs:752` |
-| #3799 — the service's sweep of `crashes`: a record a person's worker sent and may not delete | `crashes` reached `below` `ProgramData` and listed with `entries`; each profile's ledger read with `read_file_tail`, its last 1 MiB, after `base` and `walk` from the profile the system records for the SID (`ProfileList`), never through a link and never a file of two names. A record goes, by `remove_file`, only when a ledger line equals the signature SYSTEM made from its own listing of a plain `<digits>-<digits>.json` file: no line names what is removed, and nothing is sent | `crates/agent-core/src/crash_recorder.rs:936`, `crates/agent-core/src/machine_tree/held.rs:768`, `agents/roomlerd/src/win_service/supervisor/crash_sweep.rs:220` |
+| Reading the records, setting a malformed one aside, the uploader's delete | `below`, `entries`, `read_file`; `rename_file` into `malformed`; `remove_file` through the folder the record was read from | `crates/agent-core/src/crash_recorder.rs:657`, `crates/agent-core/src/crash_recorder.rs:544` |
+| The uploader's verdicts ledger in a SYSTEM worker's `service-logs` (`crash-verdicts.txt`) | `HeldPath::machine(.., Seal::Readable)`, then `append_file`; read with `read_file`. A link, or a file with more than one name, at its name is deleted as itself and the file made again | `crates/agent-core/src/crash_recorder.rs:755` |
+| #3799 — the service's sweep of `crashes`: a record a person's worker sent and may not delete | `crashes` reached `below` `ProgramData` and listed with `entries`; each profile's ledger read with `read_file_tail`, its last 1 MiB, after `base` and `walk` from the profile the system records for the SID (`ProfileList`), never through a link and never a file of two names. A record goes, by `remove_file`, only when a ledger line equals the signature SYSTEM made from its own listing of a plain `<digits>-<digits>.json` file: no line names what is removed, and nothing is sent | `crates/agent-core/src/crash_recorder.rs:939`, `crates/agent-core/src/machine_tree/held.rs:768`, `agents/roomlerd/src/win_service/supervisor/crash_sweep.rs:220` |
 | The install clean-up's per-Machine arm | `roomler\<segment>` walked below `ProgramData`, then `remove_tree("service-logs")` | `agents/roomlerd/src/install_cleanup.rs:1160` |
 | The install clean-up's per-user arm | the profile the system records for the session account's SID (`ProfileList`), never `C:\Users\<name>`, which can be another account's folder or none; then `AppData\<area>\roomler` walked and `remove_tree(<segment>)` | `agents/roomlerd/src/install_cleanup.rs:1042`, `agents/roomlerd/src/system_context/user_profile.rs:62` |
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:349` |
-| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2227` |
+| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2235` |
 | The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:561` |
 
-P2 put the service logs on it (next table). P3 moves the remaining SYSTEM writers below
-the machine folder, with a test that fails on a new path-based one; until then those
-sites write by path as before. `ROOMLERD_MACHINE_TREE_HELD=0` in the service's
-environment sends the crash recorder, the machine config's key files and the service
-logs back to their writes by path, each with one WARN naming the switch
-(`crates/agent-core/src/machine_tree.rs:487`). The clean-up's removals have no switch: a
+P2 put the service logs on it (next table), and P3 every other writer of the machine
+folder and its parent (the table after it), with a test that fails on a new write there by
+path. `ROOMLERD_MACHINE_TREE_HELD=0` in the service's environment sends each of them back
+to its write by path, with one WARN that names the variable that turned the switch off
+(`crates/agent-core/src/machine_tree.rs:487`, `:606`). The clean-up's removals have no switch: a
 removal that follows a link has no safe old way to return to.
 
 The service logs since P2: a process with a `ServiceLogRole` (the service host, the
 SYSTEM worker, `netd`, the per-Machine package's steps) holds its `service-logs` for its
 whole life, `HeldPath::machine(.., Seal::Readable)`, and acts there only below that
 handle; an act refused there walks again once, since the folder may have been deleted or
-swapped. A process with no role, and every platform but Windows, writes as before.
+swapped. A process with no role, and every platform but Windows, writes as before. With
+the switch on, a `service-logs` writer acts under the machine's `ProgramData` only
+through a hold: where no hold of the process covers the file, in the machine folder or
+not, the marker and the caches below write, rename and remove nothing there, name the
+first such file in one WARN, once a process, and their callers go on as after a failed
+write (`held_logs::not_by_path`,
+`crates/agent-core/src/logging/held_logs.rs:320`).
 
 | Writer | By handle | Code |
 |---|---|---|
-| The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:302`, `crates/agent-core/src/logging/held_logs.rs:365` |
+| The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:339`, `crates/agent-core/src/logging/held_logs.rs:404` |
 | The prune, the panic file, stderr's file (#3292, #3438) | `entries` and `remove_file`, by the same name and age rule; `write_file`; `append_file` twice, the cap read from the file itself, never from the folder's listing, which NTFS updates lazily for a file open for writing | `crates/agent-core/src/logging.rs:1166`, `crates/agent-core/src/logging.rs:1218`, `crates/agent-core/src/logging.rs:863` |
 | The daemon's encoder caps cache, install record, wedged MSI log and update-attempt marker | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:319`, `:339`, `agents/roomlerd/src/post_install.rs:272`, `agents/roomlerd/src/post_install.rs:1000`, `agents/roomlerd/src/updater.rs:261` |
+| `gpu-cross.json` and the rate-class cache beside the caps cache (P3b-2: the rate-class cache), the push record | the caps cache's own write, `write_file` | `agents/roomlerd/src/encode/caps_cache.rs:349`, `agents/roomlerd/src/encode/gpu_cross.rs:797`, `agents/roomlerd/src/encode/fps_class_cache.rs:107`, `agents/roomlerd/src/updater.rs:4816` |
+| The GPU clock pin's marker (P3b-2) | `write_file`, and `remove_file` when the pin ends | `agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `crates/agent-core/src/logging/held_logs.rs:125` |
 
 Every handle a writer keeps open there appends and reads attributes, nothing more: the
 one `append_file` gives holds `DELETE`, for what it finds at the name and deletes, so it
 is opened again by its own handle without it (`ReOpenFile`,
-`crates/agent-core/src/logging/held_logs.rs:199`). While a handle with `DELETE` is open,
+`crates/agent-core/src/logging/held_logs.rs:212`). While a handle with `DELETE` is open,
 a reader that does not share deletion (PowerShell's `Get-Content`, `type`) cannot open
 the file, and a day's log is open all day. A hold that is refused (a link above
 `service-logs`) takes #3073's per-profile fallback, the reason the first line logged; what
 the hold itself logs, the leaf policy's one WARN, is logged once the log is open, since
-the hold comes before it (`crates/agent-core/src/logging/held_logs.rs:229`).
+the hold comes before it (`crates/agent-core/src/logging/held_logs.rs:242`). The stall
+capture prunes its older reports only where it writes one, on macOS and Linux: on Windows
+it removes nothing from the folder it is given (P3b-2,
+`agents/roomlerd/src/thread_dump.rs:67`).
+
+The machine folder and its parent since P3: each writer of either holds its folder with
+`HeldPath::machine_owned` (`crates/agent-core/src/machine_tree/held.rs:429`), a walk from
+the machine's `%ProgramData%` that reads the owner of the parent and of the machine folder
+through their handles, and refuses one that is not an administrator's (`Why::Foreign`)
+before anything is made, sealed, moved or written. The repair, the adoption and a save's
+close keep their own judgement of such a folder, and open what they change by a walk of
+their own (the table). A folder on the way that is not there is made with the writer's
+seal. The peer-presence lock's folder, beside them below `%ProgramData%`,
+takes the leaf policy.
+
+| Writer | By handle | Code |
+|---|---|---|
+| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5245` |
+| A save's close, keeping aside what was not the machine's | each entry opened as itself below its own folder, reached by a walk, and renamed through its handle relative to the machine folder's, never over an entry already there. The keep-aside's own walk alone holds a machine folder or parent another account owns, so what such a folder holds that was not the machine's is kept aside too, and the check refuses the tree. A copy kept as found is a plain file of one link (P3b-2) | `crates/agent-core/src/machine_tree.rs:4783`, `:4731`, `crates/agent-core/src/machine_tree/held.rs:449`, `:850` |
+| The opens of the repair, the adoption, Setup's seal of the parent and a save's close | each entry they change opened below a walk from `%ProgramData%`: a link on the way is refused | `crates/agent-core/src/machine_tree.rs:541` |
+| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, a look at the machine folder makes nothing. A link that Setup's read or its look finds at the machine folder or on the way to it stops Setup before the enrollment token; one it does not find is refused by the save's own hold once the token is spent, so nothing is written through it | `crates/agent-core/src/config.rs:4264`, `:5656`, `:5682`, `:5759` |
+| The SystemContext attempt record, the machine attention file, the companion's launch marker | `write_file` (the marker `write_file_new`: the first one wins) and `remove_file` | `agents/roomlerd/src/win_service/system_context_attempt.rs:185`, `crates/agent-core/src/notify.rs:177`, `agents/roomlerd/src/companion/launch_once.rs:181` |
+| The peer-presence lock, in its folder directly below `%ProgramData%` | `sealed_dir` with the leaf policy, then `write_file` and `remove_file`; its reader reads through the same walk | `agents/roomlerd/src/system_context/peer_presence.rs:215` |
+| The service's restart record | `write_file(.., Seal::Private)` below the held machine folder | `agents/roomlerd/src/supervision.rs:612` |
+| The unattended `recordings` folder | made, or sealed in place, by the leaf policy. The recorder's own writes inside it are a design pass of their own (FR-145 D11) | `agents/roomlerd/src/recording/folder.rs:102` |
+| The key folder's seal, where the config's folder is the machine folder (P3b-2) | made sealed at the end of the walk; a refusal leaves the key unwritten, never written by path. A person's own config folder is made by path. With the switch at 0, so is the machine's, only when it is not there, with one WARN, once the seal holds the folder it made, that says so and names the variable; `peer-auth` and its files are still sealed and written by handle | `agents/roomlerd/src/peer_auth.rs:1435`, `:1564` |
+
+A test keeps it so (FR-145 D8). `machine_folder_gate`
+(`crates/agent-core/src/machine_folder_gate.rs`) reads every file a Windows product build
+of the daemon, Setup and the per-Machine package's custom actions compiles, finds each
+function that names the machine folder, `%ProgramData%` or a service's `service-logs`,
+and fails on a write by path in one of them outside `machine_tree::held`, naming its
+`file:line`. A write that stays by path is a row of `BY_PATH` that names its file, its
+function, its writes and one of four reasons: the kill switch's branch; a write that is
+not the machine's; and two design passes of their own, file transfer (D5) and the
+recorder's own writes inside `recordings` (D11). A row never names a folder or a module,
+and a stale row fails too. A glob import of a module whose writes the gate knows by their
+names (`use std::fs::*`, `use tempfile::*`) hides those names, so in a product build it
+fails the gate on its own, in any form, naming its line: import the names. The gate does
+not see a glob import that a macro builds from its input, or a process the roots do not
+link, such as the tray, which runs as the signed-in person.
 
 ### A viewer's file transfer acts as the person at the screen (#3048, #3669, #3688)
 
@@ -1870,26 +1917,29 @@ things, and `DaoError` now says which:
 A `500` is not covered: `ApiError::Internal(msg)` still sends `msg` to the client
 (§9).
 
-### Security headers and CSP (`files/nginx-pod.conf`)
+### Security headers and CSP (`files/security-headers.conf`)
 
 `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`,
-`Permissions-Policy`; HSTS + CSP added 2026-07-28.
+`Permissions-Policy`; HSTS + CSP added 2026-07-28. They are one file,
+`files/security-headers.conf`, which `files/nginx-pod.conf` and `files/nginx-blog.conf`
+include at server level (FR-91); an `add_header` in a location drops all of them there.
 
 **The CSP allowlist is load-bearing and non-obvious** (corrected 2026-07-29, #252):
 
 ```
-script-src  'self' https://purestat.ai
-connect-src 'self' wss: https: http://127.0.0.1:* http://localhost:*
+script-src  'self' 'wasm-unsafe-eval' https://purestat.ai
+connect-src 'self' wss: https: http://127.0.0.1:<port> http://localhost:<port>, for each probe port
 ```
 
 | Entry | Why it must stay |
 |---|---|
 | `https://purestat.ai` | the site's own analytics, loaded in `index.html` |
-| `http://127.0.0.1:*` / `http://localhost:*` | **required**: the remote-control viewer probes the local agent's loopback-TURN relay (`http://127.0.0.1:4798x/rc-local-turn`) and clipboard bridge (`rc-clipboard`, port bases 41989 + 47989) |
+| `'wasm-unsafe-eval'` | the `/connect` page's OPAQUE client is WebAssembly, which a browser refuses to compile under a `script-src` without it (FR-52 P4e). It permits compiling WebAssembly and nothing else; never `'unsafe-eval'`, which re-opens JS `eval` (`the_deployed_csp_compiles_webassembly_and_nothing_more`) |
+| `http://127.0.0.1:<port>` / `http://localhost:<port>` for 47989–47993 and 41989–41993 | **required**: the remote-control viewer probes the local agent's loopback-TURN relay (`/rc-local-turn`) and clipboard bridge (`/rc-clipboard`) on these two bands, `LOCAL_RELAY_PROBE_PORTS` in `ui/src/composables/useRemoteControl.ts`, which mirror `PROBE_PORT`, `PROBE_PORT_FALLBACK` and `PROBE_PORT_BAND` in `agents/roomlerd/src/rc_local_turn.rs`. ⚠️ Enumerated, never `:*`: a wildcard lets any XSS on the origin port-scan the user's whole loopback, and `the_deployed_csp_permits_every_port_we_serve_on` fails on it. A missed port is silent: the probe times out and the viewer falls back to the far coturn |
 
-⚠️ The initial CSP (#242) omitted both and broke analytics + the RC loopback-relay
-path **in prod** — the CSP validation had only exercised dashboard / auth /
-websocket, never the RC viewer.
+⚠️ The initial CSP (#242) omitted the analytics and loopback entries and broke
+analytics + the RC loopback-relay path **in prod** — the CSP validation had only
+exercised dashboard / auth / websocket, never the RC viewer.
 ⚠️ **When touching CSP, re-scan `ui/` for external *and* loopback endpoints**
 (`grep -rhoE "https?://…"`) and exercise the remote-control page, not just the
 main SPA.
