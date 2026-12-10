@@ -1419,10 +1419,31 @@ fn adopt_machine_folder_unless(
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", folder.display());
     win::set_sd(&entry.file, true, None).map_err(taking)?;
     if !win::is_administrator(&sd.owner) {
-        win::set_sd(&entry.file, false, Some((&taken_dacl(&sd), sd.protected))).map_err(taking)?;
+        write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected).map_err(taking)?;
         closed.wrote(Closes::Folder);
     }
     Ok(true)
+}
+
+/// The DACL write of a take of the machine folder
+/// ([`adopt_machine_folder_unless`]), its owner left as it is. FR-145 P3b-3 —
+/// a test stands in here for a refusal of this write that the system gives
+/// (`test_support::fail_the_folders_dacl_write`).
+#[cfg(windows)]
+fn write_the_folders_dacl(
+    file: &std::fs::File,
+    dacl: &[Ace],
+    protected: bool,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(written) = test_support::the_folders_dacl_write_fails() {
+        if written {
+            win::set_sd(file, false, Some((dacl, protected)))?;
+        }
+        // ERROR_ACCESS_DENIED.
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    win::set_sd(file, false, Some((dacl, protected)))
 }
 
 /// The same for `%ProgramData%\roomler`, the parent, which a person's daemon
@@ -4172,6 +4193,29 @@ pub mod test_support {
     #[cfg(test)]
     pub fn the_parents_dacl_write_fails() -> Option<bool> {
         PARENTS_DACL_WRITE.with(|it| it.take())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// What [`fail_the_folders_dacl_write`] left on this thread.
+        static FOLDERS_DACL_WRITE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// FR-145 P3b-3 — the next DACL write of a take of the machine folder on
+    /// this thread (`adopt_machine_folder_unless`, after its owner write)
+    /// answers `ERROR_ACCESS_DENIED`, once: having written the DACL when
+    /// `written`, having written nothing otherwise. The folder's stand-in for
+    /// what [`fail_the_parents_dacl_write`] stands in for at the parent.
+    #[cfg(test)]
+    pub fn fail_the_folders_dacl_write(written: bool) {
+        FOLDERS_DACL_WRITE.with(|it| it.set(Some(written)));
+    }
+
+    /// What [`fail_the_folders_dacl_write`] left for this write, once.
+    #[cfg(test)]
+    pub fn the_folders_dacl_write_fails() -> Option<bool> {
+        FOLDERS_DACL_WRITE.with(|it| it.take())
     }
 
     #[cfg(test)]

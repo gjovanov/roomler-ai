@@ -11423,6 +11423,90 @@ tenant_id = "tid2"
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
 
+        /// FR-145 P3b-3 — Setup's take before the token of a machine folder
+        /// another account owns, holding an entry of its own for that account,
+        /// when the take's owner write succeeds and its DACL write is refused:
+        /// a warning. Where the write wrote nothing, its words say that
+        /// Administrators own the folder now and that its permissions were not
+        /// rewritten, with the error, and what happens next; the entry for
+        /// that account is still there. Where it wrote the DACL and then
+        /// answered an error, the folder is as a take that finished leaves it.
+        /// Either way the look passes it, and the save after the enroll seals
+        /// it: Administrators own it, its DACL is protected, no entry names
+        /// that account, and a start's check passes. The refusal is stood in
+        /// for at the one call (`fail_the_folders_dacl_write`).
+        #[test]
+        fn a_take_of_a_machine_folder_whose_dacl_write_fails_says_so_and_the_save_seals_it() {
+            use crate::machine_tree::private_machine_config;
+            if !elevated_or_skip("a take of a machine folder whose DACL write fails") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for written in [false, true] {
+                let case = format!("the DACL written: {written}");
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+                set_own_entries(tree.folder(), "D:(A;OICI;FA;;;BG)");
+                stand_in(&tree);
+                fail_the_folders_dacl_write(written);
+                let took = take_existing_machine_folder(&tree.config());
+                if the_folders_dacl_write_fails().is_some() {
+                    wrong.push(format!("{case}: the take never reached its DACL write"));
+                }
+                let said: &[&str] = if written {
+                    &["taking it for Administrators: Access is denied"]
+                } else {
+                    &[
+                        "Administrators own it now",
+                        "its permissions were not rewritten (Access is denied",
+                        "the machine config's save seals it",
+                    ]
+                };
+                match &took {
+                    Err(Untaken::Failed(why)) => {
+                        for words in said {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    other => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                // Not written, the entry for Guests is still there; written, it
+                // is gone.
+                let kept = !written;
+                let taken = sddl(tree.folder());
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) != kept {
+                    wrong.push(format!("{case}: after the take: {taken}"));
+                }
+                let look = check_machine_folder_before_the_token(&tree.config());
+                if look.is_err() {
+                    wrong.push(format!("{case}: the look answered {look:?}"));
+                }
+                if let Err(e) = take_machine_folder(&tree.config()) {
+                    wrong.push(format!("{case}: the take after the enroll: {e}"));
+                }
+                if let Err(e) = save_fresh(&tree.config(), &test_fixture()) {
+                    wrong.push(format!("{case}: the save after the enroll: {e:#}"));
+                    continue;
+                }
+                let sealed = sddl(tree.folder());
+                if !same_account(&owner(&sealed), "BA")
+                    || !protected(&sealed)
+                    || names(&sealed, GUESTS)
+                {
+                    wrong.push(format!("{case}: after the save: {sealed}"));
+                }
+                let _host_tick = private_machine_config(&tree, Switches::ON);
+                let start = private_machine_config(&tree, Switches::ON);
+                if start != Ok(()) {
+                    wrong.push(format!("{case}: a start's check answered {start:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
         /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
         /// the close of a hold of its own, leave the tree as the same takes
         /// and seal leave it with nothing held: a machine folder another
