@@ -15,7 +15,7 @@ name: CLA
 # `pull_request_target` in public repositories by default, and from then on
 # every pull request's open, push and close started a CLA run that failed at
 # startup ("GitHub restricts `pull_request_target` on public repositories by
-# default"): 243 of them by 2026-12-10, each a red run with nothing to check.
+# default"): 246 by 19:50Z on 2026-12-10, each a red run with nothing to check.
 #
 # TO ENABLE, once a lawyer has signed off on docs/CLA.md:
 #   1. put back under `on:`, in place of `workflow_dispatch`, the two events
