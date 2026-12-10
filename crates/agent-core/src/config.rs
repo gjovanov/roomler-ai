@@ -11475,6 +11475,95 @@ tenant_id = "tid2"
             assert_eq!(held, alone, "the parent, the folder and what it holds");
         }
 
+        /// FR-145 P3b-3 — Setup's take of a parent an administrator's own
+        /// account made, below a `%ProgramData%` that hands the creator of what
+        /// is made in it full control, when the take's owner write succeeds
+        /// and its DACL write is refused: a warning, as before P3b-3, and
+        /// Setup goes on. Administrators own the parent; the account that
+        /// owned it is an administrator. With and without a machine folder,
+        /// whose close holds the parent while the take runs.
+        #[test]
+        fn a_take_of_a_parent_an_administrators_own_account_made_warns_where_its_dacl_write_fails()
+        {
+            if !elevated_or_skip("a take of an administrator's own parent, its DACL refused") {
+                return;
+            }
+            let me = me();
+            let mut wrong = Vec::new();
+            for folder in [false, true] {
+                let case = format!("a machine folder: {folder}");
+                let root = tempfile::tempdir().unwrap();
+                let pd = program_data(root.path());
+                set_dacl(
+                    &pd,
+                    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)\
+                     (A;CI;0x116;;;BU)",
+                );
+                let parent = pd.join("roomler");
+                std::fs::create_dir(&parent).unwrap();
+                assert!(icacls(&parent, &["/setowner", &format!("*{me}")]));
+                assert!(icacls(&parent, &["/reset"]), "the parent inherits");
+                let tree = MachineTree::under(&parent);
+                if folder {
+                    std::fs::create_dir(tree.folder()).unwrap();
+                    assert!(icacls(tree.folder(), &["/reset"]), "the folder inherits");
+                }
+                let found = sddl(&parent);
+                assert!(same_account(&owner(&found), &me), "{case}: {found}");
+                stand_in(&tree);
+                fail_the_parents_dacl_write(false);
+                let took = take_machine_parent(&tree.config());
+                if the_parents_dacl_write_fails().is_some() {
+                    wrong.push(format!("{case}: the take never reached its DACL write"));
+                }
+                match &took {
+                    Err(Untaken::Failed(why)) if why.contains("taking it for Administrators") => {}
+                    other => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                let taken = sddl(&parent);
+                if !same_account(&owner(&taken), "BA") {
+                    wrong.push(format!("{case}: Administrators do not own it: {taken}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// FR-145 P3b-3 — Setup's take of a parent Guests own whose protected
+        /// DACL names only SYSTEM and Administrators, with no machine folder
+        /// (nothing holds the parent), when the take's DACL write writes that
+        /// same DACL and then answers an error: no entry gives Guests anything
+        /// there, so it is a warning, and Setup goes on. Administrators own
+        /// the parent, and no entry on it names Guests.
+        #[test]
+        fn a_take_whose_dacl_write_fails_warns_where_no_entry_names_the_account_that_owned_it() {
+            if !elevated_or_skip("a take whose DACL write fails, no entry naming that account") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let parent = pd.join("roomler");
+            std::fs::create_dir(&parent).unwrap();
+            set_dacl(&parent, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            assert!(icacls(&parent, &["/setowner", &format!("*{GUESTS}")]));
+            let tree = MachineTree::under(&parent);
+            stand_in(&tree);
+            fail_the_parents_dacl_write(true);
+            let took = take_machine_parent(&tree.config());
+            assert!(
+                the_parents_dacl_write_fails().is_none(),
+                "the take reached its DACL write"
+            );
+            assert!(
+                matches!(&took, Err(Untaken::Failed(why)) if why.contains("taking it for Administrators")),
+                "a warning: {took:?}"
+            );
+            let taken = sddl(&parent);
+            assert!(
+                same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                "{taken}"
+            );
+        }
+
         /// FR-145 P3b-3 — Setup's take of a parent another account made, below
         /// a `%ProgramData%` that hands the creator of what is made in it full
         /// control (its CREATOR OWNER entry), when the take's owner write
