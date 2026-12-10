@@ -113,7 +113,7 @@ the managed-role reconcile: `docs/permissions.md`. The rules that bind new code:
   only for an address with an account. Detaching just the mail is not enough, because
   a known address also costs more Mongo round trips.
 - **Agent tokens are status-checked on every use** via
-  `crates/api/src/extractors/agent.rs::AuthAgent`. ⚠️ A lookup **failure is 500, not
+  `crates/modules/fleet/src/auth_agent.rs::AuthAgent`. ⚠️ A lookup **failure is 500, not
   401** — a Mongo blip must not tell a healthy fleet its credentials were revoked,
   turning a database wobble into an enrollment storm. ⚠️ **Deletion wins over
   status**: an Online-looking tombstone still refuses.
