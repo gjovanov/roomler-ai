@@ -1,8 +1,6 @@
 # Roomler — the mission, and the model tier this work requires
 
-**Read this block first, on every task. It is prefixed to every prompt on purpose.**
-
-> This page holds the block in full, word for word as `CLAUDE.md` carried it until 2026-12-10. `CLAUDE.md` now opens with it in short and points here, so every session and every subagent still reads it first. The operator's user-level CLAUDE.md mirrors §1–§3, so a change to them is made in all three places.
+> This page holds the block in full, word for word as `CLAUDE.md` carried it until 2026-12-10, but for its first line ("Read this block first, on every task. It is prefixed to every prompt on purpose."), which is true of `CLAUDE.md` only and stays there. `CLAUDE.md` now opens with the block in short and points here, so every session and every subagent still reads it first. The operator's user-level CLAUDE.md mirrors §1–§3, so a change to them is made in all three places.
 
 ## 1. What Roomler is
 

@@ -213,7 +213,8 @@ roomler peers
 ⚠️ An exec sweep is a **biased sample** — it only reaches devices that are
 online. Query the server for the denominator.
 ⚠️ `roomler exec` on a host that restarts its own service answers "no answer
-within 45 s" — the command ran.
+from the device within 45s" (the timeout, 30 s by default, plus 15 s of grace;
+80s where the device's exec consent mode is not `auto`) — the command ran.
 
 ## 6 · The wizard ships in lockstep (FR-84 S1)
 

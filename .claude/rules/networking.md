@@ -53,7 +53,8 @@ Six commitments follow. All are load-bearing in the code today; don't regress th
    ACLs, and an agent-local gate that survives a compromised server. Every
    decision audited.
 6. **Field-validated, not CI-validated.** Proven on the real fleet across the
-   topologies above via `roomler exec` after every roll. **CI green ≠ done.**
+   topologies of the acceptance bar (`CLAUDE.md` §2) via `roomler exec` after every
+   roll. **CI green ≠ done.**
 
 ### Networking
 
@@ -206,8 +207,10 @@ decide what SYSTEM runs; `docs/fleet-rpc.md` § Privilege.
 `AgentCaps.rpc` containing `exec` (412 otherwise) — pushing to a pre-feature agent
 would hang the caller until its deadline.
 ⚠️ `roomler exec` **re-splits argv**: Windows targets need ONE quoted argument, and
-`;` never `&&`. On a host that restarts its own service it answers "no answer within
-45 s" — the command ran.
+`;` never `&&`. On a host that restarts its own service it answers "no answer from the
+device within 45s" (the timeout, 30 s by default, plus 15 s of grace, `RESULT_GRACE`;
+80s where the device's exec consent mode is not `auto`, which adds `CONSENT_GRACE`'s
+35 s; `crates/modules/fleet/src/agent_exec.rs`) — the command ran.
 
 **Remote configuration** (`docs/remote-config.md`) — the design constraint is **make
 the device remotely configurable without making it server-configurable**.

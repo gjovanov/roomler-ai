@@ -1917,26 +1917,29 @@ things, and `DaoError` now says which:
 A `500` is not covered: `ApiError::Internal(msg)` still sends `msg` to the client
 (§9).
 
-### Security headers and CSP (`files/nginx-pod.conf`)
+### Security headers and CSP (`files/security-headers.conf`)
 
 `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`,
-`Permissions-Policy`; HSTS + CSP added 2026-07-28.
+`Permissions-Policy`; HSTS + CSP added 2026-07-28. They are one file,
+`files/security-headers.conf`, which `files/nginx-pod.conf` and `files/nginx-blog.conf`
+include at server level (FR-91); an `add_header` in a location drops all of them there.
 
 **The CSP allowlist is load-bearing and non-obvious** (corrected 2026-07-29, #252):
 
 ```
-script-src  'self' https://purestat.ai
-connect-src 'self' wss: https: http://127.0.0.1:* http://localhost:*
+script-src  'self' 'wasm-unsafe-eval' https://purestat.ai
+connect-src 'self' wss: https: http://127.0.0.1:<port> http://localhost:<port>, for each probe port
 ```
 
 | Entry | Why it must stay |
 |---|---|
 | `https://purestat.ai` | the site's own analytics, loaded in `index.html` |
-| `http://127.0.0.1:*` / `http://localhost:*` | **required**: the remote-control viewer probes the local agent's loopback-TURN relay (`http://127.0.0.1:4798x/rc-local-turn`) and clipboard bridge (`rc-clipboard`, port bases 41989 + 47989) |
+| `'wasm-unsafe-eval'` | the `/connect` page's OPAQUE client is WebAssembly, which a browser refuses to compile under a `script-src` without it (FR-52 P4e). It permits compiling WebAssembly and nothing else; never `'unsafe-eval'`, which re-opens JS `eval` (`the_deployed_csp_compiles_webassembly_and_nothing_more`) |
+| `http://127.0.0.1:<port>` / `http://localhost:<port>` for 47989–47993 and 41989–41993 | **required**: the remote-control viewer probes the local agent's loopback-TURN relay (`/rc-local-turn`) and clipboard bridge (`/rc-clipboard`) on these two bands, `LOCAL_RELAY_PROBE_PORTS` in `ui/src/composables/useRemoteControl.ts`, which mirror `PROBE_PORT`, `PROBE_PORT_FALLBACK` and `PROBE_PORT_BAND` in `agents/roomlerd/src/rc_local_turn.rs`. ⚠️ Enumerated, never `:*`: a wildcard lets any XSS on the origin port-scan the user's whole loopback, and `the_deployed_csp_permits_every_port_we_serve_on` fails on it. A missed port is silent: the probe times out and the viewer falls back to the far coturn |
 
-⚠️ The initial CSP (#242) omitted both and broke analytics + the RC loopback-relay
-path **in prod** — the CSP validation had only exercised dashboard / auth /
-websocket, never the RC viewer.
+⚠️ The initial CSP (#242) omitted the analytics and loopback entries and broke
+analytics + the RC loopback-relay path **in prod** — the CSP validation had only
+exercised dashboard / auth / websocket, never the RC viewer.
 ⚠️ **When touching CSP, re-scan `ui/` for external *and* loopback endpoints**
 (`grep -rhoE "https?://…"`) and exercise the remote-control page, not just the
 main SPA.

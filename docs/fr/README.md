@@ -13,7 +13,7 @@ registry.**
 Every substantial feature or multi-step program — a new capability, a performance
 arc, a protocol change, anything bigger than a one-PR fix — gets a **Functional
 Requirement** tracked in GitHub. **Creating the FR is a step of the PLAN**, not a
-write-up filed afterwards. Registry and protocol: **`docs/fr/README.md`**; the
+write-up filed afterwards. Registry and protocol: **this file**; the
 measurements behind each step: `.claude/rules/fr-workflow.md`.
 
 0. **Open the issue BEFORE you implement.** It is the only collision guard that works

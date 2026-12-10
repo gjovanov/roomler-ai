@@ -222,7 +222,7 @@ alone has missed these before.
 | `networking.md` | agent, tunnel/DERP crates, network + fleet modules | pillar 2's six commitments, leases, exit nodes, multi-org, peer relays, SSH, fleet RPC, remote config |
 | `remote-desktop.md` | agent, companion, remote_control, remote module, RC UI | the `rc:*` wire, `RpcCap` verbs, encoders, consent |
 | `modular-monolith.md` | core, modules, api, composition baseline | the module DAG, hooks, composition gate, profiles, `State<Core>` |
-| `security.md` | server + UI code | the baseline below, with the reasoning |
+| `security.md` | server + UI code, the CSP and the nginx configs | the baseline below, with the reasoning |
 | `testing.md` | `crates/tests`, `ui/e2e` | the lane's assertions and skips, the E2E rig |
 | `fr-workflow.md` | `docs/fr/` | the FR protocol with its measurements |
 | `installers.md` | wizard, packaging | installer proxies, UAC, retired wizards |
@@ -239,7 +239,9 @@ These bind with no code open, fleet debugging included:
   is socket exhaustion, **not** a DNS-server problem (`docs/tunnels.md`).
 - ⚠️ **`roomler exec` re-splits argv.** A Windows target needs ONE quoted argument,
   and `;` never `&&`. On a host that restarts its own service it answers "no answer
-  within 45 s", but the command ran.
+  from the device within 45s" (the timeout, 30 s by default, plus 15 s of grace; 80s
+  where the device's exec consent mode is not `auto`, which adds 35 s), but the
+  command ran.
 - ⚠️ **Linux root daemons resolve `/etc/roomler/config.toml`**, and `systemctl
   is-active` reads *inactive* while such a host is perfectly healthy (the live daemon
   is an unmanaged orphan). Check `pgrep -x roomlerd` and `roomler peers`, and never
@@ -261,7 +263,9 @@ allow-lists trust the download.
 
 The rules that bind new code. The reasoning behind each is in
 **[`docs/security-baseline.md`](security-baseline.md)** and in
-`.claude/rules/security.md`, which loads with server or UI code. Permission bits:
+`.claude/rules/security.md`, which loads by itself when a session reads or edits server
+or UI code, the CSP or an nginx config inside the folder it started in
+([The instruction files](#the-instruction-files)). Permission bits:
 `docs/permissions.md`.
 
 - **`is_member(tid)` is NOT authorization for anything keyed by id.** Resolve the
@@ -281,8 +285,10 @@ The rules that bind new code. The reasoning behind each is in
 - **Push endpoints are SSRF-validated** at subscribe time. **Uploads are sniffed**,
   never trusted. The **message-HTML allowlist** (`useMarkdown.ts`) is the only XSS
   boundary for message content.
-- **The CSP allows `http://127.0.0.1:*` on purpose** for the RC viewer's loopback
-  probes. Exercise the remote-control page when touching CSP.
+- **The CSP lists each loopback origin the RC viewer probes**, port by port
+  (`http://127.0.0.1:<port>`, `http://localhost:<port>`), never `:*`, which a test in
+  `agents/roomlerd/src/rc_local_turn.rs` refuses. Exercise the remote-control page when
+  touching CSP.
 - **Publishing identity is an allowlist.** The repo is public, so an author email or a
   GitHub login leaks *who*. `gh auth switch` is global; use `scripts/gh-scoped-config.sh`.
 - Prod refuses the default JWT secret, cookies are `Secure`, CORS defaults to the
