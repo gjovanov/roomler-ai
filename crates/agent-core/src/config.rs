@@ -5736,8 +5736,10 @@ fn make_machine_parent(parent: &std::path::Path) -> std::result::Result<(), Stri
 /// not a plain folder. `Ok(false)` at any other path, when there was nothing to
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 ///
-/// FR-145 P3b-3 — a take that wrote the parent's owner but not its DACL
-/// (`machine_tree::NotTaken::OwnerOnly`) is [`Untaken::Stopped`]:
+/// FR-145 P3b-3 — a take that wrote the parent's owner but not its DACL,
+/// where the account that owned it is not an administrator and the DACL the
+/// parent is left with still gives it an entry, its own or inherited
+/// (`machine_tree::NotTaken::OwnerOnly`), is [`Untaken::Stopped`]:
 /// Administrators own the parent, so the look before the token passes it,
 /// but the account that owned it keeps the rights its entries give it there.
 /// The save after the enroll takes nothing from an inherited entry, and the

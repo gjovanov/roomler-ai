@@ -1457,15 +1457,18 @@ pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
     /// Administrators own the parent, but the DACL write that follows the
-    /// owner's failed, and the DACL still reads as it did before that write
-    /// (or could not be read again): the account that owned it keeps the
-    /// rights its entries give it there, inherited ones included. Nothing
-    /// after the take takes an inherited one away, so the machine tree's
-    /// check refuses the parent.
+    /// owner's failed, and the DACL the parent is left with still gives the
+    /// account that owned it, not an administrator, an entry, its own or
+    /// inherited (or could not be read again): that account keeps the rights
+    /// its entries give it there, inherited ones included. Nothing after the
+    /// take takes an inherited one away, so the machine tree's check refuses
+    /// the parent.
     OwnerOnly(String),
-    /// Anything else: nothing was written, or the DACL was written although
-    /// its write answered an error (as when only a hand-down below the parent
-    /// failed), which leaves the parent as a take that finished leaves it.
+    /// Anything else: nothing was written; or the DACL write failed, and the
+    /// DACL the parent is left with gives the account that owned it no entry,
+    /// or that account is an administrator. A DACL written although its write
+    /// answered an error (as when only a hand-down below the parent failed)
+    /// leaves the parent as a take that finished leaves it.
     Other(String),
 }
 
@@ -1487,11 +1490,15 @@ impl std::fmt::Display for NotTaken {
 /// FR-145 P3b-3 — the owner and the DACL are two writes on the one handle,
 /// the owner first: a write that inherits derives what the parent inherits
 /// for the owner at that moment (`%ProgramData%`'s CREATOR OWNER entry). A
-/// DACL write that fails after the owner's is told apart by the DACL read
-/// through that handle before and after it: unchanged, or unreadable, is
-/// [`NotTaken::OwnerOnly`]; changed, the DACL was written, and the take
-/// answers [`NotTaken::Other`] with the DACL the save's to keep, as when it
-/// finishes.
+/// DACL write that fails after the owner's is judged by the DACL the parent
+/// is left with: as read through that handle after it, or, where the save's
+/// close holds the parent and the write changed nothing, the DACL as found,
+/// which the close writes back. Where the owner as found is not an
+/// administrator and that DACL still gives it an entry, its own or inherited,
+/// or cannot be read ([`gives_an_entry`]): [`NotTaken::OwnerOnly`]. Otherwise
+/// [`NotTaken::Other`], a warning, as for an administrator's own account
+/// before P3b-3. A DACL the write changed is the save's to keep
+/// (`Closed::wrote`), as when the take finishes.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_parent_under(
     tree: &MachineTree,
@@ -1541,14 +1548,39 @@ pub(crate) fn adopt_machine_parent_under(
             (&before, &now),
             (Some(before), Some(now)) if before.dacl != now.dacl || before.protected != now.protected
         );
-        if !written {
+        if written {
+            closed.wrote(Closes::Parent);
+        }
+        // The DACL the parent is left with: as the write left it, or, where
+        // the save's close holds the parent and the write changed nothing,
+        // as found, which the close writes back.
+        let left = match (written, closed.found(Closes::Parent)) {
+            (false, Some(found)) => Some(found),
+            _ => now.as_ref(),
+        };
+        if !win::is_administrator(&sd.owner) && gives_an_entry(left, &sd.owner) {
             return Err(NotTaken::OwnerOnly(taking(e)));
         }
-        closed.wrote(Closes::Parent);
         return Err(NotTaken::Other(taking(e)));
     }
     closed.wrote(Closes::Parent);
     Ok(true)
+}
+
+/// FR-145 P3b-3 — whether `sd`, the owner and DACL a take of the parent whose
+/// DACL write failed leaves on it ([`adopt_machine_parent_under`]), gives
+/// `account`, the owner as found, an entry: its own or an inherited one (an
+/// entry derived from CREATOR OWNER names that account too), compared as SIDs
+/// ([`win::same_sid`]). A deny gives nothing. A DACL that could not be read,
+/// and a NULL DACL, count as one.
+#[cfg(windows)]
+fn gives_an_entry(sd: Option<&Sd>, account: &str) -> bool {
+    match sd.map(|sd| sd.dacl.as_deref()) {
+        None | Some(None) => true,
+        Some(Some(aces)) => aces
+            .iter()
+            .any(|ace| ace.kind != ACE_DENY && win::same_sid(&ace.sid, account)),
+    }
 }
 
 /// The DACL write of a take of the parent ([`adopt_machine_parent_under`]),
@@ -2810,8 +2842,9 @@ mod win {
     /// string or one of SDDL's aliases for one (`BA`, `SY`, `LA`, …), each
     /// turned by the system (`ConvertStringSidToSidW`, then
     /// `ConvertSidToStringSidW`). `None` for text that names no SID. The
-    /// tests' helpers (`test_support::sid`) read accounts through it.
-    #[cfg(any(test, feature = "test-fixtures"))]
+    /// take's judgment of what a failed DACL write left on the parent
+    /// (`gives_an_entry`, through [`same_sid`]) and the tests' helpers
+    /// (`test_support::sid`) read accounts through it.
     pub(super) fn sid_in_full(text: &str) -> Option<String> {
         let wide_sid = wide(text);
         let mut psid: PSID = std::ptr::null_mut();
@@ -2829,7 +2862,6 @@ mod win {
     /// FR-145 P3b-3 — whether `a` and `b`, each a SID string or an SDDL alias,
     /// name one SID: compared as SIDs, never as spellings. `false` where
     /// either names none.
-    #[cfg(any(test, feature = "test-fixtures"))]
     pub(super) fn same_sid(a: &str, b: &str) -> bool {
         matches!((sid_in_full(a), sid_in_full(b)), (Some(a), Some(b)) if a == b)
     }
