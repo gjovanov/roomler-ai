@@ -248,7 +248,7 @@ every one of them live. This once consumed the entire ephemeral port range and
 unresolvable, IPs fine — is socket exhaustion, **not** a DNS-server problem. Full
 note, with the diagnostic one-liner: `docs/tunnels.md`.
 
-**Overlay ACL** (the open Known Issue in CLAUDE.md, with its invariant):
+**Overlay ACL** (the open Known Issue in `docs/known-issues.md`, with its invariant):
 
 - **[LOW]** [2026-08-03] Overlay ACL is feature-complete but **not field-proven
   under `enforce`**. ⚠️ `ingress_rules` is `Option`: `None` = no ACL compiled (fall

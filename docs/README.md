@@ -79,6 +79,8 @@ flowchart TB
 
 | Doc | What it covers |
 |---|---|
+| [mission.md](mission.md) | What Roomler is, the acceptance bar ("it just works" on the hosts, networks, platforms and sessions people actually have) and the model tier this work requires, in full; `CLAUDE.md` opens with its short form |
+| [development.md](development.md) | The engineering quick reference that stood in `CLAUDE.md` until 2026-12-10: the three pillars and their two invariants, the commands, the code layout, how to run each suite, the environment, deployment in short, the table of path-scoped rules and the security baseline in a line each |
 | [use-cases.md](use-cases.md) | Scenario walkthroughs across all three pillars in plain language, plus the permission model |
 | [self-hosting.md](self-hosting.md) | Running the whole product yourself — one compose file, TLS termination, the conference media-port caveat, upgrades and backups |
 | [compare/](compare/README.md) | Head-to-head against Tailscale, RustDesk, TeamViewer, MeshCentral, NetBird and StarDesk — each page naming what the other product does better, first |
@@ -175,6 +177,7 @@ same accounts and server.*
 | [permissions.md](permissions.md) | The `u64` bit catalogue and the `ADMINISTRATOR` bypass; **which roles a member holds**: only the org's own `roles` rows count, read where each gate decides (the mask, the tunnel forward, the overlay ACL, the remote-control, SSH and exec allow-lists), written only from the org for every caller, and taken from their holders when deleted; the five system-managed roles, seeded from ONE table and **reconciled** to it at boot so a permission bit reaches orgs that already exist (FR-82 — 63 of 72 prod orgs were frozen at their creation-day masks); the splits that are deliberately not implied (`MANAGE_AGENTS` ⇏ `EXEC_DEVICE` ⇏ `SSH_DEVICE`); and what a `403` means — **a permission refusal is not a logout**, only `not_a_member` navigates, and an unclassified 403 does nothing |
 | [security-baseline.md](security-baseline.md) | The server and web security controls and **why each is shaped the way it is**: identity and session handling, the email-ownership invariant that closes the nOAuth class, object-level tenant scoping (`is_member` is not an authorization check), the device plane (the remote-desktop transport hardening, a device that reaches its server over TLS whatever its config says, the session-policy floor no server can lift, the session limits, where FR-101's audit rows are written, and FR-145's rule that SYSTEM acts below the Windows machine folder only by handle through `machine_tree::HeldPath`: the walk, the two seals, what SYSTEM does with what it finds where it writes, every site that writes there, and the test that fails on a new write there by path), SSRF/CORS/CSP and the loopback origins the remote-desktop viewer needs, content sniffing and the message-HTML allowlist, the four-layer publishing-identity allowlist, and the open gaps |
 | [data-model.md](data-model.md) | Every MongoDB collection with ER diagrams, indexes, TTLs |
+| [known-issues.md](known-issues.md) | The open known issues, each with its date and severity; fixed ones live in `git log` and the docs |
 
 ## 🧭 How the work is run
 

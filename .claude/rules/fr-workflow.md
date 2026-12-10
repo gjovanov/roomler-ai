@@ -8,7 +8,7 @@ paths:
 # The FR workflow in full — the measurements behind each step
 
 <!-- Moved verbatim from CLAUDE.md on 2026-10-28, when that file had grown to 58 KB and was
-     loaded on every prompt and into every subagent. CLAUDE.md keeps the six steps. This file loads only when Claude reads
+     loaded on every prompt and into every subagent. docs/fr/README.md keeps the six steps, and CLAUDE.md a line on opening an FR and one on closing it. This file loads only when Claude reads
      or edits a file matching `paths:` (Claude Code path-scoped rules). Keep it under 40,000
      characters: from Claude Code 2.1.309 an on-demand file is cut there. Block HTML comments like
      this one are stripped before the model sees the file. -->

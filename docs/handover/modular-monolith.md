@@ -22,7 +22,7 @@ calls for `collab`, remote desktop for `remote`, the overlay mesh for `mesh`, bo
 3. `docs/fr/FR-61-vmtest-matrix.md` — the VM harness, its cell/verdict shape, and its field log.
 4. The **`vmtest` skill** (local, gitignored — it carries fleet specifics). It is the working
    system you are extending; read its *Traps* section before writing any code.
-5. `CLAUDE.md` → "Functional Requirements (FR) workflow" — the claim rules (§P0 below).
+5. `docs/fr/README.md` → "Functional Requirements (FR) workflow" — the claim rules (§P0 below).
 
 ---
 
