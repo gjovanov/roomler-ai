@@ -5834,9 +5834,10 @@ pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Resu
 /// open it either. The save after the enroll would refuse each
 /// of them. An absent machine folder is no stop: the save makes it, sealed. Any
 /// other refusal is [`Untaken::Failed`]. Setup runs it whatever its takes and
-/// its seal answered. A link made after it looked costs the token, and the
-/// save's own hold refuses it: nothing goes through it. At any other path, and
-/// with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+/// its seal answered. Any change made to the tree after it looked still costs
+/// the token: the save's own hold, its repair or the service's check then
+/// refuses what changed or seals it, and nothing is written through it. At any
+/// other path, and with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
 ///
 /// FR-145 P3b-3 — the same at `%ProgramData%` itself, where the save's walk
 /// starts (`HeldPath::base`): a link, an entry that is not a folder, or one

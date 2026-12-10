@@ -508,9 +508,10 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// (its take failed, or `ROOMLERD_MACHINE_TREE_REPAIR=0` turned it off), stops
 /// the install the same way: the save after the enroll would refuse it. So
 /// does (FR-145 P3b-3) a link, an entry that is not a folder, or one that ends
-/// elsewhere at `%ProgramData%` itself, in words that name no command. A link
-/// made after the look costs the token, and the save's own hold then refuses
-/// it.
+/// elsewhere at `%ProgramData%` itself, in words that name no command. Any
+/// change made to the tree after the look still costs the token: the save's
+/// own hold, its repair or the service's check then refuses what changed or
+/// seals it, and nothing is written through it.
 #[cfg(target_os = "windows")]
 pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
     let mut warnings = match roomlerd::config::take_machine_parent(config_path) {
