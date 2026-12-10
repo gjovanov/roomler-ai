@@ -582,9 +582,62 @@ fn open_by_walk(
     kind: win::Kind,
     write: bool,
 ) -> Result<Option<win::Entry>, String> {
+    open_walked(
+        base,
+        path,
+        kind,
+        if write { Asks::Write } else { Asks::Read },
+    )
+}
+
+/// FR-145 P3b-3 — the open of every take of the parent and of the machine
+/// folder ([`adopt_machine_parent_under`], [`adopt_machine_folder_unless`]:
+/// Setup's before the token, and the save's after it), and of the close of a
+/// save that takes ([`close_and_keep_aside_for_a_take`]): [`open_by_walk`] for
+/// writing, and where the system refuses this process the rights to change
+/// the entry's owner and DACL (`ERROR_ACCESS_DENIED`), the same name opened
+/// again below the same held folder with backup intent, while the right to
+/// restore files and directories is in effect on this thread alone, for that
+/// one open alone (`HeldPath::open_any_below_to_take`): an elevated
+/// administrator may take an entry whose DACL keeps Administrators out. That
+/// open is as the first: as itself, never through a link, its final path
+/// checked, and its kind judged here. It is never asked where the first open
+/// works, nor for an entry that is not there, a link, or one that ends
+/// elsewhere, so a tree that gives Administrators what a take needs never
+/// asks it. Where the right cannot be had, the entry is opened to be read, as
+/// [`open_by_walk`] opens it, and the take answers as before. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, [`win::open`]: no folder is held there, and
+/// the second open is never tried. The service's own repair and saves never
+/// take, and never ask it.
+#[cfg(windows)]
+fn open_to_take(base: &Path, path: &Path, kind: win::Kind) -> Result<Option<win::Entry>, String> {
+    open_walked(base, path, kind, Asks::Take)
+}
+
+/// What [`open_walked`] asks of the entry it opens.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// Its owner and DACL, to be read.
+    Read,
+    /// The rights to change them too, where this process has them.
+    Write,
+    /// [`Asks::Write`], with the take's second open where the system refuses
+    /// them ([`open_to_take`]).
+    Take,
+}
+
+/// [`open_by_walk`] and [`open_to_take`].
+#[cfg(windows)]
+fn open_walked(
+    base: &Path,
+    path: &Path,
+    kind: win::Kind,
+    asks: Asks,
+) -> Result<Option<win::Entry>, String> {
     use held::Below;
     if !held_switch_on("machine tree") {
-        return win::open(path, kind, false, write);
+        return win::open(path, kind, false, asks != Asks::Read);
     }
     // A name that is not valid Unicode refuses the path, as HeldPath's walks do.
     let names: Option<Vec<&str>> = crate::appdirs::names_below(path, base)
@@ -621,7 +674,19 @@ fn open_by_walk(
     const READ_CONTROL: u32 = 0x2_0000;
     const WRITE_DAC: u32 = 0x4_0000;
     const WRITE_OWNER: u32 = 0x8_0000;
-    let (file, writable) = match write.then(|| open(READ_CONTROL | WRITE_DAC | WRITE_OWNER)) {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const WRITE: u32 = READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+    let written = match asks {
+        Asks::Read => None,
+        Asks::Write => Some(folder.open_any_below(last, WRITE)),
+        Asks::Take => Some(match folder.open_any_below(last, WRITE) {
+            Err(Below::Failed(e)) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                folder.open_any_below_to_take(last, WRITE)
+            }
+            first => first,
+        }),
+    };
+    let (file, writable) = match written {
         Some(Ok(Some(file))) => (file, true),
         _ => match open(READ_CONTROL)? {
             Some(file) => (file, false),
@@ -1288,7 +1353,10 @@ fn key_files(keys: &Path) -> Vec<PathBuf> {
 /// plain folder only: anything else is an `Err` naming it, and is never taken
 /// over. `Ok(true)` when it was taken; `Ok(false)` when it is not there, or
 /// SYSTEM or Administrators own it. The daemon never calls this: its own saves
-/// and repairs take nothing over.
+/// and repairs take nothing over. FR-145 P3b-3 — opened as every take opens
+/// the entry it takes ([`open_to_take`]), so a folder whose DACL keeps
+/// Administrators out is taken too, where the right to restore files and
+/// directories may be had.
 #[cfg(windows)]
 pub fn adopt_machine_folder(tree: &MachineTree) -> Result<bool, String> {
     adopt_machine_folder_under(tree, &Closed::nothing())
@@ -1330,7 +1398,7 @@ fn adopt_machine_folder_unless(
     left: fn(&str) -> bool,
 ) -> Result<bool, String> {
     let folder = tree.folder();
-    let Some(entry) = open_by_walk(tree.program_data(), folder, win::Kind::Dir, true)? else {
+    let Some(entry) = open_to_take(tree.program_data(), folder, win::Kind::Dir)? else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Folder) {
@@ -1376,7 +1444,8 @@ fn adopt_machine_folder_unless(
 /// no right in it. A plain folder only: anything else is an `Err` naming it,
 /// and is never taken over. `Ok(true)` when it was taken; `Ok(false)` when it
 /// is not there, or SYSTEM or Administrators own it. The daemon never calls
-/// this.
+/// this. FR-145 P3b-3 — opened as every take opens the entry it takes
+/// ([`open_to_take`]).
 #[cfg(windows)]
 pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
     adopt_machine_parent_under(tree, &Closed::nothing()).map_err(|e| e.to_string())
@@ -1430,7 +1499,7 @@ pub(crate) fn adopt_machine_parent_under(
 ) -> Result<bool, NotTaken> {
     let parent = tree.parent();
     let Some(entry) =
-        open_by_walk(tree.program_data(), parent, win::Kind::Dir, true).map_err(NotTaken::Other)?
+        open_to_take(tree.program_data(), parent, win::Kind::Dir).map_err(NotTaken::Other)?
     else {
         return Ok(false);
     };
@@ -4083,6 +4152,36 @@ pub mod test_support {
         }
     }
 
+    /// Whether a [`refuse_the_restore`] answer lives on this thread: the
+    /// take's privileged open (`held::restoring`) is refused there.
+    #[cfg(test)]
+    pub(crate) fn the_restore_is_refused() -> bool {
+        RESTORE_REFUSED.with(std::cell::Cell::get)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// How many times a take on this thread asked for the right to
+        /// restore files and directories ([`restores_asked`]).
+        static RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// FR-145 P3b-3 — what `f` returns, and how many times a take on this
+    /// thread asked for the right to restore files and directories while `f`
+    /// ran (`held::restoring`, refused or not).
+    #[cfg(test)]
+    pub fn restores_asked<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = RESTORES.with(std::cell::Cell::get);
+        let out = f();
+        (out, RESTORES.with(std::cell::Cell::get) - before)
+    }
+
+    /// One ask, for [`restores_asked`].
+    #[cfg(test)]
+    pub(crate) fn count_a_restore() {
+        RESTORES.with(|it| it.set(it.get() + 1));
+    }
+
     #[cfg(test)]
     thread_local! {
         /// The path [`opens_of`] counts the opens of on this thread, and its count.
@@ -4576,25 +4675,96 @@ pub(crate) fn close_and_keep_aside(
     outgoing: Outgoing<'_>,
     switches: Switches,
 ) -> Result<Closed, String> {
+    close_and_keep_aside_with(tree, outgoing, switches, Asks::Write)
+}
+
+/// FR-145 P3b-3 — [`close_and_keep_aside`] in a save that takes the parent or
+/// the machine folder (Setup's takes before the token, and the take of the
+/// save after it): the two are opened as the take opens them
+/// ([`open_to_take`]), so that one whose DACL keeps Administrators out is
+/// closed, and what it holds judged as found, before the take gives it to
+/// Administrators: no take skips the keep-aside that a folder Administrators
+/// may open gets. Where the walk to the machine folder is refused, as below a
+/// parent that keeps Administrators out, the parent is closed first, as
+/// found, and the walk tried once more, so that what the machine folder
+/// holds is judged against the parent as found. `peer-auth\` is opened as
+/// before. The service's own saves, and Setup's seal of the parent, never
+/// take, and open as before.
+#[cfg(windows)]
+pub(crate) fn close_and_keep_aside_for_a_take(
+    tree: &MachineTree,
+    outgoing: Outgoing<'_>,
+    switches: Switches,
+) -> Result<Closed, String> {
+    close_and_keep_aside_with(tree, outgoing, switches, Asks::Take)
+}
+
+/// [`close_and_keep_aside`] and [`close_and_keep_aside_for_a_take`]: `opens`
+/// is how the parent and the machine folder are opened.
+#[cfg(windows)]
+fn close_and_keep_aside_with(
+    tree: &MachineTree,
+    outgoing: Outgoing<'_>,
+    switches: Switches,
+    opens: Asks,
+) -> Result<Closed, String> {
     if !switches.repair {
         return Ok(Closed::nothing());
     }
     let base = tree.program_data();
-    let Ok(Some(parent)) = open_by_walk(base, tree.parent(), win::Kind::Dir, true) else {
+    let Ok(Some(parent)) = open_walked(base, tree.parent(), win::Kind::Dir, opens) else {
         return Ok(Closed::nothing());
     };
-    let Ok(Some(folder)) = open_by_walk(base, tree.folder(), win::Kind::Dir, true) else {
-        return Ok(Closed::nothing());
-    };
-    if !folder.writable {
-        return Ok(Closed::nothing());
-    }
-    let keys_path = tree.keys();
     let read = |path: &Path, entry: &win::Entry| {
         win::read_found(&entry.file)
             .map_err(|e| format!("{}: reading its security: {e}", path.display()))
     };
     let parent_found = read(tree.parent(), &parent);
+    // An entry whose security could not be read is not closed: the judgment
+    // below refuses it, and what it holds is kept aside.
+    let open_as_found = |found: &Result<(Sd, String), String>, path: &Path, counts: u32| {
+        found.as_ref().is_ok_and(|(sd, _)| {
+            closed_as_found(
+                sd,
+                counts,
+                &path.display().to_string(),
+                win::is_administrator,
+            )
+            .is_err()
+        })
+    };
+    let mut closed = Closed::nothing();
+    // Dropped on every way out below that answers nothing closed, `closed`
+    // writes back what it holds as found.
+    let (parent, folder) = match open_walked(base, tree.folder(), win::Kind::Dir, opens) {
+        Ok(Some(folder)) => (Some(parent), folder),
+        // FR-145 P3b-3 — a take's close where the walk to the machine folder
+        // is refused, as below a parent whose DACL keeps Administrators out,
+        // which the take's open opened: the parent is closed first, from its
+        // owner and DACL as found, and the walk tried once more. The parent's
+        // judgment, and so the chain from it to what the machine folder
+        // holds, is never skipped because Administrators could not walk
+        // through it before its take.
+        Err(_)
+            if opens == Asks::Take
+                && parent.writable
+                && open_as_found(&parent_found, tree.parent(), REPLACE) =>
+        {
+            let Ok(found) = parent_found.clone() else {
+                return Ok(Closed::nothing());
+            };
+            closed.close(Closes::Parent, tree.parent(), parent, found)?;
+            match open_walked(base, tree.folder(), win::Kind::Dir, opens) {
+                Ok(Some(folder)) => (None, folder),
+                _ => return Ok(Closed::nothing()),
+            }
+        }
+        _ => return Ok(Closed::nothing()),
+    };
+    if !folder.writable {
+        return Ok(Closed::nothing());
+    }
+    let keys_path = tree.keys();
     let folder_found = read(tree.folder(), &folder);
     let (keys_found, keys) = match open_by_walk(base, &keys_path, win::Kind::Dir, true) {
         Ok(None) => (KeysFound::Absent, None),
@@ -4612,27 +4782,15 @@ pub(crate) fn close_and_keep_aside(
         KeysFound::Found(found) => Some(sd_of(found)),
         KeysFound::Absent | KeysFound::Refused(_) => None,
     };
-    let mut closed = Closed::nothing();
     let inherits = |sd: Option<&Sd>| sd.is_some_and(|sd| !sd.protected);
     closed.inherits = [
         inherits(parent_sd.as_ref().ok()),
         inherits(folder_sd.as_ref().ok()),
         inherits(keys_sd.as_ref().and_then(|sd| sd.as_ref().ok())),
     ];
-    // An entry whose security could not be read is not closed: the judgment
-    // below refuses it, and what it holds is kept aside.
-    let open_as_found = |found: &Result<(Sd, String), String>, path: &Path, counts: u32| {
-        found.as_ref().is_ok_and(|(sd, _)| {
-            closed_as_found(
-                sd,
-                counts,
-                &path.display().to_string(),
-                win::is_administrator,
-            )
-            .is_err()
-        })
-    };
-    if open_as_found(&parent_found, tree.parent(), REPLACE)
+    // Closed here unless the take's close closed it above.
+    if let Some(parent) = parent
+        && open_as_found(&parent_found, tree.parent(), REPLACE)
         && let Ok(found) = parent_found
     {
         closed.close(Closes::Parent, tree.parent(), parent, found)?;

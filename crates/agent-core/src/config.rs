@@ -4259,7 +4259,11 @@ pub fn probe_writable(path: &std::path::Path) -> std::io::Result<()> {
 /// takes it for Administrators. What is at the parent and the machine folder
 /// once its takes and its seal have run, Setup looks at before the token
 /// ([`check_machine_folder_before_the_token`]), and it stops there where such
-/// an account still owns either. Any other refusal is an `Err` that names the
+/// an account still owns either. FR-145 P3b-3 — the same, with one INFO
+/// line, where the system refuses this process the parent or the machine
+/// folder (`ERROR_ACCESS_DENIED`): Setup's take may still open it to take it,
+/// with the right to restore files and directories, and the look stops where
+/// it may still not be opened. Any other refusal is an `Err` that names the
 /// entry and why, before anything is spent.
 #[cfg(windows)]
 fn probe_held(
@@ -4267,6 +4271,7 @@ fn probe_held(
     path: &std::path::Path,
 ) -> std::io::Result<()> {
     use crate::machine_tree::{HeldPath, Seal, Why, held::Refusal};
+    const ERROR_ACCESS_DENIED: i32 = 5;
     let refused = |r: Refusal| match r.why {
         Why::Io(_) => std::io::Error::from(r),
         _ => std::io::Error::other(r.to_string()),
@@ -4285,6 +4290,24 @@ fn probe_held(
                 "config: owned by an account that is not an administrator, so the probe goes no \
                  further; Setup takes it for Administrators before the save, and the save's own \
                  hold refuses it otherwise"
+            );
+            return Ok(());
+        }
+        // FR-145 P3b-3 — the parent or the machine folder, whose DACL keeps
+        // this process out: Setup's take, which follows, may open it with the
+        // right to restore files and directories, and the look before the
+        // token stops where it still may not.
+        Err(Refusal {
+            at,
+            why: Why::Io(e),
+        }) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+            && (at == tree.parent() || at == tree.folder()) =>
+        {
+            tracing::info!(
+                path = %at.display(), %e,
+                "config: this process may not open it, so the probe goes no further; Setup takes \
+                 it for Administrators before the save, and its look before the enroll stops \
+                 where it still may not"
             );
             return Ok(());
         }
@@ -5622,7 +5645,7 @@ fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
 /// entry of its own there.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some((tree, closed)) = machine_tree_for_a_save(path, false)? else {
+    let Some((tree, closed)) = machine_tree_for_a_take(path)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5724,8 +5747,7 @@ fn make_machine_parent(parent: &std::path::Path) -> std::result::Result<(), Stri
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
     use crate::machine_tree::NotTaken;
-    let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)?
-    else {
+    let Some((tree, closed)) = machine_tree_for_a_take(path).map_err(Untaken::Stopped)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5781,8 +5803,7 @@ pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Un
 /// folder such an account still owns.
 #[cfg(windows)]
 pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
-    let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)?
-    else {
+    let Some((tree, closed)) = machine_tree_for_a_take(path).map_err(Untaken::Stopped)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5806,7 +5827,9 @@ pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Resu
 /// words that say what was found there; so is a folder that an account other
 /// than an administrator still owns, its take having failed or been turned off
 /// (`ROOMLERD_MACHINE_TREE_REPAIR=0`), in words that say it was not taken for
-/// Administrators, and what to do. The save after the enroll would refuse each
+/// Administrators, and what to do; and so, in the same words, is one this
+/// process may still not open (`ERROR_ACCESS_DENIED`), whose take could not
+/// open it either. The save after the enroll would refuse each
 /// of them. An absent machine folder is no stop: the save makes it, sealed. Any
 /// other refusal is [`Untaken::Failed`]. Setup runs it whatever its takes and
 /// its seal answered. A link made after it looked costs the token, and the
@@ -5827,6 +5850,7 @@ pub fn check_machine_folder_before_the_token(
     path: &std::path::Path,
 ) -> std::result::Result<(), Untaken> {
     use crate::machine_tree::{HeldPath, Why};
+    const ERROR_ACCESS_DENIED: i32 = 5;
     let Some(tree) = machine_tree_of(path) else {
         return Ok(());
     };
@@ -5857,6 +5881,14 @@ pub fn check_machine_folder_before_the_token(
                  elevated prompt, move it out of {}, then run Setup again.",
                 above.display()
             )))
+        }
+        // FR-145 P3b-3 — one this process may still not open once its take
+        // had its turn: the take could not open it either (the right to
+        // restore files and directories could not be had), or
+        // `ROOMLERD_MACHINE_TREE_REPAIR=0` turned it off. The save after the
+        // enroll could not write there.
+        Err(r) if matches!(&r.why, Why::Io(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)) => {
+            Err(Untaken::Stopped(not_taken_for_administrators(&r)))
         }
         Err(r) => Err(Untaken::Failed(r.to_string())),
     }
@@ -6294,8 +6326,7 @@ fn copy_beside_the_config(
 }
 
 /// #4453 — [`machine_tree_of`] for an elevated save at `path` ([`save_with_base`],
-/// [`take_machine_folder`], [`take_machine_parent`], [`seal_machine_parent`],
-/// [`take_existing_machine_folder`]),
+/// [`seal_machine_parent`]; a save that takes: [`machine_tree_for_a_take`]),
 /// which also keeps aside what the machine folder holds that was not the
 /// machine's as found (`machine_tree::keep_aside_what_was_not_the_machines`):
 /// the copy, the key files, and the config at `path` when the save keeps
@@ -6328,6 +6359,34 @@ fn machine_tree_for_a_save(
     let closed = crate::machine_tree::close_and_keep_aside(
         &tree,
         outgoing,
+        crate::machine_tree::Switches::from_env(),
+    )?;
+    Ok(Some((tree, closed)))
+}
+
+/// FR-145 P3b-3 — [`machine_tree_for_a_save`] for a save that takes the parent
+/// or the machine folder ([`take_machine_parent`],
+/// [`take_existing_machine_folder`], [`take_machine_folder`]): its close opens
+/// the two as the take opens them
+/// (`machine_tree::close_and_keep_aside_for_a_take`), so that one whose DACL
+/// keeps Administrators out is closed, and what it holds judged as found,
+/// before the take gives it to Administrators.
+#[cfg(windows)]
+fn machine_tree_for_a_take(
+    path: &std::path::Path,
+) -> std::result::Result<
+    Option<(
+        crate::machine_tree::MachineTree,
+        crate::machine_tree::Closed,
+    )>,
+    String,
+> {
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    let closed = crate::machine_tree::close_and_keep_aside_for_a_take(
+        &tree,
+        crate::machine_tree::Outgoing::Kept,
         crate::machine_tree::Switches::from_env(),
     )?;
     Ok(Some((tree, closed)))
@@ -11171,6 +11230,93 @@ tenant_id = "tid2"
                 same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
                 "{taken}"
             );
+        }
+
+        /// FR-145 P3b-3 (T78) — a take asks for the right to restore files
+        /// and directories only where its first open is refused. Before the
+        /// token: a machine folder Guests own whose DACL gives Administrators
+        /// full control is taken with no ask; one whose DACL names neither
+        /// Administrators nor SYSTEM is taken with one, by the close that
+        /// judges it as found before the take, whose own open then works.
+        /// After the enroll: the save's take of a tree as a host with the
+        /// service and no enrollment has it asks nothing.
+        #[test]
+        fn a_take_asks_for_the_right_to_restore_only_where_its_first_open_is_refused() {
+            if !elevated_or_skip("a take's ask for the right to restore files") {
+                return;
+            }
+            for (case, dacl, asks) in [
+                (
+                    "open",
+                    "D:P(A;OICI;FA;;;BG)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
+                    0,
+                ),
+                ("kept out", "D:P(A;OICI;FA;;;BG)", 1),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                stand_in(&tree);
+                assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+                set_dacl(tree.folder(), dacl);
+                let (took, asked) = restores_asked(|| take_existing_machine_folder(&tree.config()));
+                assert_eq!(took, Ok(true), "{case}");
+                assert_eq!(asked, asks, "{case}: asked {asked} times");
+                let taken = sddl(tree.folder());
+                assert!(
+                    same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                    "{case}: {taken}"
+                );
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            let (took, asked) = restores_asked(|| take_machine_folder(&tree.config()));
+            assert!(took.is_ok(), "{took:?}");
+            assert_eq!(asked, 0, "the save's take of a waiting tree asks nothing");
+        }
+
+        /// FR-145 P3b-3 (T78) — Setup's take of a parent whose DACL keeps
+        /// Administrators out judges what the machine folder below it holds
+        /// against the parent as found, as where they may walk through it:
+        /// Guests own the parent, its protected DACL lets Administrators and
+        /// SYSTEM read it (`read`, the control) or names neither (`none`),
+        /// and it holds a machine folder Administrators own and closed, with
+        /// the config's previous copy in it. Such a parent let Guests replace
+        /// what it holds, so that copy is not the machine's: it is kept aside,
+        /// holding what it held, and the parent is taken.
+        #[test]
+        fn a_take_of_a_parent_that_keeps_administrators_out_judges_its_machine_folder() {
+            if !elevated_or_skip("a take of a parent that keeps Administrators out") {
+                return;
+            }
+            for (case, dacl) in [
+                (
+                    "read",
+                    "D:P(A;OICI;FA;;;BG)(A;OICI;0x1200a9;;;BA)(A;OICI;0x1200a9;;;SY)",
+                ),
+                ("none", "D:P(A;OICI;FA;;;BG)"),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                stand_in(&tree);
+                std::fs::write(tree.prev(), planted()).unwrap();
+                set_dacl(tree.folder(), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                assert!(icacls(tree.folder(), &["/setowner", "*S-1-5-32-544"]));
+                assert!(icacls(tree.parent(), &["/setowner", &format!("*{GUESTS}")]));
+                set_dacl(tree.parent(), dacl);
+                assert_eq!(take_machine_parent(&tree.config()), Ok(true), "{case}");
+                assert!(!tree.prev().exists(), "{case}: the copy is kept aside");
+                assert_eq!(
+                    std::fs::read_to_string(tree.folder().join(SET_ASIDE)).ok(),
+                    Some(planted()),
+                    "{case}: holding what it held"
+                );
+                let taken = sddl(tree.parent());
+                assert!(
+                    same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                    "{case}: {taken}"
+                );
+            }
         }
 
         /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
