@@ -166,7 +166,7 @@ pub(crate) trait Duplication {
     /// Give `frame` back, so that the duplication can hand out the next.
     fn give_back(&mut self, frame: Self::Frame);
     /// The first frame came: the child's step moves from `duplicate` to
-    /// `reference`, so that a death from here on names `reference`.
+    /// `reference`, so that a death or a failure from here on names it.
     fn first_came(&mut self);
     /// The time since the duplication started.
     fn elapsed(&self) -> Duration;

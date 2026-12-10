@@ -2564,7 +2564,7 @@ at each of the five opens). The arm reads the verdict for the adapter its device
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
 under this boot's key
-([`gpu_cross.rs:972-986`](../agents/roomlerd/src/system_context/gpu_cross.rs#L972-L986),
+([`gpu_cross.rs:979-993`](../agents/roomlerd/src/system_context/gpu_cross.rs#L979-L993),
 [`gpu_cross.rs:827-854`](../agents/roomlerd/src/encode/gpu_cross.rs#L827-L854)).
 
 | `copy_readback` | The verdict for the panel's adapter, under this boot's key | A native BGRA8 frame |
@@ -2707,7 +2707,7 @@ sequenceDiagram
 ([`dxgi_direct.rs:515-533`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L515-L533),
 [`cross_adapter.rs:464-516`](../agents/roomlerd/src/system_context/cross_adapter.rs#L464-L516)),
 under this boot's key, as `copy_readback`'s is
-([`gpu_cross.rs:994-1007`](../agents/roomlerd/src/system_context/gpu_cross.rs#L994-L1007),
+([`gpu_cross.rs:1001-1014`](../agents/roomlerd/src/system_context/gpu_cross.rs#L1001-L1014),
 [`gpu_cross.rs:872-891`](../agents/roomlerd/src/encode/gpu_cross.rs#L872-L891)):
 
 | `cross_adapter` | `zero_copy` at the open | Class | Any cell's `cross_adapter` verdict under this boot's key | Frames |

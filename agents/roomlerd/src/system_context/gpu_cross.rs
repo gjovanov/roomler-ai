@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | (before) | binds `WinSta0` and the input desktop, which must be `Default`; reads the pair | could not try: `desktop`, a wait, when the desktop is not `Default`; `bind` when binding failed |
 //! | `duplicate` | a D3D11 device on the panel's adapter, `DuplicateOutput`, a first frame within 5 s | could not try: `no frame in 5 s` |
-//! | `reference` | from the first frame on, within the same 5 s, frames until one can tell a copy (`encode::gpu_cross::pick`, #4921): D3D11's `CopyResource` and `Map` of each frame read, which must hold two colours, as a frame of one tells no copy from none. A later frame that only the pointer moved goes back unread | could not try, naming the frames seen |
+//! | `reference` | from the first frame on, within the same 5 s, frames until one can tell a copy (`encode::gpu_cross::pick`, #4921): D3D11's `CopyResource` and `Map` of each frame read, which must hold two colours, as a frame of one tells no copy from none. A later frame that only the pointer moved goes back unread | could not try, naming the frames seen; or the call that failed, D3D11's readback, or `AcquireNextFrame` once the duplication is lost |
 //! | `readback` | `copy_readback`: the panel adapter's COPY queue copies the frame to a READBACK buffer, after the D3D11 context's signal, and the bytes are compared | `copy_readback` refused, naming the D3D12 step. At `fence` or `fence_late` the copy may still run: no `carry`, every cell takes that refusal, and what the copy uses is kept until the child exits |
 //! | `carry` | with a second, NVIDIA adapter and NVENC cells to prove: the panel's COPY queue copies the frame into a buffer in a cross-adapter heap; the frame goes back once the CPU sees that fence; the NVIDIA adapter's COPY queue copies the buffer into a landing texture; the bytes are compared | every cell's `cross_adapter` refused, naming the step |
 //! | `encode:<cell>` | that cell, opened at even sides on the landing texture's device, takes landed frames as its GPU input and encodes two | that cell's `cross_adapter` refused |
@@ -515,6 +515,10 @@ struct Duplicated<'a> {
     device: &'a ID3D11Device,
     out: &'a Out,
     started: Instant,
+    /// The step `take`'s failures name, as `PROGRESS` names it: `duplicate`
+    /// until the first frame came, then `reference`, so that a duplication
+    /// lost mid-pick (a lock, a mode change) does not read as no frame came.
+    step: &'static str,
 }
 
 impl<'a> Duplicated<'a> {
@@ -535,6 +539,7 @@ impl<'a> Duplicated<'a> {
             device,
             out,
             started: Instant::now(),
+            step: "duplicate",
         })
     }
 }
@@ -555,13 +560,13 @@ impl pick::Duplication for Duplicated<'_> {
         match acquired {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-            Err(e) => return Err(NotTried::call("duplicate", "AcquireNextFrame", &e)),
+            Err(e) => return Err(NotTried::call(self.step, "AcquireNextFrame", &e)),
         }
         let offered = pick::Offered {
             presented: info.LastPresentTime != 0,
             accumulated: info.AccumulatedFrames,
         };
-        match surface_of(resource) {
+        match surface_of(resource, self.step) {
             Ok(surface) => Ok(Some((surface, offered))),
             Err(not) => {
                 // SAFETY: pairs with the acquire above.
@@ -584,6 +589,7 @@ impl pick::Duplication for Duplicated<'_> {
 
     fn first_came(&mut self) {
         reference_step(self.out);
+        self.step = "reference";
     }
 
     fn elapsed(&self) -> Duration {
@@ -596,16 +602,17 @@ impl pick::Duplication for Duplicated<'_> {
 }
 
 /// The texture of a frame the duplication handed out, which must be BGRA8.
-fn surface_of(resource: Option<IDXGIResource>) -> Result<Surface, NotTried> {
+/// A failure names `step`, the duplication's ([`Duplicated`]'s `step`).
+fn surface_of(resource: Option<IDXGIResource>, step: &'static str) -> Result<Surface, NotTried> {
     let texture: ID3D11Texture2D = resource
         .and_then(|r| r.cast().ok())
-        .ok_or_else(|| NotTried::at("duplicate", "the frame is not a D3D11 texture"))?;
+        .ok_or_else(|| NotTried::at(step, "the frame is not a D3D11 texture"))?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: a live texture and a valid out-param.
     unsafe { texture.GetDesc(&mut desc) };
     if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
         return Err(NotTried::at(
-            "duplicate",
+            step,
             format!("the desktop is not BGRA8 (format {})", desc.Format.0),
         ));
     }
