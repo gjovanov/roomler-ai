@@ -3754,8 +3754,8 @@ const sessionLive = computed<boolean>(
 // `AgentCaps.audio` (mirrored onto `Agent.capabilities.audio` server-
 // side and returned by GET /tenant/{id}/agent). When the list is
 // present but doesn't contain 'opus', the agent can't stream audio, so
-// we disable the toggle with an explanatory tooltip — mirroring how
-// Crystal-Clear disables on `!vp9_444Supported`. When caps haven't
+// we disable the toggle with an explanatory tooltip, as the codec picker
+// greys a cell this device lacks. When caps haven't
 // loaded yet (agent === null) we DON'T block: the toggle stays enabled
 // and the agent ignores `audio_enabled` if it can't honour it (graceful
 // no-op). An empty/absent list on an already-loaded agent means "no
@@ -4147,10 +4147,8 @@ function onRemoteLayoutPick(hkl: unknown) {
 // setter applies the full tuple through the existing setters), so this is a
 // thin binding.
 const codecChoice = rc.codecChoice
-// Per-choice availability + one-line "why". Reuses the same support flags the
-// old toggles gated on (`av1Supported`+`agentHasAv1`, `hevcSupported`,
-// `vp9_444Supported`); an unsupported choice is disabled with the reason as a
-// subtitle. `props` is spread onto the v-list-item Vuetify renders.
+// Per-choice availability + one-line "why": an unsupported choice is disabled
+// with the reason as a subtitle. `props` is spread onto the v-list-item Vuetify renders.
 // FR-77 — the validity matrix behind the two dropdowns: the agent's cells
 // (one derivation for new and old agents) crossed with what this browser
 // decodes and the decode failures remembered for this device. 4:2:0 cells stay

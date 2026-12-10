@@ -46,23 +46,7 @@ const IDENTITIES: RegExp[] = [
 const CODE_ATTRS = /^(class|style|id|ref|key|name|to|href|src|type|data-.*|.*icon)$/
 
 /** Phrases that keep the word, matched by file and exact text, each with why. */
-const ALLOWED: { file: string; text: string; why: string }[] = [
-  ...[
-    'HEVC 4:4:4: HW Rext encode on agent + HW Rext decode here',
-    'H.264 4:4:4: HW High 4:4:4 encode on agent + software decode here',
-    'VP9 4:4:4: HW profile-1 encode (vp9_qsv) on agent + software decode here',
-    'AV1: HW encode on agent + HW decode here',
-    'HEVC: HW encode on agent + HW decode here',
-    'H.264-DC: HW encode on agent + HW decode here (beats the SW-encode tier)',
-    'VP9 4:4:4: SW encode on agent - Sharper trades HW decode for full-chroma text',
-    'VP9 4:2:0: SW encode on agent (capped ≤1920) — no HW×HW codec pair available',
-    'VP9 4:2:0: SW encode on agent - this browser decodes VP9 profile 0 only',
-  ].map((text) => ({
-    file: 'composables/useRemoteControl.ts',
-    text,
-    why: "pickAutoTransport's reason: console text, only the '[rc] auto transport' console.info reads it",
-  })),
-]
+const ALLOWED: { file: string; text: string; why: string }[] = []
 
 type Hit = { file: string; line: number; text: string }
 

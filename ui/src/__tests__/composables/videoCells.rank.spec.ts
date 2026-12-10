@@ -7,27 +7,7 @@
 // (`pickRow`). The composable end to end is `useRemoteControl.rankTruthTable.spec.ts`.
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentCapabilities } from '@/stores/agents'
-import {
-  AV1_CODEC_STRING,
-  H264_DC_CODEC_CANDIDATES,
-  H264_HIGH444_CODEC_CANDIDATES,
-  HEVC_MAIN_CODEC_STRING,
-  HEVC_REXT_CODEC_STRING,
-  RANK_LEGACY_STORAGE_KEY,
-  isAv1DecodeSupported,
-  isAv1HwDecodeSupported,
-  isH264DcDecodeSupported,
-  isH264High444DecodeSupported,
-  isH264HwDecodeSupported,
-  isHevcDecodeSupported,
-  isHevcHwDecodeSupported,
-  isHevcRextDecodeSupported,
-  isVp9HwDecodeSupported,
-  isVp9_420DecodeSupported,
-  isVp9_444DecodeSupported,
-  storedRankLegacy,
-  type RcPriority,
-} from '@/composables/useRemoteControl'
+import type { RcPriority } from '@/composables/useRemoteControl'
 import {
   CELL_CHROMAS,
   CELL_CODECS,
@@ -148,18 +128,28 @@ const rtp = (r: RankRow[]) => r.find((x) => x.transport === 'webrtc')!
 const ran = (p: { row: RankRow }) => (p.row.transport === 'webrtc' ? 'rtp' : `${p.row.codec}:${p.row.chroma}`)
 
 describe('FR-135 R13 — the twelve questions', () => {
-  it('ask the exact strings the legacy probes and the decode worker use', () => {
-    expect(DECODE_QUESTIONS.hevc.yuv420!.ladder).toEqual([HEVC_MAIN_CODEC_STRING])
-    expect(DECODE_QUESTIONS.hevc.yuv444!.ladder).toEqual([HEVC_REXT_CODEC_STRING])
-    expect(DECODE_QUESTIONS.av1.yuv420!.ladder).toEqual([AV1_CODEC_STRING])
+  it('ask the exact strings of the design table (remote-control.md §11.23), which the decode worker is given', () => {
+    // Each question by its id: the cell it asks for, and its ladder.
+    const asked: Record<string, string> = {}
+    for (const codec of CELL_CODECS) {
+      for (const chroma of CELL_CHROMAS) {
+        const q = DECODE_QUESTIONS[codec][chroma]
+        if (q) asked[q.id] = `${codec}:${chroma} ${q.ladder.join(' ')}`
+      }
+    }
+    expect(asked).toEqual({
+      W1: 'vp9:yuv444 vp09.01.10.08',
+      W2: 'vp9:yuv420 vp09.00.10.08',
+      W3: 'hevc:yuv420 hev1.1.6.L153.B0',
+      W4: 'hevc:yuv444 hev1.4.10.L153.B0',
+      W5: 'av1:yuv420 av01.0.13M.08',
+      W6: 'h264:yuv420 avc1.640034 avc1.640033 avc1.64002A',
+      W7: 'h264:yuv444 avc1.F40034 avc1.F40033 avc1.F4002A',
+    })
     expect(DECODE_QUESTIONS.av1.yuv444).toBeNull()
-    expect(DECODE_QUESTIONS.h264.yuv420!.ladder).toEqual([...H264_DC_CODEC_CANDIDATES])
-    expect(DECODE_QUESTIONS.h264.yuv444!.ladder).toEqual([...H264_HIGH444_CODEC_CANDIDATES])
-    expect(DECODE_QUESTIONS.vp9.yuv420!.ladder).toEqual(['vp09.00.10.08'])
-    expect(DECODE_QUESTIONS.vp9.yuv444!.ladder).toEqual(['vp09.01.10.08'])
     expect(HARDWARE_QUESTIONS).toEqual({
-      M1: HEVC_MAIN_CODEC_STRING,
-      M2: AV1_CODEC_STRING,
+      M1: 'hev1.1.6.L153.B0',
+      M2: 'av01.0.13M.08',
       M3: 'vp09.00.10.08',
       M4: 'avc1.64002A',
     })
@@ -169,14 +159,14 @@ describe('FR-135 R13 — the twelve questions', () => {
   it('decodes(): pending until the table answers; AV1 4:4:4 is no session at all', () => {
     expect(decodes(null, 'hevc', 'yuv420')).toEqual({ answer: 'pending', reason: 'checking' })
     expect(decodes(CHROME, 'av1', 'yuv444')).toEqual({ answer: 'no', reason: 'av1NoHw444' })
-    expect(decodes(CHROME, 'hevc', 'yuv444')).toEqual({ answer: 'yes', string: HEVC_REXT_CODEC_STRING })
+    expect(decodes(CHROME, 'hevc', 'yuv444')).toEqual({ answer: 'yes', string: 'hev1.4.10.L153.B0' })
     expect(decodes(table([], 'no'), 'h264', 'yuv420')).toEqual({ answer: 'yes', string: 'avc1.640034' })
   })
 
   it('decodes(): HEVC needs the hardware grade as well (R13 Q1), and says so', () => {
     expect(decodes(HEVC_SLOW, 'hevc', 'yuv420')).toEqual({
       answer: 'no',
-      string: HEVC_MAIN_CODEC_STRING,
+      string: 'hev1.1.6.L153.B0',
       reason: 'browserHevcNotSmooth',
     })
     expect(decodes(HEVC_SLOW, 'hevc', 'yuv444').reason).toBe('browserHevcNotSmooth')
@@ -270,41 +260,50 @@ describe('FR-135 R13 — probeDecodes asks the browser once a page', () => {
     expect(t.r).toBe('yes')
   })
 
-  it('asks each string once a page: 11 WebCodecs and 4 hardware questions, then none', async () => {
+  it('asks each string once a page, callers at once included: 11 WebCodecs and 4 hardware questions, then none', async () => {
     const { isConfigSupported, decodingInfo } = browser([], [])
     const vc = await page()
-    await vc.probeDecodes()
+    // The page load and a connect may ask at once (FR-22 measured uncached
+    // probes costing one connect 1.9 s).
+    await Promise.all([vc.probeDecodes(), vc.probeDecodes()])
     await vc.probeDecodes()
     expect(isConfigSupported).toHaveBeenCalledTimes(11)
     expect(decodingInfo).toHaveBeenCalledTimes(4)
   })
 
-  it('asks MediaCapabilities exactly what the legacy probe asks', async () => {
-    const { decodingInfo } = browser([], [HEVC_MAIN_CODEC_STRING])
+  it('asks MediaCapabilities the one query of the design: a file, 1920x1200 at 60 fps, 8 Mbit/s', async () => {
+    const { decodingInfo } = browser([], ['hev1.1.6.L153.B0'])
     await (await page()).probeDecodes()
-    const mine = decodingInfo.mock.calls.find((c) => JSON.stringify(c[0]).includes(HEVC_MAIN_CODEC_STRING))![0]
-    decodingInfo.mockClear()
-    await isHevcHwDecodeSupported()
-    expect(decodingInfo.mock.calls[0]![0]).toEqual(mine)
+    const mine = decodingInfo.mock.calls.find((c) => JSON.stringify(c[0]).includes('hev1.1.6.L153.B0'))![0]
+    expect(mine).toEqual({
+      type: 'file',
+      video: {
+        contentType: 'video/mp4; codecs="hev1.1.6.L153.B0"',
+        width: 1920,
+        height: 1200,
+        bitrate: 8_000_000,
+        framerate: 60,
+      },
+    })
   })
 
   it('a question that throws answers no, and is asked again on the next connect', async () => {
     const { isConfigSupported } = browser([], [])
     let thrown = false
     isConfigSupported.mockImplementation(async (cfg: { codec: string }) => {
-      if (cfg.codec === AV1_CODEC_STRING && !thrown) {
+      if (cfg.codec === 'av01.0.13M.08' && !thrown) {
         thrown = true
         throw new Error('GPU process starting')
       }
-      return { supported: cfg.codec === AV1_CODEC_STRING }
+      return { supported: cfg.codec === 'av01.0.13M.08' }
     })
     const vc = await page()
     expect((await vc.probeDecodes()).w.W5).toBeNull()
     const calls = isConfigSupported.mock.calls.length
-    expect((await vc.probeDecodes()).w.W5).toBe(AV1_CODEC_STRING)
+    expect((await vc.probeDecodes()).w.W5).toBe('av01.0.13M.08')
     // Only the question that threw is asked again.
     expect(isConfigSupported.mock.calls.length).toBe(calls + 1)
-    expect(isConfigSupported.mock.calls.at(-1)![0]).toEqual({ codec: AV1_CODEC_STRING })
+    expect(isConfigSupported.mock.calls.at(-1)![0]).toEqual({ codec: 'av01.0.13M.08' })
   })
 
   it('a browser with no WebCodecs and no MediaCapabilities answers no to each, and is asked again later', async () => {
@@ -332,38 +331,6 @@ describe('FR-135 R13 — probeDecodes asks the browser once a page', () => {
     })
     expect(vc.receiverH264()).toBe('unknown')
   })
-
-  it('agrees with every legacy probe, answer for answer, until R13\'s second PR deletes them', async () => {
-    const strings = [
-      'vp09.01.10.08',
-      'vp09.00.10.08',
-      HEVC_MAIN_CODEC_STRING,
-      HEVC_REXT_CODEC_STRING,
-      AV1_CODEC_STRING,
-      ...H264_DC_CODEC_CANDIDATES,
-      ...H264_HIGH444_CODEC_CANDIDATES,
-    ]
-    const hw = Object.values(HARDWARE_QUESTIONS)
-    // Every string answering yes, then each one alone answering no.
-    const sets: [string[], string[]][] = [[strings, hw], [[], []]]
-    for (const s of strings) sets.push([strings.filter((x) => x !== s), hw])
-    for (const h of hw) sets.push([strings, hw.filter((x) => x !== h)])
-    for (const [w, m] of sets) {
-      browser(w, m)
-      const t = await (await page()).probeDecodes()
-      expect(t.w.W1 !== null).toBe(await isVp9_444DecodeSupported())
-      expect(t.w.W2 !== null).toBe(await isVp9_420DecodeSupported())
-      expect(t.w.W3 !== null).toBe(await isHevcDecodeSupported())
-      expect(t.w.W4 !== null).toBe(await isHevcRextDecodeSupported())
-      expect(t.w.W5 !== null).toBe(await isAv1DecodeSupported())
-      expect(t.w.W6).toBe(await isH264DcDecodeSupported())
-      expect(t.w.W7).toBe(await isH264High444DecodeSupported())
-      expect(t.m.M1).toBe(await isHevcHwDecodeSupported())
-      expect(t.m.M2).toBe(await isAv1HwDecodeSupported())
-      expect(t.m.M3).toBe(await isVp9HwDecodeSupported())
-      expect(t.m.M4).toBe(await isH264HwDecodeSupported())
-    }
-  })
 })
 
 describe('FR-135 R13 — rankRows: one row per way a session can run', () => {
@@ -383,12 +350,12 @@ describe('FR-135 R13 — rankRows: one row per way a session can run', () => {
     expect(r.filter((x) => x.ok).map((x) => x.reason)).toEqual(['h264', 'h264444', 'hevc', 'hevc444', 'av1', 'vp9420', 'vp9444', 'h264'])
     expect(row(r, 'av1', 'yuv444').reason).toBe('av1NoHw444')
     // The row carries the decoder's string; the RTP track has none.
-    expect(row(r, 'hevc', 'yuv444').string).toBe(HEVC_REXT_CODEC_STRING)
+    expect(row(r, 'hevc', 'yuv444').string).toBe('hev1.4.10.L153.B0')
     expect(row(r, 'vp9', 'yuv420').string).toBe('vp09.00.10.08')
     expect(rtp(r).string).toBeNull()
   })
 
-  it('the gates in the legacy picker\'s order: a failure, the session, the browser, the device, its data channel', () => {
+  it('the gates in the order of the picker before R13: a failure, the session, the browser, the device, its data channel', () => {
     expect(row(rows(DEVICES.nvenc!, CHROME, { failed: ['hevc:yuv444'] }), 'hevc', 'yuv444').reason).toBe('failedBefore')
     expect(row(rows(DEVICES.nvenc!, CHROME, { failed: ['hevc:yuv444'] }), 'hevc', 'yuv420').ok).toBe(true)
     expect(row(rows(DEVICES.nvenc!, null), 'av1', 'yuv444').reason).toBe('av1NoHw444')
@@ -545,6 +512,36 @@ describe('FR-135 R13 — pickRow: an explicit pick', () => {
     expect([ran(p), p.reason]).toEqual(['rtp', null])
   })
 
+  // #3167 — a transport the device does not offer once ran on the RTP track
+  // while the page waited on the data channel: a connected session, a black
+  // canvas. The rows read the device's data channel, so a pick it lacks runs
+  // the best row it offers.
+  it('#3167 — a pick the device lacks runs the best row it offers, and says why', () => {
+    // The Intel laptop #3167 was found on: AV1, H.264 and VP9 on its data
+    // channel, and no HEVC encoder at all.
+    const intel: Device = {
+      cells: [
+        OPENH264,
+        cell('h264', 'qsv', ['yuv420'], true),
+        cell('vp9', 'qsv', ['yuv420'], true),
+        cell('av1', 'qsv', ['yuv420'], true),
+        LIBVPX,
+      ],
+      dc: ['h264', 'av1', 'vp9'],
+    }
+    const kept = pick(rows(intel, CHROME), 'av1', 'auto')
+    expect([ran(kept), kept.reason]).toEqual(['av1:yuv420', null])
+    // A codec the host can do, not the RTP track.
+    const hevc = pick(rows(intel, CHROME), 'hevc', 'auto')
+    expect([ran(hevc), hevc.reason]).toEqual(['av1:yuv420', 'agentNoHevc'])
+    // Software encoders only: VP9 is what it offers, at the dial's chroma.
+    const av1 = pick(rows(DEVICES.libvpx!, CHROME), 'av1', 'auto')
+    expect([ran(av1), av1.reason]).toEqual(['vp9:yuv444', 'agentNoAv1'])
+    // The transport, not the cell: a Media Foundation HEVC has no data channel.
+    const mf = pick(rows(DEVICES.mfHevc!, CHROME), 'hevc', 'auto')
+    expect([ran(mf), mf.reason]).toEqual(['rtp', 'agentNoDcHevc'])
+  })
+
   it('takes the ladder rung the browser accepted as the worker\'s string', () => {
     const t = { ...CHROME, w: { ...CHROME.w, W6: 'avc1.64002A' } }
     expect(pick(rows(DEVICES.openh264!, t), 'h264', 'yuv420').row.string).toBe('avc1.64002A')
@@ -695,34 +692,5 @@ describe('FR-135 R13 — the device and the failures the rows read', () => {
     expect([...failedCellKeys(new Set(['vp9:yuv444']), [])]).toEqual(['vp9:yuv444'])
     expect([...failedCellKeys(new Set(), ['data-channel-av1', 'webrtc'])].sort()).toEqual(['av1:yuv420', 'av1:yuv444'])
     expect([...failedCellKeys(new Set(['nonsense']), [])]).toEqual(['nonsense'])
-  })
-})
-
-describe('FR-135 R13 — the switch, `roomler-rc-rank-legacy`', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-    try {
-      localStorage.removeItem(RANK_LEGACY_STORAGE_KEY)
-    } catch {
-      /* stubbed */
-    }
-  })
-
-  it('is `1` only; anything else, nothing, or storage that throws is the one rank', () => {
-    expect(RANK_LEGACY_STORAGE_KEY).toBe('roomler-rc-rank-legacy')
-    expect(storedRankLegacy()).toBe(false)
-    localStorage.setItem(RANK_LEGACY_STORAGE_KEY, '1')
-    expect(storedRankLegacy()).toBe(true)
-    // Exactly `1`, read as `roomler-rc-h264-rtp` is read: no trim.
-    for (const v of ['0', 'true', 'on', '', ' 1 ', '1 ', ' 1', '01']) {
-      localStorage.setItem(RANK_LEGACY_STORAGE_KEY, v)
-      expect(storedRankLegacy()).toBe(false)
-    }
-    vi.stubGlobal('localStorage', {
-      getItem: () => {
-        throw new Error('SecurityError')
-      },
-    })
-    expect(storedRankLegacy()).toBe(false)
   })
 })

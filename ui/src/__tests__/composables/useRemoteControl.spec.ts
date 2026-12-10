@@ -24,8 +24,6 @@ import {
   filterCapsByPreference,
   resolutionWireMessage,
   isWebCodecsSupported,
-  isVp9_444DecodeSupported,
-  isVp9_420DecodeSupported,
   isChromeWithBrokenScriptTransform,
   chunkClipboardText,
   sendClipboardWriteOverDc,
@@ -124,8 +122,6 @@ import {
   decodeErrorStage,
   displayMatchWireMessage,
   HeldRequest,
-  pickAutoTransport,
-  AV1_CODEC_STRING,
   priorityWireMessage,
   codecChoiceToSettings,
   settingsToCodecChoice,
@@ -178,13 +174,8 @@ import {
   persistMetricToggles,
   DEFAULT_RC_METRICS,
   storedSharpness,
-  HEVC_REXT_CODEC_STRING,
-  HEVC_MAIN_CODEC_STRING,
-  H264_DC_CODEC_CANDIDATES,
-  isHevcDecodeSupported,
   translateModifierForHost,
   translateModsForHost,
-  type AutoTransportInputs,
   type KeyDecision,
   type RcCodecChoice,
   resolutionCapAnnotation,
@@ -193,6 +184,7 @@ import {
   codecLabelFromDecoderConfig,
   captureArmLabel,
 } from '@/composables/useRemoteControl'
+import { DECODE_QUESTIONS } from '@/composables/videoCells'
 import {
   computeRenderTarget,
   easuConstants,
@@ -1234,87 +1226,6 @@ describe('isWebCodecsSupported', () => {
     ;(globalThis as unknown as Record<string, unknown>).RTCRtpScriptTransform = function RTCRtpScriptTransform() {}
     ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = function VideoDecoder() {}
     expect(isWebCodecsSupported()).toBe(true)
-  })
-})
-
-describe('isVp9_420DecodeSupported (#2231)', () => {
-  const originalDecoder = (globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder
-  afterAll(() => {
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = originalDecoder
-  })
-
-  it('returns false when VideoDecoder is missing', async () => {
-    delete (globalThis as unknown as Record<string, unknown>).VideoDecoder
-    await expect(isVp9_420DecodeSupported()).resolves.toBe(false)
-  })
-
-  it('asks for VP9 profile 0 (the string the worker configures at 4:2:0) and returns its answer', async () => {
-    const asked: string[] = []
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
-      isConfigSupported: async (cfg: { codec: string }) => {
-        asked.push(cfg.codec)
-        // Firefox's WebCodecs: profile 0 yes, profile 1 no.
-        return { supported: cfg.codec === 'vp09.00.10.08' }
-      },
-    }
-    await expect(isVp9_420DecodeSupported()).resolves.toBe(true)
-    await expect(isVp9_444DecodeSupported()).resolves.toBe(false)
-    expect(asked).toEqual(['vp09.00.10.08', 'vp09.01.10.08'])
-  })
-
-  it('returns false when isConfigSupported throws', async () => {
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
-      isConfigSupported: async () => {
-        throw new TypeError('unsupported')
-      },
-    }
-    await expect(isVp9_420DecodeSupported()).resolves.toBe(false)
-  })
-})
-
-describe('isVp9_444DecodeSupported', () => {
-  const originalDecoder = (globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder
-  afterAll(() => {
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = originalDecoder
-  })
-
-  it('returns false when VideoDecoder is missing (Firefox / older Safari)', async () => {
-    delete (globalThis as unknown as Record<string, unknown>).VideoDecoder
-    await expect(isVp9_444DecodeSupported()).resolves.toBe(false)
-  })
-
-  it('returns false when VideoDecoder lacks isConfigSupported', async () => {
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = function VideoDecoder() {}
-    await expect(isVp9_444DecodeSupported()).resolves.toBe(false)
-  })
-
-  it('queries isConfigSupported with the canonical VP9 profile 1 8-bit codec string and returns its supported flag', async () => {
-    let observedCodec = ''
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
-      isConfigSupported: async (cfg: { codec: string }) => {
-        observedCodec = cfg.codec
-        return { supported: true }
-      },
-    }
-    await expect(isVp9_444DecodeSupported()).resolves.toBe(true)
-    // vp09.<profile=01>.<level=10>.<bit_depth=08> — Profile 1 is the
-    // 4:4:4 path; locking the exact string keeps the worker's
-    // VideoDecoder.configure call in lockstep with this probe.
-    expect(observedCodec).toBe('vp09.01.10.08')
-  })
-
-  it('returns false when isConfigSupported reports unsupported', async () => {
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
-      isConfigSupported: async () => ({ supported: false }),
-    }
-    await expect(isVp9_444DecodeSupported()).resolves.toBe(false)
-  })
-
-  it('swallows isConfigSupported throws and returns false', async () => {
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
-      isConfigSupported: async () => { throw new Error('boom') },
-    }
-    await expect(isVp9_444DecodeSupported()).resolves.toBe(false)
   })
 })
 
@@ -3612,306 +3523,6 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
   })
 })
 
-describe('pickAutoTransport (rc.190 HW×HW codec auto-rank)', () => {
-  const base = (over: Partial<AutoTransportInputs>): AutoTransportInputs => ({
-    agentTransports: [],
-    agentHwEncoders: [],
-    viewerAv1Hw: false,
-    viewerHevcHw: false,
-    viewerHevcDecodable: false,
-    viewerVp9Hw: false,
-    viewerVp9Decodable: false,
-    viewerH264Hw: false,
-    ...over,
-  })
-
-  // #2231 — Firefox's WebCodecs decodes VP9 profile 0, not profile 1. Before
-  // the profile-0 rung it fell to the RTP track, where an agent offering only
-  // H.264 left a Firefox without OpenH264 with no codec in common.
-  it('a browser with VP9 profile 0 only and no H.264 takes the VP9 DataChannel at 4:2:0 (#2231)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444'],
-        agentHwEncoders: ['libvpx-vp9-444-sw'],
-        viewerVp9Decodable: false,
-        viewerVp9_420Decodable: true,
-        viewerRtpH264: false,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-    expect(r.chromaOverride).toBe('yuv420')
-  })
-
-  it('profile 0 only never gets 4:4:4, whatever the dial or the dropdown asks (#2231)', () => {
-    for (const over of [{ priority: 'sharper' as const }, { chromaPref: 'yuv444' as const }]) {
-      const r = pickAutoTransport(
-        base({
-          agentTransports: ['data-channel-vp9-444'],
-          viewerVp9Decodable: false,
-          viewerVp9_420Decodable: true,
-          viewerRtpH264: false,
-          ...over,
-        }),
-      )
-      expect(r.transport).toBe('data-channel-vp9-444')
-      expect(r.chromaOverride).toBe('yuv420')
-    }
-  })
-
-  // A profile-0-only browser that decodes H.264 (Safari, a Firefox with
-  // OpenH264) keeps the RTP track it has always used: the rung rescues the
-  // broken case and moves no working one.
-  it('a profile-0-only browser that decodes H.264 keeps the RTP track (#2231)', () => {
-    for (const viewerRtpH264 of [true, undefined]) {
-      const r = pickAutoTransport(
-        base({
-          agentTransports: ['data-channel-vp9-444'],
-          viewerVp9Decodable: false,
-          viewerVp9_420Decodable: true,
-          viewerRtpH264,
-        }),
-      )
-      expect(r.transport).toBeNull()
-    }
-  })
-
-  it('an absent profile-0 probe changes nothing, and nor does an agent without the VP9 DataChannel (#2231)', () => {
-    expect(
-      pickAutoTransport(base({ agentTransports: ['data-channel-vp9-444'], viewerRtpH264: false }))
-        .transport,
-    ).toBeNull()
-    expect(
-      pickAutoTransport(
-        base({ agentTransports: [], viewerVp9_420Decodable: true, viewerRtpH264: false }),
-      ).transport,
-    ).toBeNull()
-  })
-
-  it('a browser that decodes profile 1 keeps its rung: Sharper still means 4:4:4 (#2231)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444'],
-        viewerVp9Decodable: true,
-        viewerVp9_420Decodable: true,
-        priority: 'sharper',
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-    expect(r.chromaOverride).toBe('yuv444')
-  })
-
-  it('DEVBOX→capable-viewer pair picks AV1 (HW on both ends)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-hevc', 'data-channel-av1'],
-        agentHwEncoders: ['ffmpeg-hevc_nvenc', 'ffmpeg-av1_nvenc', 'libvpx-vp9-444-sw'],
-        viewerAv1Hw: true,
-        viewerHevcHw: true,
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-av1')
-  })
-
-  it('WINHOST-H→WINHOST-A pair picks HEVC (agent has NO AV1/VP9 HW encode)', () => {
-    // UHD 630 + GTX 1650: hevc_nvenc is the only HW DC encoder.
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-hevc'],
-        agentHwEncoders: ['ffmpeg-hevc_nvenc', 'libvpx-vp9-444-sw'],
-        viewerAv1Hw: true, // viewer could do AV1 — agent can't encode it
-        viewerHevcHw: true,
-        viewerHevcDecodable: true,
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-hevc')
-    expect(r.chromaOverride).toBeNull()
-  })
-
-  it('weak viewer (no HW HEVC) on an Intel sender lands on VP9 4:2:0 HW×HW', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-hevc'],
-        agentHwEncoders: ['ffmpeg-hevc_qsv', 'ffmpeg-vp9_qsv', 'libvpx-vp9-444-sw'],
-        viewerHevcHw: false, // HEVC would be SW-decoded here — skip it
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-    expect(r.chromaOverride).toBe('yuv420')
-  })
-
-  it('no HW×HW pair at all → VP9 SW-encode fallback (agent caps it ≤1920)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444'],
-        agentHwEncoders: ['libvpx-vp9-444-sw'],
-        viewerVp9Hw: false,
-        viewerVp9Decodable: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-    expect(r.chromaOverride).toBe('yuv420')
-  })
-
-  // Priority -> chroma. A Mac has no HW encoder at all, so Auto always
-  // lands it on the SW rung, where 4:2:0 subsampled exactly the colour
-  // edges that make terminal text legible. `sharper` buys full chroma at
-  // the cost of SW decode; nothing else changes behaviour.
-  it('Sharper upgrades the VP9 SW rung to 4:4:4 (the macOS text case)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444'],
-        agentHwEncoders: ['libvpx-vp9-444-sw'],
-        viewerVp9Hw: false,
-        viewerVp9Decodable: true,
-        priority: 'sharper',
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-    expect(r.chromaOverride).toBe('yuv444')
-  })
-
-  it('Sharper does NOT force 4:4:4 onto the vp9_qsv HW rung', () => {
-    // libvpx always has profile 1; vp9_qsv's 4:4:4 support is not
-    // established, and forcing it could fail the encoder open. The dial
-    // must not reach a rung whose encoder might refuse the format.
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444'],
-        agentHwEncoders: ['ffmpeg-vp9_qsv', 'libvpx-vp9-444-sw'],
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-        priority: 'sharper',
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-    expect(r.chromaOverride).toBe('yuv420')
-  })
-
-  it('balanced / smoother / absent all keep the SW rung on 4:2:0', () => {
-    const sw = {
-      agentTransports: ['data-channel-vp9-444'],
-      agentHwEncoders: ['libvpx-vp9-444-sw'],
-      viewerVp9Decodable: true,
-    }
-    for (const priority of ['balanced', 'smoother', undefined] as const) {
-      expect(pickAutoTransport(base({ ...sw, priority })).chromaOverride).toBe('yuv420')
-    }
-  })
-
-  it('P2 — H.264-DC HW×HW slots ABOVE the VP9 SW-encode tier', () => {
-    // Agent with H.264 HW but no HEVC/AV1/vp9_qsv (old NVIDIA/AMD class):
-    // H.264-DC must beat the ≤1920-capped libvpx SW fallback.
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-h264'],
-        agentHwEncoders: ['ffmpeg-h264_nvenc', 'libvpx-vp9-444-sw'],
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-        viewerH264Hw: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-h264')
-    expect(r.chromaOverride).toBeNull()
-  })
-
-  it('P2 — VP9 HW×HW still beats H.264-DC (better compression at parity)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-h264'],
-        agentHwEncoders: ['ffmpeg-vp9_qsv', 'ffmpeg-h264_qsv', 'libvpx-vp9-444-sw'],
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-        viewerH264Hw: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-vp9-444')
-  })
-
-  it('P2 — H.264-DC needs the TRANSPORT advertisement (no hw_encoders fallback)', () => {
-    // ffmpeg-h264_* entries and the transport ship in the same release —
-    // an encoder label without the transport must NOT light the path.
-    const r = pickAutoTransport(
-      base({
-        agentHwEncoders: ['ffmpeg-h264_nvenc'],
-        viewerH264Hw: true,
-      }),
-    )
-    expect(r.transport).toBeNull()
-  })
-
-  it('P2 — H.264-DC skipped when the viewer lacks HW H.264 decode', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-h264'],
-        viewerH264Hw: false,
-      }),
-    )
-    expect(r.transport).toBeNull()
-  })
-
-  it('nothing decodable / nothing advertised → webrtc (null)', () => {
-    expect(pickAutoTransport(base({})).transport).toBeNull()
-  })
-
-  it('derives transports from hw_encoders for pre-transports agent rows', () => {
-    // Older DB rows lack `transports` (skip_serializing_if empty) — the
-    // hw_encoders labels alone must still light up the HEVC path.
-    const r = pickAutoTransport(
-      base({
-        agentHwEncoders: ['ffmpeg-hevc_nvenc'],
-        viewerHevcHw: true,
-        viewerHevcDecodable: true,
-      }),
-    )
-    expect(r.transport).toBe('data-channel-hevc')
-  })
-
-  // THE CORPLAP-3 case (Edge, 2026-08-25): MediaCapabilities reports HEVC as
-  // hardware-smooth (Edge's platform pipeline has HEVC Video Extensions)
-  // while WebCodecs refuses `hev1` — the contract the DC worker actually
-  // configures against. The rank picked HEVC, configure() failed, the
-  // session went black, and the reconnect ladder re-picked it forever.
-  // Both halves are required.
-  it('HEVC-DC skipped when MediaCapabilities says HW but WebCodecs refuses (Edge)', () => {
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-hevc'],
-        agentHwEncoders: ['ffmpeg-hevc_videotoolbox', 'libvpx-vp9-444-sw'],
-        viewerHevcHw: true, // MC (the <video> pipeline) says yes…
-        viewerHevcDecodable: false, // …WebCodecs says no — MUST win
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-      }),
-    )
-    expect(r.transport).not.toBe('data-channel-hevc')
-    expect(r.transport).toBe('data-channel-vp9-444')
-  })
-
-  it('HEVC-DC still requires the MC hardware-smooth verdict (rc.186 property)', () => {
-    // WebCodecs accepting the config is not enough — isConfigSupported
-    // returns true for software / too-slow HEVC, and a weak iGPU then
-    // hangs (Iris Xe keyframe spiral). MC smooth+powerEfficient stays a
-    // conjunct, exactly as before.
-    const r = pickAutoTransport(
-      base({
-        agentTransports: ['data-channel-vp9-444', 'data-channel-hevc'],
-        agentHwEncoders: ['ffmpeg-hevc_nvenc', 'libvpx-vp9-444-sw'],
-        viewerHevcHw: false,
-        viewerHevcDecodable: true,
-        viewerVp9Hw: true,
-        viewerVp9Decodable: true,
-      }),
-    )
-    expect(r.transport).not.toBe('data-channel-hevc')
-  })
-})
-
 describe('displayMatchWireMessage (rc.191)', () => {
   it('sends rounded dims for an enable request', () => {
     expect(displayMatchWireMessage({ width: 1672.4, height: 818.6 })).toEqual({
@@ -3957,14 +3568,6 @@ describe('HeldRequest (#2638)', () => {
     held.hold({ width: 1280, height: 720 })
     held.clear()
     expect(held.take()).toBeNull()
-  })
-})
-
-describe('AV1_CODEC_STRING (rc.190)', () => {
-  it('is Main profile, level 5.1, Main tier, 8-bit — covers 4K@60', () => {
-    // The declared level is a MAX (HEVC L3.1 lesson: too low a level
-    // hard-rejects streams above it); 13 = 5.1.
-    expect(AV1_CODEC_STRING).toBe('av01.0.13M.08')
   })
 })
 
@@ -4544,44 +4147,16 @@ describe('per-agent codec override (2026-07-28)', () => {
   })
 })
 
-describe('P7 — HEVC Rext 4:4:4 codec string', () => {
-  it('locks the Rext profile fields alongside the Main-profile string', () => {
-    // Same Annex-B no-description contract as HEVC_MAIN_CODEC_STRING
-    // (hev1.1.6.L153.B0); profile_idc 4 + the Rext compat flag + Level 5.1.
-    expect(HEVC_REXT_CODEC_STRING).toBe('hev1.4.10.L153.B0')
-  })
-})
-
 describe('FR-135 R3 — the codec strings the one data-channel worker is given', () => {
-  it('names HEVC Main at Level 5.1, the HEVC worker default it replaces (rc.94)', () => {
-    expect(HEVC_MAIN_CODEC_STRING).toBe('hev1.1.6.L153.B0')
-  })
-
-  it('probes HEVC at the string the worker then configures', async () => {
-    const asked: string[] = []
-    vi.stubGlobal('VideoDecoder', {
-      isConfigSupported: async (cfg: { codec: string }) => {
-        asked.push(cfg.codec)
-        return { supported: true }
-      },
-    })
-    try {
-      expect(await isHevcDecodeSupported()).toBe(true)
-    } finally {
-      vi.unstubAllGlobals()
-    }
-    expect(asked).toEqual([HEVC_MAIN_CODEC_STRING])
-  })
-
-  it('agrees with the worker specs’ codec list', async () => {
+  it('agree with the worker specs’ codec list: the first rung of each question the rank asks', async () => {
     const { DC_CODECS } = await import('../workers/dcCodecs')
     expect(DC_CODECS.map((c) => c.codec)).toEqual([
-      'vp09.01.10.08',
-      'vp09.00.10.08',
-      AV1_CODEC_STRING,
-      H264_DC_CODEC_CANDIDATES[0],
-      HEVC_MAIN_CODEC_STRING,
-      HEVC_REXT_CODEC_STRING,
+      DECODE_QUESTIONS.vp9.yuv444!.ladder[0],
+      DECODE_QUESTIONS.vp9.yuv420!.ladder[0],
+      DECODE_QUESTIONS.av1.yuv420!.ladder[0],
+      DECODE_QUESTIONS.h264.yuv420!.ladder[0],
+      DECODE_QUESTIONS.hevc.yuv420!.ladder[0],
+      DECODE_QUESTIONS.hevc.yuv444!.ladder[0],
     ])
   })
 })
@@ -6872,133 +6447,7 @@ describe('translateModifierForHost (FR-13 mac Ctrl→Cmd)', () => {
   })
 })
 
-describe('FR-77 — pickAutoTransport honours the chroma axis', () => {
-  const pair = {
-    agentTransports: ['data-channel-av1', 'data-channel-hevc', 'data-channel-vp9-444', 'data-channel-h264'],
-    agentHwEncoders: ['ffmpeg-av1_nvenc', 'ffmpeg-hevc_nvenc', 'ffmpeg-h264_nvenc', 'libvpx-vp9-444-sw'],
-    viewerAv1Hw: true,
-    viewerHevcHw: true,
-    viewerHevcDecodable: true,
-    viewerVp9Hw: true,
-    viewerVp9Decodable: true,
-    viewerH264Hw: true,
-  }
-
-  it('an explicit 4:4:4 takes the HEVC Rext cell ahead of the AV1 HW×HW pair', () => {
-    const pick = pickAutoTransport({ ...pair, chromaPref: 'yuv444', agentHevc444: true, viewerHevcRext: true })
-    expect(pick.transport).toBe('data-channel-hevc')
-    expect(pick.chromaOverride).toBe('yuv444')
-  })
-
-  it('an explicit 4:4:4 settles for VP9 profile 1 when the pair has no HEVC Rext', () => {
-    const pick = pickAutoTransport({ ...pair, chromaPref: 'yuv444', agentHevc444: false, viewerHevcRext: true })
-    expect(pick.transport).toBe('data-channel-vp9-444')
-    expect(pick.chromaOverride).toBe('yuv444')
-    const noBrowser = pickAutoTransport({ ...pair, chromaPref: 'yuv444', agentHevc444: true, viewerHevcRext: false })
-    expect(noBrowser.transport).toBe('data-channel-vp9-444')
-    expect(noBrowser.chromaOverride).toBe('yuv444')
-  })
-
-  it('an explicit 4:4:4 with no 4:4:4 cell at all falls back to the normal rank', () => {
-    const pick = pickAutoTransport({ ...pair, chromaPref: 'yuv444', agentHevc444: false, viewerHevcRext: false, viewerVp9Decodable: false })
-    expect(pick.transport).toBe('data-channel-av1')
-    expect(pick.chromaOverride).toBeNull()
-  })
-
-  it('Sharper on chroma Auto takes the HEVC Rext cell when both ends have it, and nothing else', () => {
-    const rext = pickAutoTransport({ ...pair, priority: 'sharper', chromaPref: 'auto', agentHevc444: true, viewerHevcRext: true })
-    expect(rext.transport).toBe('data-channel-hevc')
-    expect(rext.chromaOverride).toBe('yuv444')
-    // Without the Rext cell, Sharper keeps today's rank (AV1 HW×HW first)…
-    const noRext = pickAutoTransport({ ...pair, priority: 'sharper', chromaPref: 'auto', agentHevc444: false, viewerHevcRext: true })
-    expect(noRext.transport).toBe('data-channel-av1')
-    // …and Balanced never reaches for Rext.
-    const balanced = pickAutoTransport({ ...pair, priority: 'balanced', chromaPref: 'auto', agentHevc444: true, viewerHevcRext: true })
-    expect(balanced.transport).toBe('data-channel-av1')
-  })
-
-  it('an explicit 4:2:0 pins the libvpx rung to profile 0 even under Sharper', () => {
-    const swOnly = {
-      ...pair,
-      agentTransports: ['data-channel-vp9-444'],
-      agentHwEncoders: ['libvpx-vp9-444-sw'],
-      viewerAv1Hw: false,
-      viewerHevcHw: false,
-      viewerH264Hw: false,
-    }
-    expect(pickAutoTransport({ ...swOnly, priority: 'sharper', chromaPref: 'auto' }).chromaOverride).toBe('yuv444')
-    expect(pickAutoTransport({ ...swOnly, priority: 'sharper', chromaPref: 'yuv420' }).chromaOverride).toBe('yuv420')
-  })
-
-  it('callers that predate the chroma axis get exactly the rc.190 rank', () => {
-    const pick = pickAutoTransport(pair)
-    expect(pick.transport).toBe('data-channel-av1')
-    expect(pick.chromaOverride).toBeNull()
-  })
-})
-
-describe('FR-77 P3b — pickAutoTransport reaches hardware-encoded 4:4:4 before libvpx', () => {
-  const nvidia = {
-    agentTransports: ['data-channel-hevc', 'data-channel-h264', 'data-channel-vp9-444'],
-    agentHwEncoders: ['ffmpeg-hevc_nvenc', 'ffmpeg-h264_nvenc', 'libvpx-vp9-444-sw'],
-    viewerAv1Hw: false,
-    viewerHevcHw: true,
-    viewerHevcDecodable: true,
-    viewerVp9Hw: true,
-    viewerVp9Decodable: true,
-    viewerH264Hw: true,
-  }
-
-  it('explicit 4:4:4 without HEVC Rext decode takes H.264 High 4:4:4 (HW encode, SW decode)', () => {
-    const pick = pickAutoTransport({
-      ...nvidia,
-      chromaPref: 'yuv444',
-      agentHevc444: true,
-      viewerHevcRext: false,
-      agentH264_444: true,
-      viewerH264High444: true,
-    })
-    expect(pick.transport).toBe('data-channel-h264')
-    expect(pick.chromaOverride).toBe('yuv444')
-  })
-
-  it('explicit 4:4:4 on an Intel host takes VP9 profile 1 on vp9_qsv before libvpx', () => {
-    const pick = pickAutoTransport({
-      ...nvidia,
-      agentTransports: ['data-channel-h264', 'data-channel-vp9-444'],
-      agentHwEncoders: ['ffmpeg-h264_qsv', 'ffmpeg-vp9_qsv', 'libvpx-vp9-444-sw'],
-      chromaPref: 'yuv444',
-      agentVp9Hw444: true,
-      viewerH264High444: true,
-      agentH264_444: false,
-    })
-    expect(pick.transport).toBe('data-channel-vp9-444')
-    expect(pick.chromaOverride).toBe('yuv444')
-    expect(pick.reason).toContain('vp9_qsv')
-  })
-
-  it('the HEVC Rext pair still wins, and Sharper-on-Auto does not take the software-decode cells', () => {
-    const rext = pickAutoTransport({
-      ...nvidia,
-      chromaPref: 'yuv444',
-      agentHevc444: true,
-      viewerHevcRext: true,
-      agentH264_444: true,
-      viewerH264High444: true,
-    })
-    expect(rext.transport).toBe('data-channel-hevc')
-    const sharper = pickAutoTransport({
-      ...nvidia,
-      priority: 'sharper',
-      chromaPref: 'auto',
-      agentHevc444: false,
-      agentH264_444: true,
-      viewerH264High444: true,
-    })
-    expect(sharper.transport).toBe('data-channel-hevc')
-    expect(sharper.chromaOverride).toBeNull()
-  })
-
+describe('FR-77 P3b — the H.264 4:4:4 stored choice', () => {
   it('h264-444 is a stored choice that round-trips through the settings', () => {
     const s = codecChoiceToSettings('h264-444')
     expect(s).toMatchObject({ videoTransport: 'data-channel-h264', chroma: 'yuv444' })

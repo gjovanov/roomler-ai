@@ -7,9 +7,8 @@
  * the same whichever codec it carries, and a branch on the codec string would
  * show up here.
  *
- * The strings are the composable's: `vp9DcCodec`, `AV1_CODEC_STRING`,
- * `H264_DC_CODEC_CANDIDATES[0]`, `HEVC_MAIN_CODEC_STRING`,
- * `HEVC_REXT_CODEC_STRING` (`useRemoteControl.spec.ts` locks that they agree).
+ * The strings are the rank's (`DECODE_QUESTIONS` in `videoCells.ts`), the
+ * first rung of each ladder (`useRemoteControl.spec.ts` locks that they agree).
  */
 export const DC_CODECS = [
   { name: 'VP9 4:4:4', codec: 'vp09.01.10.08' },

@@ -118,9 +118,9 @@ type InitCanvasMessage = {
    *  stream, which is what every agent below 0.4.14 still sends. */
   chunkFraming?: boolean
   /** The `VideoDecoder` codec string for this session's cell. The composable
-   *  names one for every session: `vp09.01.10.08` / `vp09.00.10.08` (VP9
-   *  4:4:4 / 4:2:0), `AV1_CODEC_STRING`, the H.264 string its probe ladder
-   *  picked, `HEVC_MAIN_CODEC_STRING` or `HEVC_REXT_CODEC_STRING`. Absent, it
+   *  names one for every session: the string of the row the rank picked
+   *  (`DECODE_QUESTIONS` in `videoCells.ts`), which for H.264 is the first
+   *  rung of its level ladder this browser accepts. Absent, it
    *  is VP9 profile 1 ({@link DEFAULT_CODEC}): the e2e harness, which has no
    *  4:4:4 *encoder* in current Chromium WebCodecs, names VP9 profile 0 to
    *  exercise the wire, the channel and the decoder. */

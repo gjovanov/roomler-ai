@@ -316,15 +316,15 @@ describe('FR-135 R13 — v3: who painted, what ran, which rank, what this browse
     expect(f.mobile).toBe(false)
   })
 
-  it('a `<video>` paint rides the record that closes the attempt, on the RTP row, under either rank', () => {
+  it('a `<video>` paint rides the record that closes the attempt, on the RTP row', () => {
     const f = buildConnectTimingUpload(
       stalledRequesting,
-      ctx({ outcome: 'closed', paintedBy: 'video', pick: 'rtp:h264', rank: 'legacy', decodes: 'NYNNYYNNNNNY' }),
+      ctx({ outcome: 'closed', paintedBy: 'video', pick: 'rtp:h264', rank: 'one', decodes: 'NYNNYYNNNNNY' }),
       0,
     )!.lines[0].fields
     expect(f.painted_by).toBe('video')
     expect(f.pick).toBe('rtp:h264')
-    expect(f.rank).toBe('legacy')
+    expect(f.rank).toBe('one')
     expect(f.outcome).toBe('closed')
   })
 
@@ -366,6 +366,9 @@ describe('FR-135 R13 — v3: who painted, what ran, which rank, what this browse
     for (const decodes of ['yyyyyyyyyyyy', 'YYYYYYYYYYY', 'YYYYYYYYYYYX', '']) {
       expect('decodes' in buildConnectTimingUpload(painted, ctx({ decodes }), 0)!.lines[0].fields).toBe(false)
     }
+    // `legacy`, the rank before R13, is no value a page sends since R13's
+    // second PR deleted it (older records may still hold it).
+    expect('rank' in buildConnectTimingUpload(painted, ctx({ rank: 'legacy' as never }), 0)!.lines[0].fields).toBe(false)
   })
 
   it('stays a small record with all six', () => {
