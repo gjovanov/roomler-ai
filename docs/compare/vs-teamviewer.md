@@ -98,5 +98,5 @@ documentation; Roomler's own prices updated 2026-10-20 (FR-115); the attended-
 support row updated 2026-10-20 after FR-52's connect codes were field-verified
 end to end. Pricing and
 packaging change often, so verify against your own quote. If anything here is wrong or has aged,
-[open an issue](https://github.com/gjovanov/roomler-ai/issues) — we would rather
+[open an issue](https://github.com/roomler/roomler-ai/issues) — we would rather
 fix it than win on a stale fact.*

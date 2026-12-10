@@ -1,6 +1,6 @@
 # FR-36 — Wayland capture, and unattended access
 
-**Issue:** [#929](https://github.com/gjovanov/roomler-ai/issues/929) · **Status:** **CLOSED 2026-08-30 — every functional criterion field-verified.** The browser renders a GNOME Wayland desktop, drives it, types into it, sees the greeter and a locked screen, and survives a reboot with nobody logged in. ⚠️ Two performance numbers did NOT meet their stated bar; see the acceptance list · **Owner:** agent / capture
+**Issue:** [#929](https://github.com/roomler/roomler-ai/issues/929) · **Status:** **CLOSED 2026-08-30 — every functional criterion field-verified.** The browser renders a GNOME Wayland desktop, drives it, types into it, sees the greeter and a locked screen, and survives a reboot with nobody logged in. ⚠️ Two performance numbers did NOT meet their stated bar; see the acceptance list · **Owner:** agent / capture
 
 **Anchors:** master `51d355887` (closed 2026-08-30): this spec is the record of the work, and its line anchors read at that commit.
 
@@ -167,7 +167,7 @@ count_connectors > 0`, which is the render-vs-display discriminator.
 
 ⚠️ **Screen blanking must stay off**, because DRM capture requires active
 scanout — a blanked screen is not merely dark, it stops the thing we read.
-[#921](https://github.com/gjovanov/roomler-ai/pull/921) already disables the X
+[#921](https://github.com/roomler/roomler-ai/pull/921) already disables the X
 server's built-in screen saver in VD mode for an unrelated reason; that is now a
 *prerequisite*, and the DE-level screensaver/lock question it deliberately left
 out of scope becomes in-scope here.

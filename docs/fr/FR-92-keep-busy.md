@@ -1,6 +1,6 @@
 # FR-92: Keep busy — the agent keeps a host active with mouse patterns, and any real user takes over at once
 
-**Issue:** [#1942](https://github.com/gjovanov/roomler-ai/issues/1942) · **Status:** **closed (2026-10-13)** — P0–P9 shipped in 0.4.126, #1991 in 0.4.127, P10 (a local On) in 0.4.129, P10b (SYSTEM never starts it) in 0.4.130. Field-verified (§9, rows 1–57) on Windows, macOS, GNOME on Xorg and Wayland, and KDE Plasma; every criterion ticked (§5)
+**Issue:** [#1942](https://github.com/roomler/roomler-ai/issues/1942) · **Status:** **closed (2026-10-13)** — P0–P9 shipped in 0.4.126, #1991 in 0.4.127, P10 (a local On) in 0.4.129, P10b (SYSTEM never starts it) in 0.4.130. Field-verified (§9, rows 1–57) on Windows, macOS, GNOME on Xorg and Wayland, and KDE Plasma; every criterion ticked (§5)
 · **Owner:** remote desktop (agent + viewer), fleet (the org switch) · **Anchors:**
 master `ab263e988` · **Builds on:** [FR-55](FR-55-always-reachable.md) (power),
 [FR-27](FR-27-consent-surfaces-and-desktop-companion.md) (consent, the companion banner, the person socket),

@@ -2,7 +2,7 @@
 
 **Anchors:** master `9608141cd` (closed 2026-09-06): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1263](https://github.com/gjovanov/roomler-ai/issues/1263) ·
+**Issue:** [#1263](https://github.com/roomler/roomler-ai/issues/1263) ·
 **Status:** **COMPLETE** — P1 + P2 shipped and mutation-checked, P3 field-verified
 on 0.4.55 → 0.4.73 with the failing run on 0.4.53 recorded beside it ·
 **Owner:** agent/windows-service

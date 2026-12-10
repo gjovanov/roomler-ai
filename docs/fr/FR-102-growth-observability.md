@@ -1,6 +1,6 @@
 # FR-102: Growth observability — from a post to a paying org, joined by the campaign and never by the person
 
-**Issue:** [#2127](https://github.com/gjovanov/roomler-ai/issues/2127) · **Status:** CLOSED 2026-11-28 — every phase
+**Issue:** [#2127](https://github.com/roomler/roomler-ai/issues/2127) · **Status:** CLOSED 2026-11-28 — every phase
 merged and live, and every acceptance criterion field-verified (§8). Claimed 2026-10-13 (#2128); P1a live
 (promoted with `hosted-20261014-fbc8f22`), AC1 field-verified; purestat PS0a + PS1 live as v0.1.8 since
 2026-10-13 23:36Z, AC2 field-verified; P1b–c (#2172) and the daily digest P1d (#2175) live since 2026-10-14

@@ -2,7 +2,7 @@
 
 **Anchors:** master `27549b6e0` (closed 2026-09-09): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#807](https://github.com/gjovanov/roomler-ai/issues/807) · **Status:** design · **Owner:** @gjovanov
+**Issue:** [#807](https://github.com/roomler/roomler-ai/issues/807) · **Status:** design · **Owner:** @gjovanov
 
 ## Goal
 
@@ -255,9 +255,9 @@ must not be logged out of everything (`stats.rs:45-47`).
 
 - Child of the pricing program; **blocks** any tier reshape
 - A rising relayed fraction is a NAT-traversal regression signal for
-  [#767](https://github.com/gjovanov/roomler-ai/issues/767) (FR-1),
-  [#801](https://github.com/gjovanov/roomler-ai/issues/801) (FR-18)
-- [#805](https://github.com/gjovanov/roomler-ai/issues/805) (FR-19, peer relays)
+  [#767](https://github.com/roomler/roomler-ai/issues/767) (FR-1),
+  [#801](https://github.com/roomler/roomler-ai/issues/801) (FR-18)
+- [#805](https://github.com/roomler/roomler-ai/issues/805) (FR-19, peer relays)
   would add a **fourth** relay tier that must also be metered
 
 ## Field-verification log

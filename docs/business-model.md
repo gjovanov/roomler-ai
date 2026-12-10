@@ -121,7 +121,7 @@ is built on: give away what costs nothing, cap what does.
 
 ## 4. The ladder today
 
-**FR-115** ([#2557](https://github.com/gjovanov/roomler-ai/issues/2557)), operator
+**FR-115** ([#2557](https://github.com/roomler/roomler-ai/issues/2557)), operator
 decisions 2026-10-19. Paid plans are **per seat** (a seat is a member who accepted),
 monthly or **annual at two months free**, in **USD or EUR** at the same number. Plan
 ids (`free`/`pro`/`business`) are stored in tenant documents and matched in the

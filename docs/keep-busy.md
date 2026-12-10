@@ -1,6 +1,6 @@
 # Keep busy
 
-> **FR-92** ([#1942](https://github.com/gjovanov/roomler-ai/issues/1942),
+> **FR-92** ([#1942](https://github.com/roomler/roomler-ai/issues/1942),
 > [spec](fr/FR-92-keep-busy.md)).
 >
 > **Status: released (0.4.125; GNOME Wayland in 0.4.126) and field-verified on

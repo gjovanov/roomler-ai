@@ -1,6 +1,6 @@
 # FR-113: A system install on an X11 desktop shows it by default — FR-95's plan for X11 seats
 
-**Issue:** [#2458](https://github.com/gjovanov/roomler-ai/issues/2458) · **Status:** ✅ **closed 2026-10-19, every
+**Issue:** [#2458](https://github.com/roomler/roomler-ai/issues/2458) · **Status:** ✅ **closed 2026-10-19, every
 criterion ticked**. Proposed 2026-10-18, spec and claim, on the operator's go-ahead (*"5. yes"*) from #2450. P1 + P2
 (D1–D3 as recommended, docs in the same change) were **released in 0.4.144**, whose release run (§8) ticked AC1, AC2,
 AC4, AC5, AC6 and AC7. On 0.4.144 AC3 passed lock, unlock and both user switches but failed the logout, because the

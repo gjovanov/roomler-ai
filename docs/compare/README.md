@@ -42,7 +42,7 @@ you can decide that honestly rather than be sold on it.
    rival are not evidence, and publishing them would not make them evidence.
 4. **Facts go stale.** Everything here was checked on the date at the bottom of
    each page. If something is wrong or out of date,
-   [open an issue](https://github.com/gjovanov/roomler-ai/issues) — we would
+   [open an issue](https://github.com/roomler/roomler-ai/issues) — we would
    rather correct it than win an argument on a fact that expired.
 
 ## The one-paragraph version of Roomler

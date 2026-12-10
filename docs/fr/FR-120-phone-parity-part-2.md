@@ -1,6 +1,6 @@
 # FR-120: Phone parity, part 2 — nothing a phone user needs is hover-only, clipped, or a page away
 
-**Issue:** [#2839](https://github.com/gjovanov/roomler-ai/issues/2839) · **Status:** done, closed 2026-10-25. Every phase is on production:
+**Issue:** [#2839](https://github.com/roomler/roomler-ai/issues/2839) · **Status:** done, closed 2026-10-25. Every phase is on production:
 P5 (#2843) and P2 (#2845) since 2026-10-24 20:34Z (`hosted-20261024-fa90220`), P3 (#2848) since 20:47Z
 (`hosted-20261024-9ea48a1`), P1a (#2850) since 22:05Z (with FR-27's `hosted-20261024-46f3f84`), P1b (#2856) since
 22:30Z (`hosted-20261024-d96b623`), P6 (#2883) since 2026-10-25 13:59Z (`hosted-20261025-eeb8acd`, the 0.4.170 bump's

@@ -83,5 +83,5 @@ unbothered by it — but it is the most common first reaction.
 
 *Checked 2026-08-29 against Roomler's own source and MeshCentral's public
 documentation. If anything here is wrong or has aged,
-[open an issue](https://github.com/gjovanov/roomler-ai/issues) — we would rather
+[open an issue](https://github.com/roomler/roomler-ai/issues) — we would rather
 fix it than win on a stale fact.*

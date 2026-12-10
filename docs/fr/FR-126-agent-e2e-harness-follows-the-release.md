@@ -1,6 +1,6 @@
 # FR-126: The agent-e2e harness follows the agent release — the nightly rebuilds its test agents from each new tag
 
-**Issue:** [#2969](https://github.com/gjovanov/roomler-ai/issues/2969) · **Status:** ✅ **closed 2026-10-28**, every
+**Issue:** [#2969](https://github.com/roomler/roomler-ai/issues/2969) · **Status:** ✅ **closed 2026-10-28**, every
 criterion ticked. P1 merged 2026-10-26 (#2971, `6d6c8677e`); the first nightly after a new tag (2026-10-28 02:30Z)
 built `agent-e2e-v0.4.180` from that tag's tree, rolled the harness to it unattended, and the seven agent tests passed
 on it. Proposed 2026-10-26, on the operator's choice of "Auto-refresh e2e agents" (FR-114 decision 1's other option) ·

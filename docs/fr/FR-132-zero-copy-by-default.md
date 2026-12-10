@@ -1,8 +1,8 @@
 # FR-132: Zero-copy by default — each GPU-input cell turns on for the fleet after a clean week of its own
 
-**Issue:** [#3141](https://github.com/gjovanov/roomler-ai/issues/3141) · **Status:** P1 released in 0.4.191 on 2026-10-31;
+**Issue:** [#3141](https://github.com/roomler/roomler-ai/issues/3141) · **Status:** P1 released in 0.4.191 on 2026-10-31;
 P1b on production since 2026-11-03 and P1c released in 0.4.199 the same day; P2 built in
-[#4226](https://github.com/gjovanov/roomler-ai/pull/4226), unreleased (§4); the decisions taken 2026-10-30, 2026-10-31 and 2026-11-02 (§6); proposed 2026-10-30 · **Owner:** the agent's capture and encode path, and
+[#4226](https://github.com/roomler/roomler-ai/pull/4226), unreleased (§4); the decisions taken 2026-10-30, 2026-10-31 and 2026-11-02 (§6); proposed 2026-10-30 · **Owner:** the agent's capture and encode path, and
 remote config · **Anchors:** master `01520c8af` (§2); the as-built notes in §3a and §3b, master `ff29120ed` + P1; the §3c note, master `a91dea171` + P2 ·
 **Takes over:** [FR-118](FR-118-gpu-resident-frames.md) open decision 2 (the default) · **Builds on:**
 [FR-118](FR-118-gpu-resident-frames.md) (the GPU-input cells), [FR-77](FR-77-encoder-chroma-matrix.md) (cells, the
@@ -146,7 +146,7 @@ today's readback bytes (FR-118 AC2). That costs what the CPU path costs already.
 The list ships **empty**, so P2 alone changes nothing a session does. A test pins that: with the list empty and
 `zero_copy` unset, every input form matches `off`'s, and only the reason differs.
 
-As built ([#4226](https://github.com/gjovanov/roomler-ai/pull/4226), anchors at master `a91dea171` + P2), every
+As built ([#4226](https://github.com/roomler/roomler-ai/pull/4226), anchors at master `a91dea171` + P2), every
 reader of the switch goes through one of two gates, and with the list empty a session does exactly what it did:
 
 - **One reading, three values** (`ZeroCopy`, `agents/roomlerd/src/capture/mod.rs:109`): `capture::zero_copy()`
@@ -225,15 +225,15 @@ the flip on every host that runs the cell, canary or not.
 | P | Scope | Kill switch | Status |
 |---|---|---|---|
 | P0 | The red record: a fleet week of heartbeats read per cell (encoder × capture arm), counting the sessions that could have opened a GPU form and read `switch_off`, and naming the hosts that run each cell | — | **done 2026-10-30** (§8, AC1) |
-| P1 | 3a and 3b: `zero_copy_deny` in `DesiredConfig` and the agent's `apply`; the viewer's decode-error message and its count in `rc:session.stats` | the push is absent (no change); a viewer without the message sends nothing | **built 2026-10-30, released 2026-10-31** ([#3154](https://github.com/gjovanov/roomler-ai/pull/3154), in 0.4.191 and `hosted-20261031-28dfd72`). 3a: `MANAGE_AGENTS` alone, passed on unread, written by the device with `needs_restart`, end to end in `agent_tests` (AC2's integration half). 3b: `rc:decode-error` per error before the fallback, `de: 1` on every `rc:decodestat`, `decode_errors` on `rc:session.stats` (absent = not counted), the first `de` and the first eight errors sent at once, end to end through a real agent and viewer peer in `session_decode_errors_tests` (AC3's integration half). The field halves of AC2 and AC3 are met (§8) |
-| P1b | 3a: a save nudges a connected device with the same frame, and one hub call sends every `rc:agent.config` | the previous image: the connect path never left, so a device still converges | **built** ([#3242](https://github.com/gjovanov/roomler-ai/pull/3242)): server and UI only, so it needs a promote and no release. **On production since 2026-11-03** (`hosted-20261103-5f12695`); AC8's field half in §8 |
-| P1c | 3a: `needs_restart` holds until the daemon runs the value | the previous agent: a reconnect reads `applied` again | **built** ([#3283](https://github.com/gjovanov/roomler-ai/pull/3283)) and **released in 0.4.199** (2026-11-03); AC9's field half is read on it |
-| P1d | 3d: `rc:session.stats` carries the encoder, the capture arm and the input form (decision 8) | absent from an older agent, and the week reads the heartbeats | **built** ([#3284](https://github.com/gjovanov/roomler-ai/pull/3284)): the server half rides a promote and the agent half the next release, and each is harmless without the other: an older agent sends no reading, and an older server ignores the field. The reading lands in `remote_sessions.video` ([`remote-control.md`](../remote-control.md) §11.12) |
-| P2 | 3c: the three-valued reading, the default list (empty), `default_off`, at both entry points | `zero_copy = off`; the list empty | **built** ([#4226](https://github.com/gjovanov/roomler-ai/pull/4226)), unreleased: the reading, the empty list and `default_off` at the probe, a session's open and a capture's open, with AC4's cells as tests; as-built note in 3c. From the release that carries it, an unset host reads `default_off` where it read `switch_off` |
+| P1 | 3a and 3b: `zero_copy_deny` in `DesiredConfig` and the agent's `apply`; the viewer's decode-error message and its count in `rc:session.stats` | the push is absent (no change); a viewer without the message sends nothing | **built 2026-10-30, released 2026-10-31** ([#3154](https://github.com/roomler/roomler-ai/pull/3154), in 0.4.191 and `hosted-20261031-28dfd72`). 3a: `MANAGE_AGENTS` alone, passed on unread, written by the device with `needs_restart`, end to end in `agent_tests` (AC2's integration half). 3b: `rc:decode-error` per error before the fallback, `de: 1` on every `rc:decodestat`, `decode_errors` on `rc:session.stats` (absent = not counted), the first `de` and the first eight errors sent at once, end to end through a real agent and viewer peer in `session_decode_errors_tests` (AC3's integration half). The field halves of AC2 and AC3 are met (§8) |
+| P1b | 3a: a save nudges a connected device with the same frame, and one hub call sends every `rc:agent.config` | the previous image: the connect path never left, so a device still converges | **built** ([#3242](https://github.com/roomler/roomler-ai/pull/3242)): server and UI only, so it needs a promote and no release. **On production since 2026-11-03** (`hosted-20261103-5f12695`); AC8's field half in §8 |
+| P1c | 3a: `needs_restart` holds until the daemon runs the value | the previous agent: a reconnect reads `applied` again | **built** ([#3283](https://github.com/roomler/roomler-ai/pull/3283)) and **released in 0.4.199** (2026-11-03); AC9's field half is read on it |
+| P1d | 3d: `rc:session.stats` carries the encoder, the capture arm and the input form (decision 8) | absent from an older agent, and the week reads the heartbeats | **built** ([#3284](https://github.com/roomler/roomler-ai/pull/3284)): the server half rides a promote and the agent half the next release, and each is harmless without the other: an older agent sends no reading, and an older server ignores the field. The reading lands in `remote_sessions.video` ([`remote-control.md`](../remote-control.md) §11.12) |
+| P2 | 3c: the three-valued reading, the default list (empty), `default_off`, at both entry points | `zero_copy = off`; the list empty | **built** ([#4226](https://github.com/roomler/roomler-ai/pull/4226)), unreleased: the reading, the empty list and `default_off` at the probe, a session's open and a capture's open, with AC4's cells as tests; as-built note in 3c. From the release that carries it, an unset host reads `default_off` where it read `switch_off` |
 | P3 | QSV: the canary week, then the flip (if open decision 4 orders it first). `hevc_qsv` and `h264_qsv` also wait for decision 9 | `zero_copy_deny` pushed; the cell off the list in the next release | not started |
 | P4 | NVENC on the WGC arm: the same | the same | not started |
 | P5 | VideoToolbox: the same | the same | not started |
-| P6 | Docs: the default per cell and each flip in `docs/encoders.md`, the pushable deny list in `docs/remote-config.md`, `docs/remote-control.md` §5.1f | — | P2's share written in [#4226](https://github.com/gjovanov/roomler-ai/pull/4226): the default list (empty) in `docs/encoders.md`, the reasons a session reports in `docs/remote-control.md` §5.1f; each flip adds its row |
+| P6 | Docs: the default per cell and each flip in `docs/encoders.md`, the pushable deny list in `docs/remote-config.md`, `docs/remote-control.md` §5.1f | — | P2's share written in [#4226](https://github.com/roomler/roomler-ai/pull/4226): the default list (empty) in `docs/encoders.md`, the reasons a session reports in `docs/remote-control.md` §5.1f; each flip adds its row |
 
 ## 5. Acceptance criteria
 
@@ -268,7 +268,7 @@ the flip on every host that runs the cell, canary or not.
 ## 6. Decisions
 
 All four were decided by the operator on 2026-10-30, each as recommended
-([#3141 comment](https://github.com/gjovanov/roomler-ai/issues/3141#issuecomment-6524105510)).
+([#3141 comment](https://github.com/roomler/roomler-ai/issues/3141#issuecomment-6524105510)).
 
 1. **Should `zero_copy` itself be pushable**, so a canary can be started from the server? **Decided: no.** Only
    the deny list is pushed, the half that removes, as with `encoder_cells_deny` and `fps_deny`. Turning a cell on
@@ -445,7 +445,7 @@ moving and idle windows apart.
 
 ### 2026-11-03: P1b on production, AC9's red and AC8's field half
 
-P1b ([#3242](https://github.com/gjovanov/roomler-ai/pull/3242)) reached production in `hosted-20261103-5f12695`,
+P1b ([#3242](https://github.com/roomler/roomler-ai/pull/3242)) reached production in `hosted-20261103-5f12695`,
 with both pods Ready at 05:31:50Z. The device is NEO16, which has the remote-config opt-in and no QSV, so no value
 below changes a session. Its document manages `exec_enabled` and `ssh_enabled` throughout, and `zero_copy_deny` where
 a row says so. Times are the server's clock. The device's clock ran about 4.4 s behind it, and its times are marked.
@@ -458,7 +458,7 @@ a row says so. Times are the server's clock. The device's clock ran about 4.4 s 
 | Its service restarted at 01:48:47Z (device clock, not part of this test), and the reconnect delivered revision 2 | `needs_restart` (`zero_copy_deny`) at 01:49:07Z | the new worker started at 01:48:58Z (device clock), before the deny reached its file, so it runs without it |
 | The promote's roll: a reconnect at 05:31:19Z, the same worker | `noop`, nothing waiting. The dialog reads "Applied" and "The device confirmed this configuration and it is in force." | the 01:48:58Z worker, still without the deny |
 
-The last row is the defect P1c fixes ([#3283](https://github.com/gjovanov/roomler-ai/pull/3283)). The file already
+The last row is the defect P1c fixes ([#3283](https://github.com/roomler/roomler-ai/pull/3283)). The file already
 matched, so the reconnect answered `noop`, and the row said a deny was in force that the daemon did not run.
 
 **AC8, on the new image.** The first save went through the Device configuration dialog. The others sent the

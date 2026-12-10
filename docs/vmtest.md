@@ -1,6 +1,6 @@
 # vmtest — the throwaway-OS install & verify matrix
 
-**FR-61** ([#1199](https://github.com/gjovanov/roomler-ai/issues/1199), spec:
+**FR-61** ([#1199](https://github.com/roomler/roomler-ai/issues/1199), spec:
 [`docs/fr/FR-61-vmtest-matrix.md`](fr/FR-61-vmtest-matrix.md)). The product's
 acceptance bar is "it just works" on a machine somebody actually has, and until
 this harness existed nothing installed roomler the way a user does:
@@ -76,7 +76,7 @@ matrix-killers wearing an overlay bug's clothes: the test org was on the **Free
 plan's device cap**, then 3 devices, so every enroll past the anchor plus two
 orphans got `403 Device limit reached`. The Free plan's cap is 100 since
 [FR-115](fr/FR-115-pricing-reshape.md)
-([#2565](https://github.com/gjovanov/roomler-ai/pull/2565), 2026-10-20):
+([#2565](https://github.com/roomler/roomler-ai/pull/2565), 2026-10-20):
 `max_devices` in the plan table (`crates/db/src/models/tenant.rs:560`), held by
 its test (`:733-735`) and listed in
 [plans-and-limits.md](plans-and-limits.md#1-where-the-numbers-live), so a test

@@ -604,7 +604,7 @@ flowchart LR
 ⚠️ **The overlay's default port band (43648–44415, derived per machine) sits inside
 the RTC range.** A new serving host needs the pin, or it holds a direct path only while
 it happened to open the flow itself. That was
-[#1665](https://github.com/gjovanov/roomler-ai/issues/1665): after a roll, both hosts sat
+[#1665](https://github.com/roomler/roomler-ai/issues/1665): after a roll, both hosts sat
 on DERP. The tells:
 - `roomler why <host>` shows the direct candidate at 100 % loss;
 - on the host, `conntrack -L -p udp --orig-port-dst <port>` shows `[UNREPLIED]` entries

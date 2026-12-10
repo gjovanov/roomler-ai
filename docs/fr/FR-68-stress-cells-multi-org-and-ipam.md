@@ -3,11 +3,11 @@
 **Status**: **every AC met except AC2**, which is deliberately deferred and is
 the operator's call to build or drop (see "Is AC2 worth its cost?"). The P1 tail
 (AC3, AC4, AC9's emitted WARN) merged on 2026-10-29 as
-[#3097](https://github.com/gjovanov/roomler-ai/pull/3097), each test shown RED on
+[#3097](https://github.com/roomler/roomler-ai/pull/3097), each test shown RED on
 the shipped behaviour and GREEN on the fix (field log 2026-10-29);
 AC6 was re-read 2026-10-29 on two two-org hosts running the released 0.4.185.
 · **Owner**: overlay/networking ·
-**Issue**: [#1272](https://github.com/gjovanov/roomler-ai/issues/1272)
+**Issue**: [#1272](https://github.com/roomler/roomler-ai/issues/1272)
 
 **Extension C3** (claimed on #1272 2026-11-23, before any of its code): the same
 subnet approved in two orgs, AC12-AC15, all open. Its P8 ships in #4279's PR.
@@ -45,7 +45,7 @@ Turn two overlay properties from **promises into properties**:
 ### C3: the same subnet approved in two orgs (extension, 2026-11-23)
 
 Read on master `c05a5644e` while fixing
-[#4279](https://github.com/gjovanov/roomler-ai/issues/4279). This extends FR-68's second
+[#4279](https://github.com/roomler/roomler-ai/issues/4279). This extends FR-68's second
 goal, catching a #1237-class multi-org route war before the field, from overlay addresses
 to **approved subnet routes**.
 

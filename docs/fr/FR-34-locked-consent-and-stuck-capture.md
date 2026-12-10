@@ -4,7 +4,7 @@
 
 **Anchors:** master `251abf817` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#917](https://github.com/gjovanov/roomler-ai/issues/917)
+**Issue:** [#917](https://github.com/roomler/roomler-ai/issues/917)
 **Status:** closed 2026-08-30 (#917): every phase shipped and field-verified on agent 0.4.35. P1 stuck-capture recovery on 0.4.24; P2 first-frame guarantee in #1027; P3/P3b the locked-host indication on 0.4.24, again on 0.4.35; P4 the 5-minute attended window
 
 ## Goal
@@ -141,7 +141,7 @@ smaller, fully-verifiable "tell the controller it is locked" above.
       *Field-verified on CORPLAP-1 (perMachine / SYSTEM) on `agent-v0.4.24` and
       re-confirmed on 0.4.35: the viewer reads "That device is locked. Someone
       needs to unlock it on the machine, then approve the request there — you
-      have 5 minutes." ([#917 — P3b](https://github.com/gjovanov/roomler-ai/issues/917#issuecomment-5468083980)).
+      have 5 minutes." ([#917 — P3b](https://github.com/roomler/roomler-ai/issues/917#issuecomment-5468083980)).
       The first field run had found the emit structurally dead on every SYSTEM
       host (P3b fixed the probe).*
 - [x] Field-verified on **CORPLAP-1** (2026-08-29): lock → session → unlock →
@@ -155,7 +155,7 @@ smaller, fully-verifiable "tell the controller it is locked" above.
       too short in the P1 field run.*
 
 *The three above ticked 2026-11-02 — shipped and verified by 2026-08-30
-([#917 — closing](https://github.com/gjovanov/roomler-ai/issues/917#issuecomment-5471944393)),
+([#917 — closing](https://github.com/roomler/roomler-ai/issues/917#issuecomment-5471944393)),
 never ticked in the spec.*
 
 ## Out of scope

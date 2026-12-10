@@ -1,6 +1,6 @@
 # FR-35: The constrained ceiling learns the pair — grow the relay cap on delivery evidence, remember it per peer
 
-Status: **closed not planned 2026-11-16**: superseded by [FR-148](FR-148-path-measured-plan-follows.md) ([#3953](https://github.com/gjovanov/roomler-ai/issues/3953)). The learner and the per-pair memory stay live until FR-148 P5 deletes them. The open criteria moved to FR-148 P3, and the decision against an active probe ("Not done, deliberately", below) is reversed by FR-148 D2. FR-148 §12 maps each open criterion. At the close: **P1 + P2 + P2b shipped (0.4.21 / 0.4.23); P3 (opener growth, opener grace, held NVENC increases) + P3b (grace-until-drained, measured growth, stable==0 write-back) + P3c (stuck detector so a hot seed cannot freeze the opener, + applied_bps self-correction) shipped 0.4.27 → 0.4.30 (#986/#988/#996/#1001/#1004). Field: IDR pulses gone; opener sharp from frame 1 with a healthy seed; no spurious freeze on a fast path (maxGap <130 ms at the 8 M ceiling). REMAINING: the stuck detector needs a path that cannot carry the seed to exercise — handed to the operator as a neo16→overlay A/B (100.65.4.2 reseeded to the 7 M froze-value).** (2026-08-30). Tracking issue: `FR-35` (#922).
+Status: **closed not planned 2026-11-16**: superseded by [FR-148](FR-148-path-measured-plan-follows.md) ([#3953](https://github.com/roomler/roomler-ai/issues/3953)). The learner and the per-pair memory stay live until FR-148 P5 deletes them. The open criteria moved to FR-148 P3, and the decision against an active probe ("Not done, deliberately", below) is reversed by FR-148 D2. FR-148 §12 maps each open criterion. At the close: **P1 + P2 + P2b shipped (0.4.21 / 0.4.23); P3 (opener growth, opener grace, held NVENC increases) + P3b (grace-until-drained, measured growth, stable==0 write-back) + P3c (stuck detector so a hot seed cannot freeze the opener, + applied_bps self-correction) shipped 0.4.27 → 0.4.30 (#986/#988/#996/#1001/#1004). Field: IDR pulses gone; opener sharp from frame 1 with a healthy seed; no spurious freeze on a fast path (maxGap <130 ms at the 8 M ceiling). REMAINING: the stuck detector needs a path that cannot carry the seed to exercise — handed to the operator as a neo16→overlay A/B (100.65.4.2 reseeded to the 7 M froze-value).** (2026-08-30). Tracking issue: `FR-35` (#922).
 
 **Anchors:** master `1c584fb7e` (closed 2026-11-16): this spec is the record of the work, and its line anchors read at that commit.
 
@@ -61,7 +61,7 @@ frames encoded and thrown away before the video channel opens
 ([what moved it](#what-moved-the-openers-keyframe-2026-11-02)). At equal drops it follows `maxrate`,
 as FR-31 found, so the note that a 2.5× opener needs a 7.5 M memory holds again at equal drops. A
 cold opener still passes AC1's and AC2's named numbers. The pump's behaviour is
-[#3334](https://github.com/gjovanov/roomler-ai/issues/3334), not this FR's. **A defect found on the
+[#3334](https://github.com/roomler/roomler-ai/issues/3334), not this FR's. **A defect found on the
 way:** an idle relay session can write a few kbps into the memory, and the key then keeps itself low
 ([field log](#field-log)). The fix is with FR-79; the fleet count is one natural key at or under
 1 Mbps, and no natural session opened from one in 7 days.
@@ -318,7 +318,7 @@ That each forced keyframe uses up the encoder's rate budget, leaving less for th
 reason. These reads did not measure the budget, and nothing held the counts: they fell as they fell,
 over a few sessions per arm, on two screens and one host per encoder.
 
-**Not built, and not this FR's.** [#3334](https://github.com/gjovanov/roomler-ai/issues/3334) has the
+**Not built, and not this FR's.** [#3334](https://github.com/roomler/roomler-ai/issues/3334) has the
 mechanism, the numbers and two untested fixes. It is not learner behaviour, so FR-63 B3 leaves it in
 place, and an agent change there waits for FR-63's read.
 

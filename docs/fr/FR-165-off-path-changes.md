@@ -1,10 +1,10 @@
 # FR-165: A network change off the control path wakes no control-path lane and hides no real move
 
-**Issue:** [#4904](https://github.com/gjovanov/roomler-ai/issues/4904) · **Status:** claimed 2026-12-08. P0's line
+**Issue:** [#4904](https://github.com/roomler/roomler-ai/issues/4904) · **Status:** claimed 2026-12-08. P0's line
 (`lost=`) and P1 are built, in review. P0's read on production is still owed, and no acceptance criterion is met. The
 design below is read from master `8f2bbfbdc`, and every `file:line` in it is at that commit. P0's read on production
 comes first: it names what ends on the device that races, and each later phase is held to it. The evidence issue is
-[#4755](https://github.com/gjovanov/roomler-ai/issues/4755).
+[#4755](https://github.com/roomler/roomler-ai/issues/4755).
 
 Paths: `netstate.rs`, `runtime.rs`, `lifecycle.rs`, `dns_probe.rs`, `dialer.rs`, `netcheck.rs`, `path.rs` and
 `tun.rs` are under `crates/tunnel-core/src/overlay/`, with `establish.rs` under its `runtime/`. `signaling.rs`,
@@ -44,7 +44,7 @@ The 7-day read of [FR-22](FR-22-time-to-first-frame.md)'s Part 5 (2026-12-06) sh
 
 - One Windows device on production made most of the read's Windows races, one every 6 to 9 minutes.
 - The pods closed each replacement socket unused, 0.26 s after its upgrade, while the old socket stayed up
-  ([#4755](https://github.com/gjovanov/roomler-ai/issues/4755#issuecomment-7499174968)).
+  ([#4755](https://github.com/roomler/roomler-ai/issues/4755#issuecomment-7499174968)).
 
 Every org loop of the daemon probes its control socket and starts FR-22's race on each published Major
 (`signaling.rs:3182-3238`, filter `:586`; `handover.rs:1078-1185`). Neither of the two limits binds at a 6 to 9 minute
@@ -293,7 +293,7 @@ Each switch is also shown to restore master's lines.
 
 ## Open decisions
 
-- **D1 ([#4776](https://github.com/gjovanov/roomler-ai/issues/4776)).** Should a move of the route to the server
+- **D1 ([#4776](https://github.com/roomler/roomler-ai/issues/4776)).** Should a move of the route to the server
   alone probe the control socket? If so, is it damped by the real-move window, or by the race's own 60 s gap? A yes
   adds a phase after P3.
 - **D2.** When an address is lost and comes back within 120 s, should the return be exempt from the window the loss

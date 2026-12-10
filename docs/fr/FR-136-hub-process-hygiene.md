@@ -1,6 +1,6 @@
 # FR-136: Hub hygiene — a stopped task leaves nothing running, the host sets the pace, and workers get mail
 
-**Issue:** [#3457](https://github.com/gjovanov/roomler-ai/issues/3457) · **Status:** closed 2026-11-05 —
+**Issue:** [#3457](https://github.com/roomler/roomler-ai/issues/3457) · **Status:** closed 2026-11-05 —
 every criterion field-verified. Claimed 2026-11-04, when P0–P8 shipped. P9–P11 came out of the field
 runs: the navigator, the pane that shrank around it, and hub-guard 0.4.0–0.4.3. Builds on
 [FR-131](FR-131-hub-coordinator.md), the hub. The engineering reference is

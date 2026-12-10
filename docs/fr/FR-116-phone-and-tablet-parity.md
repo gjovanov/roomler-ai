@@ -1,6 +1,6 @@
 # FR-116: Phone and tablet parity — the same facts and actions at 360 px as on desktop, details on demand
 
-**Issue:** [#2561](https://github.com/gjovanov/roomler-ai/issues/2561) · **Status:** CLOSED 2026-10-23 — every phase merged
+**Issue:** [#2561](https://github.com/roomler/roomler-ai/issues/2561) · **Status:** CLOSED 2026-10-23 — every phase merged
 and on production: P1–P8 since 2026-10-20 09:33Z (`hosted-20261020-9776afb`), D1 (#2599) and the D6 smoke (#2601) since
 13:53Z, P3d (#2607) since 14:39Z (`hosted-20261020-3fbc5ad`), P6c (#2652) and the pin fix #2653 since 2026-10-21 13:18Z
 (`hosted-20261021-f72df08`), P5c (#2768) since 2026-10-23 18:51Z (`hosted-20261023-978e47b`), P6d (#2792) since 22:48Z

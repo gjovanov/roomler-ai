@@ -1,11 +1,11 @@
 # FR-51: Ephemeral nodes — a device that removes itself
 
-**Issue:** [#1095](https://github.com/gjovanov/roomler-ai/issues/1095) ·
+**Issue:** [#1095](https://github.com/roomler/roomler-ai/issues/1095) ·
 **Status:** **CLOSED (#1095, 2026-09-04)** — all ten ACs field-verified on prod 0.4.46;
 AC5 confirmed at +72 h across the FR-69 refactor deploys (4/4 surviving permanent
 sentinels alive, `ephemeral_live=0`, reaper flag still ON; the one sentinel that left was
 a logged admin `DELETE`, not the reaper). The non-affine `removes` fan gap
-([#1186](https://github.com/gjovanov/roomler-ai/issues/1186)) was fixed + closed (#1241) ·
+([#1186](https://github.com/roomler/roomler-ai/issues/1186)) was fixed + closed (#1241) ·
 **Owner:** overlay/networking + control plane ·
 **Anchors verified against master `ccc58bb0`**
 
@@ -340,7 +340,7 @@ Falsifiable, and each names how it is shown to have FAILED first — CI green is
 
 **2026-09-01 — full matrix run on prod `v20260901-6762fae9b2eb` (0.4.46), docker
 containers on the build host** (full evidence: the Result comment on
-[#1095](https://github.com/gjovanov/roomler-ai/issues/1095)). Fail-first captured on the
+[#1095](https://github.com/roomler/roomler-ai/issues/1095)). Fail-first captured on the
 prior image (self-unenroll 404, zero `ephemeral` fields in the device feed, an expired
 ephemeral row sitting unreaped with the flag off). Then, with ≥ `d08ec741` +
 `ROOMLER__RC__EPHEMERAL_REAPER_ENABLED=true`:

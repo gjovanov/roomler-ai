@@ -1,6 +1,6 @@
 # FR-95: A system install shows a Wayland desktop by default, once the person at the screen can see it on every distro
 
-**Issue:** [#2041](https://github.com/gjovanov/roomler-ai/issues/2041) · **Status:** P1 delivered by FR-93 P6d–P6g; P2 lab-verified 2026-10-15; **P2 verified on the released 0.4.141**
+**Issue:** [#2041](https://github.com/roomler/roomler-ai/issues/2041) · **Status:** P1 delivered by FR-93 P6d–P6g; P2 lab-verified 2026-10-15; **P2 verified on the released 0.4.141**
 2026-10-17 (GNOME 50 and Plasma 6.7 system installs: AC1–AC4 and AC7 ticked; both kill switches pass); AC5 ticked
 2026-10-18 on 0.4.143 (an X11 system install is unchanged; the gap that leaves is FR-113, #2458); AC6 amended by the
 operator 2026-10-18 to the after count, since the "before" count was never snapshotted and cannot be recovered. ✅

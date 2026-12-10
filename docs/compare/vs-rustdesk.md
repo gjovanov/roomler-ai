@@ -92,5 +92,5 @@ live mesh graph — built in rather than assembled.
 documentation and release notes. The Wayland row was **wrong in our own
 disfavour** until this pass — it still conceded a gap FR-36 had closed and
 field-verified on 2026-08-30. If anything here is wrong or has aged,
-[open an issue](https://github.com/gjovanov/roomler-ai/issues) — we would rather
+[open an issue](https://github.com/roomler/roomler-ai/issues) — we would rather
 fix it than win on a stale fact.*

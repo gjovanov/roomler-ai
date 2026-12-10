@@ -1,6 +1,6 @@
 # FR-123: The daemon compiles in parallel — `roomlerd` split into sibling crates
 
-**Issue:** [#2941](https://github.com/gjovanov/roomler-ai/issues/2941) · **Status:** **parked 2026-10-30 after P2**
+**Issue:** [#2941](https://github.com/roomler/roomler-ai/issues/2941) · **Status:** **parked 2026-10-30 after P2**
 (the operator, decision 9: the compile left the release's critical path; P3 and P4 not started). P2 merged 2026-10-27
 (#2999, master `de813b504`), released in 0.4.180: the daemon compiles as one unit. Probe v3 measured −14.3 % /
 −30.5 % of its compile; 0.4.180's rehearsal reads −19 % / −12 % on the two Linux lanes, the only ones steady

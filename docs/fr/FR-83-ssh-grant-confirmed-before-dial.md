@@ -1,8 +1,8 @@
 # FR-83: An SSH grant is confirmed before the caller is told to dial
 
-**Issue:** [#1601](https://github.com/gjovanov/roomler-ai/issues/1601) · **Status:** **closed 2026-09-24 — shipped + field-verified** (`agent-v0.4.101`, `hosted-20260924-531fde8`), all 9 criteria met ·
-**Field report:** [#1597](https://github.com/gjovanov/roomler-ai/issues/1597), found by the
-FR-81 stress lane ([#1546](https://github.com/gjovanov/roomler-ai/issues/1546))
+**Issue:** [#1601](https://github.com/roomler/roomler-ai/issues/1601) · **Status:** **closed 2026-09-24 — shipped + field-verified** (`agent-v0.4.101`, `hosted-20260924-531fde8`), all 9 criteria met ·
+**Field report:** [#1597](https://github.com/roomler/roomler-ai/issues/1597), found by the
+FR-81 stress lane ([#1546](https://github.com/roomler/roomler-ai/issues/1546))
 
 **Anchors:** master `bd441c3c7` (closed 2026-09-24): this spec is the record of the work, and its line anchors read at that commit.
 

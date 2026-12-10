@@ -1,6 +1,6 @@
 # FR-103: Device credentials renew themselves — an agent or tunnel-client token never expires out from under a running device
 
-**Issue:** [#2134](https://github.com/gjovanov/roomler-ai/issues/2134) · **Status:** **closed 2026-10-15**: all
+**Issue:** [#2134](https://github.com/roomler/roomler-ai/issues/2134) · **Status:** **closed 2026-10-15**: all
 seven criteria verified (§5); released in 0.4.135; the fleet's first natural renewals fall due from 2026-11-27 (§8) · **Owner:** fleet (the agent token, removal), network (the tunnel-client token), the agent
 (the renew loop) · **Anchors:** master `13f11afc3` · **Builds on:** FR-94 (its service credential already
 renews itself), FR-40 (key rotation, the in-memory adoption pattern), FR-51 (removal), #2133

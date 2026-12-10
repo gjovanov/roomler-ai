@@ -1,6 +1,6 @@
 # FR-105: Roomler SSH runs as SYSTEM through the device's service — the SSH transport terminates in session 0
 
-**Issue:** [#2148](https://github.com/gjovanov/roomler-ai/issues/2148) · **Status:** **closed 2026-10-14**: all six criteria field-verified, on the 0.4.136 candidate and again on the released 0.4.136 (§8 rows 1–16) · **Owner:**
+**Issue:** [#2148](https://github.com/roomler/roomler-ai/issues/2148) · **Status:** **closed 2026-10-14**: all six criteria field-verified, on the 0.4.136 candidate and again on the released 0.4.136 (§8 rows 1–16) · **Owner:**
 network (grants, the routing, the audit), fleet (the anchor credential), the Windows agent (the service's
 SSH endpoint, the worker's splice) · **Anchors:** master `13f11afc3` · **Builds on:** FR-94 (decision 5:
 "route SSH sessions through the service as a follow-up FR"), roomler SSH (`docs/roomler-ssh.md`), FR-83

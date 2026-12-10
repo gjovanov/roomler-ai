@@ -1,6 +1,6 @@
 # FR-118: GPU-resident frames — a captured frame stays on the GPU until the encoder takes it
 
-**Issue:** [#2669](https://github.com/gjovanov/roomler-ai/issues/2669) · **Status:** closed 2026-10-30 — every
+**Issue:** [#2669](https://github.com/roomler/roomler-ai/issues/2669) · **Status:** closed 2026-10-30 — every
 criterion field-verified (§6), docs in `docs/encoders.md` and `docs/remote-control.md` §5.1f; the default (open
 decision 2) moved to [FR-132](FR-132-zero-copy-by-default.md) · **Owner:** the agent's capture and encode path ·
 **Anchors:** master `28156b3af` ·

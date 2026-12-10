@@ -1,6 +1,6 @@
 # FR-110: Overlay throughput — the carrier sockets ask for buffers the size of a burst
 
-**Issue:** [#2350](https://github.com/gjovanov/roomler-ai/issues/2350) · **Status:** **closed 2026-10-17**,
+**Issue:** [#2350](https://github.com/roomler/roomler-ai/issues/2350) · **Status:** **closed 2026-10-17**,
 field-verified on the released **0.4.141** (§9) — spec and claim the same day, on the operator's *"make #2350 an
 FR and fix it for 0.4.141"*, after FR-107's field test put an Apple M2 Pro Linux host on its org's mesh and
 measured it · **Owner:** networking (the overlay's carrier

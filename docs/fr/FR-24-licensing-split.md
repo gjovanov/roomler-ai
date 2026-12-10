@@ -1,6 +1,6 @@
 # FR-24 — Licensing split: AGPL control plane, MPL everything the customer runs
 
-**Issue:** [#838](https://github.com/gjovanov/roomler-ai/issues/838) · **Status:** P1–P4a shipped, P3-CLA + P4b open · **Owner:** @gjovanov
+**Issue:** [#838](https://github.com/roomler/roomler-ai/issues/838) · **Status:** P1–P4a shipped, P3-CLA + P4b open · **Owner:** @gjovanov
 
 ## Goal
 

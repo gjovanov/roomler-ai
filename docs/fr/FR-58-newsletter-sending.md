@@ -4,7 +4,7 @@
 **Status:** **CLOSED — field-verified on production, 2026-09-02** (deploy
 `v20260901-bfc5f58ef358`; the full loop in the field-verification log below). P0–P5 merged
 2026-09-01 (#1171 #1176 #1185 #1188 #1189 #1190). Tracking issue:
-[#1170](https://github.com/gjovanov/roomler-ai/issues/1170).
+[#1170](https://github.com/roomler/roomler-ai/issues/1170).
 Anchors verified against master `fc1ab18d` at claim time.
 
 ## Goal

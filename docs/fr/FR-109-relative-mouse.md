@@ -1,6 +1,6 @@
 # FR-109: Relative mouse — Pointer Lock in the browser for apps that capture the pointer
 
-**Issue:** [#2333](https://github.com/gjovanov/roomler-ai/issues/2333) · **Status:** done — every criterion
+**Issue:** [#2333](https://github.com/roomler/roomler-ai/issues/2333) · **Status:** done — every criterion
 field-verified on a release. P1 (Windows) on 0.4.141; P2a (X11), P2b (uinput), P2c (per-user Wayland) and P2d
 (macOS) re-checked on 0.4.143, the release that carries them all (§8 rows 36–39); P3 (the auto-switch) on the
 live viewer; [`docs/relative-mouse.md`](../relative-mouse.md) · **Owner:** the agent's input path (`input/`, every injector), the viewer (Pointer Lock, the input

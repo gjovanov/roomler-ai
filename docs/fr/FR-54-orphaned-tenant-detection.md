@@ -4,7 +4,7 @@
 
 **Anchors:** master `251abf817` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1130](https://github.com/gjovanov/roomler-ai/issues/1130) ·
+**Issue:** [#1130](https://github.com/roomler/roomler-ai/issues/1130) ·
 **Status:** closed 2026-09-01 (#1130), three of four criteria ticked; the fourth is a wording gap, not behaviour (`scripts/fr-ac-debt-baseline.txt` C.11) · **Owner:** overlay/networking
 
 ## Goal
@@ -109,7 +109,7 @@ The three ticked are locked by
 vanished tenant beside an archived one; the archived org's node is untouched at
 every step, apply included) and field-verified on prod `v20260901-f52fed233390`:
 0 orphans across all four networks, the archived FR-47 org correctly not flagged
-([#1130](https://github.com/gjovanov/roomler-ai/issues/1130#issuecomment-5493129384)).
+([#1130](https://github.com/roomler/roomler-ai/issues/1130#issuecomment-5493129384)).
 The apply path calls `crate::overlay::release_overlay_node`
 (`crates/modules/network/src/routes/overlay_block.rs`). Production has had no orphan to
 apply against, so the apply was watched only in that test, on a real server and a real

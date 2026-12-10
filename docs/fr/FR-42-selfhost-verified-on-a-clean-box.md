@@ -89,7 +89,7 @@ is what counts as a pass:
 - [x] every deviation between the document and reality is either fixed or written down
 - [x] `docker compose down -v` leaves the machine clean
       *0 containers, 0 volumes, 0 networks, port released — run twice
-      ([#967 — Result, 2026-09-01](https://github.com/gjovanov/roomler-ai/issues/967#issuecomment-5493250899)).
+      ([#967 — Result, 2026-09-01](https://github.com/roomler/roomler-ai/issues/967#issuecomment-5493250899)).
       Ticked 2026-11-02: verified then, never ticked here.*
 
 ## Open decisions

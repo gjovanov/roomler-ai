@@ -17,10 +17,10 @@ browser halves, then the daemon's own hop through a TLS-fronted cell), a single-
 observable on the fleet · **P10 docs (2026-09-05)**: `docs/modular-monolith.md` — the shipped shape with
 diagrams, under the standing rule that closing an FR requires its docs (CLAUDE.md § FR workflow step 5) ·
 **Owner**: server / architecture ·
-**Issue**: [#1307](https://github.com/gjovanov/roomler-ai/issues/1307) ·
-**PRs**: P0 claim [#1309](https://github.com/gjovanov/roomler-ai/pull/1309) · P0 rename
-[#1311](https://github.com/gjovanov/roomler-ai/pull/1311) · P0 contract + baseline
-[#1312](https://github.com/gjovanov/roomler-ai/pull/1312)
+**Issue**: [#1307](https://github.com/roomler/roomler-ai/issues/1307) ·
+**PRs**: P0 claim [#1309](https://github.com/roomler/roomler-ai/pull/1309) · P0 rename
+[#1311](https://github.com/roomler/roomler-ai/pull/1311) · P0 contract + baseline
+[#1312](https://github.com/roomler/roomler-ai/pull/1312)
 
 **Anchors:** master `a21afd6ee` (closed 2026-09-05): this spec is the record of the work, and its line anchors read at that commit.
 

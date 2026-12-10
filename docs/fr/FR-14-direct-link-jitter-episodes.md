@@ -2,12 +2,12 @@
 
 Status: **closed not planned 2026-11-28**: superseded by
 [FR-148](FR-148-path-measured-plan-follows.md)
-([#3953](https://github.com/gjovanov/roomler-ai/issues/3953)). Nothing was built under
+([#3953](https://github.com/roomler/roomler-ai/issues/3953)). Nothing was built under
 this number: designs A, B and C below were not built, and FR-74's P1 and P1b replaced the
 direct gate they would have tuned. AC1 is FR-148's AC9 and AC28, AC2 and AC3 its AC29, and
 AC4 its AC21; FR-148 §12 maps each one. At the close: **design** (evidence collected
 2026-08-27). Tracking issue:
-[#792](https://github.com/gjovanov/roomler-ai/issues/792). Child of FR-1 (same program:
+[#792](https://github.com/roomler/roomler-ai/issues/792). Child of FR-1 (same program:
 RustDesk-parity drag smoothness); split out because it is direct-path-specific where FR-10
 was relay-specific.
 

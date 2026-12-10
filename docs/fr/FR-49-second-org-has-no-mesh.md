@@ -2,7 +2,7 @@
 
 **Anchors:** master `9bcb6ed4e` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1084](https://github.com/gjovanov/roomler-ai/issues/1084) ·
+**Issue:** [#1084](https://github.com/roomler/roomler-ai/issues/1084) ·
 Status: **P1–P3 implemented, field-verified** (2026-08-31) · Found while enrolling four demo devices for
 [FR-41](FR-41-product-demo-recording.md) (#965).
 
@@ -140,7 +140,7 @@ five-minute fix and the two days this cost in the field.
 Evidence for all eight: field-verified on `agent-v0.4.41`, 2026-09-01, with the
 live output for each — including the older daemon rendering `overlay ?` and the
 round trip back to the mesh at 0 % loss
-([#1084 — Result](https://github.com/gjovanov/roomler-ai/issues/1084#issuecomment-5490117524)).
+([#1084 — Result](https://github.com/roomler/roomler-ai/issues/1084#issuecomment-5490117524)).
 The Result prints the output for every criterion but the two `enroll` ones, which it
 lists as checked; those two are also locked by
 `overlay_flag_enables_the_org_that_was_actually_enrolled` and

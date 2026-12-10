@@ -72,9 +72,9 @@ removed afterwards.
 |---|---|---|---|
 | P1 | Skill, worker protocol, templates and helper. Mechanics measured with five throwaway workers. An independent review found 12 defects, all fixed and retested. | shipped 2026-10-30 | Don't invoke `/hub`; delete `~/.claude/skills/hub/`. |
 | P1b | Claude Code 2.1.280 → 2.1.314, so that Sonnet 5.5 is first-class | done 2026-10-30 | Rename the kept 2.1.280 binary back. |
-| P2 | Hub view mod: list, counts, enter (tasks and conversation), answer, activate and deactivate, back. `hub-view` 0.2.0, 35 tests, shown live on 2.1.314 ([Step log](https://github.com/gjovanov/roomler-ai/issues/3127#issuecomment-6515103295)). | shipped 2026-10-30 | Remove the plugin's folder. |
+| P2 | Hub view mod: list, counts, enter (tasks and conversation), answer, activate and deactivate, back. `hub-view` 0.2.0, 35 tests, shown live on 2.1.314 ([Step log](https://github.com/roomler/roomler-ai/issues/3127#issuecomment-6515103295)). | shipped 2026-10-30 | Remove the plugin's folder. |
 | P3 | First real backlog run, at least two workers in parallel on real FRs. Hub `bl1`: ten workers, up to three at once, four PRs merged by the hub, five rotations ([field log](#field-log)). | done 2026-10-30 | ⏸ Pause in the hub issue. |
-| P4 | Docs: `docs/agent-hub.md` in house style, plus a `docs/README.md` row | shipped 2026-10-30, [#3144](https://github.com/gjovanov/roomler-ai/pull/3144) (`2418e0940`); P3's operating lessons added in the close-out PR | Revert the PR; the tooling does not read the doc. |
+| P4 | Docs: `docs/agent-hub.md` in house style, plus a `docs/README.md` row | shipped 2026-10-30, [#3144](https://github.com/roomler/roomler-ai/pull/3144) (`2418e0940`); P3's operating lessons added in the close-out PR | Revert the PR; the tooling does not read the doc. |
 
 ## Acceptance criteria
 
@@ -94,31 +94,31 @@ removed afterwards.
   each with total, done and in-progress task counts that match its `status.json` plan. Evidence: shown
   live on 2.1.314 on 2026-10-30, with no model turn. Both hubs were listed, and each worker's counts
   equalled its `status.json` plan: 12 · 9 · 1 · 2, 3 · 1 · 1 · 1 and 4 · 1 · 1 · 2
-  ([Step log](https://github.com/gjovanov/roomler-ai/issues/3127#issuecomment-6515103295)).
+  ([Step log](https://github.com/roomler/roomler-ai/issues/3127#issuecomment-6515103295)).
 - [x] **AC7 — enter.** Entering a worker shows its task list and its whole conversation, scrollable, and
   "back" returns to the hub view. Evidence: shown live, including a multi-megabyte conversation paged
   from its end with `⇡ Older` above it, and the first generation opened read-only. Back, Esc and Older
   are key presses, which UI tests on both terminal and desktop exercise
-  ([Step log](https://github.com/gjovanov/roomler-ai/issues/3127#issuecomment-6515103295)).
+  ([Step log](https://github.com/roomler/roomler-ai/issues/3127#issuecomment-6515103295)).
 - [x] **AC8 — answer.** An answer typed in the view reaches the worker, and the worker continues with it,
   as shown in its transcript. Evidence: `/hub-view answer` read `✔ received · route a`, and the worker's
   transcript shows the answer arrive from the view, then the worker mark q1 answered and reply
   `applied: ANSWER q1: …`
-  ([Step log](https://github.com/gjovanov/roomler-ai/issues/3127#issuecomment-6515103295)).
+  ([Step log](https://github.com/roomler/roomler-ai/issues/3127#issuecomment-6515103295)).
 - [x] **AC9 — activate and deactivate.** `respawn` and `stop` work from the view, and the hub's state
   follows. Evidence: a deactivate left `state.json` at `paused` with the stop stamped, and an activate
   respawned the same job, not a fork, with `state.json` back at `running` and the RESUME acknowledged
-  ([Step log](https://github.com/gjovanov/roomler-ai/issues/3127#issuecomment-6515103295)).
+  ([Step log](https://github.com/roomler/roomler-ai/issues/3127#issuecomment-6515103295)).
 - [x] **AC10 — real run.** At least two workers in parallel each park one phase of a real FR with PRs the
   hub has verified. The board and the hub issue track them, and at least one rotation happens on a
   context or cache signal. Evidence (hub `bl1`, 2026-10-30, [field log](#field-log)):
   - **In parallel, parked, hub-verified, then merged by the hub.** FR-131 P4
-    ([#3144](https://github.com/gjovanov/roomler-ai/pull/3144), merged as `2418e0940`) and the FR-47
-    close-out ([#3145](https://github.com/gjovanov/roomler-ai/pull/3145), `0ae408c87`) ran side by side from
+    ([#3144](https://github.com/roomler/roomler-ai/pull/3144), merged as `2418e0940`) and the FR-47
+    close-out ([#3145](https://github.com/roomler/roomler-ai/pull/3145), `0ae408c87`) ran side by side from
     about 11:00Z and parked hub-verified at 13:12Z and 13:00Z. FR-18 AC4
-    ([#3151](https://github.com/gjovanov/roomler-ai/pull/3151), `1734dd6b1`) parked verified at 15:17Z with
+    ([#3151](https://github.com/roomler/roomler-ai/pull/3151), `1734dd6b1`) parked verified at 15:17Z with
     FR-55 P4 and FR-16 L1 running beside it. FR-76 P3
-    ([#3158](https://github.com/gjovanov/roomler-ai/pull/3158), `b818020a3`) was merged at 17:21Z. The hub
+    ([#3158](https://github.com/roomler/roomler-ai/pull/3158), `b818020a3`) was merged at 17:21Z. The hub
     merged the first three at 16:29–16:31Z.
   - **Tracked.** The hub redrew the board on the hub issue (in the private docs repo) on every tick, with
     each worker's plan, state, PR and verification.
@@ -182,7 +182,7 @@ All three were resolved on 2026-10-30.
   had not been shown live, and the helper's `self` read the permission mode as null from a 2.1.280
   transcript. Both were closed. The plugin has 35 tests, every UI test on both terminal and desktop,
   and AC6–AC9 were then shown live on 2.1.314 with two throwaway workers, which were removed afterwards
-  ([Step log](https://github.com/gjovanov/roomler-ai/issues/3127#issuecomment-6515103295)).
+  ([Step log](https://github.com/roomler/roomler-ai/issues/3127#issuecomment-6515103295)).
   - **Dead hypothesis:** a send whose `isDelivered` is true has reached the worker. It means queued: a
     session in another permission mode holds the message and lets it expire. The view counts an
     answer as received only once it shows in the worker's transcript.
@@ -195,10 +195,10 @@ All three were resolved on 2026-10-30.
   day, at most three at once, all on Opus. The work was FR-131 P4, a triage of the free FR cards, the FR-47
   close-out, FR-100 P3a, FR-55 P4, FR-18 AC4, FR-16 L1, FR-76 P3, a release worker and this close-out. By
   17:40Z the hub had verified and merged four PRs:
-  - [#3144](https://github.com/gjovanov/roomler-ai/pull/3144) and
-    [#3145](https://github.com/gjovanov/roomler-ai/pull/3145), which had parked in parallel;
-  - [#3151](https://github.com/gjovanov/roomler-ai/pull/3151);
-  - [#3158](https://github.com/gjovanov/roomler-ai/pull/3158).
+  - [#3144](https://github.com/roomler/roomler-ai/pull/3144) and
+    [#3145](https://github.com/roomler/roomler-ai/pull/3145), which had parked in parallel;
+  - [#3151](https://github.com/roomler/roomler-ai/pull/3151);
+  - [#3158](https://github.com/roomler/roomler-ai/pull/3158).
 
   Two code PRs, FR-55 P4 and FR-16 L1, were still in their merge rounds. FR-100 P3a parked with no PR, by
   the operator's decision: the edit at its core stays the operator's to write. There were five rotations,

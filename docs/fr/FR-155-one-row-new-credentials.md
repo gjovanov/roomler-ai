@@ -1,6 +1,6 @@
 # FR-155: A one-row conversion gives each enrollment it moves new credentials
 
-**Issue:** [#4467](https://github.com/gjovanov/roomler-ai/issues/4467) · **Status:** claimed 2026-11-25; P1a merged
+**Issue:** [#4467](https://github.com/roomler/roomler-ai/issues/4467) · **Status:** claimed 2026-11-25; P1a merged
 (#4470), P1b merged (#4517), P1c merged (#4530), P1d merged (#4557), P1e-1 merged (#4565, the work a commit
 starts), P1e-2 merged (#4568, the regional relays), P1f merged (#4748, the switch on by default, D5), P2 merged
 (#4618), ahead of P1f, P2b merged (#4655), P3 in four PRs: P3-1 merged (#4660: `rekey.json`'s reader and the
@@ -954,20 +954,20 @@ neither root's kept file nor a person's kept config records nothing (rule 3). Bo
 Each cell fails on master before its PR and passes on it, except M6, M16, M26 and M59, which pass on master too: M6,
 M16 and M26 pin what the design rests on, and M59 is M58's control (P3-4), failing a change that gives every 404 the
 renewal's interval. T1's P1b half, T14, T18, T22, T32 and T36 pass on master too. FR-103's check already answers
-401 to a token of G once the row is at G+1 (run [46001191285](https://github.com/gjovanov/roomler-ai/actions/runs/46001191285),
+401 to a token of G once the row is at G+1 (run [46001191285](https://github.com/roomler/roomler-ai/actions/runs/46001191285),
 at P1b's cells), and T14 and T18 pin that with the switch off nothing changes. T15, T16 and T17 fail on P1b's code,
-before P1c's change (runs [46069840160](https://github.com/gjovanov/roomler-ai/actions/runs/46069840160) and
-[46069840296](https://github.com/gjovanov/roomler-ai/actions/runs/46069840296), at P1c's cells). T4's DERP half, T5,
+before P1c's change (runs [46069840160](https://github.com/roomler/roomler-ai/actions/runs/46069840160) and
+[46069840296](https://github.com/roomler/roomler-ai/actions/runs/46069840296), at P1c's cells). T4's DERP half, T5,
 T19 and T21 fail on P1c's code, before P1d's change (run
-[46099851938](https://github.com/gjovanov/roomler-ai/actions/runs/46099851938), at P1d's cells), and so do T10, T20
-and T23 (run [46099851946](https://github.com/gjovanov/roomler-ai/actions/runs/46099851946)); T22 passes there, and
+[46099851938](https://github.com/roomler/roomler-ai/actions/runs/46099851938), at P1d's cells), and so do T10, T20
+and T23 (run [46099851946](https://github.com/roomler/roomler-ai/actions/runs/46099851946)); T22 passes there, and
 pins that with the switch off nothing of P1d's DERP half runs. T24 and T25 fail on P1d's code, before P1e-1's change
-(run [46121321620](https://github.com/gjovanov/roomler-ai/actions/runs/46121321620), at P1e-1's cells), and T6's
+(run [46121321620](https://github.com/roomler/roomler-ai/actions/runs/46121321620), at P1e-1's cells), and T6's
 P1e part pins that with the switch off an answer asked again is given at once. T26 to T29 fail on the relay's code,
-before P1e-2 changes it (run [46134786508](https://github.com/gjovanov/roomler-ai/actions/runs/46134786508), at
+before P1e-2 changes it (run [46134786508](https://github.com/roomler/roomler-ai/actions/runs/46134786508), at
 P1e-2's first commit, the ticket's claim), and so do T30 (run
-[46126563806](https://github.com/gjovanov/roomler-ai/actions/runs/46126563806)) and T31 (run
-[46126563740](https://github.com/gjovanov/roomler-ai/actions/runs/46126563740)), at P1e-2's cells; T32 passes there,
+[46126563806](https://github.com/roomler/roomler-ai/actions/runs/46126563806)) and T31 (run
+[46126563740](https://github.com/roomler/roomler-ai/actions/runs/46126563740)), at P1e-2's cells; T32 passes there,
 and pins that with the switch off no relay is told a floor. T33 to T35 fail on master before P1f's change, by their
 assertion, `(false, true)` against `(true, true)` (natively, at P1f's cells), and T36, their control, passes there:
 the variable set to `false` turns the rotation off. The names state the property.
@@ -1045,44 +1045,44 @@ P4's cells are in `one_row::`'s tests and run in all three lanes: on macOS in th
 `one_row::`, and in the full `--lib` steps on Linux and Windows.
 
 M1 to M5, and M4's part in the child, fail at P2's cells, before its change, by their assertions in all three lanes
-(run [46181048983](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983): Linux
-[job 141100519778](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519778), macOS
-[job 141100519744](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519744), Windows
-[job 141100519895](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519895)); M6 passes
+(run [46181048983](https://github.com/roomler/roomler-ai/actions/runs/46181048983): Linux
+[job 141100519778](https://github.com/roomler/roomler-ai/actions/runs/46181048983/job/141100519778), macOS
+[job 141100519744](https://github.com/roomler/roomler-ai/actions/runs/46181048983/job/141100519744), Windows
+[job 141100519895](https://github.com/roomler/roomler-ai/actions/runs/46181048983/job/141100519895)); M6 passes
 there, as on master.
 
 M22 to M25 fail at P2b's cells, before its change, by their assertions in all three lanes (run
-[46233476232](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232): Linux
-[job 141255595868](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232/job/141255595868), macOS
-[job 141255595863](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232/job/141255595863), Windows
-[job 141255595872](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232/job/141255595872)); M26 passes
+[46233476232](https://github.com/roomler/roomler-ai/actions/runs/46233476232): Linux
+[job 141255595868](https://github.com/roomler/roomler-ai/actions/runs/46233476232/job/141255595868), macOS
+[job 141255595863](https://github.com/roomler/roomler-ai/actions/runs/46233476232/job/141255595863), Windows
+[job 141255595872](https://github.com/roomler/roomler-ai/actions/runs/46233476232/job/141255595872)); M26 passes
 there, as on P2's code. M27 and M28 come with the change, since `RootFile::Next` is new in it. These cells stop or
 fail the run at its n-th effect that may change something, through a fault knob in the fake (`Fake::fault_at`).
 
 M19 and M29 to M34 fail at P3-1's cells, before its change, by their assertions in all three lanes (run
-[46242756362](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362): Linux
-[job 141286667044](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362/job/141286667044), macOS
-[job 141286667082](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362/job/141286667082), Windows
-[job 141286667079](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362/job/141286667079)). M35 comes
+[46242756362](https://github.com/roomler/roomler-ai/actions/runs/46242756362): Linux
+[job 141286667044](https://github.com/roomler/roomler-ai/actions/runs/46242756362/job/141286667044), macOS
+[job 141286667082](https://github.com/roomler/roomler-ai/actions/runs/46242756362/job/141286667082), Windows
+[job 141286667079](https://github.com/roomler/roomler-ai/actions/runs/46242756362/job/141286667079)). M35 comes
 with the change, since `InstanceLock::keep_mode` is new in it, and runs on macOS only, in `instance_lock.rs`'s tests.
 The change also extends `root_path_maps_into_root_trees_only` to `rekey.json`. A row marked P3-1 to P3-4 names the
 PR of P3 that brings its cell.
 
 M9 to M13, M17, M18's P3-2 part, M36 to M38 and M40 fail at P3-2's cells, before its change, by their assertions in
-all three lanes (run [46292844588](https://github.com/gjovanov/roomler-ai/actions/runs/46292844588): Linux
-[job 141441088147](https://github.com/gjovanov/roomler-ai/actions/runs/46292844588/job/141441088147), macOS
-[job 141441088136](https://github.com/gjovanov/roomler-ai/actions/runs/46292844588/job/141441088136), Windows
-[job 141441088154](https://github.com/gjovanov/roomler-ai/actions/runs/46292844588/job/141441088154)). M15 comes with the
+all three lanes (run [46292844588](https://github.com/roomler/roomler-ai/actions/runs/46292844588): Linux
+[job 141441088147](https://github.com/roomler/roomler-ai/actions/runs/46292844588/job/141441088147), macOS
+[job 141441088136](https://github.com/roomler/roomler-ai/actions/runs/46292844588/job/141441088136), Windows
+[job 141441088154](https://github.com/roomler/roomler-ai/actions/runs/46292844588/job/141441088154)). M15 comes with the
 change, since `OrgStatus.credentials` is new in it. These cells stop or fail a look at its n-th effect that may change
 something (a write of `rekey.json`, the request, the save) through a fault knob of the same kind
 (`credential_rotation::testing::Log::fault_at`); time runs on tokio's paused clock, and the server is a stand-in for
 the HTTP client.
 
 M7, M8, M14, M39, M50 to M57 and M58 fail at P3-4's cells, before its change, by their assertions in all three lanes
-(run [46469262199](https://github.com/gjovanov/roomler-ai/actions/runs/46469262199): Linux
-[job 142026993214](https://github.com/gjovanov/roomler-ai/actions/runs/46469262199/job/142026993214), macOS
-[job 142026993319](https://github.com/gjovanov/roomler-ai/actions/runs/46469262199/job/142026993319), Windows
-[job 142026993392](https://github.com/gjovanov/roomler-ai/actions/runs/46469262199/job/142026993392)). They run the conversion as
+(run [46469262199](https://github.com/roomler/roomler-ai/actions/runs/46469262199): Linux
+[job 142026993214](https://github.com/roomler/roomler-ai/actions/runs/46469262199/job/142026993214), macOS
+[job 142026993319](https://github.com/roomler/roomler-ai/actions/runs/46469262199/job/142026993319), Windows
+[job 142026993392](https://github.com/roomler/roomler-ai/actions/runs/46469262199/job/142026993392)). They run the conversion as
 the command does, the one-row lock included (`convert_main`), on the stand-in Mac of `one_row.rs`'s tests: a stop
 or an error at each effect through its fault knob (`fault_at`), the wait on its clock, and, once the run has let
 go of the lock, root's daemon's looks and `Status`'s `credentials` through knobs of their own. M56 runs P3-2's own
@@ -1091,11 +1091,11 @@ look (`credential_rotation::before_connect`) on the record the conversion wrote,
 clock paused, as P3-2's cells do; M59 and M13 pass at P3-4's cells and on its change, as M58's controls.
 
 M41, M42 and M60 to M83 fail at P3b's cells, before its change, by their assertions, each in the lanes that run it,
-M81's control aside (run [46532945881](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881): Linux
-[job 142251509200](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251509200), macOS
-[job 142251509042](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251509042), Windows
-[job 142251509415](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251509415), Rust unit tests
-[job 142251508928](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251508928)). The cells bring
+M81's control aside (run [46532945881](https://github.com/roomler/roomler-ai/actions/runs/46532945881): Linux
+[job 142251509200](https://github.com/roomler/roomler-ai/actions/runs/46532945881/job/142251509200), macOS
+[job 142251509042](https://github.com/roomler/roomler-ai/actions/runs/46532945881/job/142251509042), Windows
+[job 142251509415](https://github.com/roomler/roomler-ai/actions/runs/46532945881/job/142251509415), Rust unit tests
+[job 142251508928](https://github.com/roomler/roomler-ai/actions/runs/46532945881/job/142251508928)). The cells bring
 P3b's interfaces with each one still doing what the base does, so they compile before the change. M81's control,
 `another_file_in_roots_folder_does_not_name_it`, passes at the cells as on the change: there root's file is named
 only as written, as the base's take names it. M42 pins what the
@@ -1105,10 +1105,10 @@ can be held by another run or be unusable (`one_row::write::testing`), on tokio'
 the root verbs' cells run a verb's one write with a stand-in `rekey.json`.
 
 M20, M21 and M84 to M96 fail at P4's cells, before its change, by their assertions in all three lanes (run
-[46580093202](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202): Linux
-[job 142412182400](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202/job/142412182400), macOS
-[job 142412182320](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202/job/142412182320), Windows
-[job 142412182325](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202/job/142412182325)). The cells bring
+[46580093202](https://github.com/roomler/roomler-ai/actions/runs/46580093202): Linux
+[job 142412182400](https://github.com/roomler/roomler-ai/actions/runs/46580093202/job/142412182400), macOS
+[job 142412182320](https://github.com/roomler/roomler-ai/actions/runs/46580093202/job/142412182320), Windows
+[job 142412182325](https://github.com/roomler/roomler-ai/actions/runs/46580093202/job/142412182325)). The cells bring
 `one_row::existing` with a start that records nothing, so they compile before the change. They run the start on the
 stand-in Mac of `one_row.rs`'s tests, with the lock's stand-in (`one_row::write::testing`) and on tokio's paused
 clock; the stand-in Mac counts its reads, can fail a read or the listing of the uid folders, and can change root's
@@ -1300,9 +1300,9 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 ## Acceptance criteria
 
 The test record the criteria below cite: on master `84d564d3e` (2026-12-05), every cell of the Tests section passes
-in the lane it names, in CI run [47475736435](https://github.com/gjovanov/roomler-ai/actions/runs/47475736435)
+in the lane it names, in CI run [47475736435](https://github.com/roomler/roomler-ai/actions/runs/47475736435)
 (`rust-unit`, `rust-agent`, `macos-overlay-check` and `windows-agent-sessions`) and integration-tests run
-[47475736460](https://github.com/gjovanov/roomler-ai/actions/runs/47475736460) (its four shards). Each cell's read
+[47475736460](https://github.com/roomler/roomler-ai/actions/runs/47475736460) (its four shards). Each cell's read
 before its change is its phase's, as the Tests section gives it. The field reads are the field log's rows of
 2026-12-05, on the published 0.4.244, unless a line names another.
 
@@ -1488,7 +1488,7 @@ before its change is its phase's, as the Tests section gives it. The field reads
   Past the 300 s gate, root's daemon's start found the one-row lock held and recorded under it 5 s later, by rule 1:
   one `pending` entry for the one moved label, none for root's primary. The second start, past its gate, found
   `rekey.json` there and recorded nothing; the other clauses by M20, M21 and M84 to M96, green in the three lanes
-  on run [46587813278](https://github.com/gjovanov/roomler-ai/actions/runs/46587813278).
+  on run [46587813278](https://github.com/roomler/roomler-ai/actions/runs/46587813278).
 
 ## Decisions
 

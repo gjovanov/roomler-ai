@@ -126,7 +126,7 @@ account** — so that interest which does not convert immediately is not lost pe
 - [~] `docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d --build` brings up a working instance on a clean machine, and `/health` answers 200 **(operator — needs a clean box and a 10–20 min build)**
       *True on 2026-09-01: FR-42's whole purpose, the documented `up -d --build` from a
       clean clone, `/health` 200
-      ([#967 — Result](https://github.com/gjovanov/roomler-ai/issues/967#issuecomment-5493250899)).
+      ([#967 — Result](https://github.com/roomler/roomler-ai/issues/967#issuecomment-5493250899)).
       Not true today: the MinIO images it names are gone from Docker Hub (#2034). Tick
       with that fix's clean-machine run.*
 - [ ] a 60–90 s demo (enroll → browser desktop → `roomler ssh` → `roomler forward`) exists

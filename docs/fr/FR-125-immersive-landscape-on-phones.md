@@ -1,6 +1,6 @@
 # FR-125: Immersive landscape on phones — a session held sideways gets the whole screen
 
-**Issue:** [#2947](https://github.com/gjovanov/roomler-ai/issues/2947) · **Status:** on production since
+**Issue:** [#2947](https://github.com/roomler/roomler-ai/issues/2947) · **Status:** on production since
 2026-10-26 13:45Z (`hosted-20261026-6257ff2`). AC1–AC5 and AC7 are field-verified there (§8); open for AC6, the
 operator's own phones ·
 **Owner:** the web app (UI) · **Anchors:** master `7b576a6ac` · **Builds on:**

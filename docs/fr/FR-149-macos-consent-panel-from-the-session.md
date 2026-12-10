@@ -1,6 +1,6 @@
 # FR-149: The macOS consent panel drawn from the person's session, so it survives reboots and log-outs
 
-**Issue:** [#4054](https://github.com/gjovanov/roomler-ai/issues/4054) · **Status:** claimed 2026-11-19. P0 is read (0.4.228, 2026-11-20; field log). P1 (one-row Mac) is built (2026-11-20). P4's lab rounds 1–6 read P1's cells on the published 0.4.233 to 0.4.239, from 2026-11-23 to 2026-11-27 (field log): C4, C4b, C5, C7, C8, C9, C9b and C10 pass, and AC3 and AC5 are met. C9's first question logs `why=no_worker`, the reason the cell names, since 0.4.238, the first release with #4421's fix (field log). Still open: C6, partial in round 4, which AC4 waits for, and P2's and P3's cells (C11–C18). The operator decided D1–D4 on 2026-11-20 (Decisions)
+**Issue:** [#4054](https://github.com/roomler/roomler-ai/issues/4054) · **Status:** claimed 2026-11-19. P0 is read (0.4.228, 2026-11-20; field log). P1 (one-row Mac) is built (2026-11-20). P4's lab rounds 1–6 read P1's cells on the published 0.4.233 to 0.4.239, from 2026-11-23 to 2026-11-27 (field log): C4, C4b, C5, C7, C8, C9, C9b and C10 pass, and AC3 and AC5 are met. C9's first question logs `why=no_worker`, the reason the cell names, since 0.4.238, the first release with #4421's fix (field log). Still open: C6, partial in round 4, which AC4 waits for, and P2's and P3's cells (C11–C18). The operator decided D1–D4 on 2026-11-20 (Decisions)
 **Builds on:** [FR-27](FR-27-consent-surfaces-and-desktop-companion.md) (the prompt-surface chain), [FR-43](FR-43-macos-single-enrollment.md) (the one-row Mac, its screen worker and the delegation channel), #3864 and #3967 (the app's road over the person socket), #4053 and its fix #4063 (the gate on the panel)
 **Related:** #3999 (the screen a panel opens on, fixed by #4094), #3845 (the seat asked again at an answer), #3962 (telling the viewer at once), #4000 (a window runs from the request)
 
@@ -579,7 +579,7 @@ The docs:
 ## Decisions
 
 The operator decided D1–D4 on 2026-11-20, each as recommended
-([#4054, the operator's comment](https://github.com/gjovanov/roomler-ai/issues/4054#issuecomment-7045443260)). The
+([#4054, the operator's comment](https://github.com/roomler/roomler-ai/issues/4054#issuecomment-7045443260)). The
 macOS lab's review of this spec had agreed with D1, D2 and D3, and with D4's first case. Each recommendation's text is
 kept below as it was decided.
 

@@ -4,7 +4,7 @@
 
 **Status: SHIPPED + field-verified** (retroactive FR per the CLAUDE.md standing rule —
 the program ran 2026-08-15 → 2026-08-26; this spec records what was required, what was
-built, and how each requirement was proven. Tracking issue: gjovanov/roomler-ai#778. Renumbered FR-3→FR-7 per the lower-issue-id tie-break after the day-one mint races.)
+built, and how each requirement was proven. Tracking issue: roomler/roomler-ai#778. Renumbered FR-3→FR-7 per the lower-issue-id tie-break after the day-one mint races.)
 
 ## Goal
 
@@ -127,8 +127,8 @@ keys for publicly-trusted code signing since June 2023, so no CA issues a PFX.
   + Installer on the G2 Sub-CA). Field-verified on a real Mac against the
   **published** `.pkg` with quarantine set: `spctl -a -vvv -t install` →
   `source=Notarized Developer ID`
-  ([result](https://github.com/gjovanov/roomler-ai/issues/778#issuecomment-5589571740),
-  [on the published artifact](https://github.com/gjovanov/roomler-ai/issues/778#issuecomment-5589756486)).
+  ([result](https://github.com/roomler/roomler-ai/issues/778#issuecomment-5589571740),
+  [on the published artifact](https://github.com/roomler/roomler-ai/issues/778#issuecomment-5589756486)).
   The first run with real credentials was refused as `Invalid` (#1521, fixed).
   *Ticked 2026-09-25: verified on 09-08, left unticked at the close.*
 - [x] Docs, in the house style and linked from `docs/README.md` (the
@@ -167,5 +167,5 @@ keys for publicly-trusted code signing since June 2023, so no CA issues a PFX.
 | 2026-08-24 | First signed release `agent-v0.3.0-rc.453`; updater publisher-verify + anti-rollback binding land |
 | 2026-08-25/26 | GPG `.asc` mandatory + pinned-key verify (#724, #727); macOS stable self-signed DR solves the TCC wipe (#729/#737/#740) |
 | 2026-08-26 | Operator confirms on rc.482: TCC survived the update chain; pinned-GPG verify proven twice in the field |
-| 2026-09-08 | Apple enrolment 5XS5WN8R99 completes; Developer ID Application + Installer issued (G2 Sub-CA, to 2031-09-09). First real run refused as `Invalid` (#1521, fixed). **Field-verified on a real Mac**: the published `.pkg`, quarantine set, `spctl` → `source=Notarized Developer ID` ([#778](https://github.com/gjovanov/roomler-ai/issues/778#issuecomment-5589756486)) |
+| 2026-09-08 | Apple enrolment 5XS5WN8R99 completes; Developer ID Application + Installer issued (G2 Sub-CA, to 2031-09-09). First real run refused as `Invalid` (#1521, fixed). **Field-verified on a real Mac**: the published `.pkg`, quarantine set, `spctl` → `source=Notarized Developer ID` ([#778](https://github.com/roomler/roomler-ai/issues/778#issuecomment-5589756486)) |
 | 2026-09-25 | Record caught up. The verification-debt guard (#1598) found FR-7 closed with the Apple criterion unticked and no docs criterion. Ticked against the 09-08 evidence; `docs/code-signing.md` brought up to what shipped — it still called Apple "pending" and the updater's pinned-key gate unbuilt |

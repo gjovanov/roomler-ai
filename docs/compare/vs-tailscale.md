@@ -92,5 +92,5 @@ Whether that is a feature or noise depends entirely on whether you wanted it.
 *Checked 2026-08-29 against Roomler's own source and Tailscale's public
 documentation; the plan rows on 2026-10-19 against tailscale.com/pricing
 (FR-115). If anything here is wrong or has aged,
-[open an issue](https://github.com/gjovanov/roomler-ai/issues) — we would rather
+[open an issue](https://github.com/roomler/roomler-ai/issues) — we would rather
 fix it than win on a stale fact.*

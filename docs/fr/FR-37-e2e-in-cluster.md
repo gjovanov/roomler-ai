@@ -4,7 +4,7 @@
 
 **Anchors:** master `aa422f9de` (closed 2026-08-29): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#928](https://github.com/gjovanov/roomler-ai/issues/928)
+**Issue:** [#928](https://github.com/roomler/roomler-ai/issues/928)
 > **Renumbered from FR-36.** #929 (Wayland capture) landed that number on
 > master first, and the shared ledger caught the clash **in the rebase —
 > before anything of mine was published**, which is exactly what the

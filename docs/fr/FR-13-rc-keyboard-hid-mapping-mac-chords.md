@@ -4,7 +4,7 @@
 
 **Anchors:** master `251abf817` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#789](https://github.com/gjovanov/roomler-ai/issues/789)
+**Issue:** [#789](https://github.com/roomler/roomler-ai/issues/789)
 **Status:** closed 2026-08-27 before its field check (#789). Both halves landed and shipped: the agent half (hid_to_key arms + fallback removed) in 0.4.6, the viewer half (Ctrl→Cmd translate + toggle) in web `v20260827-e765335c2c25`. The interactive field reads were never recorded, so the criteria stay open (`scripts/fr-ac-debt-baseline.txt` A.4)
 
 ## Field report (2026-08-26)

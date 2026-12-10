@@ -332,7 +332,7 @@ crates (agent, api/ws, hub). Adding a preemptive `_ =>` / `other =>` arm to a
 consumer match **without** the new variants that would make it reachable makes
 `cargo clippy --workspace -- -D warnings` fail with `unreachable_patterns` — the
 existing arms already cover every known variant. CI run
-[25972574628](https://github.com/gjovanov/roomler-ai/actions/runs/25972574628) hit
+[25972574628](https://github.com/roomler/roomler-ai/actions/runs/25972574628) hit
 this: the defensive catch-all landed in `ec61f03` before the corresponding T2 wire
 variants did.
 

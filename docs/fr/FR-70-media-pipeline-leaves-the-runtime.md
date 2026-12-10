@@ -1,6 +1,6 @@
 # FR-70 — The media pipeline leaves the runtime
 
-**Issue:** [#1330](https://github.com/gjovanov/roomler-ai/issues/1330) · **Status:** proposed 2026-09-04 ·
+**Issue:** [#1330](https://github.com/roomler/roomler-ai/issues/1330) · **Status:** proposed 2026-09-04 ·
 **Plan:** [`media-pipeline-architecture`](../plans/media-pipeline-architecture.md)
 
 ## Goal
@@ -159,7 +159,7 @@ all three CORPLAP hosts after a release with the switch on: `iter_ms_max`,
 the same session shape with the switch off — **the gate is "unchanged or
 better", and a regression on any host keeps the default off**.
 
-**Status.** M1a built 2026-09-05 ([#1375](https://github.com/gjovanov/roomler-ai/pull/1375)):
+**Status.** M1a built 2026-09-05 ([#1375](https://github.com/roomler/roomler-ai/pull/1375)):
 `encode::thread::EncoderThread<E: EncoderOps>` (generic, unit-tested on the
 default build with a fake — in-order service on the named thread, the maxrate
 mirror exact after the await, destruction on the owning thread at drop, an

@@ -9,7 +9,7 @@ docs-only PRs, and wave 36 lets a cold unit or lint run finish its publish. Wave
 field-verified in the log, and wave 38 stops the macOS overlay cache growing with each version.
 What is left is runner queueing. First shipped and field-verified 2026-08-26
 (retroactive FR per the CLAUDE.md standing rule — the program ran 2026-07-13 → 2026-08-26 across
-~20 PRs). Tracking issue: `FR-6` (#773) in gjovanov/roomler-ai/issues.
+~20 PRs). Tracking issue: `FR-6` (#773) in roomler/roomler-ai/issues.
 
 **Anchors:** master `1c7a4fd8f` (closed 2026-10-30): this spec is the record of the work, and its line anchors read at that commit.
 

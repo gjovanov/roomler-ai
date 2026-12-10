@@ -3,7 +3,7 @@
 
 **Anchors:** master `5c2549b4c` (closed 2026-08-30): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#898](https://github.com/gjovanov/roomler-ai/issues/898) ·
+**Issue:** [#898](https://github.com/roomler/roomler-ai/issues/898) ·
 **Status:** P0–P1c + integration tests shipped; **P2 complete for existing tenants** (all 65 on `Enforce`); default stays `Warn` by standing decision · field-verified on `v20260830-eaba9f4b0554` ·
 **Parent arc:** pricing (P1 of the sequence agreed under [FR-24](FR-24-licensing-split.md))
 
@@ -267,7 +267,7 @@ one more"), and conflating them would mark every tenant exactly at its limit as 
       through `Limit::describe`. Whether that exception satisfies this line is an
       operator call.*
 - [x] Adding a field to `PlanLimits` fails to compile until it is classified in `Limit`.
-      *True since [#4508](https://github.com/gjovanov/roomler-ai/pull/4508) (2026-11-27,
+      *True since [#4508](https://github.com/roomler/roomler-ai/pull/4508) (2026-11-27,
       #3336): `quota::field_classes` destructures every field with no `..`, and a scratch
       field fails with E0027 `pattern does not mention field` there (the RED is in the PR).
       The note below is the 2026-09-25 finding it fixes.*
@@ -301,9 +301,9 @@ one more"), and conflating them would mark every tenant exactly at its limit as 
       183 days old — were flipped as one class after confirming none was live. Field
       log 2026-08-30.*
 
-Evidence: [#898 — Result](https://github.com/gjovanov/roomler-ai/issues/898#issuecomment-5464381341),
-[integration coverage](https://github.com/gjovanov/roomler-ai/issues/898#issuecomment-5464737453),
-[P2 complete](https://github.com/gjovanov/roomler-ai/issues/898#issuecomment-5467593411).
+Evidence: [#898 — Result](https://github.com/roomler/roomler-ai/issues/898#issuecomment-5464381341),
+[integration coverage](https://github.com/roomler/roomler-ai/issues/898#issuecomment-5464737453),
+[P2 complete](https://github.com/roomler/roomler-ai/issues/898#issuecomment-5467593411).
 *Three ticked 2026-11-02; four left open with their reasons above. The thread ticked
 all seven, and two of those ticks do not survive a check against the code.*
 
@@ -402,7 +402,7 @@ step is a no-op**: tenants can be flipped to `Enforce` without any of them being
 
 ---
 
-**Renumbered from FR-31.** [#897](https://github.com/gjovanov/roomler-ai/issues/897)
+**Renumbered from FR-31.** [#897](https://github.com/roomler/roomler-ai/issues/897)
 (opening-keyframe budget) claimed `FR-31` with the lower issue id, and the repair rule is
 that the lower issue number keeps `FR-N` while the higher renumbers. `FR-32` was checked to
 be *free* rather than *vacated* before being taken — `git log -S "FR-32"` over the ledger
