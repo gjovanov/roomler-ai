@@ -1423,9 +1423,9 @@ fn impersonating() -> bool {
 /// 4. `open` runs, and nothing else: no `.await`, no log line.
 /// 5. The guard reverts, and the copy goes, with the right in it.
 ///
-/// The process token is never changed, so no other thread, and no other open
-/// on this one, is checked with the right in effect: an open with backup
-/// intent anywhere else in the process still meets the DACL.
+/// The process token is never changed: the right this turns on reaches no
+/// other thread, and no other open on this one, so an open with backup
+/// intent anywhere else in the process is checked as it was before.
 fn restoring<T>(open: impl FnOnce() -> T) -> std::io::Result<T> {
     #[cfg(test)]
     {

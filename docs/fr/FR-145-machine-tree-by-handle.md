@@ -419,7 +419,7 @@ above).
   `crates/agent-core/src/machine_tree.rs:613`), and so does the close of a save that takes. Where the system refuses
   that open access, as at a folder whose DACL keeps Administrators out, the take opens the entry once more as an
   elevated administrator may open it to take it: with backup intent, while the right to restore files and directories
-  is in effect on the take's own thread alone, for that one open alone; the process's token never holds it in effect
+  is in effect on the take's own thread alone, for that one open alone; the process's token is left as it is
   (`HeldPath::open_any_below_to_take`, `crates/agent-core/src/machine_tree/held.rs:1301`; `restoring`, `:1429`). That
   open, like every open below a held folder, opens a link as the link, never what it leads to, and checks the entry's
   final path. A thread that already acts as another account is refused it. Where the process does not hold the right,
@@ -662,7 +662,7 @@ the right to restore files and directories from Administrators (`test_support::r
 T65's children take that right out of their own token, so that the take still cannot take what they stop at.
 T56–T61, T64, T66–T68, T70 and T77–T84 run in the elevated node-core step of the Windows recorder job
 (`.github/workflows/ci.yml:2411-2413`), T61 also in the Linux unit lane's node-core step (`:580`), and T62, T63,
-T65, T69, T75 and T76 in the setup wizard's Windows step (`:2086`). T61, T66 and T67 need no elevation; the rest
+T65, T69, T75 and T76 in the setup wizard's Windows step (`:2086`). T61, T66, T67 and T79 need no elevation; the rest
 require it, T62, T63, T65 and T69 with a child process per case. Three older tests change with the take:
 `machine_tree::tests::on_ntfs::an_elevated_save_takes_the_machine_folder_and_nothing_below_it` and
 `config::tests::machine_merge_base::taking_a_tree_another_owner_made_under_a_creator_owner_entry_ends_as_the_takes_alone_leave_it`
