@@ -114,22 +114,29 @@ concurrency:
 
 jobs:
   integration:
-    name: Integration suite (MongoDB + Redis) ${{ matrix.shard }}/4
+    name: Integration suite (MongoDB + Redis) ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-latest
     # FR-6 wave 24 (#773): the suite runs as shards, each on its own runner
-    # with its own mongod, and each takes every Nth test of the sorted
-    # listing (see "Run the suite"). Not more threads against one mongod:
+    # with its own mongod; "Run the suite" says which tests each one takes.
+    # Not more threads against one mongod:
     # every test creates and drops a database of ~246 WiredTiger files, and
     # at 4 threads the dropped ones piled up to 63,769 open files of the
     # 64,000 ceiling until mongod aborted (dispatch run 39312454242). Each
     # shard at 2 threads keeps its mongod at the load this lane has always
     # run. Wave 27: four shards, not three. On 10-24 master's three shards
-    # averaged 12.4-12.6 min a job, and the suite keeps growing. The shard
-    # count is the matrix's length (`strategy.job-total`), nothing else.
+    # averaged 12.4-12.6 min a job, and the suite keeps growing.
+    # 2026-12-10: eight, not four. Four were sized against the 20 concurrent
+    # jobs of the account the repository lived in until 2026-12-08; the
+    # organisation's Enterprise pool starts every job of a run at once (a
+    # 34-job CI run waited at most 5 s for a runner). The four took 20-22 min
+    # a run, shard 1 always 5-6 min longer than the rest: it ran
+    # caps_probe_retry's one 374 s test after a full share of the others.
+    # The shard count is the matrix's length (`strategy.job-total`), nothing
+    # else; the job's name reads it too.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     timeout-minutes: 45
     # FR-6 wave 22 (#773): a master push publishes this job's cargo cache as a
     # release asset (ci-seed-save), which needs `contents: write`.
@@ -359,10 +366,22 @@ jobs:
           skip=conference_tests::call_leave_cleans_up_participant_media
           # FR-6 wave 24 (#773): the shard runs the test binaries itself, with
           # the exact names it owns, from the directory cargo runs them in.
-          # Every shard lists the same binaries, sorts the same (test, binary)
-          # pairs and takes every Nth from its own offset, so between them the
-          # shards run each test exactly once, and a module's tests spread
-          # over all of them. (The crate has no doc tests to lose.)
+          # Every shard lists the same binaries and sorts the same (test,
+          # binary) pairs, so every shard computes the same plan, and between
+          # them the shards run each test exactly once. (The crate has no doc
+          # tests to lose.)
+          #
+          # 2026-12-10: who takes what. The biggest binary, the crate's own
+          # tests, goes round-robin over shards 2..N, so a module's tests
+          # spread over all of them. Shard 1 runs every OTHER binary and none
+          # of the biggest one's. Those are the targets under
+          # `crates/tests/tests/`, each a process of its own because what it
+          # drives is process-wide in the daemon, and caps_probe_retry's one
+          # test waits out the daemon's real probe windows: 374 s, as long as
+          # a shard's share of the rest. Dealt like the others, it landed on
+          # top of a full share. If shard 1 ever becomes the longest, deal
+          # those binaries over more shards. With one binary, or one shard,
+          # every shard takes every Nth test as before.
           mapfile -t bins < <(cargo test -p roomler-ai-tests --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
           echo "test binaries: ${#bins[@]}"
@@ -372,7 +391,17 @@ jobs:
             "$b" --list --format terse ${FILTER:+"$FILTER"} | sed -n 's/: test$//p' \
               | awk -v b="$b" '{ print b "\t" $0 }'
           done | awk -F'\t' -v s="$skip" '$2 != s' | LC_ALL=C sort -t$'\t' -k2,2 -k1,1 > /tmp/suite-listing.tsv
-          awk -v n="$SHARD_TOTAL" -v i="$SHARD_INDEX" '(NR - 1) % n == i' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          # The biggest binary by listed tests; a tie goes to the first path.
+          main=$(cut -f1 /tmp/suite-listing.tsv | LC_ALL=C sort | uniq -c \
+            | LC_ALL=C sort -k1,1nr -k2,2 | awk 'NR == 1 { print $2 }')
+          if [ "$SHARD_TOTAL" -gt 1 ] \
+             && awk -F'\t' -v m="$main" '$1 != m { found = 1; exit } END { exit !found }' /tmp/suite-listing.tsv; then
+            awk -F'\t' -v m="$main" -v n="$((SHARD_TOTAL - 1))" -v i="$SHARD_INDEX" '
+              $1 != m { if (i == 0) print; next }
+              { if (i == 1 + (c++ % n)) print }' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          else
+            awk -v n="$SHARD_TOTAL" -v i="$SHARD_INDEX" '(NR - 1) % n == i' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          fi
           echo "suite: $(wc -l < /tmp/suite-listing.tsv) tests; shard $((SHARD_INDEX + 1))/$SHARD_TOTAL runs $(wc -l < /tmp/shard-plan.tsv)"
           for b in "${bins[@]}"; do
             mapfile -t names < <(awk -F'\t' -v b="$b" '$1 == b { print $2 }' /tmp/shard-plan.tsv)
