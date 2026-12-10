@@ -3720,6 +3720,24 @@ pub mod test_support {
             .is_ok_and(|o| o.status.success())
     }
 
+    /// FR-145 P3b-3 — `path`'s own owner and DACL (`O:<sid>D:…`), read
+    /// through a handle to the entry itself: a link as the link, never where
+    /// it leads, as [`sddl`] reads it.
+    pub fn own_sddl(path: &Path) -> String {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const READ_CONTROL: u32 = 0x2_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap_or_else(|e| panic!("opening {} itself: {e}", path.display()));
+        let (sd, dacl) = super::win::read_found(&file)
+            .unwrap_or_else(|e| panic!("reading {}'s own security: {e}", path.display()));
+        format!("O:{}{dacl}", sd.owner)
+    }
+
     /// Make `link` a junction to `target` (`mklink /J`, no privilege needed).
     pub fn junction(link: &Path, target: &Path) {
         let made = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))

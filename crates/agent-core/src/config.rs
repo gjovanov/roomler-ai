@@ -5757,8 +5757,8 @@ pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, 
         NotTaken::OwnerOnly(why) => Untaken::Stopped(format!(
             "{why}: Administrators own it now, but its permissions still give the account that \
              owned it its rights there, so the install stops. From an elevated prompt, reset its \
-             permissions (icacls \"{}\" /reset), then run Setup again.",
-            tree.parent().display()
+             permissions ({}), then run Setup again.",
+            stop_command(RESET_COMMAND, tree.parent())
         )),
         NotTaken::Other(why) => Untaken::Failed(why),
     })
@@ -5901,16 +5901,39 @@ pub fn check_machine_folder_before_the_token(
 /// did), and what to do. The save after the enroll would refuse it.
 #[cfg(windows)]
 fn not_taken_for_administrators(r: &crate::machine_tree::held::Refusal) -> String {
-    let at = r.at.display();
     let why = match crate::machine_tree::repair_switch_turned_off_by() {
         Some(by) => format!("{by} turns off its take for Administrators"),
         None => "it could not be taken for Administrators".to_string(),
     };
     format!(
         "{r}, and {why}: the machine config is never written there, so the install stops. From \
-         an elevated prompt, give it to Administrators and reset its permissions (takeown /a /f \
-         \"{at}\", then icacls \"{at}\" /reset), then run Setup again."
+         an elevated prompt, give it to Administrators and reset its permissions ({}, then {}), \
+         then run Setup again.",
+        stop_command(TAKE_COMMAND, &r.at),
+        stop_command(RESET_COMMAND, &r.at)
     )
+}
+
+/// FR-145 P3b-3 — every command a stop's words name, each with `{}` for the
+/// entry it acts on ([`stop_command`]): the words print each as it stands
+/// in its constant, and an elevated test runs each, as printed, against a
+/// link at that path (`every_command_a_stop_names_acts_on_the_entry_itself`).
+#[cfg(all(windows, test))]
+const STOP_COMMANDS: &[&str] = &[TAKE_COMMAND, RESET_COMMAND];
+
+/// An elevated prompt's take of the entry for Administrators.
+#[cfg(windows)]
+const TAKE_COMMAND: &str = "takeown /a /f \"{}\"";
+
+/// An elevated prompt's reset of the entry's permissions to what it inherits.
+#[cfg(windows)]
+const RESET_COMMAND: &str = "icacls \"{}\" /reset";
+
+/// `command`, one of [`STOP_COMMANDS`], for the entry at `at`, as a stop's
+/// words print it.
+#[cfg(windows)]
+fn stop_command(command: &str, at: &std::path::Path) -> String {
+    command.replace("{}", &at.display().to_string())
 }
 
 /// #3609 — keep the outgoing config at `path` as its `.prev`, through a new
@@ -11218,10 +11241,19 @@ tenant_id = "tid2"
             let folder = tree.folder().display().to_string();
             assert!(matches!(&took, Err(Untaken::Failed(_))), "{took:?}");
             match &look {
-                Err(Untaken::Stopped(why)) => assert!(
-                    why.contains(&folder) && why.contains("could not be taken for Administrators"),
-                    "{why}"
-                ),
+                Err(Untaken::Stopped(why)) => {
+                    assert!(
+                        why.contains(&folder)
+                            && why.contains("could not be taken for Administrators"),
+                        "{why}"
+                    );
+                    // FR-145 P3b-3 — an elevated prompt's command is refused
+                    // there, or can do no more than the take did.
+                    assert!(
+                        !why.contains("takeown") && !why.contains("icacls"),
+                        "the words name no command: {why}"
+                    );
+                }
                 other => panic!("the look stops before the token: {other:?}"),
             }
             assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
@@ -11317,6 +11349,80 @@ tenant_id = "tid2"
                     "{case}: {taken}"
                 );
             }
+        }
+
+        /// FR-145 P3b-3 — every command a stop's words name
+        /// ([`STOP_COMMANDS`]), run as the words print it from an elevated
+        /// prompt (`cmd /c`), acts on the entry at that path itself, never
+        /// where a link there leads: a junction, and a directory symbolic
+        /// link, to a folder of this test's own, which SYSTEM owns and whose
+        /// DACL is protected. The link itself (SYSTEM's, its DACL protected)
+        /// takes the change: its owner or DACL reads otherwise after. The
+        /// folder it leads to keeps its owner and DACL. A temporary tree only.
+        #[test]
+        fn every_command_a_stop_names_acts_on_the_entry_itself() {
+            use std::os::windows::process::CommandExt as _;
+            if !elevated_or_skip("the commands a stop names, run at a link") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for command in STOP_COMMANDS {
+                for kind in ["junction", "symlink"] {
+                    let root = tempfile::tempdir().unwrap();
+                    let target = root.path().join("target");
+                    std::fs::create_dir(&target).unwrap();
+                    set_dacl(
+                        &target,
+                        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+                    );
+                    assert!(icacls(&target, &["/setowner", "*S-1-5-18"]));
+                    let link = root.path().join("roomler");
+                    match kind {
+                        "junction" => junction(&link, &target),
+                        _ => std::os::windows::fs::symlink_dir(&target, &link).unwrap(),
+                    }
+                    for args in [
+                        &["/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)", "/L"][..],
+                        &["/inheritance:r", "/L"],
+                        &["/setowner", "*S-1-5-18", "/L"],
+                    ] {
+                        assert!(icacls(&link, args), "{kind}: icacls {args:?}");
+                    }
+                    let (link_before, target_before) = (own_sddl(&link), sddl(&target));
+                    assert!(
+                        link_before.starts_with("O:S-1-5-18D:P"),
+                        "{kind}: the link itself, SYSTEM's and protected: {link_before}"
+                    );
+                    let printed = stop_command(command, &link);
+                    let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                        .raw_arg(format!("/d /c {printed}"))
+                        .output()
+                        .expect("cmd runs");
+                    let (link_after, target_after) = (own_sddl(&link), sddl(&target));
+                    println!(
+                        "SDDL P3b3-1b {kind} `{command}`: the link {link_before} -> \
+                         {link_after}; where it leads {target_before} -> {target_after}"
+                    );
+                    if !ran.status.success() {
+                        wrong.push(format!(
+                            "{kind}: `{printed}` failed: {}",
+                            String::from_utf8_lossy(&ran.stdout).trim()
+                        ));
+                    }
+                    if link_after == link_before {
+                        wrong.push(format!(
+                            "{kind}: `{printed}` left the link itself as it was: {link_after}"
+                        ));
+                    }
+                    if target_after != target_before {
+                        wrong.push(format!(
+                            "{kind}: `{printed}` changed where the link leads: {target_before} \
+                             -> {target_after}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
 
         /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
@@ -11426,7 +11532,7 @@ tenant_id = "tid2"
                     if the_parents_dacl_write_fails().is_some() {
                         wrong.push(format!("{case}: the take never reached its DACL write"));
                     }
-                    let reset = format!("icacls \"{}\" /reset", parent.display());
+                    let reset = stop_command(RESET_COMMAND, &parent);
                     let answered = match &took {
                         Err(Untaken::Stopped(why)) => {
                             !written && why.contains(&reset) && why.contains("the install stops")

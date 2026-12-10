@@ -2337,9 +2337,11 @@ mod tests {
                 )),
                 "it says whose the folder is, and why it was not taken: {said}"
             );
+            // FR-145 P3b-3 — an elevated prompt's command is refused there, or
+            // can do no more than the take did.
             assert!(
-                said.contains(&format!("takeown /a /f \"{}\"", folder.display())),
-                "and what to do: {said}"
+                !said.contains("takeown") && !said.contains("icacls"),
+                "and it names no command: {said}"
             );
             println!("{CHECKED}");
         }
@@ -2659,6 +2661,11 @@ mod tests {
                 "it says what is at the parent: {said}"
             );
             assert!(said.contains(NOTHING_SPENT), "{said}");
+            // FR-145 P3b-3 — no command an elevated prompt would run there.
+            assert!(
+                !said.contains("takeown") && !said.contains("icacls"),
+                "it names no command: {said}"
+            );
             println!("{CHECKED}");
         }
 
