@@ -489,10 +489,10 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// folder could not be closed while the save judges what it holds
 /// (`config::Untaken::Stopped`): the install stops there, before the enroll
 /// spends the token, saying so. So does (FR-145 P3b-3) a take that wrote the
-/// parent's owner but not its DACL: the look below judges the owner alone, and
-/// the account that owned the parent keeps its rights there, which the save
-/// after the enroll leaves and the machine tree's check refuses. The words say
-/// how to reset the parent's permissions.
+/// parent's owner but not its DACL, where the machine tree's check at a start
+/// would refuse the parent as the take leaves it: the look below judges the
+/// owner alone. The words say what the check says, and how to reset the
+/// parent's permissions.
 ///
 /// FR-145 P3b-3 — then an existing machine folder that an account other than
 /// an administrator owns is taken for Administrators

@@ -5737,15 +5737,16 @@ fn make_machine_parent(parent: &std::path::Path) -> std::result::Result<(), Stri
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 ///
 /// FR-145 P3b-3 — a take that wrote the parent's owner but not its DACL,
-/// where the account that owned it is not an administrator and the DACL the
-/// parent is left with still gives it an entry, its own or inherited
+/// whoever owned the parent, where the machine tree's check at a start would
+/// refuse the parent as the take leaves it, or it cannot be read
 /// (`machine_tree::NotTaken::OwnerOnly`), is [`Untaken::Stopped`]:
 /// Administrators own the parent, so the look before the token passes it,
-/// but the account that owned it keeps the rights its entries give it there.
-/// The save after the enroll takes nothing from an inherited entry, and the
-/// machine tree's check then refuses the parent. The words say what to do: reset
-/// its permissions, which derives what it inherits for Administrators, then
-/// run Setup again. Any other failure of the take is [`Untaken::Failed`].
+/// but an account other than SYSTEM or Administrators may still rename or
+/// replace what it holds. Nothing before the token takes an inherited entry
+/// away (no seal follows a take that failed), and a start then refuses the
+/// parent. The words say what the check says, and what to do: reset its
+/// permissions, which derives what it inherits for Administrators, then run
+/// Setup again. Any other failure of the take is [`Untaken::Failed`].
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
     use crate::machine_tree::NotTaken;
@@ -5757,9 +5758,8 @@ pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, 
     }
     crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(|e| match e {
         NotTaken::OwnerOnly(why) => Untaken::Stopped(format!(
-            "{why}: Administrators own it now, but its permissions still give the account that \
-             owned it its rights there, so the install stops. From an elevated prompt, reset its \
-             permissions ({}), then run Setup again.",
+            "{why}, so the install stops. From an elevated prompt, reset its permissions ({}), \
+             then run Setup again.",
             stop_command(RESET_COMMAND, tree.parent())
         )),
         NotTaken::Other(why) => Untaken::Failed(why),
