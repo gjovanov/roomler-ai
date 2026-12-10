@@ -636,6 +636,81 @@ Known environmental failures (conference specs without forwarded RTC ports,
 mailpit-dependent flows, the containerized-Chromium Google-OAuth redirect test)
 are tracked in `scripts/e2e-expected-failures.txt` rather than papered over.
 
+### Long lanes in parallel (FR-166)
+
+The jobs of a `ci.yml` run start together on the organisation's runners, so the run takes about as long as its
+longest job. FR-166 cut each lane that took more than 12 min warm into jobs that each take less, and kept the work as
+it was: every test and every check still runs, each exactly once.
+
+```mermaid
+flowchart LR
+  CH["changes"]
+  SK["the heavy jobs skip"]
+  subgraph HV["the heavy jobs, all at once"]
+    direction TB
+    subgraph SH["an agent suite in three shards"]
+      A["rust-agent 1/3 to 3/3"]
+      W["windows-agent-sessions 1/3 to 3/3, under the bind audit"]
+    end
+    subgraph BE["the lane's other steps, beside its shards"]
+      AO["rust-agent-overlay"]
+      WE["windows-agent-extras"]
+    end
+    subgraph PA["a lane in three parts, a step in one part"]
+      WC["windows-overlay-clippy 1/3 to 3/3"]
+      WR["windows-recorder 1/3 to 3/3"]
+      MC["macos-overlay-check 1/3 to 3/3"]
+    end
+    OT["the other lanes, as they were"]
+  end
+  RC["Rust checks"]
+  CH -->|a PR that changes code, or master| HV
+  CH -->|a PR that changes only docs| SK
+  A --> RC
+  AO --> RC
+  OT -->|lint, unit, the recorder's two| RC
+```
+
+**A suite in shards.** Each shard runs [`scripts/test-shard.sh`](../scripts/test-shard.sh), which holds a shard to a
+plan that every shard computes alike from the suite's own listing:
+
+```mermaid
+flowchart TB
+  L["cargo test … -- --list: every test's name"] --> P["test-shard-plan.cjs: each shard's filters and skips"]
+  P --> V["each shard's arguments listed through the test binary"]
+  V -->|the lists hold every test once, as planned| R["this shard's run, under the wrapper if any"]
+  V -->|any test missing, doubled or misplaced| F1["the shard fails before it runs"]
+  R --> N["libtest's result line"]
+  N -->|ran exactly the tests it was handed| OK["green"]
+  N -->|any other count| F2["the shard fails"]
+```
+
+The slow set, `media_delivery::shaped_link::tcp_shape::`, runs alone in shard 1. On Windows each shard runs under the
+bind audit ([above](#how-tests-bind-4500)). Shard 1's real-time cells bind nothing, so its audit takes
+`-MayBindNothing`; shards 2 and 3 run the same binary under the same pattern and keep the rule that it makes a bind.
+
+**A lane in parts.** A matrix of three parts, each a job on a runner of its own. A step's `if` names the one part it
+runs in, and the parts are grouped by the builds their steps share, from each step's measured time.
+
+**A split-off job starts warm.** Each new job and each part has a cache family of its own. Until its first master run
+publishes that family, it restores its lane's (`fallback-family`,
+[build-caches.md](build-caches.md#1-where-the-caches-live)).
+
+**Measured** on PR run 48670804583 of 2026-12-10, the first with every phase in place. Its first job started and its
+last ended 10.7 min apart.
+
+| Lane | As one job: median of eight master runs | Its jobs on that PR run |
+|---|---|---|
+| Windows agent unit tests | 22.7 min | shards 9.9, 6.8 and 6.8 min; `windows-agent-extras` 10.4 |
+| Windows recorder identity (FR-85) | 21.1 | parts 8.9, 5.8 and 7.5 |
+| Windows overlay clippy | 19.9 | parts 7.8, 7.7 and 7.1 |
+| Agent tests (vp9-444, overlay, kernel TUN) | 18.5 | shards 8.2, 7.3 and 5.3; `rust-agent-overlay` 6.5 |
+| macOS overlay compile check | 17.7 | parts 9.4, 7.5 and 4.8 |
+
+The run's longest jobs are lanes FR-166 left whole: `ffmpeg-encoder` (10.5 min), lint (10.1) and the recorder tests
+(9.8). A master run reads slower than a PR run: master run 48643081444 ran the Windows recorder's steps about 1.5 times
+as long as PR run 48637958652 did, on the same cache.
+
 ### A lost Windows job is re-run once (#3810)
 
 A hosted runner that goes away mid-job (Windows restarted, the network lost, the runner's

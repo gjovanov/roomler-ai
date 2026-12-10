@@ -4,8 +4,9 @@
 word that evening ("do A"), after #4927 had moved the integration suite onto the organisation's runner pool. P0, the
 claim, is merged (#4929), and P1 (#4930): the shard planner and its runner, `fallback-family` on the cache restore, and
 the Linux agent lane as three shards beside a job of its other steps. P2 (#4938) is merged: the Windows agent lane
-the same way, its suite's shards under the bind audit. P3 and P4 are built, in review: the Windows clippy, Windows
-recorder and macOS lanes as matrices of three parts. No acceptance criterion is met yet. It
+the same way, its suite's shards under the bind audit. P3 and P4 (#4939) are merged: the Windows clippy, Windows
+recorder and macOS lanes as matrices of three parts. P6 is built, in review: the docs, with a diagram of the lanes. No
+acceptance criterion is met yet. It
 follows [FR-6](FR-6-ci-release-build-speed-slo.md) (#773, closed 2026-10-30), whose goal for pull-request CI it takes up
 again on the pool the repository has had since 2026-12-08.
 
@@ -149,10 +150,10 @@ cold.
 | P0 | This spec, the registry row, #4928 | — | merged (#4929) |
 | P1 | `fallback-family`, the planner and its self-test, the Linux agent lane | revert its PR | merged (#4930) |
 | P2 | The Windows agent lane | revert its PR | merged (#4938) |
-| P3 | Windows overlay clippy, the Windows recorder | revert its PR | built, in review |
-| P4 | The macOS overlay check | revert its PR (P3's) | built, in review |
+| P3 | Windows overlay clippy, the Windows recorder | revert its PR | merged (#4939) |
+| P4 | The macOS overlay check | revert its PR (P3's) | merged (#4939) |
 | P5 | The 11 to 12 min jobs, if needed | revert its PR | not started |
-| P6 | Docs, with a diagram of the lanes | — | not started |
+| P6 | Docs, with a diagram of the lanes | — | built, in review |
 
 ## Acceptance criteria
 
@@ -212,3 +213,6 @@ FR-148 (the `tcp_shape` cells).
   7.8, 8.6 and 7.6 min, the recorder 8.9, 8.6 and 7.9, macOS 10.2, 7.5 and 7.2. Part 1 of each lane restored the lane's
   family, and parts 2 and 3 restored it through the fallback. On 48667409007 (head `076848cbd`, over P2's fixed head)
   every job of the run was green, and its longest was `ffmpeg-encoder` at 12.1 min.
+- 2026-12-10, P3 and P4 merged as `bb90dcc96`. PR run 48670804583 (head `30c89bcf3`), the first with every phase in
+  place: its first job started and its last ended 10.7 min apart, and its longest job was `ffmpeg-encoder` at 10.5 min.
+  The split lanes' jobs took 4.8 to 10.4 min. `docs/testing.md` holds the table, against the lanes' baseline medians.
