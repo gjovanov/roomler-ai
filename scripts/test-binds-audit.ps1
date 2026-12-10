@@ -42,7 +42,16 @@
 .PARAMETER Image
   `report`: a file-name pattern of the test binaries to audit, as -like reads
   it, for example 'roomlerd-*.exe'. Repeatable. Each pattern must match at
-  least one bind, or the binary never ran under the audit.
+  least one bind, or the binary never ran under the audit, unless
+  -MayBindNothing is given.
+
+.PARAMETER MayBindNothing
+  `report`: a pattern that matched no bind is reported, and fails nothing.
+  A bind off loopback fails the report as before. For a run of part of a
+  suite whose tests bind nothing: the first shard of ci.yml's
+  windows-agent-sessions runs the tcp_shape cells alone (FR-166). Its other
+  shards run the same binary under the same pattern, so a pattern that
+  names no binary still fails there.
 
 .EXAMPLE
   pwsh -NoProfile -File scripts/test-binds-audit.ps1 arm
@@ -61,6 +70,7 @@ param(
     # the report's own cases are tested, on any machine, with no socket:
     # scripts/test-binds-audit-test.ps1.
     [string]$Events = '',
+    [switch]$MayBindNothing,
     [switch]$OnThisMachine
 )
 
@@ -206,6 +216,10 @@ foreach ($pattern in $Image) {
     $mine = @($seen | Where-Object { (Get-Leaf $_.Path) -like $pattern })
     Write-Summary "### Bind audit (#4500): ``$pattern``"
     if ($mine.Count -eq 0) {
+        if ($MayBindNothing) {
+            Write-Summary "No bind and no listen by a process named ``$pattern``. This run's tests may bind nothing (-MayBindNothing), so that fails nothing."
+            continue
+        }
         Write-Summary "No bind and no listen by a process named ``$pattern``: it never ran under the audit."
         $failed = $true
         continue

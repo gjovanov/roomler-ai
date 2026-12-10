@@ -35,8 +35,8 @@ concurrency:
 jobs:
   # ─── What a pull request changed (FR-6 wave 35, #773, 2026-10-30) ─────────
   #
-  # A pull request that touches only docs skips the fifteen heavy jobs: the
-  # seven Rust lanes, both macOS jobs, the three Windows jobs, both FFmpeg
+  # A pull request that touches only docs skips the sixteen heavy jobs: the
+  # seven Rust lanes, both macOS jobs, the four Windows jobs, both FFmpeg
   # jobs and the profiles build. "Docs" is `docs/**`, a top-level
   # `*.md` and `.claude/**`. No Rust build, test or link reads them. The jobs
   # that do read them run on every PR: frontend builds the docs site and
@@ -78,7 +78,7 @@ jobs:
           # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind
           # can change: the two crates, the TURN-over-TCP crate, the vendored forks
           # (webrtc-rs gathers), the workspace's dependency versions, the bind audit's
-          # scripts and this file. windows-agent-sessions runs those suites under the
+          # scripts and this file. windows-agent-extras runs those suites under the
           # bind audit only when one of these changed, and on every master push.
           bindsrc='^(crates/(tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
@@ -2068,14 +2068,19 @@ jobs:
     # average over 13 master runs on 10-24 (max 13.3), 4.3-4.7 of it this one
     # step. Its own cache family, since it builds a test binary whose
     # dependencies the clippy job's check builds do not share.
-    name: Windows agent unit tests
+    #
+    # FR-166 (#4928): the whole --lib suite in three shards, each on a runner
+    # of its own (scripts/test-shard.sh), under the bind audit as before. The
+    # real clipboard and tunnel-core's and the CLI's audited runs run in
+    # windows-agent-extras, at the end of this file. As one job, the lane took
+    # 20.0 to 23.7 min on master.
+    name: Windows agent unit tests ${{ matrix.shard }}/${{ strategy.job-total }}
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
-    # #4550 — 50, not 40: the agent's steps took 16 min warm on master
-    # (2026-11-28), and tunnel-core's and the CLI's audited runs below may take
-    # up to 10 and 5 more, past their build.
-    timeout-minutes: 50
+    # A shard builds the suite (5.2 min warm on 2026-12-10) and runs at most
+    # about 4 min of it. 30 leaves a cold build room.
+    timeout-minutes: 30
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
       run:
@@ -2086,6 +2091,11 @@ jobs:
       contents: write
     env:
       CARGO_INCREMENTAL: 0
+    strategy:
+      # Each shard's result is its own: a red shard cancels no other.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
@@ -2148,42 +2158,21 @@ jobs:
       # worker on one config, the supervisor's open machine folder) set owners,
       # which takes this runner's elevated token: here a runner that is not
       # elevated fails them instead of skipping them.
+      # FR-166: this job's shard of the suite, planned and held to it as
+      # rust-agent's are. `--wrap 3` runs the shard under the bind audit and
+      # leaves the audit out of the listings.
       - name: Agent unit tests on Windows (the whole --lib suite)
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          # Shard 1 runs the slow set alone, the tcp_shape cells, which bind
+          # nothing. Shards 2 and 3 run the same binary under the same pattern,
+          # and there the audit still fails a pattern that made no bind (FR-166).
+          TEST_BINDS_MAY_BIND_NOTHING: ${{ matrix.shard == 1 && '1' || '' }}
         # #4500 — under the bind audit: every bind on loopback, or the step fails.
-        run: bash scripts/test-binds-run.sh 'roomlerd-*.exe' cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context --no-fail-fast
-
-      # #3813 — the real clipboard on Windows, where a developer's own native
-      # `cargo test` once replaced what they had copied. Each test that writes
-      # the real clipboard runs only under ROOMLERD_TEST_REAL_CLIPBOARD=1. A
-      # step of its own, with `clipboard` added to the features above, so the
-      # step above builds and runs as it did: this one builds roomlerd once
-      # more (its dependencies are the step above's), and runs the clipboard
-      # module twice from that build:
-      #   1. Without the opt-in: a sentinel goes on the clipboard, the module's
-      #      tests run, and the sentinel must still be there afterwards, with
-      #      the round trip saying it skipped.
-      #   2. With the opt-in, the round trip writes, reads back, and outlives a
-      #      clone's drop, and its line is grepped, so the step cannot pass by
-      #      skipping. A clipboard that does not open is then a failure.
-      # Before #3813 no Windows step built `clipboard`, so the round trip ran
-      # on Windows only on developers' own machines.
-      # #3876 — one test at a time. A skip line is written in pieces; on several
-      # threads another test's line can land between them, and grep misses it.
-      - name: The real clipboard on Windows — untouched without the opt-in, its test runs with it (#3813)
-        timeout-minutes: 20
-        run: |
-          F=overlay-l3,ssh-server,system-context,clipboard
-          SENTINEL="roomler-3813-sentinel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          holds() { [ "$(pwsh -NoProfile -Command Get-Clipboard | tr -d '\r')" = "$SENTINEL" ]; }
-          pwsh -NoProfile -Command "Set-Clipboard -Value '$SENTINEL'"
-          holds || { echo "::error::this runner's clipboard did not take the sentinel"; exit 1; }
-          env -u ROOMLERD_TEST_REAL_CLIPBOARD cargo test -p roomlerd --lib --features "$F" -- clipboard:: --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-plain.log"
-          holds || { echo "::error::a test replaced the clipboard without ROOMLERD_TEST_REAL_CLIPBOARD=1"; exit 1; }
-          grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
-          ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
-          grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+        run: >-
+          bash scripts/test-shard.sh "$SHARD" --slow media_delivery::shaped_link::tcp_shape:: --wrap 3
+          -- bash scripts/test-binds-run.sh 'roomlerd-*.exe' cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context --no-fail-fast
 
       # #4858 — the desktop-handle cells (`handle_cell` in
       # system_context/desktop_rebind.rs) count only where this test's user
@@ -2195,42 +2184,21 @@ jobs:
       # its test binary (its features: nothing builds), with their output, and
       # scripts/handle-cells-measured.sh fails the step on a skip or on a label
       # without its count. A leak stays each cell's own assert's to fail. After
-      # the clipboard step and with `!cancelled()`, so a red in one never hides
+      # the suite's shard and with `!cancelled()`, so a red in one never hides
       # another's evidence. The layout thread's cell needs `enigo-input`, so it
-      # runs in windows-recorder.
+      # runs in windows-recorder. FR-166: on shard 2 alone, which the replayed
+      # plan gives the least test time.
       - name: The desktop-handle cells measured, none skipped (#4858)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 2 }}
         run: |
           cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context -- system_context::desktop_rebind::tests::a_desktop_thread_leaves_no_handle_behind system_context::desktop_rebind::tests::winsta0_is_opened_once_a_process system_context::capture_pump::tests::a_capture_thread_closes_its_desktop_handle_as_it_ends system_context::cursor_follow::tests::a_following_thread_closes_its_desktop_handle_as_it_ends --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/handle-cells.log"
           bash scripts/handle-cells-measured.sh "$RUNNER_TEMP/handle-cells.log" 'desktop threads' 'WinSta0 attaches' 'capture threads' 'cursor threads'
 
-      # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
-      # bind audit, as the agent's suite above runs (docs/testing.md, "How tests
-      # bind"). No other lane runs them on Windows: windows-overlay-clippy only
-      # lints tunnel-core's tests, and rust-agent-overlay runs both on Linux, with
-      # these same commands. On a master push, and on a PR that changes what they
-      # are built from (the changes job's `binds`). After the agent's steps, with
-      # `!cancelled()`, so a red in one suite never hides another's report. Built
-      # first, outside the audit; each run is cut off by GNU `timeout`, by path
-      # (Windows has a timeout.exe that only waits), so the report still runs
-      # after a test that hangs on Windows.
-      - name: Build tunnel-core's and the CLI's tests (#4550)
-        id: binds-build
-        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
-        run: |
-          cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --no-run
-          cargo test -p roomler-cli --lib --no-run
-      - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
-        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
-      - name: The CLI's tests on Windows, every bind on loopback (#4550)
-        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
-
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
+      # FR-166: shard 1 publishes the family for the three, which build the same.
       - name: Publish the cargo cache (release-asset store)
-        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success' && matrix.shard == 1
         continue-on-error: true
         uses: ./.github/actions/ci-seed-save
         env:
@@ -3611,3 +3579,116 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prove the planner partitions every planted suite and its checks catch every planted fault
         run: node scripts/test-shard-plan.cjs --selftest
+
+  windows-agent-extras:
+    # FR-166 (#4928): windows-agent-sessions' steps other than its suite,
+    # which runs there in three shards: the real clipboard (#3813), and
+    # tunnel-core's and the CLI's runs under the bind audit (#4550). Each step
+    # is as it was in that job. Its cargo cache falls back to that job's family
+    # `windows-sessions` until its first master run publishes
+    # `windows-agent-extras` (ci-seed-restore's `fallback-family`).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Windows agent tests (the real clipboard, tunnel-core, the CLI)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: windows-latest
+    # The clipboard build and runs took 4.7 min warm on master; tunnel-core's
+    # and the CLI's audited runs may take up to 10 and 5 more, past their build.
+    timeout-minutes: 40
+    # #3352 — the first failing command fails the step; see windows-overlay-clippy.
+    defaults:
+      run:
+        shell: bash
+    # A master push publishes this job's cargo cache as a release asset
+    # (ci-seed-save), which needs `contents: write`.
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: windows-agent-extras
+          fallback-family: windows-sessions
+
+      # #3813 — the real clipboard on Windows, where a developer's own native
+      # `cargo test` once replaced what they had copied. Each test that writes
+      # the real clipboard runs only under ROOMLERD_TEST_REAL_CLIPBOARD=1. A
+      # step of its own, with `clipboard` added to the suite's features
+      # (windows-agent-sessions), so the suite builds and runs as it did: this
+      # one builds roomlerd once more (its dependencies are the suite's), and
+      # runs the clipboard module twice from that build:
+      #   1. Without the opt-in: a sentinel goes on the clipboard, the module's
+      #      tests run, and the sentinel must still be there afterwards, with
+      #      the round trip saying it skipped.
+      #   2. With the opt-in, the round trip writes, reads back, and outlives a
+      #      clone's drop, and its line is grepped, so the step cannot pass by
+      #      skipping. A clipboard that does not open is then a failure.
+      # Before #3813 no Windows step built `clipboard`, so the round trip ran
+      # on Windows only on developers' own machines.
+      # #3876 — one test at a time. A skip line is written in pieces; on several
+      # threads another test's line can land between them, and grep misses it.
+      - name: The real clipboard on Windows — untouched without the opt-in, its test runs with it (#3813)
+        timeout-minutes: 20
+        run: |
+          F=overlay-l3,ssh-server,system-context,clipboard
+          SENTINEL="roomler-3813-sentinel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          holds() { [ "$(pwsh -NoProfile -Command Get-Clipboard | tr -d '\r')" = "$SENTINEL" ]; }
+          pwsh -NoProfile -Command "Set-Clipboard -Value '$SENTINEL'"
+          holds || { echo "::error::this runner's clipboard did not take the sentinel"; exit 1; }
+          env -u ROOMLERD_TEST_REAL_CLIPBOARD cargo test -p roomlerd --lib --features "$F" -- clipboard:: --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-plain.log"
+          holds || { echo "::error::a test replaced the clipboard without ROOMLERD_TEST_REAL_CLIPBOARD=1"; exit 1; }
+          grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
+          ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
+          grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+
+      # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
+      # bind audit, as windows-agent-sessions runs the agent's suite
+      # (docs/testing.md, "How tests bind"). No other lane runs them on
+      # Windows: windows-overlay-clippy only lints tunnel-core's tests, and
+      # rust-agent-overlay runs both on Linux, with these same commands. On a
+      # master push, and on a PR that changes what they are built from (the
+      # changes job's `binds`). After the clipboard step, with `!cancelled()`,
+      # so a red in one suite never hides another's report. Built first,
+      # outside the audit; each run is cut off by GNU `timeout`, by path
+      # (Windows has a timeout.exe that only waits), so the report still runs
+      # after a test that hangs on Windows.
+      - name: Build tunnel-core's and the CLI's tests (#4550)
+        id: binds-build
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
+        run: |
+          cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --no-run
+          cargo test -p roomler-cli --lib --no-run
+      - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+      - name: The CLI's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
+
+      # FR-6 wave 22 (#773): the job's LAST step. Only a master push
+      # publishes, and an unchanged cache is not re-uploaded; see the action.
+      - name: Publish the cargo cache (release-asset store)
+        if: github.ref == 'refs/heads/master' && steps.seed.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-save
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: windows-agent-extras
+          key: ${{ steps.seed.outputs.key }}
+          exact: ${{ steps.seed.outputs.exact }}
