@@ -34,8 +34,8 @@ performance and lowest latency, on real-world networks) and its six commitments 
 
 ```bash
 # Development
-cargo run --bin roomler-ai-api         # backend (port 3000)
-cd ui && bun run dev                   # Vite dev server (port 5000, proxies to 5001)
+cargo run --bin roomler-ai-api         # backend (port 3000 by default; ROOMLER__APP__PORT=5001 meets the Vite proxy and the E2E specs)
+cd ui && bun run dev                   # Vite dev server (port 5000, proxies to VITE_API_URL, by default http://localhost:5001)
 cd ui && bun run build                 # production UI build (includes vue-tsc --noEmit)
 
 # Agent (native binary — runs on the controlled host)
@@ -153,7 +153,7 @@ Suites and harnesses: **`docs/testing.md`**. The lane's assertions and the E2E r
   `has overflowed its stack`. Add `RUST_LOG` + `--nocapture`, or refusals are silent.
   CI runs this lane on master pushes touching `crates/**` or `agents/roomlerd/**`, on
   PRs touching its `pull_request.paths`, and on dispatch. It does not run on every PR.
-- **E2E** (`ui/e2e/`, Playwright): set `E2E_API_URL` (default `:5001`); Mailpit specs
+- **E2E** (`ui/e2e/`, Playwright): set `E2E_API_URL` to the backend (a spec's default is `:5001`, the backend's `:3000`); Mailpit specs
   need `E2E_MAILPIT_URL`. Against a deployment the browser is the **`pwrunner` sidecar
   in the app pod**, and `ROOMLER__APP__FRONTEND_URL` must equal its origin (port
   included) or `/ws` is refused 403.
