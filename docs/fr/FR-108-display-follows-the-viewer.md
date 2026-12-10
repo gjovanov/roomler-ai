@@ -4,8 +4,10 @@
 measured; P1, P1b and P2 built and field-verified ([`docs/display-match.md`](../display-match.md)); P3 waits
 for the virtual display; P4 designed (3g); P1c (a recording holds the display,
 [#3467](https://github.com/gjovanov/roomler-ai/issues/3467)) shipped in 0.4.201 and field-verified on it (§8 row
-16) · **Owner:** the Windows agent (`display_match.rs`, the user-context worker), the viewer (the
-display-match toggle); later the Linux virtual desktop · **Anchors:** master `f02e6cc6a` · **Program:**
+16); P1d (the controller's unlock is the machine's, 3e3) opened 2026-12-10 by a field read on neo16 (§8 row
+17), its step 1 built and steps 2–4 owed · **Owner:** the Windows agent (`display_match.rs`, the user-context
+worker), the viewer (the display-match toggle); later the Linux virtual desktop
+· **Anchors:** master `f02e6cc6a` (3e3 has its own) · **Program:**
 [StarDesk teardown](../plans/stardesk-teardown-program.md), wave 2 (§5.3) · **Builds on:** rc.191's display
 match, [FR-92](FR-92-keep-busy.md) (a person told from the controller without hooks),
 [FR-34](FR-34-locked-consent-and-stuck-capture.md) (the locked host),
@@ -166,6 +168,56 @@ stopped, a recording holds the display:
 [`docs/display-match.md`](../display-match.md#a-recording-holds-the-display-3467) has the table and the
 anchors.
 
+### 3e3. The controller's unlock is the machine's (P1d, [#2322](https://github.com/roomler/roomler-ai/issues/2322#issuecomment-7603445901))
+
+*Anchors at master `a72a5c30c`.*
+
+**The property.** The console is locked, and nobody has touched it since. The controller signs it back in
+through the session. Presence then reads nobody at the screen, so the request that waited for the unlock
+switches (3e, AC2's locked half), however long Windows takes to finish the unlock.
+
+**The field read of 2026-12-10** (§8 row 17) held it in one pass of two. How the tracker tells the machine's
+input from a person's:
+- A move of the idle clock within 250 ms of the controller's last injected input, or of keep busy's last
+  move, is the machine's (`MACHINE_SLACK_MS`, `presence.rs:58`; `Tracker::observe`, `presence.rs:126-139`).
+  Any other move is a person's, and a person's input after the lock means they are back
+  (`away_since_lock`, `presence.rs:158-160`).
+- The controller's own keys are explained on the sign-in screen as on the desktop: the arbiter notes each
+  event it injects (`input/arbiter.rs:1216-1218`).
+- What is likely not explained is a move the machine makes at the unlock itself. The switch back to the
+  user's desktop came 293 ms after the controller's Enter in the pass that read a person, and 214 ms after
+  it in the pass that read nobody: outside the window, and inside it.
+- Keep busy's `paused_by="local"` right after each unlock is not the cause. It is keep busy's fixed label
+  for the step from locked to present, and it fires with no input at all (`keep_busy/engine.rs:705-719`).
+- No line carried the person time, so the read cannot show which move the tracker gave the person.
+
+**The steps**, each a PR of its own:
+1. **See it.** The decision lines of display match and `lock_on_end` carry the person time,
+   `person_ms_ago=<ms|none|->`, beside `lock=` and `source=`. The tracker says each move it gives the
+   person, with the move's distance to the nearest machine input and the lock as the same sample read it:
+   always for its first reading and for the first move since a lock, at most every 10 s for a move within
+   2 s of a machine input, and at most every 5 minutes for any other. It decides nothing. **Built**
+   ([`docs/display-match.md`](../display-match.md#the-controllers-unlock-seen-p1d)).
+2. **Probe, red first.** Sample the console session's idle clock every 10 ms across a controller unlock,
+   with nothing else touching the machine, on a lab Windows 11 guest and on neo16 (decision 8). It shows
+   whether the machine moves the idle clock at the unlock, and when. If it shows no move by the machine,
+   the residual is a person or another tool at the console, and P1d closes as such (AC15).
+3. **If it does, attribute the move by its cause.** The tracker learns the unlock, and any other transition
+   the probe shows, as an event: a move that lands on one, with no person's input since the lock, is the
+   machine's. ⚠️ A wider window is the wrong fix. It would also hide a person's input next to the
+   controller's, and the next host may be slower. The unit cell, red first: the controller's Enter at t,
+   the idle clock moving at t+300 ms as the session unlocks, nobody since the lock → `Unattended` (AC16).
+4. **Field:** AC2's locked half on two Windows 11 hosts, neo16 one of them, across several controller
+   unlocks each (AC17). FR-108 does not close before it holds.
+
+**What holds while it is unbuilt:**
+- **Display match fails safe.** When an unlock's own move reads as a person's, the waiting request is
+  answered `attended`, so the display stays as it was and nobody's screen is taken. The viewer is told, and
+  asking again switches once nobody has been at the screen for 5 minutes.
+- **`lock_on_end = auto` reads its idle from the same tracker.** A session that starts, unlocked, within
+  5 minutes after such an unlock reads a person at the computer (`unattended=false`). The session that did
+  the unlock is not affected: it read `locked` at its start.
+
 ### 3f. Linux, modes no monitor offers, several displays (P2–P4)
 
 As plan §5.3 has it, with P2 corrected by its probe:
@@ -239,6 +291,7 @@ monitor.
 | P1 | The guard (3a), the owner's key (3b), the answer (3c) and the viewer's words (3d), on Windows | `display_match = always` restores rc.191 | **built** ([`docs/display-match.md`](../display-match.md)): `presence.rs` (a tracker that keeps the last idle-clock move the machine does not explain, its 500 ms sampler from the worker's start, the decision), `display_match.rs` (the owner's policy, `may_switch`, `request_for`, the answer), the arbiter's and keep busy's tick notes, the console-only and never-pushable key, the viewer's answer and words. Unit tests on Windows and Linux with four negative controls: the tracker counting machine input as a person failed three tests, `auto` ignoring presence failed one, a planted `SetWindowsHookExW` failed the scan, and the gate removed failed the console test. **Shipped in agent 0.4.140 and field-verified there:** AC1 and AC4 (§8 row 8), AC2's idle half (§8 rows 7 and 9), AC5 both ways (§8 row 10) |
 | P1b | The locked host's request applies at the unlock when nobody is at the screen (3a), and the person coming back restores their mode (3e) | `display_match = always` (no hand-back) | **built** (3e "as built"): `away_since_lock` in the tracker, the waiting request and `on_unlock` from the session's lock watcher, the 250 ms `on_tick` watcher with `hand_back`. Unit tests on Windows and Linux with two negative controls: an `away_since_lock` that never reads a lock as away failed the two lock tests, and a `hand_back` that keeps the mode under `never` failed the hand-back test. **Shipped in agent 0.4.140 and field-verified there:** AC2's locked half (§8 row 6), AC3 (§8 row 7) |
 | P1c | A recording holds the display (3e2, [#3467](https://github.com/gjovanov/roomler-ai/issues/3467)): refused `recording` while one runs, the mode a session switched handed back before its recorder launches, and the requests it refused decided again at its end. With it, turning display match off drops a waiting request | none of its own: it only refuses and restores, and `display_match = never` keeps display match out of a recording's way | **built** (`display_match.rs` `hold_for_recording`, taken by `RecordingManager::start_inner` for a local and a remote start alike; `Refusal::Recording`; the waiting request generalised to wait for the unlock or the recording's end; `recording_turn` in the session's watcher; one lock for every change of the mode; `turn_off`). Unit tests beside `may_switch`, four of them shown red with their code taken out, and the recorder's end-to-end test reads the hold. **Shipped in 0.4.201 and field-verified on it** (AC13: §8 row 16, against row 15's red on 0.4.200) |
+| P1d | The controller's unlock is the machine's (3e3, opened by [#2322's field read](https://github.com/roomler/roomler-ai/issues/2322#issuecomment-7603445901)): (1) see it, the person time on the decision lines and the tracker's own line; (2) the probe of the idle clock across a controller unlock, red first; (3) the move attributed by its cause, if the probe shows the machine makes it; (4) AC2's locked half on two Windows 11 hosts | step 1: none of its own, since it only says and decides nothing; step 3 brings one | **step 1 built** (`presence::Tracker::moved` and `presence::say` with its `Lines`, `presence::PersonAgo` on display match's three decision lines and on `lock_on_end`'s start line; [`docs/display-match.md`](../display-match.md#the-controllers-unlock-seen-p1d)). Nine new unit tests on Windows and Linux, with four negative controls planted at once: the rate limit taken out failed three, a move the machine explains said as a person's failed two, a missing person time read as `-` failed two, and the start line without its field failed one; the cell that a said move changes no decision passed under all four. **Owed:** step 2 waits for decision 8, step 3 for step 2's read, step 4 for step 3's release. **While it is unbuilt** (3e3): display match fails safe (`attended`, nothing switched), and `lock_on_end = auto` may read a person for up to 5 minutes after a controller unlock |
 | P2 | Linux virtual desktops: switch the virtual desktop's mode to the one asked (Xorg + dummy, open decision 4), reopen the capture after a switch, restore at the end | `display_match = never` | **probe done 2026-10-16** (§8 row 5): Xvfb cannot switch at all; Xorg + dummy switches to any size. **Built** (decision 4 settled 2026-10-17: Xorg + dummy where installed, Xvfb otherwise): the server pick and its kill switch `ROOMLERD_VIRTUAL_DESKTOP_SERVER=xvfb`, the config (an exact start mode, `ReducedBlanking`, no input devices, an empty config dir), the request as the mode exactly, `xrandr` switch and restore, the capture reopened on a mode generation. Tests: the config, the argv, the server pick, the kill switch, the modeline, the mode fitting, `xrandr --current` parsing |
 | P3 | Modes no monitor offers, through the virtual display | — | — |
 | P4a | Choose the display (3g): one display table, `display-select`, `rc:display`, the capture reopened on the shown display, and the input, the pointer, shared pipelines and display match following it. First a probe: a vmtest guest with two heads, so there is a second display to test on | `display-select` left out of the hello: no picker, and `mon` stays 0 | **designed 2026-10-21** (3g); **waits for the first multi-display host** (open decision 5, decided 2026-10-28) |
@@ -259,7 +312,9 @@ monitor.
   size, or `EnumDisplaySettings`). **Verified** on agent 0.4.140, read from the host's own screenshots. The
   locked half (§8 row 6): `locked` while locked, 640×480 at the controller's unlock, 1280×800 after the
   disconnect. The idle half (§8 rows 7 and 9): 640×480 after 330 s with nobody there, held while nobody
-  came back, and 1280×800 after the disconnect.
+  came back, and 1280×800 after the disconnect. *(2026-12-10: a controller's unlock on neo16 read a person
+  in one pass of two, §8 row 17. AC2 stays ticked; AC17 re-verifies its locked half on two Windows 11
+  hosts, P1d.)*
 - [x] **AC3 (the person comes back, P1b):** during a matched session, the person's input restores the mode
   within 1 s, and the viewer is told. **Verified** on agent 0.4.140 (§8 row 7). One QMP move sent between
   06:19:28.657Z and 28.954Z. The viewer got `refused: attended` at 29.028Z, and the host's own screenshot,
@@ -317,6 +372,30 @@ monitor.
   joining viewer is refused `recording` and reads "not now: a recording is running on this computer", the
   file's clock moves once a second to its last frame, and the remote recording's sidecar reads 1920x1080; a
   person's input still hands the screen back `attended`.
+- [ ] **AC14 (see it, P1d step 1):** on the release that carries step 1, on a Windows 11 host, display
+  match's three decision lines (`not switched`, `switched host display mode`, `the screen is handed back`)
+  and `lock_on_end`'s start line carry `person_ms_ago=` beside `lock=` and `source=`. At a controller's
+  unlock of a locked console, the agent says the move the tracker gives the person, if it gives one, in one
+  `presence: a move of the idle clock is a person's` line with its `kind=`, its `machine_ms=` and the lock
+  as read. And it is quiet: across a day of the host's own use, its log holds at most twelve of those lines
+  an hour outside sessions, beside one `first` per daemon start and one `back` per lock.
+- [ ] **AC15 (the probe, P1d step 2, red first):** the console session's idle clock, sampled every 10 ms
+  across a controller unlock with nothing else touching the machine, on a lab Windows 11 guest and on neo16
+  (decision 8), and read against the agent's own lines for that unlock (AC14): whether the idle clock moves
+  after the controller's Enter with nobody at the console, and how long after. No move by the machine on
+  either host closes P1d as a person or another tool at the console, with AC16 struck as not needed.
+- [ ] **AC16 (the unlock is the machine's, P1d step 3, red first):** the unit cell "the controller's Enter
+  at t, the idle clock moves at t+300 ms as the session unlocks, nobody since the lock → `Unattended`"
+  fails on step 1's tracker and passes on step 3's, and the window stays 250 ms: a person's input 300 ms
+  after the controller's, with no unlock between them, still reads `Attended`. In the field, on the release
+  that carries it, a controller's unlock gives the person no move and its decision line reads `switched`.
+- [ ] **AC17 (AC2's locked half on two hosts, P1d step 4):** AC2's locked half holds on two Windows 11
+  hosts, neo16 one of them, across several controller unlocks each (at least five per host). Each time the
+  console is locked with nobody at it, the request is answered `locked`, and at the controller's unlock
+  the agent logs `switched host display mode` and the host's mode, read on the host (the screenshot's size,
+  or `EnumDisplaySettings`), is the matched one; the original mode is back at the disconnect. Every unlock
+  switches. FR-108 does not close before this holds.
+
 ## 6. Open decisions
 
 1. **`N`, the time without a person's input before a host counts as unattended.** Recommended: 5 minutes,
@@ -346,6 +425,12 @@ monitor.
    freezes it outside the matched area or ends its file, and the session's end would change the display under
    it anyway. **Built as A**, in one place (`a_recording_wins`), so B is a one-line change. **Decided by the
    operator, 2026-11-05: A, as recommended** (P1c).
+8. **Where P1d's probe runs (step 2).** The probe only reads the console session's idle clock, every 10 ms,
+   for the minutes around one controller unlock, and changes nothing. It still needs a session to the host
+   and a controller who signs the console back in through it. A: a lab Windows 11 guest first, then neo16
+   with the operator's yes, at a sitting and in a browser of his choosing. B: the lab guest only, with
+   AC17's neo16 cells standing in for neo16. Recommended: A, because the 12-10 read is neo16's, and another
+   host may finish its unlock faster or slower.
 
 ## 7. Out of scope
 
@@ -375,6 +460,7 @@ monitor.
 | 14 | 2026-10-18 | **AC7 on the release that carries P2, 0.4.143.** A fresh vmtest ubuntu `--type user` install of the RELEASED 0.4.143 (`vmtest-ub-ins-use-100455`; the binary `3b42f578…`, the release's own), with `xvfb`, `xserver-xorg-video-dummy`, `x11-xserver-utils`, `openbox` and `x11-utils` installed and the daemon running its own desktop (the `ROOMLERD_VIRTUAL_DESKTOP=1` drop-in). Row 12's cell (`fr108-lin.sh`, binary kept): production's viewer asked display match at 946x598, held and disconnected, while the sampler read the root window every 2 s | **The same as the candidate, on the released bytes.** The desktop came up on **Xorg `:99` with the dummy driver** (`server=XorgDummy`) at 1920x1080. The answer was `{"on": true, "mode": {"w": 946, "h": 598}}`. The root window read 1920x1080 × 6, then **946x598 × 13** from one second after the request, then **1920x1080 × 8** after the disconnect ("restored on peer drop"). **Wrong turn:** the first attempt on this guest got 2 of the 5 packages: the guest was freshly booted, and its apt step came up short. The daemon refused its virtual desktop and logged "missing required binaries" in a loop, as it should. With all five installed (5/5), the retry above passed. The guest was destroyed by name afterwards and its rows removed |
 | 15 | 2026-11-05 | **AC13's red on the release before P1c, 0.4.200** ([the read](https://github.com/gjovanov/roomler-ai/issues/3467#issuecomment-6646117058)). A throwaway vmtest Ubuntu 24.04 guest, GNOME on X11 at 1920x1080, the served per-user install of the RELEASED 0.4.200 with `display_match = "auto"`, and nobody's input at the screen for more than 5 minutes before each cell; the top bar's clock shows seconds. The viewer: production's, headless, relay only, its canvas asking 946x634. A: a local recording, and the viewer joins 5.7 s in. B: the viewer first, then a remote recording 23 s after the switch. The control: pointer moves at the screen (QMP) during a matched session | **Red, as on 0.4.199.** A: `switched host display mode … mode_w=800 mode_h=600` under the recording. The 1920x1080 file's clock reads 00:14:46 at t = 5, 60, 120 and 170 s, and a per-frame read of its region counts one change a second for 5 s, then none in the remaining 178 s: the whole picture froze, the matched corner included. B: the remote recording's sidecar reads 800x600. The control: `the screen is handed back … why="attended"` at the first input, and the viewer is told `refused: attended` |
 | 16 | 2026-11-05 | **AC13 on the release that carries P1c, 0.4.201** ([the read](https://github.com/gjovanov/roomler-ai/issues/3467#issuecomment-6661584374)). Row 15's rig, fresh, on the RELEASED 0.4.201, with the X idle clock past 330 s before each cell. A: a local recording, and the viewer joins 4.9 s in; the recording stops after 184 s with the viewer still connected. B: the viewer first, then its remote recording 23 s after the switch, stopped by the viewer after 81 s. The controls: a viewer with nothing recording, and pointer moves at the screen (QMP) during a matched session | **Green.** A: `not switched req_w=946 req_h=634 why="recording"` at the join and no switch while it recorded; the viewer is told `refused: recording` and reads "not now: a recording is running on this computer". The 1920x1080 file's clock reads 14:47:38, 14:48:33, 14:49:33 and 14:50:23 at t = 5, 60, 120 and 170 s, and the per-frame read counts one change a second through the whole file (184 in 184 s). At the stop, `the recording ended — the request is decided again`, then the switch. B: `the screen is handed back … why="recording"` and the display's own 1920x1080 back before `remote recording started`, and the sidecar reads 1920x1080. A first run of B, whose viewer left without stopping, read a session that ends during a recording: its close restored nothing, and the recording ended detached at 1920x1080 after its 60 s grace. The controls: with nothing recording the viewer was switched, and the person's input handed the screen back `attended`. **Wrong turns:** GitHub's edge served a cached 504 for the fresh release's .deb, so the served install failed twice before it took (retried 60 s apart); one run of A was void, because the controlling machine's own agent updated itself in the middle of it; and the test's look into the viewer's settings closed the record menu before its stop click (fixed in the test). The guest was destroyed by name afterwards |
+| 17 | 2026-12-10 | **AC2's locked half on neo16, a controller's unlock (0.4.246).** Windows 11, agent 0.4.246, `display_match = auto`. The console was locked with nobody at it; a viewer asked for a match and was answered `locked`, then the controller signed the console back in through the session. Two passes ([the read](https://github.com/roomler/roomler-ai/issues/2322#issuecomment-7603445901)) | **Red in one pass of two.** Pass 1: the switch back to the user's desktop came 293 ms after the controller's Enter, and presence read a person: `display-match: not switched … why="attended" lock=unlocked source=wts`, so the request that waited for the unlock did not switch. Pass 2: the switch came 214 ms after the Enter, and presence read nobody after the unlock. The tracker's 250 ms window (3e3) splits the two passes the same way, but no line carried the person time, so the read cannot show which move the tracker gave the person. P1d (3e3) makes the agent say it, and AC17 re-verifies AC2's locked half on two Windows 11 hosts |
 
 ## 9. Related
 
@@ -382,3 +468,5 @@ monitor.
 - [FR-92](FR-92-keep-busy.md): the idle clock and the arbiter's epoch; the no-hooks rule.
 - [FR-34](FR-34-locked-consent-and-stuck-capture.md): the locked host.
 - [FR-99](FR-99-privacy-mode.md): a sibling: what the person at the screen sees during a session.
+- [FR-164](FR-164-one-lock-state.md): the console's lock read from the session's own lock state; its
+  `lock=` and `source=` words sit beside P1d's `person_ms_ago=` on the decision lines.

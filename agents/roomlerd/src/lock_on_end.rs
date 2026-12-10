@@ -50,6 +50,9 @@ pub struct Found {
     pub locked: bool,
     /// Nobody had used the computer for [`UNATTENDED_AFTER`].
     pub unattended: bool,
+    /// FR-108 P1d — how long ago a person last touched it, as presence's
+    /// tracker read it: for the decision's line, never the decision.
+    pub person: crate::presence::PersonAgo,
 }
 
 /// Should this session's end lock the computer?
@@ -155,6 +158,7 @@ const NOT_READ: (Found, &str, &str) = (
     Found {
         locked: false,
         unattended: false,
+        person: crate::presence::PersonAgo::NotRead,
     },
     "-",
     "-",
@@ -418,7 +422,7 @@ pub fn session_started(session: ObjectId) {
     // FR-164 — with the lock reading's words (`lock=`, `source=`; [`Start`]).
     if policy != LockOnEnd::Never {
         info!(%session, ?policy, ?ask, locked = found.locked, unattended = found.unattended,
-            lock = %lock, source = %source,
+            lock = %lock, source = %source, person_ms_ago = %found.person,
             locks_at_end = wants_lock(policy, found), "lock_on_end: decided at the session's start");
     }
     tracker().started(session, policy, found);
@@ -433,6 +437,7 @@ fn found_from(lock: crate::lock_state::LockedOrSecure, person_ms_ago: Option<u64
     Found {
         locked: lock.held().unwrap_or(true),
         unattended: unattended(person_ms_ago),
+        person: crate::presence::PersonAgo::known(person_ms_ago),
     }
 }
 
@@ -545,14 +550,17 @@ pub(crate) fn linux_session_hint(id: &str, property: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn probe_found() -> (Found, &'static str, &'static str) {
     let found = match linux_active_session() {
+        // FR-108 P1d — logind's hints, not presence's tracker: no person time.
         Some(id) => Found {
             locked: linux_session_hint(&id, "LockedHint"),
             unattended: linux_session_hint(&id, "IdleHint"),
+            person: crate::presence::PersonAgo::NotRead,
         },
         // No active graphical session: nobody is at it.
         None => Found {
             locked: false,
             unattended: true,
+            person: crate::presence::PersonAgo::NotRead,
         },
     };
     // FR-164 — logind's hint answered.
@@ -598,18 +606,22 @@ fn lock_now() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presence::PersonAgo;
 
     const LOCKED: Found = Found {
         locked: true,
         unattended: false,
+        person: PersonAgo::NotRead,
     };
     const AWAY: Found = Found {
         locked: false,
         unattended: true,
+        person: PersonAgo::NotRead,
     };
     const HERE: Found = Found {
         locked: false,
         unattended: false,
+        person: PersonAgo::NotRead,
     };
 
     /// The table in this module's documentation, cell by cell.
@@ -848,6 +860,7 @@ mod tests {
                 Found {
                     locked: through,
                     unattended: false,
+                    person: PersonAgo::NotRead,
                 },
                 "locked",
                 "wts",
@@ -1050,5 +1063,79 @@ mod tests {
         assert_eq!((lock, source), ("unknown", "none"));
         let text = heard.saw(SAID);
         assert_eq!(text.matches(SAID).count(), N, "{text}");
+    }
+
+    /// FR-108 P1d — what `auto` found carries how long ago a person last
+    /// touched the computer, as presence's tracker read it: a number, `none`
+    /// when no person's input is known or nothing answered in time, `-` when
+    /// nothing was read. It decides nothing.
+    #[test]
+    fn what_auto_found_carries_the_person_time_and_decides_nothing_by_it() {
+        use crate::lock_state::{LockState, stand_in};
+        let unlocked = stand_in::wts(LockState::Unlocked);
+        let five_min = UNATTENDED_AFTER.as_millis() as u64;
+        let here = found_from(unlocked, Some(180));
+        assert_eq!(here.person, PersonAgo::Ms(180));
+        assert_eq!(found_from(unlocked, None).person, PersonAgo::NotKnown);
+        assert_eq!(
+            found_from(unlocked, Some(five_min)).person,
+            PersonAgo::Ms(five_min)
+        );
+        assert_eq!(nothing_answered().0.person.to_string(), "none");
+        assert_eq!(NOT_READ.0.person.to_string(), "-");
+        for (found, wants) in [
+            (here, false),
+            (found_from(unlocked, None), false),
+            (found_from(unlocked, Some(five_min)), true),
+            (
+                found_from(stand_in::wts(LockState::Locked), Some(180)),
+                true,
+            ),
+        ] {
+            let unread = Found {
+                person: PersonAgo::NotRead,
+                ..found
+            };
+            assert_eq!(wants_lock(LockOnEnd::Auto, found), wants, "{found:?}");
+            assert_eq!(wants_lock(LockOnEnd::Auto, unread), wants, "{found:?}");
+        }
+    }
+
+    /// FR-108 P1d — the start's decision line says the person time beside the
+    /// lock words. The session wants no lock and leaves without a say, so the
+    /// cell changes no other cell's sessions.
+    #[test]
+    fn the_start_s_line_says_how_long_ago_a_person_was_there() {
+        use crate::lock_state::{LockState, stand_in};
+        let heard = roomler_log_capture::Captured::default();
+        let _log = roomler_log_capture::set_default(
+            roomler_log_capture::fmt(heard.clone())
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        let s = ObjectId::new();
+        let lock = stand_in::wts(LockState::Unlocked);
+        stash(
+            s,
+            Start {
+                policy: LockOnEnd::Auto,
+                ask: None,
+                found: found_from(lock, Some(180)),
+                lock: lock.state_word(),
+                source: lock.source_word(),
+            },
+        );
+        session_started(s);
+        session_aborted(s);
+        let text = heard.saw("lock_on_end: decided at the session's start");
+        for field in [
+            "lock=unlocked",
+            "source=wts",
+            "person_ms_ago=180",
+            "locks_at_end=false",
+        ] {
+            assert!(text.contains(field), "{field}: {text}");
+        }
     }
 }

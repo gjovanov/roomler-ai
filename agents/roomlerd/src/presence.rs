@@ -320,7 +320,7 @@ fn sample() -> crate::lock_state::LockedOrSecure {
     ];
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(input) = mac_idle::last_input_tick(os_tick()) {
-        t.observe(input, &machine);
+        t.see_hint(input, &machine, locked);
     }
     t.observe_lock(locked, os_tick());
     crate::lock_state::LockedOrSecure::hint(locked)
@@ -357,7 +357,7 @@ fn note(read: crate::lock_state::LockedOrSecure) {
     ];
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(input) = last_input_tick() {
-        t.observe(input, &machine);
+        t.see(input, &machine, read);
     }
     t.observe_lock(lock_seen(read), os_tick());
 }
@@ -423,7 +423,7 @@ fn sample() -> crate::lock_state::LockedOrSecure {
         TRACKER
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .observe(input, &machine);
+            .see_hint(input, &machine, locked);
     }
     crate::lock_state::LockedOrSecure::hint(locked)
 }
@@ -584,6 +584,267 @@ pub fn read() -> Option<Reading> {
 /// empty: `Attended`.
 pub fn now() -> Presence {
     read().map_or(Presence::Attended, |r| r.presence)
+}
+
+// ── FR-108 P1d: what the tracker gave the person, said ──────────────────────
+//
+// On 2026-12-10 a controller signed a locked console back in through the
+// session, and presence read a person at the screen (FR-108 §8 row 17). No
+// line could say which move of the idle clock the tracker had given the
+// person, or how long ago that was. P1d's first step says both. It changes no
+// decision: `Tracker::observe` is as it was, and the samplers only say what it
+// did.
+
+/// FR-108 P1d — a decision line's person time (`person_ms_ago=`): how long
+/// ago a person last touched the input, as the decision read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PersonAgo {
+    /// `-`: the decision read no presence (`always`, `never`, the daemon's
+    /// own virtual desktop, a host where presence does not sample, logind's
+    /// idle hint).
+    #[default]
+    NotRead,
+    /// `none`: no person's input is known, which is never an empty chair; or
+    /// the reading did not answer in time.
+    NotKnown,
+    /// That many milliseconds ago.
+    Ms(u64),
+}
+
+impl PersonAgo {
+    /// A reading's own person time.
+    pub fn known(ms: Option<u64>) -> Self {
+        ms.map_or(Self::NotKnown, Self::Ms)
+    }
+
+    /// The person time of a decision that read `read` (`None`: it read none).
+    pub fn of(read: Option<Reading>) -> Self {
+        read.map_or(Self::NotRead, |r| Self::known(r.person_ms_ago))
+    }
+}
+
+impl std::fmt::Display for PersonAgo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRead => f.write_str("-"),
+            Self::NotKnown => f.write_str("none"),
+            Self::Ms(ms) => write!(f, "{ms}"),
+        }
+    }
+}
+
+/// FR-108 P1d — a move within this of a machine input, either side, is near
+/// it: where [`MACHINE_SLACK_MS`] decides, and where the 12-10 read's move
+/// landed (293 ms after the controller's Enter).
+pub const NEAR: Duration = Duration::from_secs(2);
+
+/// FR-108 P1d — the tracker's line for a move near a machine input is said at
+/// most this often.
+pub const NEAR_EVERY: Duration = Duration::from_secs(10);
+
+/// FR-108 P1d — the line for any other move is said at most this often: it is
+/// a person at work, and one line in five minutes says as much.
+pub const FAR_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// FR-108 P1d — one move of the idle clock that the tracker gave the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// The move, on the idle clock's own clock ([`os_tick`]'s): on Windows the
+    /// `GetLastInputInfo` value itself.
+    pub tick: u32,
+    /// The move's tick minus the nearest machine input's: positive when the
+    /// move came after it. `None`: no machine input is known.
+    pub machine_ms: Option<i64>,
+    /// The tracker's first reading, a person's whatever it is.
+    pub first: bool,
+    /// The first move given to the person since the screen locked: from here
+    /// P1b reads them back at the screen ([`Tracker::away_since_lock`] ends).
+    pub ends_away: bool,
+}
+
+/// FR-108 P1d — what a [`Moved`] is, for its line and how often it is said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    /// The tracker's first reading.
+    First,
+    /// The first move given to the person since the lock.
+    Back,
+    /// Within [`NEAR`] of a machine input.
+    Near,
+    /// Any other.
+    Far,
+}
+
+impl MoveKind {
+    /// The line's word for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Back => "back",
+            Self::Near => "near",
+            Self::Far => "far",
+        }
+    }
+}
+
+impl Moved {
+    /// What the move is, for its line and how often it is said.
+    pub fn kind(&self) -> MoveKind {
+        if self.first {
+            MoveKind::First
+        } else if self.ends_away {
+            MoveKind::Back
+        } else if self
+            .machine_ms
+            .is_some_and(|d| d.unsigned_abs() <= NEAR.as_millis() as u64)
+        {
+            MoveKind::Near
+        } else {
+            MoveKind::Far
+        }
+    }
+}
+
+impl Tracker {
+    /// FR-108 P1d — [`observe`](Self::observe), and the move it gave the
+    /// person: `None` when the idle clock did not move, or when the machine
+    /// explains the move. Pure.
+    pub fn moved(&mut self, input: u32, machine: &[Option<u32>]) -> Option<Moved> {
+        let first = self.last_input.is_none();
+        let away = self.away_since_lock();
+        let person = self.last_person;
+        self.observe(input, machine);
+        // `observe` gives a move to the person by making it `last_person`.
+        if self.last_person == person {
+            return None;
+        }
+        Some(Moved {
+            tick: input,
+            machine_ms: nearest_machine(input, machine),
+            first,
+            ends_away: away && !self.away_since_lock(),
+        })
+    }
+
+    /// FR-108 P1d — the samplers' [`observe`](Self::observe): one reading of
+    /// the idle clock, and the tracker's line ([`say`]) for a move it gave the
+    /// person, with `lock` as the same sample read it.
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "enigo-input"),
+        all(target_os = "macos", feature = "enigo-input")
+    ))]
+    fn see(
+        &mut self,
+        input: u32,
+        machine: &[Option<u32>],
+        lock: crate::lock_state::LockedOrSecure,
+    ) {
+        if let Some(moved) = self.moved(input, machine) {
+            let mut lines = LINES.lock().unwrap_or_else(|p| p.into_inner());
+            say(&mut lines, moved, lock, os_tick());
+        }
+    }
+
+    /// FR-108 P1d — [`see`](Self::see) off Windows, where the lock is the
+    /// session's hint (logind's, or a Mac's own).
+    #[cfg(any(
+        all(target_os = "linux", feature = "enigo-input"),
+        all(target_os = "macos", feature = "enigo-input")
+    ))]
+    fn see_hint(&mut self, input: u32, machine: &[Option<u32>], locked: bool) {
+        self.see(
+            input,
+            machine,
+            crate::lock_state::LockedOrSecure::hint(locked),
+        );
+    }
+}
+
+/// FR-108 P1d — the move minus the nearest machine input, on the wrapping
+/// tick clock. Pure.
+fn nearest_machine(input: u32, machine: &[Option<u32>]) -> Option<i64> {
+    machine
+        .iter()
+        .flatten()
+        .map(|&m| tick_delta(input, m))
+        .min_by_key(|d| d.unsigned_abs())
+}
+
+/// FR-108 P1d — how often the tracker's line is said ([`say`]). `first` and
+/// `back` always: once per process, and once per lock. A move near a machine
+/// input at most every [`NEAR_EVERY`], any other at most every [`FAR_EVERY`],
+/// so a desktop in use, which moves no machine input, says at most twelve
+/// lines an hour.
+#[derive(Debug, Default)]
+pub struct Lines {
+    /// When a `near` line was last said.
+    near: Option<u32>,
+    /// When a `far` line, or a `first` or `back` one, was last said.
+    far: Option<u32>,
+    /// Moves given to the person since the line before that were not said.
+    unsaid: u32,
+}
+
+impl Lines {
+    pub const fn new() -> Self {
+        Self {
+            near: None,
+            far: None,
+            unsaid: 0,
+        }
+    }
+
+    /// Is a move of `kind` said at `now`? `Some(n)` says it, with the `n`
+    /// moves left unsaid since the line before; `None` counts it among them.
+    pub fn admit(&mut self, kind: MoveKind, now: u32) -> Option<u32> {
+        let (last, every) = match kind {
+            // Always said, and a `far` line just after would say nothing new.
+            MoveKind::First | MoveKind::Back => (&mut self.far, Duration::ZERO),
+            MoveKind::Near => (&mut self.near, NEAR_EVERY),
+            MoveKind::Far => (&mut self.far, FAR_EVERY),
+        };
+        let every = every.as_millis() as i64;
+        if last.is_some_and(|l| (0..every).contains(&tick_delta(now, l))) {
+            self.unsaid = self.unsaid.saturating_add(1);
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
+    }
+}
+
+/// The samplers' [`Lines`].
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+static LINES: Mutex<Lines> = Mutex::new(Lines::new());
+
+/// FR-108 P1d — the tracker's line for `moved`, when `lines` says it: its
+/// kind, its tick, its distance to the nearest machine input, and the lock as
+/// the same sample read it. Never a key, a key's code or which device moved.
+pub fn say(lines: &mut Lines, moved: Moved, lock: crate::lock_state::LockedOrSecure, now: u32) {
+    let kind = moved.kind();
+    let Some(unsaid) = lines.admit(kind, now) else {
+        return;
+    };
+    tracing::info!(kind = kind.word(), tick = moved.tick, machine_ms = %Signed(moved.machine_ms),
+        lock = %lock.state_word(), source = %lock.source_word(), unsaid,
+        "presence: a move of the idle clock is a person's");
+}
+
+/// `machine_ms=`: signed (`+293`, `-12`), or `none`.
+struct Signed(Option<i64>);
+
+impl std::fmt::Display for Signed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(ms) => write!(f, "{ms:+}"),
+            None => f.write_str("none"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -892,5 +1153,223 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// FR-108 P1d — a move the tracker gives the person says how far from the
+    /// nearest machine input it landed, signed; a move the machine explains,
+    /// or a reading that did not move, gives nothing.
+    #[test]
+    fn a_move_given_to_the_person_says_how_far_from_the_machine_it_landed() {
+        let mut t = Tracker::default();
+        let first = t.moved(1_000, &[None, None]).expect("the first reading");
+        assert_eq!((first.kind(), first.machine_ms), (MoveKind::First, None));
+        // The controller's input at 400_000, the clock 10 ms later: the
+        // machine's. Read again, it did not move.
+        assert_eq!(t.moved(400_010, &[Some(400_000), None]), None);
+        assert_eq!(t.moved(400_010, &[Some(400_000), None]), None);
+        // 293 ms after it, outside the window: the person's, and near it.
+        let late = t
+            .moved(400_293, &[Some(400_000), None])
+            .expect("outside the window");
+        assert_eq!(
+            late,
+            Moved {
+                tick: 400_293,
+                machine_ms: Some(293),
+                first: false,
+                ends_away: false,
+            }
+        );
+        assert_eq!(late.kind(), MoveKind::Near);
+        // Before the nearer of two machine inputs: negative.
+        let before = t.moved(500_000, &[Some(500_400), Some(100_000)]).unwrap();
+        assert_eq!(before.machine_ms, Some(-400));
+        // Far from both.
+        let far = t.moved(900_000, &[Some(500_400), Some(100_000)]).unwrap();
+        assert_eq!((far.kind(), far.machine_ms), (MoveKind::Far, Some(399_600)));
+        // Across the tick clock's wrap, as `observe` reads it.
+        let inj = u32::MAX - 100;
+        let wrapped = t.moved(inj.wrapping_add(400), &[Some(inj), None]).unwrap();
+        assert_eq!(wrapped.machine_ms, Some(400));
+    }
+
+    /// FR-108 P1d — saying a move changes no decision: a tracker fed through
+    /// `moved` reads what one fed through `observe` reads, reading for
+    /// reading, the lock included.
+    #[test]
+    fn saying_a_move_changes_no_decision() {
+        // (the idle clock, the machine's ticks, a lock read after it)
+        let readings: [(u32, [Option<u32>; 2], Option<bool>); 8] = [
+            (1_000, [None, None], None),
+            (10_000, [None, None], Some(true)),
+            (60_000, [Some(60_010), None], None),
+            (60_293, [Some(60_000), None], Some(false)),
+            (120_000, [Some(60_000), Some(119_990)], None),
+            (400_000, [Some(60_000), Some(119_990)], Some(true)),
+            (450_000, [Some(450_100), None], Some(false)),
+            (460_000, [Some(450_100), None], None),
+        ];
+        let (mut a, mut b) = (Tracker::default(), Tracker::default());
+        for (i, (input, machine, lock)) in readings.into_iter().enumerate() {
+            a.observe(input, &machine);
+            let _ = b.moved(input, &machine);
+            if let Some(locked) = lock {
+                a.observe_lock(locked, input + 100);
+                b.observe_lock(locked, input + 100);
+            }
+            let now = input + 1_000;
+            assert_eq!(a.person_ms_ago(now), b.person_ms_ago(now), "reading {i}");
+            assert_eq!(a.away_since_lock(), b.away_since_lock(), "reading {i}");
+        }
+    }
+
+    /// FR-108 P1d — the person signs back in themselves: the first move
+    /// given to them since the lock is `back`, and the next is not. The
+    /// controller's keys during the lock give nothing.
+    #[test]
+    fn the_first_move_given_to_the_person_since_the_lock_is_back() {
+        let mut t = Tracker::default();
+        let _ = t.moved(10_000, &[None, None]); // the press that locked
+        t.observe_lock(true, 10_400);
+        assert_eq!(t.moved(60_000, &[Some(60_010), None]), None);
+        let back = t
+            .moved(70_000, &[Some(60_010), None])
+            .expect("the person's");
+        assert!(back.ends_away && !back.first, "{back:?}");
+        assert_eq!(back.kind(), MoveKind::Back);
+        assert!(!t.away_since_lock());
+        let next = t
+            .moved(75_000, &[Some(60_010), None])
+            .expect("the person's");
+        assert_eq!(next.kind(), MoveKind::Far);
+    }
+
+    /// FR-108 P1d — a desktop in use, with no machine input, is quiet: an
+    /// hour of a person's input read every 500 ms says `first` once, then
+    /// at most one line every five minutes, and every move is counted.
+    #[test]
+    fn the_line_is_quiet_on_a_desktop_in_use() {
+        let mut t = Tracker::default();
+        let mut lines = Lines::new();
+        let (mut said, mut counted, mut moves) = (Vec::new(), 0u32, 0u32);
+        for i in 0..7_200u32 {
+            let tick = 1_000 + i * 500;
+            let Some(m) = t.moved(tick, &[None, None]) else {
+                continue;
+            };
+            moves += 1;
+            if let Some(unsaid) = lines.admit(m.kind(), tick) {
+                said.push(m.kind());
+                counted += 1 + unsaid;
+            }
+        }
+        assert_eq!(moves, 7_200);
+        assert_eq!(said[0], MoveKind::First);
+        assert!(said[1..].iter().all(|k| *k == MoveKind::Far), "{said:?}");
+        assert_eq!(said.len(), 12, "one hour: {said:?}");
+        assert_eq!(
+            counted + lines.unsaid,
+            moves,
+            "every move is said or counted"
+        );
+    }
+
+    /// FR-108 P1d — moves near a machine input are said at most every ten
+    /// seconds, apart from the far ones; `back` is always said, carrying the
+    /// count of what went unsaid, and starts the far lines' quiet time.
+    #[test]
+    fn near_lines_every_ten_seconds_and_back_always() {
+        let mut lines = Lines::new();
+        assert_eq!(lines.admit(MoveKind::Near, 1_000), Some(0));
+        assert_eq!(lines.admit(MoveKind::Near, 2_000), None);
+        assert_eq!(lines.admit(MoveKind::Near, 10_999), None);
+        assert_eq!(lines.admit(MoveKind::Back, 11_000), Some(2));
+        assert_eq!(lines.admit(MoveKind::Near, 11_000), Some(0));
+        assert_eq!(lines.admit(MoveKind::Far, 11_500), None);
+        assert_eq!(lines.admit(MoveKind::Far, 311_000), Some(1));
+        assert_eq!(lines.admit(MoveKind::Back, 311_001), Some(0));
+        // Across the tick clock's wrap.
+        let mut w = Lines::new();
+        let before_wrap = u32::MAX - 1_000;
+        assert_eq!(w.admit(MoveKind::Near, before_wrap), Some(0));
+        assert_eq!(
+            w.admit(MoveKind::Near, before_wrap.wrapping_add(5_000)),
+            None
+        );
+        assert_eq!(
+            w.admit(MoveKind::Near, before_wrap.wrapping_add(10_000)),
+            Some(1)
+        );
+    }
+
+    /// FR-108 P1d — the line: the kind, the move's tick, its distance to the
+    /// nearest machine input, the lock as read, and what went unsaid. A move
+    /// left unsaid writes nothing.
+    #[test]
+    fn the_line_says_the_move_and_the_lock() {
+        use crate::lock_state::{LockState, stand_in};
+        let heard = roomler_log_capture::Captured::default();
+        let _log = roomler_log_capture::set_default(
+            roomler_log_capture::fmt(heard.clone())
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        let mut lines = Lines::new();
+        let back = Moved {
+            tick: 60_293,
+            machine_ms: Some(293),
+            first: false,
+            ends_away: true,
+        };
+        say(&mut lines, back, stand_in::wts(LockState::Unlocked), 60_300);
+        let far = Moved {
+            tick: 61_000,
+            machine_ms: None,
+            first: false,
+            ends_away: false,
+        };
+        say(&mut lines, far, stand_in::wts(LockState::Unlocked), 61_000);
+        let line = "presence: a move of the idle clock is a person's";
+        let text = heard.saw(line);
+        assert_eq!(text.matches(line).count(), 1, "{text}");
+        for field in [
+            "kind=\"back\"",
+            "tick=60293",
+            "machine_ms=+293",
+            "lock=unlocked",
+            "source=wts",
+            "unsaid=0",
+        ] {
+            assert!(text.contains(field), "{field}: {text}");
+        }
+        // The next far line, five minutes on, says what went unsaid.
+        say(&mut lines, far, stand_in::secure_desktop(), 361_000);
+        let text = heard.text();
+        for field in [
+            "kind=\"far\"",
+            "machine_ms=none",
+            "lock=secure_desktop",
+            "unsaid=1",
+        ] {
+            assert!(text.contains(field), "{field}: {text}");
+        }
+    }
+
+    /// FR-108 P1d — a decision line's person time: a number, `none` when no
+    /// person's input is known, `-` when the decision read no presence.
+    #[test]
+    fn a_decision_line_says_how_long_ago_a_person_was_there() {
+        use crate::lock_state::{LockState, stand_in};
+        let reading = |person_ms_ago| Reading {
+            presence: Presence::Attended,
+            lock: stand_in::wts(LockState::Unlocked),
+            person_ms_ago,
+        };
+        assert_eq!(PersonAgo::of(None).to_string(), "-");
+        assert_eq!(PersonAgo::of(Some(reading(None))).to_string(), "none");
+        assert_eq!(PersonAgo::of(Some(reading(Some(180)))).to_string(), "180");
+        assert_eq!(PersonAgo::known(Some(0)), PersonAgo::Ms(0));
+        assert_eq!(PersonAgo::default(), PersonAgo::NotRead);
     }
 }

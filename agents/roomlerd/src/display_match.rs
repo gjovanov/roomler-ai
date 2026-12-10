@@ -49,7 +49,7 @@
 //! Kill switch `ROOMLERD_MAC_DISPLAY_MATCH=0`.
 
 use crate::config::DisplayMatchPolicy;
-use crate::presence::Presence;
+use crate::presence::{PersonAgo, Presence};
 
 /// Pick the largest mode (by area) that fits entirely within the requested
 /// box; ties broken toward the mode closest to the request's aspect. Returns
@@ -1429,7 +1429,7 @@ fn decide_request(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answe
         }
         let (lock, source) = lock_words(read.get());
         tracing::info!(req_w, req_h, why = r.word(), lock = %lock, source = %source,
-            "display-match: not switched");
+            person_ms_ago = %PersonAgo::of(read.get()), "display-match: not switched");
         return Answer::Refused(r);
     }
     match apply_for(session, req_w, req_h) {
@@ -1442,6 +1442,7 @@ fn decide_request(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answe
                 mode_h = h,
                 lock = %lock,
                 source = %source,
+                person_ms_ago = %PersonAgo::of(read.get()),
                 "display-match: switched host display mode"
             );
             Answer::On { w, h }
@@ -1690,7 +1691,7 @@ pub fn on_tick(session: bson::oid::ObjectId) -> Option<Answer> {
     }
     let (lock, source) = lock_words(read.get());
     tracing::info!(%session, why = why.word(), lock = %lock, source = %source,
-        "display-match: the screen is handed back");
+        person_ms_ago = %PersonAgo::of(read.get()), "display-match: the screen is handed back");
     Some(Answer::Refused(why))
 }
 
