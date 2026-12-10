@@ -103,6 +103,16 @@ goes elsewhere:
                               makes the rule load on Read/Edit of a matching file. Keep
                               each under 40,000 chars. A rule whose YAML does not parse
                               silently loads on EVERY prompt.
+                              Measured 2026-12-10 on Claude Code 2.1.332: a rule loads on
+                              a Read, a Write or a one-file `cat` of a matching file, and
+                              on an Edit made without a Read only after that edit. It
+                              does not load on a Grep or a Glob, and not for a file
+                              outside the folder the session started in (a sibling
+                              worktree). A 1M-window
+                              session is handed only the first 150,000 chars of a rule;
+                              the documented cut on a 200k window is 40,000. A block
+                              comment like this one is stripped; an inline comment and
+                              one inside a code fence reach the model.
   - docs/*.md                 mechanics, history, field logs.
   - a skill                   procedures (release, encoder cells, fleet tests).
 Budget: keep this file under ~25 KB. It had grown to 58 KB by 2026-10-28, carrying stale
@@ -404,8 +414,11 @@ frontend, run both.
 ## Pillar invariants — `.claude/rules/`
 
 Each pillar's invariants are a **path-scoped rule** that loads automatically when you
-read or edit a file its `paths:` match. **Read the matching rule before designing a
-change**; a plan made from the docs alone has missed these before.
+read or edit a file its `paths:` match. ⚠️ **A search loads none, and neither does a
+file outside the folder the session started in**: a session that plans from `grep`
+output, or works in another worktree, has no rule in context and opens the rule file
+itself. **Read the matching rule before designing a change**; a plan made from the docs
+alone has missed these before.
 
 | Rule | Loads with | Covers |
 |---|---|---|
