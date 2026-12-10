@@ -498,7 +498,9 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// an administrator owns is taken for Administrators
 /// (`config::take_existing_machine_folder`, which makes nothing), so that
 /// account holds no right in it while the enroll runs; a take that fails is a
-/// warning. Last, whatever the takes and the seal answered, Setup looks at the
+/// warning, and one that wrote the folder's owner but not its DACL says so: the
+/// save after the enroll seals that folder, and that account then keeps no
+/// entry there. Last, whatever the takes and the seal answered, Setup looks at the
 /// parent and the machine folder (`config::check_machine_folder_before_the_token`,
 /// which makes nothing): Setup spends the enrollment token only on a machine
 /// tree its save will accept. A link, an entry that is not a folder, or one

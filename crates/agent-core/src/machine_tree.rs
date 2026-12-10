@@ -1391,6 +1391,16 @@ pub(crate) fn adopt_foreign_machine_folder_under(
 
 /// The two takes of the machine folder: it is left as it is where `left`
 /// holds for its owner as found.
+///
+/// FR-145 P3b-3 — the owner and the DACL are two writes on the one handle,
+/// the owner first. A DACL write that fails after the owner's is told apart,
+/// as at the parent ([`adopt_machine_parent_under`]), by the DACL read through
+/// that handle before and after it. Unchanged (or unreadable), the words say
+/// that Administrators own the folder now and that its permissions were not
+/// rewritten, with the error, and that the machine config's save seals it: a
+/// warning, since that save seals a folder Administrators own, and the account
+/// that owned it then keeps no entry there. Changed, the DACL was written, and
+/// it is the save's to keep (`Closed::wrote`), as when the take finishes.
 #[cfg(windows)]
 fn adopt_machine_folder_unless(
     tree: &MachineTree,
@@ -1419,7 +1429,24 @@ fn adopt_machine_folder_unless(
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", folder.display());
     win::set_sd(&entry.file, true, None).map_err(taking)?;
     if !win::is_administrator(&sd.owner) {
-        write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected).map_err(taking)?;
+        let before = win::read_sd(&entry.file).ok();
+        if let Err(e) = write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected) {
+            let now = win::read_sd(&entry.file).ok();
+            let written = matches!(
+                (&before, &now),
+                (Some(before), Some(now)) if before.dacl != now.dacl || before.protected != now.protected
+            );
+            if written {
+                closed.wrote(Closes::Folder);
+                return Err(taking(e));
+            }
+            return Err(format!(
+                "{}: Administrators own it now, but its permissions were not rewritten ({e}); \
+                 the machine config's save seals it, and then the account that owned it keeps \
+                 no entry there",
+                folder.display()
+            ));
+        }
         closed.wrote(Closes::Folder);
     }
     Ok(true)
