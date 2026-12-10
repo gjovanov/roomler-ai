@@ -5827,7 +5827,7 @@ pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Resu
 /// words that say what was found there; so is a folder that an account other
 /// than an administrator still owns, its take having failed or been turned off
 /// (`ROOMLERD_MACHINE_TREE_REPAIR=0`), in words that say it was not taken for
-/// Administrators, and what to do; and so, in the same words, is one this
+/// Administrators, and that the install stops; and so, in the same words, is one this
 /// process may still not open (`ERROR_ACCESS_DENIED`), whose take could not
 /// open it either. The save after the enroll would refuse each
 /// of them. An absent machine folder is no stop: the save makes it, sealed. Any
@@ -5895,39 +5895,35 @@ pub fn check_machine_folder_before_the_token(
 }
 
 /// FR-145 P3b-3 — what Setup says where a folder of the machine tree that an
-/// account other than an administrator owns (`r`, `Why::Foreign`) is still
-/// that account's once its take had its turn: why it was not taken for
-/// Administrators (naming the variable that turned the take off, when one
-/// did), and what to do. The save after the enroll would refuse it.
+/// account other than an administrator owns (`r`, `Why::Foreign`), or that
+/// this process may not open, is still so once its take had its turn: what
+/// was found, why it was not taken for Administrators (naming the variable
+/// that turned the take off, when one did), and that the install stops. The
+/// save after the enroll would refuse it. The words name no command: where
+/// the take could not run, an elevated prompt's command can do no more than
+/// the take did, or is refused there.
 #[cfg(windows)]
 fn not_taken_for_administrators(r: &crate::machine_tree::held::Refusal) -> String {
     let why = match crate::machine_tree::repair_switch_turned_off_by() {
         Some(by) => format!("{by} turns off its take for Administrators"),
         None => "it could not be taken for Administrators".to_string(),
     };
-    format!(
-        "{r}, and {why}: the machine config is never written there, so the install stops. From \
-         an elevated prompt, give it to Administrators and reset its permissions ({}, then {}), \
-         then run Setup again.",
-        stop_command(TAKE_COMMAND, &r.at),
-        stop_command(RESET_COMMAND, &r.at)
-    )
+    format!("{r}, and {why}: the machine config is never written there, so the install stops.")
 }
 
 /// FR-145 P3b-3 — every command a stop's words name, each with `{}` for the
 /// entry it acts on ([`stop_command`]): the words print each as it stands
 /// in its constant, and an elevated test runs each, as printed, against a
-/// link at that path (`every_command_a_stop_names_acts_on_the_entry_itself`).
+/// junction and a directory symbolic link at that path
+/// (`every_command_a_stop_names_acts_on_the_entry_itself`). Each acts on the
+/// entry itself, never where a link there leads.
 #[cfg(all(windows, test))]
-const STOP_COMMANDS: &[&str] = &[TAKE_COMMAND, RESET_COMMAND];
+const STOP_COMMANDS: &[&str] = &[RESET_COMMAND];
 
-/// An elevated prompt's take of the entry for Administrators.
+/// An elevated prompt's reset of the entry's permissions to what it inherits,
+/// on the entry itself (`/L`), never where a link at that path leads.
 #[cfg(windows)]
-const TAKE_COMMAND: &str = "takeown /a /f \"{}\"";
-
-/// An elevated prompt's reset of the entry's permissions to what it inherits.
-#[cfg(windows)]
-const RESET_COMMAND: &str = "icacls \"{}\" /reset";
+const RESET_COMMAND: &str = "icacls \"{}\" /reset /L";
 
 /// `command`, one of [`STOP_COMMANDS`], for the entry at `at`, as a stop's
 /// words print it.
@@ -6427,7 +6423,7 @@ pub enum Untaken {
     /// not be closed while the save judges what it holds, or a link, an entry
     /// that is not a folder, one that ends elsewhere, or a folder an account
     /// other than an administrator still owns stands at the parent or at the
-    /// machine folder (the text names it and what to do), or one of the first
+    /// machine folder (the text names it and why), or one of the first
     /// three at `%ProgramData%` itself (the text says what was found there),
     /// or the parent's take wrote its owner but not its DACL (the text says
     /// what to do): the writer stops before it spends anything.
