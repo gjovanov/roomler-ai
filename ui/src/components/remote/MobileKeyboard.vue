@@ -82,7 +82,7 @@
 /*
  * Mobile virtual keyboard for the remote-control viewer (Plan 4).
  *
- * The remote viewer is a `<video>` (or canvas in WebCodecs mode);
+ * The remote viewer is a `<video>` (or a canvas on a data-channel path);
  * tapping it doesn't trigger the OS soft keyboard. This component
  * surfaces a hidden `<textarea>` that, when focused, tells iOS /
  * Android to show their software keyboard. Typed characters arrive

@@ -2695,17 +2695,18 @@ export function decodeStatWireMessage(
 }
 
 /** FR-132 P1 (§3b) — the stage a decode worker's error message names: the
- *  decoder's `configure()` (`configure`), a frame it could not decode
- *  (`decode`: the decoder's error callback, or `decode()` throwing), or the
- *  stream feeding it (`pipe`: the RTP transform's reader or pipe). The agent
+ *  decoder's `configure()` (`configure`), or a frame it could not decode
+ *  (`decode`: the decoder's error callback, or `decode()` throwing). The agent
  *  matches these spellings by equality. FR-148 P4b-6 step 6b — `restart`: the
  *  data-channel worker restarted its decode path in place (`decode-restarted`),
- *  which an agent that knows only the three reads as `other`. */
-export type DecodeErrorStage = 'configure' | 'decode' | 'pipe' | 'restart'
+ *  which an agent that knows only `configure`, `decode` and `pipe` reads as
+ *  `other`. `pipe`, the stream feeding the RTP transform, went with the
+ *  transform in FR-135 R13's second PR; records from pages before it may
+ *  hold it. */
+export type DecodeErrorStage = 'configure' | 'decode' | 'restart'
 
 export function decodeErrorStage(type: string): DecodeErrorStage {
   if (type === 'decoder-configure-error') return 'configure'
-  if (type === 'reader-error' || type === 'pipe-error') return 'pipe'
   if (type === 'decode-restarted') return 'restart'
   return 'decode'
 }
@@ -2714,13 +2715,14 @@ export function decodeErrorStage(type: string): DecodeErrorStage {
  *  before the viewer falls back to `<video>`: the agent counts it for the
  *  session's `rc:session.stats` (`decode_errors`), which is how a fleet week
  *  of a GPU-input cell can be read for decode errors without anyone watching
- *  a viewer. `path` is the decode worker (`webcodecs` = the RTP transform,
- *  `vp9-444` and `hevc` = the data-channel worker, on VP9/AV1/H.264 and on
- *  HEVC: the names it kept from its two workers, `DcPathLabel`). The codec and the
+ *  a viewer. `path` names the data-channel worker's path (`DcPathLabel`):
+ *  `vp9-444` on VP9, AV1 and H.264, `hevc` on HEVC, the names it kept from its
+ *  two workers. The agent also knows `webcodecs`, the RTP transform, which
+ *  FR-135 R13's second PR deleted. The codec and the
  *  decoder's message are cut short; the agent bounds them again. Pure so the
  *  wire shape is unit-tested. */
 export function decodeErrorWireMessage(
-  path: 'webcodecs' | 'vp9-444' | 'hevc',
+  path: 'vp9-444' | 'hevc',
   type: string,
   error?: unknown,
   codec?: unknown,
@@ -2730,40 +2732,6 @@ export function decodeErrorWireMessage(
   const text = typeof error === 'string' ? error : error == null ? '' : String(error)
   if (text !== '') msg.error = text.slice(0, 160)
   return msg
-}
-
-/** Which render path the viewer uses for the inbound video track.
- *  - `video`: classic `<video>` element bound to a MediaStream. Goes
- *    through Chrome's built-in jitter buffer (~80 ms soft floor).
- *  - `webcodecs`: a Web Worker receives encoded RTP frames via
- *    `RTCRtpScriptTransform`, decodes them with `VideoDecoder`, and
- *    paints the results to an `OffscreenCanvas`. Bypasses the jitter
- *    buffer for measurable latency savings. Chrome-only in practice;
- *    falls back to `video` when `RTCRtpScriptTransform` or
- *    `VideoDecoder` are unavailable. Takes effect on the next
- *    `connect()` — live sessions keep whatever path they started
- *    with, since swapping receiver transforms mid-session tears
- *    down the decoder. */
-export type RcRenderPath = 'video' | 'webcodecs'
-
-const RENDER_PATH_STORAGE_KEY = 'roomler-rc-render-path'
-
-function readStoredRenderPath(): RcRenderPath {
-  try {
-    const raw = globalThis.localStorage?.getItem(RENDER_PATH_STORAGE_KEY)
-    if (raw === 'webcodecs' || raw === 'video') return raw
-  } catch {
-    /* privacy mode → default */
-  }
-  return 'video'
-}
-
-function persistRenderPath(p: RcRenderPath) {
-  try {
-    globalThis.localStorage?.setItem(RENDER_PATH_STORAGE_KEY, p)
-  } catch {
-    /* best-effort */
-  }
 }
 
 // P1 (Parsec-class plan) — viewer-pipeline diagnosis knobs. All localStorage,
@@ -3082,19 +3050,6 @@ export type RcDecodeDiag = {
   longTaskMsPerSec: number
 }
 
-/** Feature-detect WebCodecs + RTCRtpScriptTransform. Returns true only
- *  when both pieces are present — Firefox has VideoDecoder but exposes
- *  insertable streams via a different API, so the toggle stays off
- *  there until we add that path too. Exported for vitest. */
-export function isWebCodecsSupported(): boolean {
-  const g = globalThis as unknown as {
-    RTCRtpScriptTransform?: unknown
-    VideoDecoder?: unknown
-  }
-  return typeof g.RTCRtpScriptTransform === 'function'
-    && typeof g.VideoDecoder === 'function'
-}
-
 /** Which video transport the viewer prefers for inbound frames. `auto` (the
  *  default since rc.190) ranks them at connect by what is hardware on both
  *  ends. `webrtc` is the RTP video track, which every browser plays. Each
@@ -3320,24 +3275,20 @@ export function priorityWireMessage(mode: RcPriority): { t: 'rc:priority'; mode:
 
 /** rc.199 — the single "Codec" picker that replaces the four transport
  *  toggle buttons + the codec-override + VP9-chroma dropdowns. Each choice
- *  maps to a full (transport, chroma, preferredCodec, renderPath) tuple so the
- *  picker fully determines the previously-scattered controls. */
+ *  maps to a full (transport, chroma, preferredCodec) tuple so the picker
+ *  fully determines the previously-scattered controls. */
 export type RcCodecChoice = (typeof RC_CODEC_CHOICES)[number]
 
 export interface CodecChoiceSettings {
   videoTransport: RcVideoTransport
   chroma: Vp9ChromaPref
   preferredCodec: RcPreferredCodec | null
-  renderPath: RcRenderPath
 }
 
 /** Map a Codec-picker choice to the underlying settings. Pure + exported so
- *  the tests lock it. `renderPath` is auto-managed here (this is what lets us
- *  drop the old standalone WebCodecs toggle): everything uses the low-latency
- *  WebCodecs path. The DC transports decode via the worker→canvas regardless
- *  of `renderPath`, so setting it for them is harmless and keeps the mapping
- *  total. `setRenderPath` clamps `webcodecs`→`video` on browsers without
- *  WebCodecs.
+ *  the tests lock it. No choice names a render path: the RTP track paints
+ *  with `<video>` and every data-channel transport with the data-channel
+ *  worker (FR-135 R13's second PR deleted the RTP transform and its setting).
  *
  *  P2 — the explicit H.264 choice now maps to `data-channel-h264` (the same
  *  reliable-DC + WebCodecs pipeline as the other three codecs; connect()
@@ -3351,9 +3302,9 @@ export function codecChoiceToSettings(
 ): CodecChoiceSettings {
   switch (choice) {
     case 'av1':
-      return { videoTransport: 'data-channel-av1', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'data-channel-av1', chroma: 'auto', preferredCodec: null }
     case 'hevc':
-      return { videoTransport: 'data-channel-hevc', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'data-channel-hevc', chroma: 'auto', preferredCodec: null }
     case 'hevc-420':
       // #3651 — HEVC with "Standard (4:2:0)": plain HEVC with the chroma pinned.
       return { ...codecChoiceToSettings('hevc'), chroma: 'yuv420' }
@@ -3366,16 +3317,14 @@ export function codecChoiceToSettings(
         videoTransport: 'data-channel-hevc',
         chroma: 'yuv444',
         preferredCodec: null,
-        renderPath: 'webcodecs',
       }
     case 'vp9-444':
-      return { videoTransport: 'data-channel-vp9-444', chroma: 'yuv444', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'data-channel-vp9-444', chroma: 'yuv444', preferredCodec: null }
     case 'vp9-420':
       return {
         videoTransport: 'data-channel-vp9-444',
         chroma: 'yuv420',
         preferredCodec: null,
-        renderPath: 'webcodecs',
       }
     case 'vp9':
       // FR-77 — VP9 with chroma "Auto": connect() resolves the chroma from
@@ -3385,39 +3334,36 @@ export function codecChoiceToSettings(
         videoTransport: 'data-channel-vp9-444',
         chroma: 'auto',
         preferredCodec: null,
-        renderPath: 'webcodecs',
       }
     case 'auto-444':
       // FR-77 — codec "Auto" + chroma 4:4:4: the rank tries the 4:4:4 rows
       // first (HEVC 4:4:4 with hardware on both ends, H.264 4:4:4, then VP9
       // profile 1) and falls back to its 4:2:0 order when the device has none.
-      return { videoTransport: 'auto', chroma: 'yuv444', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'auto', chroma: 'yuv444', preferredCodec: null }
     case 'auto-420':
       // FR-77 — codec "Auto" + chroma 4:2:0: the normal rank, with the
       // libvpx rung pinned to profile 0 whatever the Priority dial says.
-      return { videoTransport: 'auto', chroma: 'yuv420', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'auto', chroma: 'yuv420', preferredCodec: null }
     case 'h264-444':
       return {
         videoTransport: 'data-channel-h264',
         chroma: 'yuv444',
         preferredCodec: 'h264',
-        renderPath: 'webcodecs',
       }
     case 'h264':
       if (opts?.h264Rtp) {
-        return { videoTransport: 'webrtc', chroma: 'auto', preferredCodec: 'h264', renderPath: 'video' }
+        return { videoTransport: 'webrtc', chroma: 'auto', preferredCodec: 'h264' }
       }
       return {
         videoTransport: 'data-channel-h264',
         chroma: 'auto',
         preferredCodec: 'h264',
-        renderPath: 'webcodecs',
       }
     case 'h264-420':
       // #3651 — likewise; with `h264Rtp` that is the RTP track, 4:2:0 only anyway.
       return { ...codecChoiceToSettings('h264', opts), chroma: 'yuv420' }
     case 'auto': // no `default`: a choice added to RC_CODEC_CHOICES with no case here fails the type check
-      return { videoTransport: 'auto', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'auto', chroma: 'auto', preferredCodec: null }
   }
 }
 
@@ -4485,43 +4431,6 @@ function persistClipboardAutoSync(on: boolean) {
   }
 }
 
-/** Chrome 148+ regressed `RTCRtpScriptTransform`: the transform attaches,
- *  `configure()` reports success, but encoded frames are never delivered
- *  to the transformer's readable AND the default `<video>` path stays
- *  starved too (Chrome holds frames on neither pipe). Field repro on
- *  Chrome 148 (Chromium 148): worker's 3 s watchdog fires + auto-fallback
- *  to `<video>` doesn't render either, viewer stays blank 1-2 min.
- *
- *  We pre-empt the broken activation: when this returns `true`,
- *  `installWebCodecsTransform()` returns false immediately and the
- *  default `<video>` element renders normally.
- *
- *  Exported for tests. Tracked upstream — once a Chromium fix lands
- *  and ships, bump the upper bound or remove the gate entirely. */
-export function isChromeWithBrokenScriptTransform(): boolean {
-  const nav = globalThis.navigator as
-    | (Navigator & { userAgentData?: { brands?: { brand: string; version: string }[] } })
-    | undefined
-  if (!nav) return false
-  const brands = nav.userAgentData?.brands
-  if (brands && brands.length) {
-    for (const b of brands) {
-      if (b.brand === 'Chromium' || b.brand === 'Google Chrome') {
-        const v = parseInt(b.version, 10)
-        if (Number.isFinite(v) && v >= 148) return true
-      }
-    }
-    return false
-  }
-  const ua = nav.userAgent ?? ''
-  const m = /Chrome\/(\d+)/.exec(ua)
-  if (m) {
-    const v = parseInt(m[1], 10)
-    if (Number.isFinite(v) && v >= 148) return true
-  }
-  return false
-}
-
 /** Wire-format constants for the `video-bytes` DataChannel. The label
  *  must match the agent's `on_data_channel` arm at peer.rs:1359, which
  *  matches every label by equality. The channel is reliable + ordered
@@ -4590,82 +4499,6 @@ export function videoDcOptions(): RTCDataChannelInit {
 export function videoDeadlineDcOptions(chunkFraming: boolean): RTCDataChannelInit | null {
   if (!chunkFraming) return null
   return { ordered: false, maxRetransmits: 0 }
-}
-
-/** Short codec name to pass into `new RTCRtpScriptTransform(worker,
- *  { codec })`. Reads the first negotiated codec off
- *  `RTCRtpReceiver.getParameters().codecs` and maps it back to our
- *  protocol's short name. Defaults to 'h264' when nothing has
- *  negotiated yet or the mime type is unrecognised. Exported for tests. */
-export function shortCodecFromReceiver(
-  receiver: Pick<RTCRtpReceiver, 'getParameters'> | null | undefined,
-): RcPreferredCodec {
-  if (!receiver) return 'h264'
-  let mime = ''
-  try {
-    const params = receiver.getParameters()
-    const codecs = (params as { codecs?: Array<{ mimeType?: string }> }).codecs
-    if (codecs && codecs.length > 0 && codecs[0]?.mimeType) {
-      mime = codecs[0].mimeType.toLowerCase()
-    }
-  } catch {
-    return 'h264'
-  }
-  if (mime.includes('h265') || mime.includes('hevc')) return 'h265'
-  if (mime.includes('av1')) return 'av1'
-  if (mime.includes('vp9')) return 'vp9'
-  if (mime.includes('vp8')) return 'vp8'
-  return 'h264'
-}
-
-/** Inspect the negotiated codec by reading the remote SDP answer.
- *  More reliable than `RTCRtpReceiver.getParameters()` at
- *  `pc.ontrack` time — Chrome populates that lazily and it's often
- *  empty on first read, which silently defaulted us to H.264 even
- *  when HEVC was negotiated. The SDP, in contrast, is fully settled
- *  by the time ontrack fires (it fires as a consequence of SRD).
- *
- *  Parses the first video m-line's first payload type, then finds
- *  the matching a=rtpmap entry. Returns `null` when nothing could
- *  be parsed — the caller falls back to the receiver-based detector.
- *  Exported for tests so the parse rule is locked. */
-export function codecFromSdp(sdp: string | null | undefined): RcPreferredCodec | null {
-  if (!sdp) return null
-  const lines = sdp.split(/\r?\n/)
-  let videoPt: string | null = null
-  for (const line of lines) {
-    if (line.startsWith('m=video')) {
-      // m=video <port> <proto> <pt1> <pt2> ...
-      const parts = line.split(' ')
-      videoPt = parts[3] ?? null
-      break
-    }
-  }
-  if (!videoPt) return null
-  const rtpmapPrefix = `a=rtpmap:${videoPt} `
-  for (const line of lines) {
-    if (!line.startsWith(rtpmapPrefix)) continue
-    // a=rtpmap:<pt> <codec>/<rate>[/<params>]
-    const rest = line.slice(rtpmapPrefix.length).trim()
-    const codec = (rest.split('/')[0] ?? '').toLowerCase()
-    switch (codec) {
-      case 'h264':
-        return 'h264'
-      case 'h265':
-      case 'hevc':
-        return 'h265'
-      case 'av1':
-      case 'av1x':
-        return 'av1'
-      case 'vp9':
-        return 'vp9'
-      case 'vp8':
-        return 'vp8'
-      default:
-        return null
-    }
-  }
-  return null
 }
 
 /** Given the full set of browser-supported codecs and an optional
@@ -5081,7 +4914,7 @@ export function useRemoteControl(
   /** `rc.resume`'s `gap_ms` for the hold in progress, and the paint path that
    *  answers for it. */
   let holdGap: RcHoldPaintGap | null = null
-  let holdGapPath: 'dc' | 'webcodecs' | 'video' | null = null
+  let holdGapPath: 'dc' | 'video' | null = null
   let holdHiddenAtCut = false
   /** The `<video>` path's frames, as the view's frame callback reports them. */
   const videoPaintMark = createPaintGapMark()
@@ -5115,9 +4948,6 @@ export function useRemoteControl(
       if (dcWorker && dcActive.value) {
         holdGapPath = 'dc'
         dcWorker.postMessage({ type: PAINT_GAP_MARK })
-      } else if (webcodecsWorker && webcodecsActive.value) {
-        holdGapPath = 'webcodecs'
-        webcodecsWorker.postMessage({ type: PAINT_GAP_MARK })
       } else {
         holdGapPath = 'video'
         holdGap.marked(videoPaintMark.mark(now))
@@ -5264,8 +5094,8 @@ export function useRemoteControl(
    * Detect the silent-wedge failure mode: pc still reports
    * 'connected' but no media has advanced for seconds (agent-side
    * pipeline death, WS displacement with a zombie peer, one-way
-   * network failure). Progress = ANY of: inbound RTP bytes (classic
-   * <video> + WebCodecs paths), VP9-444 DC frames, HEVC DC frames.
+   * network failure). Progress = ANY of: inbound RTP bytes (the
+   * <video> path), VP9-444 DC frames, HEVC DC frames.
    * Static desktops legitimately go flat → probe with rc:keyframe
    * first (see nextStallAction) and only reconnect when the probe
    * goes unanswered.
@@ -5299,8 +5129,8 @@ export function useRemoteControl(
         reconnectAttempt.value = 0
         // FR-135 R13 (v3) — `<video>` marks no first frame of its own: the
         // track's first media is its paint, and it rides the record that
-        // closes the attempt. A transform or a decode worker says its own.
-        if (sessionPaintedBy === null && sessionDcTransport === null && !webcodecsActive.value) {
+        // closes the attempt. The data-channel worker says its own.
+        if (sessionPaintedBy === null && sessionDcTransport === null) {
           sessionPaintedBy = 'video'
         }
       }
@@ -5685,10 +5515,8 @@ export function useRemoteControl(
   let codecAgentId: string | null = null
   let codecUserPickedThisSession = false
   /** The DC transport this session REQUESTED (agent-caps-gated), or null for
-   *  the legacy RTP track. Set per connect(); gates the RTP-track WebCodecs
-   *  transform machinery, whose "webcodecs path skipped" warnings are
-   *  misleading noise on DC sessions (the track is a dormant placeholder
-   *  there — the DC worker path IS WebCodecs; field 2026-07-28). */
+   *  the RTP track. Set per connect(). On a DC session the track is a dormant
+   *  placeholder, so its media is no `<video>` paint (field 2026-07-28). */
   let sessionDcTransport: string | null = null
   /** FR-77 — the chroma format the current session's cell runs in, so a
    *  decode failure is remembered against the right cell (`hevc:yuv444`
@@ -5714,7 +5542,7 @@ export function useRemoteControl(
    *  the agent converted with (set S: BT.601 matrix, limited range;
    *  `workers/rc-decoder-config.ts`). Resolved beside `sessionChunkFraming`,
    *  before any worker is started: the data-channel worker gets it in its
-   *  `init-canvas`, the RTP WebCodecs worker in its transform's options. */
+   *  `init-canvas`. */
   let sessionColorSpace = false
   /** FR-135 R1 — true when THIS session recovers a decode error in place
    *  (`workers/rc-decode-recovery.ts`), which is all of them unless this
@@ -5733,11 +5561,9 @@ export function useRemoteControl(
    *  every session unless this browser set `0`. Resolved beside
    *  `sessionChunkFraming`, before any worker starts. */
   let sessionClockCal = false
-  /** #3566 — the measurement of the data-channel worker's clock, and of the RTP
-   *  WebCodecs worker's (`startWorkerClockCal`). Null with no worker, or with
-   *  the switch off. */
+  /** #3566 — the measurement of the data-channel worker's clock
+   *  (`startWorkerClockCal`). Null with no worker, or with the switch off. */
   let dcClockCal: ClockCalibration | null = null
-  let webcodecsClockCal: ClockCalibration | null = null
   /** FR-135 R3 — true while the active path's channel is in the worker: the
    *  browser took the transfer. False on the relay, the default. */
   let dcChannelInWorker = false
@@ -5760,11 +5586,6 @@ export function useRemoteControl(
   // connect()'s per-agent restore doesn't clobber a pre-connect pick.
   let resolutionUserPickedThisSession = false
 
-  /** Viewer render path. `video` goes through `<video>` + the browser's
-   *  jitter buffer; `webcodecs` uses the Worker + VideoDecoder + canvas
-   *  path that bypasses it. Persisted per-browser; defaults to `video`
-   *  so the feature stays opt-in while we bed it in. */
-  const renderPath = ref<RcRenderPath>(readStoredRenderPath())
   /** Preferred video transport. `webrtc` is the legacy default; the
    *  user opts in to `data-channel-vp9-444` when they want crystal-
    *  clear 4:4:4 text rendering. The actual negotiation is done on
@@ -5806,35 +5627,13 @@ export function useRemoteControl(
    *  the HW×HW story in the stats HUD, next to the agent-side
    *  `hardware` flag from `rc:video-info`. */
   const viewerDecodeHw = ref<boolean | null>(null)
-  /** Whether this browser actually supports the WebCodecs path. UI
-   *  reads this to disable the toggle when the APIs aren't present
-   *  (Firefox, Safari < 17, old Chromium). */
-  const webcodecsSupported = ref<boolean>(isWebCodecsSupported())
-  /** The `<canvas>` the view renders into when `renderPath === 'webcodecs'`
-   *  and the session is active. The view writes this ref on mount; the
-   *  composable reads it in `pc.ontrack` to transfer control to the
-   *  worker. Null in `video` mode. */
-  const webcodecsCanvasEl = ref<HTMLCanvasElement | null>(null)
   /** Unified intrinsic dimensions of the rendered remote frame. Driven
-   *  by `<video>.onresize` in classic mode and by worker `first-frame`
-   *  messages in webcodecs mode. The view reads this for `custom`/`original`
+   *  by `<video>.onresize` on the RTP track and by the data-channel worker's
+   *  `first-frame` messages. The view reads this for `custom`/`original`
    *  scale styling + input coord math — one source of truth that works
    *  across both paths. */
   const mediaIntrinsicW = ref(0)
   const mediaIntrinsicH = ref(0)
-  // WebCodecs runtime handles. Created on track-attach, destroyed in
-  // teardown(). Tracked here rather than scoped inside ontrack so
-  // teardown() can reliably stop the worker on disconnect.
-  let webcodecsWorker: Worker | null = null
-  /** `true` once the WebCodecs transform is successfully installed
-   *  on the receiver AND we're committed to painting to the canvas.
-   *  Stays `false` when we fall back (HEVC, missing API, worker
-   *  ctor failure, transferControlToOffscreen throw). The VIEW
-   *  reads this (not the `renderPath` preference) to decide which
-   *  element to mount — so an HEVC session under renderPath='webcodecs'
-   *  correctly renders the `<video>` rather than a permanent black
-   *  canvas. */
-  const webcodecsActive = ref(false)
 
   // P7 — FSR sharpening (see rc-fsr-render.ts). `sharpenMode` is the live
   // setting (persisted + posted to whichever DC worker is active);
@@ -5871,7 +5670,7 @@ export function useRemoteControl(
 
   // FR-135 R3 — the one data-channel video path: `rc-dc-worker.ts`, fed off
   // the `video-bytes` DataChannel, for every codec the agent sends there (VP9,
-  // AV1, H.264, HEVC). Independent of the RTCRtpScriptTransform path above.
+  // AV1, H.264, HEVC).
   // Only one DC video transport is active per session, so there is one worker,
   // one canvas and one set of numbers (Phase Y.3 and rc.78 each had their own
   // until R3).
@@ -5886,8 +5685,7 @@ export function useRemoteControl(
   let dcPathTransport: string | null = null
   /** `true` once the worker has been spun up and the DC opened. The
    *  view (Y.4) reads this to swap a `<canvas>` in for the `<video>`
-   *  element, mirroring how `webcodecsActive` drives the WebCodecs
-   *  path. Stays `false` when the user didn't opt in OR the agent
+   *  element. Stays `false` when the user didn't opt in OR the agent
    *  doesn't honour the transport (no DC ever arrives, so the flag never
    *  flips). */
   const dcActive = ref(false)
@@ -7174,7 +6972,6 @@ export function useRemoteControl(
       maxSeq: target ? PROBE_TARGET.cells : undefined,
       arm: (seq) => {
         dcWorker?.postMessage({ type: 'bench-arm', seq })
-        webcodecsWorker?.postMessage({ type: 'bench-arm', seq })
         videoBench?.arm(seq)
       },
       flush: (batch, final) => {
@@ -7449,7 +7246,7 @@ export function useRemoteControl(
    *  control channel is the session's, not the video's, so it is still open
    *  here. No-op while it is closed. */
   function reportDecodeError(
-    path: 'webcodecs' | 'vp9-444' | 'hevc',
+    path: 'vp9-444' | 'hevc',
     type: string,
     error: unknown,
     codec: unknown,
@@ -7766,20 +7563,6 @@ export function useRemoteControl(
    *  from an agent without `fps-high`. */
   const frameRateAnswer = computed(() => frameRateAnswerOf(videoInfo.value))
 
-  /** Switch render path. Only takes effect on the next `connect()` —
-   *  switching mid-session would require tearing down the receiver
-   *  transform and replacing the DOM element the video paints into,
-   *  which is more disruption than "reconnect to apply". Persisted
-   *  per-browser. If WebCodecs isn't supported on this browser and
-   *  the caller asks for `webcodecs`, we clamp to `video` silently so
-   *  a stored preference from a different browser doesn't brick the
-   *  viewer. */
-  function setRenderPath(p: RcRenderPath) {
-    const next = p === 'webcodecs' && !webcodecsSupported.value ? 'video' : p
-    renderPath.value = next
-    persistRenderPath(next)
-  }
-
   /** Switch video transport. Only takes effect on the next `connect()`,
    *  whose rank reads it with the device's cells and this browser's
    *  answers. Persisted whatever this browser decodes, so the picker
@@ -7857,7 +7640,7 @@ export function useRemoteControl(
     persistThisDevices(next)
   }
 
-  /** The unified Codec picker as a computed over the four underlying refs.
+  /** The unified Codec picker as a computed over the three underlying refs.
    *  `get` derives the current choice; `set` applies the full tuple through
    *  the existing setters (so persistence + connect-time wiring are unchanged).
    *  Takes effect on the next `connect()`, like the transport/chroma refs it
@@ -7870,7 +7653,6 @@ export function useRemoteControl(
       setVideoTransport(s.videoTransport)
       setVp9Chroma(s.chroma)
       setPreferredCodec(s.preferredCodec)
-      setRenderPath(s.renderPath)
       codecUserPickedThisSession = true
       if (codecAgentId) persistCodecChoice(codecAgentId, choice)
     },
@@ -7887,237 +7669,14 @@ export function useRemoteControl(
   )
 
   /** Persist-free twin of the `codecChoice` setter, used ONLY by the
-   *  connect-time per-agent restore: writes the four refs directly so a
-   *  stored override for agent X never leaks into the four GLOBAL
-   *  localStorage keys (which stay the cross-agent default). Mirrors
-   *  `setRenderPath`'s webcodecs-support fallback. */
+   *  connect-time per-agent restore: writes the three refs directly so a
+   *  stored override for agent X never leaks into the three GLOBAL
+   *  localStorage keys (which stay the cross-agent default). */
   function applyCodecChoiceSettings(choice: RcCodecChoice) {
     const s = codecChoiceToSettings(choice, { h264Rtp: storedH264Rtp() })
     videoTransport.value = s.videoTransport
     vp9Chroma.value = s.chroma
     preferredCodec.value = s.preferredCodec
-    renderPath.value =
-      s.renderPath === 'webcodecs' && !webcodecsSupported.value ? 'video' : s.renderPath
-  }
-
-  /** Install the receiver transform EAGERLY (at pc.ontrack time) so
-   *  Chrome routes encoded frames to the worker from the very first
-   *  RTP packet. The worker decodes into a null sink until a canvas
-   *  arrives via `attachCanvasToWorker()`; once the canvas lands, it
-   *  transfers control + the worker starts painting. Previously we
-   *  waited for the canvas before installing the transform, which
-   *  looked like a race — some Chrome builds seem to lock frames
-   *  onto the default decoder when the transform is assigned after
-   *  the track has already started producing. */
-  function installWebCodecsTransform(receiver: RTCRtpReceiver): boolean {
-    const g = globalThis as unknown as {
-      RTCRtpScriptTransform?: new (worker: Worker, opts: unknown) => unknown
-    }
-    const TransformCtor = g.RTCRtpScriptTransform
-    if (typeof TransformCtor !== 'function') return false
-    // Chrome (≤ 131 at least) installs RTCRtpScriptTransform on an
-    // HEVC receiver without complaint but bypasses it — frames go
-    // straight to the default decoder and our TransformStream never
-    // sees them. Observed 2026-04-24 on Intel UHD + real HEVC track:
-    // `receiver.getStats()` showed framesReceived + framesDecoded
-    // climbing normally while the worker's `first-encoded-frame`
-    // message never fired. Until Chrome closes that gap, auto-fall-
-    // back to the `<video>` path for HEVC so the user sees video
-    // instead of a black canvas.
-    const sdpCodec = codecFromSdp(pc?.currentRemoteDescription?.sdp)
-    const receiverCodec = shortCodecFromReceiver(receiver)
-    const codec = sdpCodec ?? receiverCodec
-    if (codec === 'h265') {
-      console.warn(
-        '[rc] webcodecs path skipped — Chrome does not forward HEVC frames to RTCRtpScriptTransform. Falling back to <video>. Use the Codec toolbar to force H.264 for a guaranteed WebCodecs path.',
-      )
-      return false
-    }
-    // rc.43 — Chrome 148+ regression: RTCRtpScriptTransform attaches +
-    // configure() reports success but encoded frames are never delivered
-    // to the transformer's readable; the worker's 3 s watchdog catches it
-    // and tears down, but Chrome also holds frames off the default path
-    // so the <video> fallback renders blank for 1-2 min. Pre-empt the
-    // broken activation so the <video> path stays unobstructed from the
-    // start.
-    if (isChromeWithBrokenScriptTransform()) {
-      console.warn(
-        '[rc] webcodecs path skipped — Chrome 148+ regressed RTCRtpScriptTransform frame delivery. Falling back to <video>. See useRemoteControl.ts::isChromeWithBrokenScriptTransform for details.',
-      )
-      return false
-    }
-    let worker: Worker
-    try {
-      worker = new Worker(
-        new URL('../workers/rc-webcodecs-worker.ts', import.meta.url),
-        { type: 'module' },
-      )
-    } catch (err) {
-      console.warn('[rc] worker construction failed', err)
-      return false
-    }
-    // #3566 — this worker's own measurement, so an answer from an older worker
-    // can never reach a newer one's.
-    let clockCal: ClockCalibration | null = null
-    worker.onmessage = (ev) => {
-      const msg = ev.data as Record<string, unknown>
-      if (!msg || typeof msg.type !== 'string') return
-      if (clockCal?.onWorkerMessage(msg)) return
-      if (msg.type === 'bench-probe') {
-        onBenchProbe(msg.seq, msg.paintedAt, 'webcodecs')
-        return
-      }
-      // FR-138 — its answers to a hold's mark (`rc.resume`'s `gap_ms`).
-      if (msg.type === PAINT_GAP_MARKED || msg.type === PAINT_GAP_CLOSED) {
-        if (holdGapPath === 'webcodecs' && worker === webcodecsWorker) {
-          if (msg.type === PAINT_GAP_MARKED) holdGap?.marked(msg.sinceMs)
-          else holdGap?.closed(msg.gapMs)
-        }
-        return
-      }
-      if (msg.type === 'request-keyframe') {
-        // FR-130 P2 — the worker rebuilt its decoder without the colour
-        // space and waits for a key frame to start it.
-        requestKeyframe()
-        return
-      }
-      if (msg.type === 'first-frame' && typeof msg.width === 'number' && typeof msg.height === 'number') {
-        mediaIntrinsicW.value = msg.width
-        mediaIntrinsicH.value = msg.height
-        // FR-135 R13 (v3) — the transform's reach is what its retirement waits on.
-        sessionPaintedBy ??= 'transform'
-        markConnect('first_frame')
-        logConnectTiming('first-frame')
-        // FR-130 P2 — what the decoder says it produced (P3 reads it per session).
-        console.info('[rc] webcodecs first frame', msg.width, 'x', msg.height, '| decoded colour space', colorSpaceLabel(msg.colorSpace))
-      } else if (msg.type === 'colorspace-dropped') {
-        warnColorSpaceDropped('webcodecs', msg)
-      } else if (msg.type === 'transform-active') {
-        console.info('[rc] webcodecs transform active', msg)
-      } else if (msg.type === 'first-encoded-frame' || msg.type === 'early-encoded-frame') {
-        console.info('[rc] webcodecs encoded frame', msg)
-      } else if (msg.type === 'reader-heartbeat') {
-        console.info('[rc] webcodecs heartbeat', msg)
-      } else if (msg.type === 'watchdog') {
-        // Chrome's RTCRtpScriptTransform silently drops frames for
-        // some codec/version combos (HEVC ≤ Chrome 131, also H.264
-        // in some 2026-04-26 builds). The default decoder still gets
-        // the frames via our pipeThrough → writable, so the
-        // <video> element would render fine — we just need to swap
-        // the DOM. Tear down the worker; webcodecsActive flips to
-        // false; the view's `isWebCodecsRender` computed reverts;
-        // Vue mounts <video> and the existing srcObject watcher
-        // wires the stream. No reconnect needed.
-        console.warn('[rc] webcodecs watchdog fired — auto-fallback to <video>', msg)
-        stopWebCodecsPath()
-      } else if (
-        msg.type === 'decoder-error'
-        || msg.type === 'decoder-configure-error'
-        || msg.type === 'decode-error'
-        || msg.type === 'reader-error'
-        || msg.type === 'pipe-error'
-      ) {
-        // FR-132 P1 — counted on the agent, before the fallback below.
-        reportDecodeError('webcodecs', msg.type, msg.error, msg.codec ?? codec)
-        // rc.43 — pre-rc.43 we only logged. Decoder errors after a
-        // successful configure() (Chrome 148 VP9 profile-1 path,
-        // mid-session codec change) would leave the canvas blank with
-        // no recovery. Tear down so the view re-mounts <video> and the
-        // standard RTP path takes over.
-        console.warn('[rc] webcodecs worker error — auto-fallback to <video>', msg)
-        stopWebCodecsPath()
-      }
-    }
-    console.info('[rc] webcodecs path activating; codec:', codec, '(sdp:', sdpCodec, ' receiver:', receiverCodec, ')')
-    try {
-      ;(receiver as unknown as { transform: unknown }).transform = new TransformCtor(
-        worker,
-        // FR-130 P2 — `colorSpace` rides the options, not `init-canvas`: the
-        // worker configures its decoder when the transform starts, which can
-        // be before the canvas mounts. See `sessionColorSpace`.
-        { codec, colorSpace: sessionColorSpace },
-      )
-    } catch (err) {
-      console.warn('[rc] setting receiver.transform failed', err)
-      worker.terminate()
-      return false
-    }
-    webcodecsWorker = worker
-    webcodecsActive.value = true
-    // #3566 — its bench paint stamps go back on the page's clock.
-    clockCal = startWorkerClockCal(worker, 'webcodecs')
-    webcodecsClockCal = clockCal
-    // If the canvas is already mounted, attach it now; otherwise
-    // the watcher picks it up when it lands.
-    if (webcodecsCanvasEl.value) {
-      attachCanvasToWorker(webcodecsCanvasEl.value)
-    }
-    // Kick a getStats diagnostic to confirm whether RTP is actually
-    // flowing to this receiver — if bytesReceived rises but the
-    // worker never posts `first-encoded-frame`, Chrome is dropping
-    // frames before the transform.
-    scheduleInboundRtpDiagnostic(receiver)
-    return true
-  }
-
-  /** Hand an OffscreenCanvas to the worker so it can start painting.
-   *  Returns false on transfer failure. Called immediately from
-   *  `installWebCodecsTransform` when the canvas is already there,
-   *  or later from the `webcodecsCanvasEl` watcher. */
-  function attachCanvasToWorker(canvasEl: HTMLCanvasElement): boolean {
-    if (!webcodecsWorker) return false
-    let offscreen: OffscreenCanvas
-    try {
-      offscreen = canvasEl.transferControlToOffscreen()
-    } catch (err) {
-      console.warn('[rc] transferControlToOffscreen failed', err)
-      return false
-    }
-    try {
-      webcodecsWorker.postMessage(
-        { type: 'init-canvas', canvas: offscreen, bench: sessionBench },
-        [offscreen],
-      )
-      console.info('[rc] webcodecs: canvas attached to worker')
-      return true
-    } catch (err) {
-      console.warn('[rc] worker init-canvas post failed', err)
-      return false
-    }
-  }
-
-  function scheduleInboundRtpDiagnostic(receiver: RTCRtpReceiver) {
-    let ticks = 0
-    const interval = setInterval(async () => {
-      ticks += 1
-      if (ticks > 5 || !webcodecsActive.value) {
-        clearInterval(interval)
-        return
-      }
-      try {
-        const stats = await receiver.getStats()
-        stats.forEach((r: { type?: string; bytesReceived?: number; framesReceived?: number; framesDecoded?: number }) => {
-          if (r.type === 'inbound-rtp') {
-            console.info('[rc] webcodecs diag inbound-rtp', {
-              tick: ticks,
-              bytesReceived: r.bytesReceived,
-              framesReceived: r.framesReceived,
-              framesDecoded: r.framesDecoded,
-            })
-          }
-        })
-      } catch { /* ignore */ }
-    }, 1000)
-  }
-
-  function stopWebCodecsPath() {
-    webcodecsActive.value = false
-    webcodecsClockCal?.stop()
-    webcodecsClockCal = null
-    if (!webcodecsWorker) return
-    try { webcodecsWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
-    try { webcodecsWorker.terminate() } catch { /* ignore */ }
-    webcodecsWorker = null
   }
 
   // ── 2026-07-24 freeze triangulation (round 3) ─────────────────────────────
@@ -8722,16 +8281,6 @@ export function useRemoteControl(
     } catch (err) {
       console.warn(`[rc] ${dcPathLabel ?? 'dc'}: transferControlToOffscreen failed`, err)
     }
-  })
-
-  // Late-canvas watcher. The transform is installed eagerly in
-  // pc.ontrack, but the canvas is gated on phase === 'connected'
-  // so it mounts after ontrack fires. When it mounts, hand the
-  // OffscreenCanvas to the already-running worker so it can start
-  // painting what it's been decoding.
-  watch(webcodecsCanvasEl, (el) => {
-    if (!el || !webcodecsWorker) return
-    attachCanvasToWorker(el)
   })
 
   function startStatsPoll() {
@@ -9699,7 +9248,6 @@ export function useRemoteControl(
     resetClockSync()
     // FR-16 L4 — the run's last batch, filed under what named it at its start (#4664).
     stopBench()
-    stopWebCodecsPath()
     stopDcPath()
     for (const ch of Object.values(channels)) {
       try { ch.close() } catch { /* ignore */ }
@@ -10040,7 +9588,7 @@ export function useRemoteControl(
       // `remoteAudioStream` to a hidden <audio autoplay> element; if
       // the browser blocks autoplay-with-sound we flip
       // `audioAutoplayBlocked` so the view can offer a one-click unmute.
-      // Return early — none of the video/WebCodecs plumbing below
+      // Return early — none of the video plumbing below
       // applies to an audio track.
       if (ev.track.kind === 'audio') {
         remoteAudioStream.value = new MediaStream([ev.track])
@@ -10055,46 +9603,6 @@ export function useRemoteControl(
       // single-track case we have today.
       remoteStream.value = new MediaStream([ev.track])
       hasMedia.value = true
-      // Try the WebCodecs bypass first when the user opted in AND the
-      // browser supports it. If the canvas hasn't mounted yet (common
-      // — ontrack fires in 'negotiating' while the canvas is gated on
-      // 'connected'), stash the receiver; the watcher on
-      // webcodecsCanvasEl below picks it up as soon as the canvas
-      // mounts.
-      // DC sessions: the video track is a dormant placeholder (frames ride
-      // the data channel into the DC worker — already WebCodecs); skip the
-      // RTP-track transform machinery SILENTLY so its 'webcodecs path
-      // skipped' warnings stop crying wolf. Rare legacy combo (explicit DC
-      // pick vs an old agent that silently falls back to RTP) renders via
-      // <video> — video still plays, only the canvas bypass is skipped.
-      const wantsWebCodecs =
-        sessionDcTransport == null
-        && renderPath.value === 'webcodecs'
-        && webcodecsSupported.value
-        && ev.track.kind === 'video'
-      if (wantsWebCodecs) {
-        // Hint the default receiver path toward low-latency so the
-        // brief window before the transform lands doesn't buffer.
-        try {
-          const receiver = ev.receiver as RTCRtpReceiver & {
-            jitterBufferTarget?: number | null
-            playoutDelayHint?: number | null
-          }
-          receiver.jitterBufferTarget = 0
-          receiver.playoutDelayHint = 0
-        } catch { /* best-effort */ }
-        // Install the transform EAGERLY — canvas is attached later
-        // when it mounts. This gets Chrome's RTP pipeline routing
-        // frames to our worker from the first packet; waiting for
-        // the canvas mount (phase === 'connected') meant the default
-        // decoder locked in first on some Chrome builds and the
-        // transform stopped receiving anything.
-        if (installWebCodecsTransform(ev.receiver)) {
-          return
-        }
-        // Install failed (no RTCRtpScriptTransform, worker throw,
-        // etc.) — fall through to classic <video> path.
-      }
       // Tell the browser we care about latency, not playback smoothness.
       // Chromium enforces a soft ~80 ms floor regardless, but asking
       // for zero still shaves ~30-50 ms off the previous 50 ms setting
@@ -11534,16 +11042,12 @@ export function useRemoteControl(
       // `first-frame` message. Use that instead - without it the
       // letterbox math hits divide-by-zero and every pointer event
       // gets mapped to NaN, dropping all clicks/moves silently.
-      // Same shape applies to the WebCodecs render path (the canvas
-      // there also reports via `first-frame`), but in that path the
-      // `<video>` is also fed the RTP track so videoWidth is non-zero
-      // anyway - falling through to the canvas path is harmless.
       // rc.95 - HEVC-over-DC is a canvas path too; it was once MISSING
       // here, so HEVC sessions mapped input against the now-hidden
       // `<video>`'s videoWidth=0 (the sibling of the RemoteControl.vue
       // `<video>` v-show omission that black-screened HEVC). Since FR-135
       // R3 every data-channel codec is the one `dcActive`.
-      const useCanvasDims = dcActive.value || webcodecsActive.value
+      const useCanvasDims = dcActive.value
       const intrinsicW = useCanvasDims
         ? mediaIntrinsicW.value
         : (video?.videoWidth ?? 0)
@@ -11558,9 +11062,9 @@ export function useRemoteControl(
       // the stage rect + aspect-ratio math.
       //
       // Pick the live render surface for the direct-bounding-rect
-      // path: video in legacy mode, canvas in VP9-444 / WebCodecs
-      // modes. (The `<video>` is `display: none` in the latter two,
-      // so getBoundingClientRect() would report a zero rect.)
+      // path: video on the RTP track, canvas on a data-channel path.
+      // (The `<video>` is `display: none` there, so
+      // getBoundingClientRect() would report a zero rect.)
       const renderEl: HTMLElement | null = useCanvasDims
         ? (surface.querySelector('canvas.remote-video') as HTMLElement | null)
         : video
@@ -11614,7 +11118,6 @@ export function useRemoteControl(
           intrinsicH,
           dcActive: dcActive.value,
           dcPath: dcPathLabel,
-          webcodecsActive: webcodecsActive.value,
           renderElTag: renderEl?.tagName ?? null,
           renderRectW: renderRect?.width ?? null,
           renderRectH: renderRect?.height ?? null,
@@ -13865,11 +13368,6 @@ export function useRemoteControl(
     frameRateChoices,
     frameRateAnswer,
     setFrameRate,
-    renderPath,
-    setRenderPath,
-    webcodecsSupported,
-    webcodecsActive,
-    webcodecsCanvasEl,
     mediaIntrinsicW,
     mediaIntrinsicH,
     videoTransport,
@@ -13910,8 +13408,8 @@ export function useRemoteControl(
     setSharpenMode,
     renderInfo,
     /** rc.199 — the unified Codec picker (computed over transport+chroma+
-     *  preferredCodec+renderPath). Read for the picker's value; assign to
-     *  apply a choice. Replaces the 4 transport toggles + 2 dropdowns. */
+     *  preferredCodec). Read for the picker's value; assign to apply a
+     *  choice. Replaces the 4 transport toggles + 2 dropdowns. */
     codecChoice,
     /** FR-135 R13 — the picker's verdicts, one per cell, from the rows connect
      *  picks from; why the last connect does not run the pick; and this

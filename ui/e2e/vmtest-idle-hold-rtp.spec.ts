@@ -99,7 +99,6 @@ test.describe('vmtest idle hold, RTP (named agent)', () => {
       try {
         window.localStorage.setItem('roomler-rc-video-transport.v2', 'webrtc')
         window.localStorage.setItem('roomler-rc-preferred-codec', 'vp9')
-        window.localStorage.setItem('roomler-rc-render-path', 'video')
       } catch {
         /* the default path, then — the journal's heartbeat names the pump either way */
       }

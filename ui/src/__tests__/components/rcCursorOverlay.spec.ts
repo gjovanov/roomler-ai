@@ -66,7 +66,6 @@ const VIEW = [
   statement('function measureStage('),
   statement('const videoIntrinsicW = '),
   statement('const videoIntrinsicH = '),
-  statement('const isWebCodecsRender = computed'),
   statement('function refreshVideoDims('),
   statement('const remoteCursorCss = computed('),
   statement('const remoteCursorVisible = computed('),
@@ -98,7 +97,6 @@ interface ViewState {
   rc: {
     cursor: Ref<RcCursor>
     dcActive: Ref<boolean>
-    webcodecsActive: Ref<boolean>
     mediaIntrinsicW: Ref<number>
     mediaIntrinsicH: Ref<number>
     scaleMode: Ref<RcScaleMode>
@@ -125,7 +123,6 @@ function state(path: 'data-channel' | 'video'): ViewState {
     rc: {
       cursor: ref<RcCursor>({ pos: null, shapes: new Map() }),
       dcActive: ref(path === 'data-channel'),
-      webcodecsActive: ref(false),
       mediaIntrinsicW: ref(0),
       mediaIntrinsicH: ref(0),
       scaleMode: ref<RcScaleMode>('adaptive'),

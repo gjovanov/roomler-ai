@@ -15,10 +15,10 @@
  * in Chrome 156 and Chromium 149, hardware and software decode, 2D and WebGL).
  *
  * One definition (`RC_DECODER_COLOR_SPACE`, set S) and one config builder
- * (`rcDecoderConfig`) serve both decode workers: `rc-dc-worker` (every codec
+ * (`rcDecoderConfig`) serve the decode worker, `rc-dc-worker` (every codec
  * over the data channel: VP9, AV1, H.264 and HEVC; two workers until FR-135
- * R3) and `rc-webcodecs-worker` (the RTP transform). Each worker is told per session
- * whether to pass it; the composable decides (`sessionColorSpace`, with the
+ * R3, and the RTP transform's until FR-135 R13's second PR). It is told per
+ * session whether to pass it; the composable decides (`sessionColorSpace`, with the
  * per-browser kill switch `roomler-rc-colorspace=off`).
  *
  * ⚠️ Never cost the picture. A browser that rejects the member, or a value in

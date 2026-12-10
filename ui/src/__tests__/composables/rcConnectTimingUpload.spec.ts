@@ -369,12 +369,14 @@ describe('FR-135 R13 — v3: who painted, what ran, which rank, what this browse
     // `legacy`, the rank before R13, is no value a page sends since R13's
     // second PR deleted it (older records may still hold it).
     expect('rank' in buildConnectTimingUpload(painted, ctx({ rank: 'legacy' as never }), 0)!.lines[0].fields).toBe(false)
+    // Nor is `transform`, the RTP transform worker that PR deleted.
+    expect('painted_by' in buildConnectTimingUpload(painted, ctx({ paintedBy: 'transform' as never }), 0)!.lines[0].fields).toBe(false)
   })
 
   it('stays a small record with all six', () => {
     const body = buildConnectTimingUpload(
       painted,
-      ctx({ build: 'a8924d0890b924c2', paintedBy: 'transform', pick: 'dc:vp9:yuv420', rank: 'one', decodes: 'UUUUUUUUUUUU', ua: 'other', mobile: true }),
+      ctx({ build: 'a8924d0890b924c2', paintedBy: 'video', pick: 'dc:vp9:yuv420', rank: 'one', decodes: 'UUUUUUUUUUUU', ua: 'other', mobile: true }),
       0,
     )!
     expect(JSON.stringify(body).length).toBeLessThan(1400)

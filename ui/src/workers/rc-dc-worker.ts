@@ -18,8 +18,7 @@
  * each `RTCDataChannel` message as a `chunk` (the relay, and the default), or,
  * where the browser can transfer the channel and `roomler-rc-dc-worker` says
  * so, the page moves the channel itself here (`video-channel`, FR-135 R3) and
- * the main thread is out of the path. No `RTCRtpScriptTransform` involvement —
- * this worker is independent of the broken-in-Chrome 131 RTP transform path.
+ * the main thread is out of the path. No `RTCRtpScriptTransform` involvement.
  *
  * Wire format (`frame_video_bytes`, `agents/roomlerd/src/peer.rs`):
  *

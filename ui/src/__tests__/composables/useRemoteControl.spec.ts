@@ -23,8 +23,6 @@ import {
   isKeyboardLockSupported,
   filterCapsByPreference,
   resolutionWireMessage,
-  isWebCodecsSupported,
-  isChromeWithBrokenScriptTransform,
   chunkClipboardText,
   sendClipboardWriteOverDc,
   CLIPBOARD_CHUNK_BYTES,
@@ -54,8 +52,6 @@ import {
   readStoredAudioEnabled,
   persistAudioEnabled,
   audioRequestFields,
-  shortCodecFromReceiver,
-  codecFromSdp,
   decideKeyAction,
   RC_RECONNECT_LADDER_MS,
   nextReconnectDelayMs,
@@ -195,7 +191,6 @@ import {
   RCAS_ONLY_MAX_SCALE,
   DEFAULT_RCAS_SHARPNESS,
 } from '@/workers/rc-fsr-render'
-import { codecMimeForShort } from '@/workers/rc-webcodecs-worker'
 import { RC_DECODER_COLOR_SPACE, rcDecoderConfig } from '@/workers/rc-decoder-config'
 import { parseFrameHeader, isKeyframe, shouldDecodeFrame, classifyCrop } from '@/workers/rc-dc-worker'
 import {
@@ -1181,113 +1176,6 @@ describe('resolutionWireMessage', () => {
   })
 })
 
-describe('codecMimeForShort', () => {
-  it('maps the known codec short-names to permissive WebCodecs strings', () => {
-    expect(codecMimeForShort('h264')).toBe('avc1.42E01F')
-    expect(codecMimeForShort('h265')).toBe('hev1.1.6.L153.B0')
-    expect(codecMimeForShort('hevc')).toBe('hev1.1.6.L153.B0')
-    expect(codecMimeForShort('av1')).toBe('av01.0.08M.08')
-    expect(codecMimeForShort('vp9')).toBe('vp09.00.10.08')
-    expect(codecMimeForShort('vp8')).toBe('vp8')
-  })
-
-  it('is case-insensitive', () => {
-    expect(codecMimeForShort('H264')).toBe('avc1.42E01F')
-    expect(codecMimeForShort('HEVC')).toBe('hev1.1.6.L153.B0')
-  })
-
-  it('falls back to H.264 for unknown short-names so a typo or stale wire value still produces a valid decoder config', () => {
-    expect(codecMimeForShort('bogus')).toBe('avc1.42E01F')
-    expect(codecMimeForShort('')).toBe('avc1.42E01F')
-  })
-})
-
-describe('isWebCodecsSupported', () => {
-  const originalTransform = (globalThis as unknown as { RTCRtpScriptTransform?: unknown }).RTCRtpScriptTransform
-  const originalDecoder = (globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder
-  afterAll(() => {
-    ;(globalThis as unknown as Record<string, unknown>).RTCRtpScriptTransform = originalTransform
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = originalDecoder
-  })
-
-  it('returns false when either API is missing (jsdom baseline)', () => {
-    delete (globalThis as unknown as Record<string, unknown>).RTCRtpScriptTransform
-    delete (globalThis as unknown as Record<string, unknown>).VideoDecoder
-    expect(isWebCodecsSupported()).toBe(false)
-  })
-
-  it('returns false when only one of the two is present — Firefox-like with VideoDecoder but no RTCRtpScriptTransform', () => {
-    ;(globalThis as unknown as Record<string, unknown>).RTCRtpScriptTransform = undefined
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = function VideoDecoder() {}
-    expect(isWebCodecsSupported()).toBe(false)
-  })
-
-  it('returns true when both APIs are constructors — Chrome 94+ surface', () => {
-    ;(globalThis as unknown as Record<string, unknown>).RTCRtpScriptTransform = function RTCRtpScriptTransform() {}
-    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = function VideoDecoder() {}
-    expect(isWebCodecsSupported()).toBe(true)
-  })
-})
-
-describe('isChromeWithBrokenScriptTransform (rc.43)', () => {
-  const originalNav = globalThis.navigator
-  function setNav(stub: unknown) {
-    Object.defineProperty(globalThis, 'navigator', {
-      value: stub,
-      configurable: true,
-      writable: true,
-    })
-  }
-  afterAll(() => {
-    Object.defineProperty(globalThis, 'navigator', {
-      value: originalNav,
-      configurable: true,
-      writable: true,
-    })
-  })
-
-  it('returns false when userAgentData brand is Chrome 147', () => {
-    setNav({
-      userAgentData: { brands: [{ brand: 'Google Chrome', version: '147' }] },
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/147.0.0.0',
-    })
-    expect(isChromeWithBrokenScriptTransform()).toBe(false)
-  })
-
-  it('returns true when userAgentData brand is Chromium 148 (field repro)', () => {
-    setNav({
-      userAgentData: {
-        brands: [
-          { brand: 'Chromium', version: '148' },
-          { brand: 'Google Chrome', version: '148' },
-          { brand: 'Not/A)Brand', version: '99' },
-        ],
-      },
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/148.0.0.0',
-    })
-    expect(isChromeWithBrokenScriptTransform()).toBe(true)
-  })
-
-  it('returns true when userAgentData missing but userAgent reports Chrome 149', () => {
-    setNav({
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/149.0.7000.0',
-    })
-    expect(isChromeWithBrokenScriptTransform()).toBe(true)
-  })
-
-  it('returns false when neither brands nor Chrome UA token are present (Firefox/Safari)', () => {
-    setNav({
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Firefox/130.0',
-    })
-    expect(isChromeWithBrokenScriptTransform()).toBe(false)
-  })
-
-  it('returns false when navigator is undefined (worker / SSR)', () => {
-    setNav(undefined)
-    expect(isChromeWithBrokenScriptTransform()).toBe(false)
-  })
-})
-
 describe('chunkClipboardText (rc.44)', () => {
   it('returns a single-element array for empty input', () => {
     expect(chunkClipboardText('')).toEqual([''])
@@ -1805,98 +1693,6 @@ describe('audio opt-in (persist + request wire shape)', () => {
 
   it('emits an empty object (field omitted) when disabled', () => {
     expect(audioRequestFields(false)).toEqual({})
-  })
-})
-
-describe('shortCodecFromReceiver', () => {
-  function makeReceiver(mime: string | undefined): Pick<RTCRtpReceiver, 'getParameters'> {
-    return {
-      getParameters: () => ({
-        codecs: mime === undefined ? [] : [{ mimeType: mime }],
-      } as unknown as RTCRtpSendParameters),
-    }
-  }
-
-  it('returns h264 when the receiver is null or has no negotiated codec', () => {
-    expect(shortCodecFromReceiver(null)).toBe('h264')
-    expect(shortCodecFromReceiver(undefined)).toBe('h264')
-    expect(shortCodecFromReceiver(makeReceiver(undefined))).toBe('h264')
-  })
-
-  it('maps common mime types to their short names', () => {
-    expect(shortCodecFromReceiver(makeReceiver('video/H264'))).toBe('h264')
-    expect(shortCodecFromReceiver(makeReceiver('video/H265'))).toBe('h265')
-    expect(shortCodecFromReceiver(makeReceiver('video/hevc'))).toBe('h265')
-    expect(shortCodecFromReceiver(makeReceiver('video/AV1'))).toBe('av1')
-    expect(shortCodecFromReceiver(makeReceiver('video/VP9'))).toBe('vp9')
-    expect(shortCodecFromReceiver(makeReceiver('video/VP8'))).toBe('vp8')
-  })
-
-  it('defaults to h264 when the mime is unrecognised', () => {
-    expect(shortCodecFromReceiver(makeReceiver('video/random-codec'))).toBe('h264')
-  })
-})
-
-describe('codecFromSdp', () => {
-  const hevcAnswer = [
-    'v=0',
-    'o=- 1234 1 IN IP4 127.0.0.1',
-    's=-',
-    't=0 0',
-    'a=group:BUNDLE 0',
-    'm=video 9 UDP/TLS/RTP/SAVPF 101 96',
-    'c=IN IP4 0.0.0.0',
-    'a=rtpmap:101 H265/90000',
-    'a=fmtp:101 profile-id=1',
-    'a=rtpmap:96 H264/90000',
-    'a=sendonly',
-  ].join('\r\n')
-
-  const h264Answer = [
-    'v=0',
-    'm=video 9 UDP/TLS/RTP/SAVPF 96 101',
-    'a=rtpmap:96 H264/90000',
-    'a=rtpmap:101 H265/90000',
-  ].join('\n')
-
-  it('picks the codec matching the first PT on the video m-line', () => {
-    // HEVC answer — first PT on m=video is 101 → H265.
-    expect(codecFromSdp(hevcAnswer)).toBe('h265')
-    // H.264 answer — first PT is 96 → H264.
-    expect(codecFromSdp(h264Answer)).toBe('h264')
-  })
-
-  it('handles LF-only line endings (some SDP mungers strip CRs)', () => {
-    expect(codecFromSdp(h264Answer)).toBe('h264')
-  })
-
-  it('recognises the common short names', () => {
-    const sdp = (codec: string) =>
-      `m=video 9 UDP/TLS/RTP/SAVPF 101\r\na=rtpmap:101 ${codec}/90000\r\n`
-    expect(codecFromSdp(sdp('H264'))).toBe('h264')
-    expect(codecFromSdp(sdp('H265'))).toBe('h265')
-    expect(codecFromSdp(sdp('HEVC'))).toBe('h265')
-    expect(codecFromSdp(sdp('AV1'))).toBe('av1')
-    expect(codecFromSdp(sdp('VP9'))).toBe('vp9')
-    expect(codecFromSdp(sdp('VP8'))).toBe('vp8')
-  })
-
-  it('returns null when no video m-line is present', () => {
-    expect(codecFromSdp('v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n')).toBeNull()
-  })
-
-  it('returns null when the matching rtpmap is missing', () => {
-    expect(codecFromSdp('m=video 9 UDP/TLS/RTP/SAVPF 101\r\n')).toBeNull()
-  })
-
-  it('returns null for null/undefined/empty input', () => {
-    expect(codecFromSdp(null)).toBeNull()
-    expect(codecFromSdp(undefined)).toBeNull()
-    expect(codecFromSdp('')).toBeNull()
-  })
-
-  it('returns null for an unknown codec short name', () => {
-    expect(codecFromSdp('m=video 9 X 101\r\na=rtpmap:101 WEIRD/90000\r\n')).toBeNull()
   })
 })
 
@@ -3911,8 +3707,6 @@ describe('decodeErrorWireMessage (FR-132 P1, decode errors counted)', () => {
     expect(decodeErrorStage('decoder-configure-error')).toBe('configure')
     expect(decodeErrorStage('decoder-error')).toBe('decode')
     expect(decodeErrorStage('decode-error')).toBe('decode')
-    expect(decodeErrorStage('reader-error')).toBe('pipe')
-    expect(decodeErrorStage('pipe-error')).toBe('pipe')
   })
 
   it('builds the one rc:decode-error a failed decoder sends before the fallback', () => {
@@ -3925,10 +3719,10 @@ describe('decodeErrorWireMessage (FR-132 P1, decode errors counted)', () => {
       codec: 'hev1.1.6.L153.B0',
       error: 'Decoding error.',
     })
-    expect(decodeErrorWireMessage('webcodecs', 'decoder-configure-error', undefined, null)).toEqual({
+    expect(decodeErrorWireMessage('vp9-444', 'decoder-configure-error', undefined, null)).toEqual({
       t: 'rc:decode-error',
       stage: 'configure',
-      path: 'webcodecs',
+      path: 'vp9-444',
     })
   })
 
@@ -3950,24 +3744,21 @@ describe('priorityWireMessage (rc.199 Priority dial)', () => {
 })
 
 describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
-  it('maps every choice to a full transport/chroma/codec/render tuple', () => {
+  it('maps every choice to a full transport/chroma/codec tuple', () => {
     expect(codecChoiceToSettings('auto')).toEqual({
       videoTransport: 'auto',
       chroma: 'auto',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     expect(codecChoiceToSettings('av1')).toEqual({
       videoTransport: 'data-channel-av1',
       chroma: 'auto',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     expect(codecChoiceToSettings('hevc')).toEqual({
       videoTransport: 'data-channel-hevc',
       chroma: 'auto',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     // P7 — HEVC Rext 4:4:4 shares the HEVC transport and differs ONLY in
     // chroma (the vp9-444/vp9-420 pattern).
@@ -3975,7 +3766,6 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       videoTransport: 'data-channel-hevc',
       chroma: 'yuv444',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     // The two VP9 choices share a transport and differ ONLY in chroma —
     // 4:4:4 = crisp text, 4:2:0 = efficient.
@@ -3983,13 +3773,11 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       videoTransport: 'data-channel-vp9-444',
       chroma: 'yuv444',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     expect(codecChoiceToSettings('vp9-420')).toEqual({
       videoTransport: 'data-channel-vp9-444',
       chroma: 'yuv420',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     // P2 — H.264 now defaults to the DC + WebCodecs pipeline (connect()
     // falls back to the RTP track when either end can't do DC-H.264).
@@ -3997,7 +3785,6 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       videoTransport: 'data-channel-h264',
       chroma: 'auto',
       preferredCodec: 'h264',
-      renderPath: 'webcodecs',
     })
   })
 
@@ -4006,7 +3793,6 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       videoTransport: 'webrtc',
       chroma: 'auto',
       preferredCodec: 'h264',
-      renderPath: 'video',
     })
   })
 
@@ -4015,13 +3801,11 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       videoTransport: 'data-channel-hevc',
       chroma: 'yuv420',
       preferredCodec: null,
-      renderPath: 'webcodecs',
     })
     expect(codecChoiceToSettings('h264-420')).toEqual({
       videoTransport: 'data-channel-h264',
       chroma: 'yuv420',
       preferredCodec: 'h264',
-      renderPath: 'webcodecs',
     })
     // The escape hatch keeps its meaning for this choice too: the RTP track,
     // which is 4:2:0 only, so it is exactly what the person picked. H.264
@@ -4030,7 +3814,6 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       videoTransport: 'webrtc',
       chroma: 'yuv420',
       preferredCodec: 'h264',
-      renderPath: 'video',
     })
   })
 })

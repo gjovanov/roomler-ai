@@ -62,8 +62,10 @@ export const RC_L4_LOG_TARGET = 'rc.l4'
 /** Bump when `fields` changes shape. */
 export const RC_L4_RECORD_VERSION = 1
 
-/** Where a frame was painted, so a record says which path it measured. */
-export type BenchPath = 'video' | 'webcodecs' | 'hevc' | 'vp9-444'
+/** Where a frame was painted, so a record says which path it measured.
+ *  Records from pages before FR-135 R13's second PR may also say
+ *  `webcodecs`, the RTP transform worker that PR deleted. */
+export type BenchPath = 'video' | 'hevc' | 'vp9-444'
 
 /** How a session times input to photon.
  *  - `probe`: the agent paints the probe itself. Only a synthetic-source
