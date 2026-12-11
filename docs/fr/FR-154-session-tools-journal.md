@@ -3,9 +3,12 @@
 **Issue:** [#4443](https://github.com/gjovanov/roomler-ai/issues/4443) · **Status:** claimed 2026-11-25. D1, D2 and D4
 were decided by the operator the same day, and D3, D5 and D6 taken as recommended. P0, P1, P1b and P2 were done the
 same day. Every writer of P3 and P4 has been live since 2026-11-25 except hub-guard's idle part, live since 2026-11-30
-18:40Z in hub-guard 0.7.0 (0.6.1 plus FR-161). The report (P5) is built, 0.2.0 since 2026-11-27. The day-7 read ran
-on 2026-12-02 and filed one issue for each of its 10 defects (#4790 to #4799); day 14 is on 2026-12-09 (P6). Builds
-on [FR-8](FR-8-claude-session-restore.md) (crestore),
+18:40Z in hub-guard 0.7.0 (0.6.1 plus FR-161). The report (P5) is built, 0.2.3 since 2026-12-03. The day-7 read ran
+on 2026-12-02 and filed one issue for each of its 10 defects (#4790 to #4799). The day-14 read ran on 2026-12-10,
+36.5 h late, because its one-shot schedule ended with the host restart of 2026-12-08. It filed six new issues (#4931
+to #4936), and #4791, #4792 and #4796 of day 7 were closed as fixed (P6). P7's docs are
+[`agent-hub.md` §12.7](../agent-hub.md#127-the-session-tools-journal). AC5, AC8, AC9 and AC10 are met, and the
+acceptance criteria say what the other six wait for. Builds on [FR-8](FR-8-claude-session-restore.md) (crestore),
 [FR-136](FR-136-hub-process-hygiene.md) (hub-guard) and
 [FR-152](FR-152-cold-hub-continues-from-handoff.md) (the cold rotation, whose `events.log` was the one record that logged
 every decision). Like FR-152, it changes the operator's tooling under `~/.claude/` and no product code, so the design
@@ -137,9 +140,9 @@ Each defect they find becomes its own issue, written without session ids, finger
 | P2 | The journal's contract (`~/.claude/journal/README.md`): where, a line, never written, 30 days, the off switch, the writer rules | **done 2026-11-25** | the off switch |
 | P3 | Cache Keeper: the status line's history (0.4.5), the module's events (0.4.6) | the status line **live since 2026-11-25 12:27Z** (0.4.5); the module **live since 2026-11-25 14:35Z** (0.4.6) | the off switch; the previous commit |
 | P4 | acct-sync, crestore, handoff-guard, hub-guard's idle part and its gate | acct-sync's and crestore's lines **live since 2026-11-25**; handoff-guard 0.2.4 **live since 2026-11-25 17:31Z**; hub-guard's idle part **live since 2026-11-30 18:40Z**, in hub-guard 0.7.0 (0.6.1 plus FR-161) | the off switch; the previous version |
-| P5 | The report script | **0.1.0 on 2026-11-25** (its first run 20:22Z); **0.2.0 on 2026-11-27** (the outages and the day-7 checks) | — (it only reads) |
-| P6 | The field: the day-7 and day-14 reports, and an issue for each defect they find | day 7 **read 2026-12-02**: 10 defects, each its own issue (#4790 to #4799); day 14 on 2026-12-09 | — |
-| P7 | Docs: a section of `agent-hub.md` §12 on the journal, its writers, the report and the kill switches; the FR-8 and FR-152 cross-links | not started | — |
+| P5 | The report script | **0.1.0 on 2026-11-25** (its first run 20:22Z); **0.2.0 on 2026-11-27** (the outages and the day-7 checks); **0.2.1 to 0.2.3 on 2026-12-02 and 12-03** (the day-7 read's miscounts, #4798, and the new lines of crestore 2026.12.02 and Cache Keeper 0.5.4) | — (it only reads) |
+| P6 | The field: the day-7 and day-14 reports, and an issue for each defect they find | **done 2026-12-10.** Day 7 **read 2026-12-02**: 10 defects, each its own issue (#4790 to #4799). Day 14 **read 2026-12-10**, 36.5 h after it was due, because its one-shot schedule ended with the host restart of 2026-12-08: 6 new defects, each its own issue (#4931 to #4936). #4791, #4792 and #4796 were closed as fixed, and #4793 was re-scoped (field log) | — |
+| P7 | Docs: a section of `agent-hub.md` §12 on the journal, its writers, the report and the kill switches; the FR-8 and FR-152 cross-links | **written 2026-12-10**: [§12.7](../agent-hub.md#127-the-session-tools-journal), linked from FR-8, FR-152 and `docs/README.md` (AC10) | — |
 
 ## Acceptance criteria
 
@@ -149,13 +152,30 @@ Each defect they find becomes its own issue, written without session ids, finger
   and `plan`, crestore's restore and launcher, and `bring-back.mjs`. One cell each, on the live fragments.
 - [ ] **AC3** Every session that made a request has its cost history in the journal.
 - [ ] **AC4** Each action and decision of the tools in P3 and P4 leaves one journal line: one cell per kind.
-- [ ] **AC5** No secret in the journal: no account address or id, no token, no prompt text, no file content. Evidence:
-  a scan of every day folder.
+- [x] **AC5** No secret in the journal: no account address or id, no token, no prompt text, no file content. Evidence:
+  a scan of every day folder. **Met:** on 2026-12-10 at 22:29Z the report's scan read all 16 day folders, 2026-11-25
+  to 12-10, 365,974 lines with the excluded ones, and found nothing (field log).
 - [ ] **AC6** The journal stays bounded: days past 30 are deleted, and its size per day is measured.
 - [ ] **AC7** A journal write never fails or slows a tool: each tool's tests pass, and a failed write is dropped.
-- [ ] **AC8** The report runs on the journal, and the day-7 and day-14 reports are written.
-- [ ] **AC9** Each defect the reports find has its own issue.
-- [ ] **AC10** Docs, written before the close (P7).
+- [x] **AC8** The report runs on the journal, and the day-7 and day-14 reports are written. **Met:** the day-7 report
+  on 2026-12-02 (journal-report 0.2.0) and the day-14 report on 2026-12-10 (0.2.3, 339,365 lines), each with its fix
+  list ruled (field log).
+- [x] **AC9** Each defect the reports find has its own issue. **Met:** every defect of both reports has its own issue,
+  #4790 to #4799 and #4931 to #4936. Every other line of both fix lists is ruled fixed, covered by FR-161 (#4573), or
+  not a defect.
+- [x] **AC10** Docs, written before the close (P7). **Met:**
+  [`agent-hub.md` §12.7](../agent-hub.md#127-the-session-tools-journal), linked from `docs/README.md`, FR-8 and FR-152.
+
+What the six open criteria wait for, as the day-14 read left them:
+
+| AC | Waits for |
+|---|---|
+| AC1 | #4936's fix. All 754 sessions that made a request have their transcript, but the report counts 2 sessions that never got a message as missing one. |
+| AC2 | A run of `bring-back.mjs`, which never ran in the range. In the day-14 read acct-sync's `wake` and crestore's restores route fragments as fragments, and no transcript has begun mid-session since 2026-11-26. |
+| AC3 | #4794. 340 of 165,330 responses had no status line within 3 minutes, 79 of them after Cache Keeper 0.5.4, most in one status line that stopped inside a turn and was not told. |
+| AC4 | The kinds no tool has written yet: Cache Keeper's `view-wait`; acct-sync's `label`, `sync`, `share`, `unshare`, `shared` and `sync-session`; crestore's `bring-back` and `bring-back-session`. |
+| AC6 | The first folder old enough to delete: 2026-11-25's, on 2026-12-26. The size is measured: the 16 folders to 2026-12-10 hold 123 MiB, 3.0 to 17.5 MiB a day, 98 % of it the status line's. |
+| AC7 | A read of each tool's tests and dropped writes, which the report does not hold. |
 
 ## Open decisions
 
@@ -178,9 +198,10 @@ Each defect they find becomes its own issue, written without session ids, finger
 
 ## Docs
 
-P7 writes a section of [`agent-hub.md`](../agent-hub.md) §12 before the close. It covers where the lines go, what a line
-holds and never holds, the writers, the report, and the kill switches, with links from FR-8 and FR-152.
-`agent-hub.md` already has its `docs/README.md` row.
+P7's section is [`agent-hub.md` §12.7](../agent-hub.md#127-the-session-tools-journal), written on 2026-12-10. It
+covers where the lines go, what a line holds and never holds, the writers, the report and its two reads, the off
+switch, the kill switches and the 30-day prune. FR-8 and FR-152 link it, and `agent-hub.md`'s row in `docs/README.md`
+names it.
 
 ## Field log
 
@@ -209,6 +230,8 @@ holds and never holds, the writers, the report, and the kill switches, with link
 | 2026-11-27 | acct-sync, records cut at U+2028 and U+2029: found 09:14Z, fixed in acct-sync 2026.11.27.2 at 09:57Z | Its line reader also ended a record at U+2028, U+2029 and a lone carriage return. A transcript can hold the first two raw, so such a record was dropped and its tool call read as open: 2 records in 1 file of 2,011 on disk. 2026.11.27.2 ends a record at a newline only. Its tests pass: 126 on lines, 23 on order, 20 on packs, and crestore's suite all passed. A pack of a copy of that file now ends with its last turn run to its end, where the old tool said 2 tool calls had no result; a newline-only count finds 7,393 calls and 7,393 results. |
 | 2026-11-30 | P4: hub-guard's idle part, installed at 18:40Z in hub-guard 0.7.0, which is 0.6.1 plus FR-161 | Its first idle line came at 18:49:56Z. The report reads hub-guard's idle runs from its own lines since then, and from the transcripts before. |
 | 2026-12-02 | P6: the day-7 report, journal-report 0.2.0 at 09:13Z over 2026-11-25 to 12-01, and its fix list ruled with the 13 rows found by hand | It read 201,100 journal lines and 4,054 MB of transcripts in 19.1 s; 452 sessions made a request. Section 9 drafted 43 lines: 15 defect, 16 check, 12 info. Ruled: 10 lines are tool defects, in 8 issues (handoff-guard #4790 to #4793, Cache Keeper #4794 and #4797, crestore #4795 and #4796); 7 are the report's own miscounts (#4798); 2 are fixed; 2 are FR-161's (#4573); 22 are not defects (two host outages, the account's spent usage limit, correct refusals and designed skips). Of the 13 rows found by hand, 3 are defects (crestore's two, in #4795 and #4796, and acct-sync's quote after a U+2028, #4799), 6 are fixed and 4 are FR-161's. Found on the way: a session's status line that stops unnoticed (#4794) let Cache Keeper 0.5.2's gate clear a warm 320k context on 12-01 at 21:41Z, against FR-161's AC4, which is reopened. |
+| 2026-12-10 | P6: the day-14 report, journal-report 0.2.3 at 21:44Z over 2026-11-25 to 12-08 (`--full-scan-until 2026-12-01`), and its fix list ruled with the 16 rows found by hand. The read was due 12-09 at 09:13Z. Its one-shot schedule ended with the host restart of 12-08 19:00Z, so it ran 36.5 h late | It read 339,365 journal lines and 7,689 MB of transcripts in 29.9 s, and 754 sessions made a request. Section 9 drafted 51 lines: 12 defect, 24 check, 15 info. Ruled: 4 lines are new tool defects, each with its own issue (handoff-guard #4931, Cache Keeper #4932, hub-guard #4933 and #4934). 7 lines fall under day 7's issues (#4790 and #4792 to #4796). 2 are the report's own miscounts (#4936). 3 are fixed and 3 are FR-161's (#4573). 32 are not defects: host outages and a restart, spent usage limits, correct refusals and designed skips. Of the 16 rows found by hand, 1 is a new defect (#4935): acct-sync's restart pack, which missed the schedule of this very read. 3 more fall under day 7's issues (#4794 to #4796), 7 are fixed, 4 are FR-161's and 1 is not a defect. Of day 7's issues, #4791, #4792 and #4796 were closed as fixed, with field cases after their installs. #4790 stayed open, because no shell-written hub handoff came up to test its fix; #4794, because a status line that stopped inside a running turn went untold; and #4795, because no claude has started inside a woken session since its install. #4793 was re-scoped to a give-up for a run another tool kept, and to starts at a spent window |
+| 2026-12-10 | AC5: a fresh scan of every day folder, journal-report 0.2.3 at 22:29Z over 2026-11-25 to 12-10 | It read 365,974 lines in 50.9 s, the excluded ones too, and its AC5 section found nothing: no e-mail or credential shape, no UUID or 8-hex value outside the fields that hold one, no free text, no field or event outside the contract. The 16 day folders hold 123 MiB, 3.0 to 17.5 MiB a day, 98 % of it the status line's. None is old enough to delete before 2026-12-26 (AC6). |
 
 ## Related
 

@@ -31,7 +31,7 @@ reservations and no ref scoping.
 - Each family is two assets, `<fam>-cargo.tar.zst` and `<fam>-target.tar.zst`. A CI
   family's target archive over the 2 GiB asset cap goes up in numbered 1,900 MiB parts,
   `<fam>-target.tar.zst.part00`, `.part01`, … (`ci-seed-save/action.yml:135`), which the
-  restore concatenates (`ci-seed-restore/action.yml:111`). A publish writes one form and then
+  restore concatenates (`ci-seed-restore/action.yml:139`). A publish writes one form and then
   retires the other (`ci-seed-save/action.yml:170`). A whole asset wins over parts, and parts
   from two publishes fail zstd's checksum, so a mixed set builds cold rather than wrong.
 - `--clobber` on upload is the retention policy: keep the newest one
@@ -40,6 +40,22 @@ reservations and no ref scoping.
   `/releases/latest` that fielded agents poll for updates (`seed-cache-save/action.yml:67`).
 - After uploading, the save checks through the API that both assets landed, and warns on
   the run page if they did not.
+- A job split off a lane (FR-166) names the lane's family as its `fallback-family`
+  (`ci-seed-restore/action.yml:21`). The release holds no family for a job that has not yet
+  run on master, and a pull request never publishes, so without it the job's first runs would
+  build cold. While the job's own family has no target on the release, the restore unpacks
+  the lane's instead (`:110-130`) and says so: `no <family> cache on the seed-cache release
+  yet — restoring <lane's family>, the lane this job was split from`. Its key stays the job's
+  own and `exact` reads false (`:161`), so the job's first master run publishes its own
+  family. The fallback's target is held to the job's cap like any other, so a split-off job's
+  cap is at least its lane's. `rust-agent-overlay` falls back to `agent` (`ci.yml:3587`), and
+  `windows-agent-extras` to `windows-sessions` (`ci.yml:3741`). Three lanes run as matrices of
+  three parts, each part with a family of its own (`matrix.family`) and the lane's as its
+  fallback: the Windows clippy lane (`windows-clippy`, `windows-setup`, `windows-viewer`;
+  `ci.yml:2014`), the Windows recorder (`windows-recorder`, `windows-recorder-capture`,
+  `windows-recorder-host`; `ci.yml:2372`) and the macOS overlay check (`macos-overlay-check`,
+  `macos-agent-check`, `macos-crates`; `ci.yml:1581`). The first part of each keeps the lane's
+  family, so it restores its own.
 
 ## 2. One release, five runs
 
@@ -141,10 +157,11 @@ days. So before every non-tag build, `seed-cache-restore` runs a GC step
 | Default (companions, everything else) | 3,000 MB | `seed-cache-restore/action.yml:85` |
 | The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2744` |
 | The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:404` |
-| CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:29` |
-| The integration shards and `ci.yml`'s macOS overlay check | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1607` |
-| `ci.yml`'s Windows clippy lane (#3940) | 11,000 MB | `ci.yml:1989` |
-| `ci.yml`'s Linux lanes (wave 34): unit, lint, agent; recorder-audio, ffmpeg-encoder, recording-ffmpeg, profiles | 16,000, 10,000, 7,000; 5,000 each | `ci.yml:519`, `:249`, `:679`; `:1239`, `:2473`, `:2653`, `:3181` |
+| CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:43` |
+| The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1584` |
+| `ci.yml`'s Windows clippy lane (#3940), each of its three parts (FR-166) | 11,000 MB | `ci.yml:2020` |
+| `ci.yml`'s Linux lanes (wave 34): unit, lint, agent; recorder-audio, ffmpeg-encoder, recording-ffmpeg, profiles | 16,000, 10,000, 7,000; 5,000 each | `ci.yml:519`, `:249`, `:690`; `:1187`, `:2505`, `:2685`, `:3213` |
+| `ci.yml`'s `rust-agent-overlay` (FR-166), split off the agent lane, whose cache it restores until its own is published | 7,000 MB, the agent lane's | `ci.yml:3588` |
 
 **A cold build has to fit under its cap.** If it does not, every restore drops the cache, every
 run builds cold, and each master run publishes the same size again, so the GC never recovers.
@@ -168,9 +185,9 @@ first master run built the unit lane cold (1,795 crates) and hit the 30-minute c
 30 min 15 s, with the second part of its 2.6 GB archive still uploading. That part landed two
 seconds after the cut. The unit and lint lanes now allow 45 and 40 minutes (`ci.yml:489`,
 `:171`), about 1.5 times their measured cold runs (FR-6 wave 36). The macOS overlay check
-allows 35 (`ci.yml:1573`): its cold run took 22 min 33 s on 2026-10-30, after its cache crossed
+allows 35 (`ci.yml:1534`): its cold run took 22 min 33 s on 2026-10-30, after its cache crossed
 its 6,000 MB cap, against a 25-minute ceiling (FR-6 wave 37). The Windows clippy lane allows 55
-(`ci.yml:1948`) since #3940: its cold runs took up to 32 min against 40 before the companion's
+(`ci.yml:1964`) since #3940: its cold runs took up to 32 min against 40 before the companion's
 step joined them. Every other `ci.yml` lane with a cold run on record allows about 1.5 times it
 or more. A forced cold run on 2026-11-01 gave
 Windows sessions and the FR-85 recorder their first: 11.1 min against 40 and 8.9 against 30.
@@ -286,9 +303,9 @@ container starts exactly as before.
 
 | Subcommand | Does | Callers |
 |---|---|---|
-| `prepare [BOUND...]` (`:544`) | probe and failover, a bounded refresh, the apt-fast stand-in. It never fails the step | the composite (`ci-linux-system-deps/action.yml:63`); `ffmpeg-encoder-check` (`ci.yml:2485`); `recording-ffmpeg` (`ci.yml:2662`); release-agent's `build-linux` and `build-linux-companion`, before their cached steps (`release-agent.yml:313`, `:793`) |
-| `fallback PKG...` (`:614`) | bounded install, `--no-install-recommends`; with no resolver, one `::error` | the composite's verify steps (`action.yml:130`, `:186`); `ci.yml:2509`, `:2670` |
-| `install [BOUND...] [OPT...] -- PKG...` (`:634`) | `dpkg --configure -a`, probe and failover, bounded refresh, bounded two-phase install with exactly the caller's options. It adds no option, so recommends stay wherever the step had them | the recorder-audio lane's xvfb and xclip (`ci.yml:1336`, `:1372`, `:1480`); release-agent's fallbacks (`:376`, `:847`), `rpm` (`:905`), and the arm64 installs (`:993`, `:1128`); `apt-seed-install` (`action.yml:69`); release-tunnel (`:166`) |
+| `prepare [BOUND...]` (`:544`) | probe and failover, a bounded refresh, the apt-fast stand-in. It never fails the step | the composite (`ci-linux-system-deps/action.yml:63`); `ffmpeg-encoder-check` (`ci.yml:2517`); `recording-ffmpeg` (`ci.yml:2694`); release-agent's `build-linux` and `build-linux-companion`, before their cached steps (`release-agent.yml:313`, `:793`) |
+| `fallback PKG...` (`:614`) | bounded install, `--no-install-recommends`; with no resolver, one `::error` | the composite's verify steps (`action.yml:130`, `:186`); `ci.yml:2541`, `:2702` |
+| `install [BOUND...] [OPT...] -- PKG...` (`:634`) | `dpkg --configure -a`, probe and failover, bounded refresh, bounded two-phase install with exactly the caller's options. It adds no option, so recommends stay wherever the step had them | the recorder-audio lane's xvfb and xclip (`ci.yml:1284`, `:1320`, `:1428`); release-agent's fallbacks (`:376`, `:795`), `rpm` (`:853`), and the arm64 installs (`:941`, `:1076`); `apt-seed-install` (`action.yml:69`); release-tunnel (`:166`) |
 | `reach [--containers] [HOST...]` (`:672`) | probe and failover alone, for apt that runs elsewhere; one `::error` when the names do not resolve | `ui-phone-smoke.yml:78` (Playwright's `--with-deps` runs apt itself); the bundle checks' containers (`release-agent.yml:665`, `:1240`); every `deb-bare-check.sh` run (`release-agent.yml:1358`, `release-tunnel.yml:334`, `deb-bare-image.yml:78`) |
 | the stand-in (`:575`) | what cache-apt-pkgs-action's cold path runs as `apt-fast`: the bounded two-phase install. On failure it removes `~/cache-apt-pkgs`, so the action saves no empty set | every cached-apt step after a `prepare` |
 
