@@ -1405,6 +1405,9 @@ impl AgentInternal {
             let addr = candidate.addr();
             let ai = Arc::clone(self);
             tokio::spawn(async move {
+                // VENDOR PATCH (#4945): the reader says itself why it ended,
+                // once, at WARN (`recv_loop`). Upstream dropped the reason
+                // here, unread and unlogged.
                 let _ = ai
                     .recv_loop(cand, closed_ch_rx, initialized_ch, conn, addr)
                     .await;
@@ -1492,21 +1495,76 @@ impl AgentInternal {
         }
 
         let mut buffer = vec![0_u8; RECEIVE_MTU];
-        let mut n;
-        let mut src_addr;
+        // VENDOR PATCH (#4945): upstream returned on the first receive error
+        // of any kind. On Windows that was an earlier datagram's ICMP
+        // port-unreachable, and the candidate stayed advertised and paired
+        // with nothing reading it. What a reader reads on past: `ReadPast`.
+        let mut read_past = ReadPast::new(candidate.candidate_type());
         loop {
-            tokio::select! {
-               result = conn.recv_from(&mut buffer) => {
-                   match result {
-                       Ok((num, src)) => {
-                            n = num;
-                            src_addr = src;
-                       }
-                       Err(err) => return Err(Error::Other(err.to_string())),
-                   }
-               },
-                _  = closed_ch_rx.recv() => return Err(Error::ErrClosed),
-            }
+            let result = tokio::select! {
+                result = conn.recv_from(&mut buffer) => result,
+                _ = closed_ch_rx.recv() => return Err(Error::ErrClosed),
+            };
+            let (n, src_addr) = match result {
+                Ok(read) => {
+                    read_past.datagram();
+                    read
+                }
+                Err(err) => {
+                    // A close drops the closed channel's sender before it
+                    // closes the conn (`CandidateBase::close`), so an error
+                    // the close caused finds the channel closed: that end
+                    // is quiet.
+                    if closing(&mut closed_ch_rx) {
+                        return Err(Error::ErrClosed);
+                    }
+                    match read_past.error(&err) {
+                        Past::First => reader_warns(format_args!(
+                            "[{}]: {}: a receive reported an error about an earlier datagram ({}); \
+                             its reader reads on. Said once per candidate (#4945)",
+                            self.get_name(),
+                            candidate,
+                            err
+                        )),
+                        Past::Again => log::debug!(
+                            "[{}]: {}: read on past {}",
+                            self.get_name(),
+                            candidate,
+                            err
+                        ),
+                        Past::Pace { first } => {
+                            if first {
+                                reader_warns(format_args!(
+                                    "[{}]: {}: {} receive errors in a row with no datagram \
+                                     between them ({}); its reader waits {} ms before each read \
+                                     until a datagram comes. Said once per candidate (#4945)",
+                                    self.get_name(),
+                                    candidate,
+                                    READ_PAST_BURST + 1,
+                                    err,
+                                    READ_PAST_PACE.as_millis()
+                                ));
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(READ_PAST_PACE) => {}
+                                _ = closed_ch_rx.recv() => return Err(Error::ErrClosed),
+                            }
+                        }
+                        Past::End => {
+                            reader_warns(format_args!(
+                                "[{}]: {}: its reader ended on a receive error ({}); the \
+                                 candidate stays advertised and paired, with nothing reading \
+                                 it (#4945)",
+                                self.get_name(),
+                                candidate,
+                                err
+                            ));
+                            return Err(Error::Other(err.to_string()));
+                        }
+                    }
+                    continue;
+                }
+            };
 
             self.handle_inbound_candidate_msg(&candidate, &buffer[..n], src_addr, addr)
                 .await;
@@ -1558,6 +1616,147 @@ impl AgentInternal {
             "controlled"
         }
     }
+}
+
+/// VENDOR PATCH (#4945): after this many receive errors in a row with no
+/// datagram between them, a candidate's reader waits [`READ_PAST_PACE`]
+/// before each further read, until a datagram comes.
+const READ_PAST_BURST: u32 = 64;
+/// VENDOR PATCH (#4945): see [`READ_PAST_BURST`].
+const READ_PAST_PACE: Duration = Duration::from_millis(10);
+
+/// VENDOR PATCH (#4945): what a local candidate's reader (`recv_loop`) does
+/// with a receive error.
+///
+/// On Windows an unconnected UDP socket reports an ICMP port-unreachable
+/// drawn by a datagram it SENT as WSAECONNRESET (10054) on its NEXT receive,
+/// and a datagram larger than the buffer as WSAEMSGSIZE (10040). Neither is
+/// about the socket, which goes on working. Linux and macOS never report the
+/// ICMP on an unconnected socket. Upstream ended the reader on the first
+/// error of any kind, unlogged, and the candidate stayed advertised and
+/// paired, still sending, with nothing reading it (#4945).
+///
+/// - A host, server-reflexive or peer-reflexive candidate's conn is its own
+///   OS socket, and its reader reads on past [`recv_error_is_transient`]
+///   errors. Each one reports one ICMP message or one oversized datagram that
+///   arrived, and the receive that reports it consumes it, so the reader turns
+///   once per packet that arrived, as it does for data.
+/// - A relay candidate's conn is the TURN client's relay conn, whose errors
+///   report the session, not a datagram, and a closed session reports one on
+///   every receive (turn's `RelayConn` says `ConnectionAborted`, the overlay's
+///   relay carriers `ConnectionReset`). Reading on past them would spin, so a
+///   relay reader ends on any error.
+/// - Any other error ends the reader, with one WARN naming the candidate and
+///   the error.
+/// - Should an error repeat at once all the same, the reader reads on at once
+///   only [`READ_PAST_BURST`] times with no datagram between; then it waits
+///   [`READ_PAST_PACE`] before each read until a datagram comes. It never
+///   spins a core and never ends on such an error.
+struct ReadPast {
+    /// The candidate's conn is its own OS socket.
+    reads_on: bool,
+    /// Errors read past since the last datagram.
+    run: u32,
+    /// The first error read past was said, at WARN.
+    told: bool,
+    /// The first wait was said, at WARN.
+    told_pace: bool,
+}
+
+/// VENDOR PATCH (#4945): what [`ReadPast::error`] says the reader does.
+#[derive(Debug)]
+enum Past {
+    /// Read on; the first error read past on this candidate, said at WARN.
+    First,
+    /// Read on, said at DEBUG.
+    Again,
+    /// Read on after [`READ_PAST_PACE`]; `first` is said at WARN, once per
+    /// candidate.
+    Pace { first: bool },
+    /// The reader ends, saying why at WARN.
+    End,
+}
+
+impl ReadPast {
+    fn new(candidate_type: CandidateType) -> Self {
+        Self {
+            reads_on: reads_its_own_socket(candidate_type),
+            run: 0,
+            told: false,
+            told_pace: false,
+        }
+    }
+
+    /// A datagram came: a run of errors is over.
+    fn datagram(&mut self) {
+        self.run = 0;
+    }
+
+    fn error(&mut self, err: &util::Error) -> Past {
+        if !self.reads_on || !recv_error_is_transient(err) {
+            return Past::End;
+        }
+        self.run = self.run.saturating_add(1);
+        if self.run > READ_PAST_BURST {
+            let first = !self.told_pace;
+            self.told_pace = true;
+            return Past::Pace { first };
+        }
+        if self.told {
+            Past::Again
+        } else {
+            self.told = true;
+            Past::First
+        }
+    }
+}
+
+/// VENDOR PATCH (#4945): a candidate whose conn is its own OS socket. The
+/// agent starts a reader for its local candidates only, and gathers host,
+/// server-reflexive and relay ones; a peer-reflexive one is learned as a
+/// remote candidate, which has no conn.
+fn reads_its_own_socket(candidate_type: CandidateType) -> bool {
+    matches!(
+        candidate_type,
+        CandidateType::Host | CandidateType::ServerReflexive | CandidateType::PeerReflexive
+    )
+}
+
+/// VENDOR PATCH (#4945): a receive error that reports an EARLIER datagram,
+/// not the socket. The same set as the overlay's
+/// `crates/tunnel-core/src/overlay/udp_recv.rs` (`recv_error_is_transient`,
+/// #2214, #2222): change both together.
+fn recv_error_is_transient(err: &util::Error) -> bool {
+    let util::Error::Io(io_err) = err else {
+        return false;
+    };
+    let e = &io_err.0;
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) || e.raw_os_error() == Some(10040)
+}
+
+/// VENDOR PATCH (#4945): the candidate is being closed: its closed channel's
+/// sender is gone (`CandidateBase::close` drops it first).
+fn closing(closed_ch_rx: &mut broadcast::Receiver<()>) -> bool {
+    !matches!(
+        closed_ch_rx.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    )
+}
+
+/// VENDOR PATCH (#4945): a line a candidate's reader says at WARN. The fork's
+/// test build also keeps each one for the reader's cells: its suite is one
+/// process, whose one global logger `test_udp_mux` installs, so the cells
+/// cannot install a logger of their own.
+fn reader_warns(line: std::fmt::Arguments<'_>) {
+    log::warn!("{line}");
+    #[cfg(test)]
+    agent_reader_test::heard(line.to_string());
 }
 
 // VENDOR PATCH (#4945): the cells of a local candidate's reader, `recv_loop`.
