@@ -776,14 +776,14 @@ would write.
 | `--source` | `duplicate` | `stand-in` proves on a texture of the child's own, shared as the duplication's is: the pipeline, never a verdict (a stand-in's file reads as none) |
 | `--fault <step>` | none | the child aborts as it starts that step: `0xC0000409` on Windows, a fault by `is_fault`'s list. The child's inputs travel as ONE variable, `ROOMLERD_CAPS_CROSS_INPUT` (JSON: the cells, the source, the fault), which the parent builds from the cells and these flags, and the child reads once. Every spawn removes the one it inherits, and the daemon's trigger builds it with no fault and no source, so a service whose environment carries one plants nothing |
 | `--cells` | `av1_nvenc,h264_nvenc,hevc_nvenc` | the NVENC cells to carry the frame to, or `none`. The child reads `zero_copy` from its environment alone here, not from the device's config (below), so without `ROOMLERD_ZERO_COPY=1` in the diagnostic's environment each cell opens on CPU frames and is refused (`it opened on CPU frames (default_off)`), a cell a session never carries to (above); with it, the run proves the form |
-| `--write <path>` | nothing written | where to write the verdict file; never the daemon's own directory, which only a session writes: the folder of its `gpu-cross.json`, or the service's data root, `roomler` below the machine's `ProgramData` as `appdirs` names it, never a variable. On Windows, with FR-145's switch on (`ROOMLERD_MACHINE_TREE_HELD` not `0`), a path under `ProgramData` is refused too: a file there is written only through a hold of the process, and the diagnostic takes none |
+| `--write <path>` | nothing written | where to write the verdict file; never the daemon's own directory, which only a session writes: the folder of its `gpu-cross.json`, or the service's data root, `roomler` below the machine's `ProgramData` as `appdirs` names it, never a variable. On Windows, with FR-145's switch on (it is on unless `ROOMLERD_MACHINE_TREE_HELD`, or `ROOMLER_NODE_MACHINE_TREE_HELD` where the first is not set, holds `0`, `false`, `no` or `off`, in any case: [the kill switch](fr/FR-145-machine-tree-by-handle.md#the-kill-switch)), a path under `ProgramData` is refused too: a file there is written only through a hold of the process, and the diagnostic takes none |
 
 **`zero_copy` when the diagnostic runs by hand.** Set `ROOMLERD_ZERO_COPY=1` in the
 diagnostic's own environment to prove a `cross_adapter` form, even on a device whose config
 turns `zero_copy` on. The diagnostic loads no config (its dispatch,
 `agents/roomlerd/src/app.rs:2158-2168`), unlike `encoder-smoke`, `capture-smoke` and
 `input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
-`agents/roomlerd/src/app.rs:7560`). A child gets the config's switches only from the fallbacks
+`agents/roomlerd/src/app.rs:7561`). A child gets the config's switches only from the fallbacks
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
@@ -792,7 +792,7 @@ variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
 (`agents/roomlerd/src/win_service/mod.rs:664-670`), which registers its config's fallbacks at
-start (`agents/roomlerd/src/app.rs:4335-4343`), and the session-start trigger spawns its child
+start (`agents/roomlerd/src/app.rs:4336-4344`), and the session-start trigger spawns its child
 through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
 variable still winning (`agents/roomlerd/src/encode/caps.rs:1498`). Read on neo16 on 0.4.244:
 without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
@@ -2044,7 +2044,7 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:7105`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7106`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
@@ -2058,11 +2058,11 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:7366`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7367`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7395`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7396`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst

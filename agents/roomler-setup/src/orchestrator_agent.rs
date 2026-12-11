@@ -671,10 +671,10 @@ async fn run_install_inner(
     // through one handle to it, the one that judged it a plain folder.
     // Best-effort: a failure is said, and the install goes on, unless what the
     // machine folder holds could not be kept aside, or a folder could not be
-    // closed while the save judges what it holds, or (FR-145 P3b) a link, an
-    // entry that is not a folder, or one that ends elsewhere stands at the
-    // machine folder: then it stops here, before the enroll spends the token
-    // (`machine_write::seal_parent`), saying only that (P3b-2).
+    // closed while the save judges what it holds, or (FR-145 P3b-3) the parent
+    // or the machine folder is one the save after the enroll would refuse:
+    // then it stops here, before the enroll spends the token
+    // (`machine_write::seal_parent`), saying only that.
     #[cfg(target_os = "windows")]
     let running =
         (is_system_context && writer.is_local()).then(crate::unix_daemon::PrivilegedRunning::begin);
