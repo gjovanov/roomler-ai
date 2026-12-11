@@ -2,20 +2,24 @@
 //! `AgentInternal::recv_loop`.
 //!
 //! On Windows an unconnected UDP socket reports an ICMP port-unreachable that
-//! an EARLIER datagram drew as WSAECONNRESET (10054) on its NEXT receive, and a
-//! datagram larger than the buffer as WSAEMSGSIZE (10040). Upstream's reader
-//! ended on the first receive error of any kind, and nothing logged it: the
-//! candidate stayed advertised and paired, still sending, with nothing reading
-//! it again.
+//! an EARLIER datagram drew as WSAECONNRESET (10054) on its NEXT receive, an
+//! ICMP time-exceeded as WSAENETRESET (10052), and a datagram larger than the
+//! buffer as WSAEMSGSIZE (10040). Upstream's reader ended on the first receive
+//! error of any kind, and nothing logged it: the candidate stayed advertised
+//! and paired, still sending, with nothing reading it again.
 //!
 //! The cells on every platform drive the reader with a stand-in conn that
-//! returns what each cell names. The Windows cell draws the port-unreachable
+//! returns what each cell names. The Windows cells draw the port-unreachables
 //! from a real socket on loopback.
 //!
 //! What a reader says at WARN goes through `reader_warns`, which in this build
 //! also keeps each line in [`SAID`]; each cell reads the lines that name its
 //! own candidate. The cells install no logger: the suite runs in one process,
 //! and `test_udp_mux` installs the process's one global logger.
+//!
+//! The pace's cells run on tokio's paused clock, so their times are exact on
+//! any machine; their bound is the one the reader states, written here again
+//! ([`EACH`], [`AT_ONCE`], [`STEP`]).
 
 use std::collections::VecDeque;
 use std::io;
@@ -23,6 +27,18 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex as StdMutex;
 
 use tokio::time::timeout;
+
+/// The pace the reader states (`ReadPast`): each error read past costs 100 µs
+/// of its time, 10,000 a second ...
+const EACH: Duration = Duration::from_micros(100);
+/// ... the first 400 of a burst go at once ...
+const AT_ONCE: usize = 400;
+/// ... and a reader that is more than 40 ms ahead waits until it is 20 ms
+/// ahead: a datagram behind N errors is read at most N × [`EACH`] + `STEP`
+/// after the first of them, plus one tick of the timer.
+const STEP: Duration = Duration::from_millis(20);
+/// One tick of tokio's timer, which rounds a deadline up to the millisecond.
+const TICK: Duration = Duration::from_millis(1);
 
 use super::*;
 use crate::candidate::candidate_host::CandidateHostConfig;
@@ -38,7 +54,11 @@ enum Next {
     /// The close of a candidate as `CandidateBase::close` makes it: the closed
     /// channel's sender goes first, and then the conn fails the receive.
     CloseThenFail(broadcast::Sender<()>, util::Error),
-    /// The same error on every receive from here on, each after a yield.
+    /// The error after a wait: an error that comes now and then.
+    FailAfter(Duration, io::ErrorKind),
+    /// The same error on every receive from here on, each taking 10 µs of the
+    /// clock, so a reader that spins reads 100,000 a second. Only on a paused
+    /// clock (`tokio::time::advance`).
     FailForever(io::ErrorKind),
 }
 
@@ -100,8 +120,12 @@ impl util::Conn for StandIn {
                 drop(closed_tx);
                 Err(err)
             }
+            Some(Next::FailAfter(wait, kind)) => {
+                tokio::time::sleep(wait).await;
+                Err(io::Error::from(kind).into())
+            }
             Some(Next::FailForever(kind)) => {
-                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_micros(10)).await;
                 Err(io::Error::from(kind).into())
             }
             None => std::future::pending().await,
@@ -263,8 +287,18 @@ fn about_an_earlier_datagram() -> Vec<(&'static str, util::Error)> {
             "ConnectionRefused",
             io::Error::from(io::ErrorKind::ConnectionRefused).into(),
         ),
+        (
+            "Interrupted",
+            io::Error::from(io::ErrorKind::Interrupted).into(),
+        ),
+        (
+            "WouldBlock",
+            io::Error::from(io::ErrorKind::WouldBlock).into(),
+        ),
         // Windows' WSAEMSGSIZE: a datagram larger than the buffer.
         ("10040", io::Error::from_raw_os_error(10040).into()),
+        // Windows' WSAENETRESET: an earlier datagram's ICMP time-exceeded.
+        ("10052", io::Error::from_raw_os_error(10052).into()),
     ]
 }
 
@@ -469,10 +503,11 @@ async fn an_error_of_another_kind_ends_the_reader_with_one_warning() {
     }
 }
 
-/// No busy loop. An error that repeats at once, with no datagram between, is
-/// read past at once only up to a burst; past it the reader waits 10 ms before
-/// each read, so it neither spins a core nor ends.
-#[tokio::test]
+/// No busy loop. An error that repeats at once, with nothing to consume, is
+/// read past at the reader's pace: at most 401 at once plus 10,000 a second,
+/// so it neither spins a core nor ends the reader. The stand-in's receive takes
+/// 10 µs of the paused clock, so a reader that spins reads 100,000 a second.
+#[tokio::test(start_paused = true)]
 async fn an_error_that_repeats_at_once_does_not_spin_the_reader() {
     let port = 47401;
     let at = format!("127.0.0.1:{port}");
@@ -482,25 +517,29 @@ async fn an_error_that_repeats_at_once_does_not_spin_the_reader() {
         vec![Next::FailForever(io::ErrorKind::ConnectionReset)],
     );
     let cand = candidate(CandidateType::Host, port, conn.clone());
+    let start = Instant::now();
     let reader = read(&agent, &cand, conn.clone(), closed_ch());
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     let receives = conn.receives();
+    let took = start.elapsed();
     assert!(
         !reader.task.is_finished(),
         "an error about an earlier datagram never ends a host reader (after {receives} receives)"
     );
-    // 64 at once, then one a 10 ms wait: at most 94 in 300 ms, and fewer where
-    // the timer is coarser. Spun, it is hundreds of thousands.
+    // Each error read past costs EACH and the reader runs at most AT_ONCE of
+    // them ahead of the clock, plus the one that took it further and the one
+    // still being received. Spun, it is about 30,000.
+    let most = (took.as_micros() / EACH.as_micros()) as usize + AT_ONCE + 2;
     assert!(
-        (65..=120).contains(&receives),
-        "the burst at once, then one read a wait: {receives} receives in 300 ms"
+        (AT_ONCE + 1..=most).contains(&receives),
+        "the burst at once, then the pace: {receives} receives in {took:?}, at most {most}"
     );
     let lines = warnings_naming(&at);
     assert_eq!(
         lines.len(),
         2,
-        "one line at the first error, one when the waits begin: {lines:?}"
+        "one line at the first error, one when the pace begins: {lines:?}"
     );
 
     drop(reader.closed_tx);
@@ -510,6 +549,176 @@ async fn an_error_that_repeats_at_once_does_not_spin_the_reader() {
         .unwrap();
     assert_eq!(end, Err(Error::ErrClosed));
     assert_eq!(warnings_naming(&at).len(), 2, "the close says nothing");
+    agent.close().await.unwrap();
+}
+
+/// The bound (#4946's review, should-fix 1). A datagram queued behind a burst
+/// of N errors is read at most N × 100 µs + 20 ms after the first of them,
+/// plus one tick of the timer: here 1,000 errors, at most 121 ms. A rule that
+/// counted the errors since the last datagram and waited 10 ms before each
+/// read past the 64th kept the datagram 9.36 s behind them, and behind a
+/// steady flood of more than 100 a second, for good.
+#[tokio::test(start_paused = true)]
+async fn a_datagram_behind_a_burst_of_errors_is_read_within_the_bound() {
+    const N: u32 = 1_000;
+    let port = 47501;
+    let at = format!("127.0.0.1:{port}");
+    let agent = agent().await;
+    let from = loopback(port + 1000);
+    agent.internal.add_remote_candidate(&remote(from)).await;
+    let mut script: Vec<Next> = (0..N)
+        .map(|_| Next::Fail(io::Error::from(io::ErrorKind::ConnectionReset).into()))
+        .collect();
+    script.push(Next::Data(b"after the burst".to_vec(), from));
+    let conn = StandIn::new(loopback(port), script);
+    let cand = candidate(CandidateType::Host, port, conn.clone());
+    let start = Instant::now();
+    let reader = read(&agent, &cand, conn.clone(), closed_ch());
+
+    let mut buf = [0u8; 64];
+    let n = timeout(
+        Duration::from_secs(60),
+        agent.internal.agent_conn.buffer.read(&mut buf, None),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the datagram behind {N} errors never reached the agent"))
+    .unwrap();
+    let took = start.elapsed();
+    assert_eq!(&buf[..n], b"after the burst");
+    let bound = EACH * N + STEP + TICK;
+    assert!(
+        took <= bound,
+        "the datagram behind {N} errors was read {took:?} after the first, past the bound {bound:?}"
+    );
+
+    let lines = warnings_naming(&at);
+    assert_eq!(
+        lines.len(),
+        2,
+        "one line at the first error, one when the pace begins: {lines:?}"
+    );
+    drop(reader.closed_tx);
+    let end = timeout(Duration::from_secs(3), reader.task)
+        .await
+        .expect("a close ends the reader")
+        .unwrap();
+    assert_eq!(end, Err(Error::ErrClosed));
+    agent.close().await.unwrap();
+}
+
+/// The pace is a clock (#4946's review). Errors that come slower than the
+/// reader's 10,000 a second never make it wait, however many come with no
+/// datagram between them, and say one line: here 100 port-unreachables 1 ms
+/// apart, then a datagram, read 100 ms after the first. A rule that counted 64
+/// in a row with no datagram then waited 10 ms before each read, 460 ms in all,
+/// and said a second line, as if the reader had spun.
+#[tokio::test(start_paused = true)]
+async fn errors_slower_than_the_pace_never_make_the_reader_wait() {
+    const N: u32 = 100;
+    const APART: Duration = Duration::from_millis(1);
+    let port = 47601;
+    let at = format!("127.0.0.1:{port}");
+    let agent = agent().await;
+    let from = loopback(port + 1000);
+    agent.internal.add_remote_candidate(&remote(from)).await;
+    let mut script: Vec<Next> = (0..N)
+        .map(|_| Next::FailAfter(APART, io::ErrorKind::ConnectionReset))
+        .collect();
+    script.push(Next::Data(b"after the errors".to_vec(), from));
+    let conn = StandIn::new(loopback(port), script);
+    let cand = candidate(CandidateType::Host, port, conn.clone());
+    let start = Instant::now();
+    let reader = read(&agent, &cand, conn.clone(), closed_ch());
+
+    let mut buf = [0u8; 64];
+    let n = timeout(
+        Duration::from_secs(60),
+        agent.internal.agent_conn.buffer.read(&mut buf, None),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the datagram after {N} errors never reached the agent"))
+    .unwrap();
+    let took = start.elapsed();
+    assert_eq!(&buf[..n], b"after the errors");
+    let most = APART * N + TICK;
+    assert!(
+        took <= most,
+        "{N} errors {APART:?} apart, then a datagram: read {took:?} after the first, past {most:?}"
+    );
+
+    let lines = warnings_naming(&at);
+    assert_eq!(
+        lines.len(),
+        1,
+        "one line at the first error, and no pace: {lines:?}"
+    );
+    drop(reader.closed_tx);
+    let end = timeout(Duration::from_secs(3), reader.task)
+        .await
+        .expect("a close ends the reader")
+        .unwrap();
+    assert_eq!(end, Err(Error::ErrClosed));
+    agent.close().await.unwrap();
+}
+
+/// The burst, and the close (#4946's review). The first 400 errors of a
+/// burst are read past at once, so a datagram behind them waits for nothing.
+/// The 401st makes the reader wait, here 20 ms, and a close ends that wait at
+/// once: every wait of the reader's listens for the close.
+#[tokio::test(start_paused = true)]
+async fn the_first_400_errors_of_a_burst_go_at_once_and_a_close_ends_a_wait_at_once() {
+    let port = 47701;
+    let at = format!("127.0.0.1:{port}");
+    let agent = agent().await;
+    let from = loopback(port + 1000);
+    agent.internal.add_remote_candidate(&remote(from)).await;
+    let reset = || Next::Fail(io::Error::from(io::ErrorKind::ConnectionReset).into());
+    let mut script: Vec<Next> = (0..AT_ONCE).map(|_| reset()).collect();
+    script.push(Next::Data(b"after 400".to_vec(), from));
+    script.push(reset());
+    let conn = StandIn::new(loopback(port), script);
+    let cand = candidate(CandidateType::Host, port, conn.clone());
+    let start = Instant::now();
+    let reader = read(&agent, &cand, conn.clone(), closed_ch());
+
+    let mut buf = [0u8; 64];
+    let n = timeout(
+        Duration::from_secs(60),
+        agent.internal.agent_conn.buffer.read(&mut buf, None),
+    )
+    .await
+    .expect("the datagram behind 400 errors never reached the agent")
+    .unwrap();
+    let took = start.elapsed();
+    assert_eq!(&buf[..n], b"after 400");
+    assert!(
+        took < TICK,
+        "the datagram behind 400 errors was read {took:?} after the first: they go at once"
+    );
+
+    // The 401st error, behind the datagram, makes the reader wait until it is
+    // 20 ms ahead again; halfway, the candidate closes.
+    tokio::time::sleep(STEP / 2).await;
+    assert!(!reader.task.is_finished(), "the reader waits");
+    let lines = warnings_naming(&at);
+    assert_eq!(
+        lines.len(),
+        2,
+        "one line at the first error, one when the pace begins: {lines:?}"
+    );
+    drop(reader.closed_tx);
+    let closed = Instant::now();
+    let end = timeout(Duration::from_secs(3), reader.task)
+        .await
+        .expect("a close ends a waiting reader")
+        .unwrap();
+    assert_eq!(end, Err(Error::ErrClosed));
+    let after = closed.elapsed();
+    assert!(
+        after < TICK,
+        "a close ends the reader's wait at once, not when the wait is over: it ended {after:?} \
+         after the close"
+    );
     agent.close().await.unwrap();
 }
 
@@ -526,17 +735,16 @@ mod windows {
     use crate::control::AttrControlling;
     use crate::priority::PriorityAttr;
 
-    /// The field case (#4945), on loopback. The candidate's own socket sends
-    /// to ports nothing listens on, as the agent's checks did to ports a home
-    /// router answered with port-unreachable. Windows reports each ICMP on
-    /// the socket's NEXT receive as WSAECONNRESET (10054). The binding request
-    /// that comes after must still be answered. Linux and macOS never report
-    /// the ICMP on an unconnected socket, so the cell is Windows's. Model:
-    /// `crates/tunnel-core/src/overlay/udp_recv.rs`,
-    /// `a_receive_reads_on_past_port_unreachables`.
-    #[tokio::test]
-    async fn a_host_candidate_that_drew_a_port_unreachable_still_answers_a_binding_request() {
-        let agent = agent().await;
+    /// The Windows cells take turns. Windows rate-limits the port-unreachables
+    /// it makes, across sockets: on Windows 11, 100 to 200 at once and then
+    /// about 250 a second, and right after one socket drew 2,000, another's
+    /// next 3 drew none. One cell's flood would starve another cell's few.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A host candidate on a real loopback socket, added to the agent, which
+    /// is checking as the controlled agent: what a browser's binding request
+    /// reaches.
+    async fn checking_host(agent: &Agent) -> (Arc<tokio::net::UdpSocket>, SocketAddr, Cand) {
         let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = sock.local_addr().unwrap();
         let cand = candidate(CandidateType::Host, at.port(), sock.clone());
@@ -550,17 +758,21 @@ mod windows {
             )
             .await
             .unwrap();
+        (sock, at, cand)
+    }
 
-        for _ in 0..3 {
-            let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let closed = gone.local_addr().unwrap();
-            drop(gone);
-            sock.send_to(b"to nobody", closed).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    /// A loopback port nothing listens on.
+    fn closed_port() -> SocketAddr {
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed = gone.local_addr().unwrap();
+        drop(gone);
+        closed
+    }
 
+    /// A browser's authenticated binding request to `cand`: USERNAME,
+    /// PRIORITY, ICE-CONTROLLING, short-term integrity and FINGERPRINT.
+    async fn binding_request(agent: &Agent, cand: &Cand) -> Message {
         let (ufrag, pwd) = agent.get_local_user_credentials().await;
-        let browser = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut request = Message::new();
         request
             .build(&[
@@ -576,28 +788,143 @@ mod windows {
                 Box::new(FINGERPRINT),
             ])
             .unwrap();
-        browser.send_to(&request.raw, at).await.unwrap();
+        request
+    }
 
-        let answered = timeout(Duration::from_secs(3), async {
+    /// Sends `request` to `at` from a browser's socket, and again every
+    /// `again` as a browser repeats its checks, until the agent answers it.
+    /// How long the answer took from the first send, or `None` after `limit`.
+    async fn answered(
+        at: SocketAddr,
+        request: &Message,
+        again: Duration,
+        limit: Duration,
+    ) -> Option<Duration> {
+        let browser = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let start = Instant::now();
+        let answer = timeout(limit, async {
             let mut buf = vec![0u8; 1500];
+            let mut every = tokio::time::interval(again);
             loop {
-                let (n, _) = browser.recv_from(&mut buf).await.unwrap();
-                let mut m = Message::new();
-                m.raw = buf[..n].to_vec();
-                if m.decode().is_ok()
-                    && m.typ == BINDING_SUCCESS
-                    && m.transaction_id == request.transaction_id
-                {
-                    return;
+                tokio::select! {
+                    _ = every.tick() => {
+                        browser.send_to(&request.raw, at).await.unwrap();
+                    }
+                    got = browser.recv_from(&mut buf) => {
+                        let (n, _) = got.unwrap();
+                        let mut m = Message::new();
+                        m.raw = buf[..n].to_vec();
+                        if m.decode().is_ok()
+                            && m.typ == BINDING_SUCCESS
+                            && m.transaction_id == request.transaction_id
+                        {
+                            return;
+                        }
+                    }
                 }
             }
         })
         .await;
+        answer.ok().map(|()| start.elapsed())
+    }
+
+    /// The field case (#4945), on loopback. The candidate's own socket sends
+    /// to a port nothing listens on, as the agent's checks did to ports a home
+    /// router answered with port-unreachable. Windows reports each ICMP on
+    /// the socket's NEXT receive as WSAECONNRESET (10054). It sends once every
+    /// 20 ms until its reader has read past one, for 2 s at most (Windows may
+    /// still be holding them back after another cell's flood), and once more
+    /// after that. The binding request that comes after must still be
+    /// answered. Linux and macOS never report the ICMP on an unconnected
+    /// socket, so the cell is Windows's. Model:
+    /// `crates/tunnel-core/src/overlay/udp_recv.rs`,
+    /// `a_receive_reads_on_past_port_unreachables`.
+    #[tokio::test]
+    async fn a_host_candidate_that_drew_a_port_unreachable_still_answers_a_binding_request() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let agent = agent().await;
+        let (sock, at, cand) = checking_host(&agent).await;
+
+        let closed = closed_port();
+        let named = at.to_string();
+        let _ = timeout(Duration::from_secs(2), async {
+            while warnings_naming(&named).is_empty() {
+                sock.send_to(b"to nobody", closed).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        sock.send_to(b"to nobody", closed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let request = binding_request(&agent, &cand).await;
+        let took = answered(at, &request, Duration::from_secs(1), Duration::from_secs(3)).await;
         assert!(
-            answered.is_ok(),
+            took.is_some(),
             "a port-unreachable must not end the host candidate's reader: the binding request went unanswered"
         );
 
+        let lines = warnings_naming(&named);
+        assert_eq!(lines.len(), 1, "one line, at the first error: {lines:?}");
+        assert!(
+            lines[0].contains("10054"),
+            "the line names Windows' error: {lines:?}"
+        );
+        agent.close().await.unwrap();
+    }
+
+    /// The bound on a real socket (#4946's review, should-fix 1). The
+    /// candidate's own socket sends 2,000 datagrams a second, 20 at a time, to
+    /// a port nothing listens on, and Windows makes their port-unreachables at
+    /// about 250 a second after the first 100 to 200: faster than a reader
+    /// that waited 10 ms (a 15.6 ms tick on Windows) before each read past the
+    /// 64th in a row. 300 ms in, a browser's binding request comes, and again
+    /// every 50 ms as a browser repeats its checks. It must be answered within
+    /// 500 ms: what queues ahead of it is read past at most N × 100 µs + 20 ms
+    /// plus a tick after the first of it, a few tens of ms, and the rest is the
+    /// runner's allowance. The rule this replaced left it seconds behind.
+    #[tokio::test]
+    async fn a_host_candidate_under_a_flood_of_port_unreachables_answers_within_the_bound() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let agent = agent().await;
+        let (sock, at, cand) = checking_host(&agent).await;
+
+        let closed = closed_port();
+        let flood = {
+            let sock = Arc::clone(&sock);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    every.tick().await;
+                    for _ in 0..20 {
+                        let _ = sock.send_to(b"to nobody", closed).await;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let request = binding_request(&agent, &cand).await;
+        let took = answered(
+            at,
+            &request,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+        )
+        .await;
+        flood.abort();
+        let took = took.unwrap_or_else(|| {
+            panic!("the binding request under the flood went unanswered for 10 s")
+        });
+        assert!(
+            took <= Duration::from_millis(500),
+            "the binding request under the flood was answered {took:?} after it was first sent, \
+             past 500 ms"
+        );
+
+        // A flood of 2,000 a second, at most 20 at once, is slower than the
+        // pace: one line, at the first error, and none that says the reader
+        // ended or waited.
         let lines = warnings_naming(&at.to_string());
         assert_eq!(lines.len(), 1, "one line, at the first error: {lines:?}");
         assert!(
