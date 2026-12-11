@@ -21,7 +21,11 @@ name: Test binds
 #   * the audit report's own cases, on made-up events.
 #
 # Its own workflow, path-filtered to the webrtc forks and the audit's scripts:
-# a job in ci.yml runs on every PR that is not docs-only.
+# a job in ci.yml runs on every PR that is not docs-only. Also on what the
+# forks build against without a line of their own changing (#4945): the
+# workspace's Cargo.lock, which both Windows jobs seed from, so a bump of
+# tokio, webrtc-util or turn reruns them; and tcp-turn-conn, the webrtc-ice
+# fork's path dependency.
 on:
   pull_request:
     paths:
@@ -29,6 +33,8 @@ on:
       - 'crates/vendored/webrtc-ice/**'
       - 'crates/vendored/webrtc-sctp/**'
       - 'crates/vendored/rtp/**'
+      - 'crates/tcp-turn-conn/**'
+      - 'Cargo.lock'
       - 'scripts/test-binds-*'
       - 'scripts/vendored-webrtc-test.sh'
       - '.github/workflows/test-binds.yml'
@@ -39,6 +45,8 @@ on:
       - 'crates/vendored/webrtc-ice/**'
       - 'crates/vendored/webrtc-sctp/**'
       - 'crates/vendored/rtp/**'
+      - 'crates/tcp-turn-conn/**'
+      - 'Cargo.lock'
       - 'scripts/test-binds-*'
       - 'scripts/vendored-webrtc-test.sh'
       - '.github/workflows/test-binds.yml'
@@ -89,10 +97,11 @@ jobs:
 
   # #4945 — a local ICE candidate's reader reads on past an error about an
   # earlier datagram. The cells on every platform run in ci.yml's
-  # vendored-tests matrix (its webrtc-ice entry), on Linux; the one whose
-  # subject is Windows's own (a host candidate that drew a port-unreachable
-  # still answers a binding request) runs only here. Seeded from the
-  # workspace's Cargo.lock, as the matrix entry is.
+  # vendored-tests matrix (its webrtc-ice entry), on Linux; the two whose
+  # subject is Windows's own (a host candidate that drew port-unreachables
+  # still answers a binding request, and within the reader's bound under a
+  # flood of them) run only here. Seeded from the workspace's Cargo.lock, as
+  # the matrix entry is.
   vendored-webrtc-ice-windows:
     name: Vendored webrtc-ice reader cells on Windows, every bind on loopback
     runs-on: windows-latest
@@ -111,5 +120,17 @@ jobs:
         run: |
           cp Cargo.lock crates/vendored/webrtc-ice/Cargo.lock
           cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib --no-run
+      # `cargo test` passes a filter that matches nothing, so a renamed module
+      # or cell would leave this job green with nothing run: the step counts
+      # the cells that passed, at least the nine there are (seven on every
+      # platform, two of Windows's own). A cell removed on purpose lowers the
+      # number with it.
       - name: Run the reader cells under the bind audit
-        run: bash scripts/test-binds-run.sh 'webrtc_ice-*.exe' /usr/bin/timeout 600 cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib agent_reader_test
+        run: |
+          bash scripts/test-binds-run.sh 'webrtc_ice-*.exe' /usr/bin/timeout 600 cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib agent_reader_test 2>&1 | tee reader-cells.txt
+          passed=$(sed -n -E 's/^test result: ok\. ([0-9]+) passed.*/\1/p' reader-cells.txt | tail -1)
+          if [ "${passed:-0}" -lt 9 ]; then
+            echo "::error title=webrtc-ice reader cells::${passed:-0} reader cells passed, fewer than the 9 there are: a filter that matches nothing passes cargo test (#4945)"
+            exit 1
+          fi
+          echo "the reader cells: $passed passed"
