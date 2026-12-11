@@ -1024,17 +1024,27 @@ fn restore_attributes(token: windows_sys::Win32::Foundation::HANDLE) -> Option<u
 /// FR-145 P3b-3 (T78) — the take's second open runs with the right to restore
 /// files and directories in effect on its own thread alone, for that open
 /// alone (`restoring`): inside, the thread acts on a token of its own in which
-/// the right is on; the process token reads as it did before, inside and
-/// after; and afterwards the thread acts as itself again, a panic inside
-/// included.
+/// the right is on; the process token holds the right disabled before, inside
+/// and after; and afterwards the thread acts as itself again, a panic inside
+/// included. The process is first put where a prompt from the Start menu and
+/// the service are, the right held but disabled, whatever shell started it
+/// and whatever ran before: from there only the take can turn it on.
 #[test]
 fn the_take_turns_the_restore_right_on_for_its_thread_alone_and_reverts() {
     use windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
     if !elevated_or_skip("T78: the take's right to restore files, on its thread alone") {
         return;
     }
+    crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+    let disabled = |at: &str| {
+        let attributes = restore_attributes(PROCESS_TOKEN);
+        assert!(
+            attributes.is_some_and(|it| it & SE_PRIVILEGE_ENABLED == 0),
+            "{at}, the process token holds the right, disabled: {attributes:?}"
+        );
+    };
+    disabled("before");
     let process = restore_attributes(PROCESS_TOKEN);
-    assert!(process.is_some(), "an elevated token holds the right");
     assert!(!super::impersonating(), "the test thread acts as itself");
     let inside = super::restoring(|| {
         (
@@ -1050,8 +1060,14 @@ fn the_take_turns_the_restore_right_on_for_its_thread_alone_and_reverts() {
         "the right is on in the thread's own token: {:?}",
         inside.1
     );
+    assert!(
+        inside.2.is_some_and(|it| it & SE_PRIVILEGE_ENABLED == 0),
+        "inside, the process token holds the right, disabled: {:?}",
+        inside.2
+    );
     assert_eq!(inside.2, process, "inside, the process token is unchanged");
     assert!(!super::impersonating(), "after, the thread acts as itself");
+    disabled("after");
     assert_eq!(restore_attributes(PROCESS_TOKEN), process, "after too");
     let panicked = std::panic::catch_unwind(|| {
         super::restoring::<()>(|| panic!("T78: a panic inside the take's second open"))
@@ -1061,6 +1077,7 @@ fn the_take_turns_the_restore_right_on_for_its_thread_alone_and_reverts() {
         !super::impersonating(),
         "the thread acts as itself after a panic inside"
     );
+    disabled("after a panic inside");
     assert_eq!(
         restore_attributes(PROCESS_TOKEN),
         process,
@@ -1106,7 +1123,10 @@ fn the_take_refuses_its_second_open_to_a_thread_that_acts_as_another_account() {
 /// not, below the same held folder, and never through a link: a folder that
 /// denies Administrators every right is opened, a plain folder; a junction
 /// that denies them every right is opened as the junction itself (the caller
-/// refuses it as a link), and what it leads to keeps its owner and DACL.
+/// refuses it as a link), and what it leads to keeps its owner and DACL. The
+/// process holds the rights that override a DACL disabled first, as a prompt
+/// from the Start menu and the service do: the open has only what the take
+/// turns on for its own thread.
 #[test]
 fn the_takes_second_open_opens_a_folder_that_keeps_administrators_out_and_never_a_link_through() {
     use std::os::windows::fs::MetadataExt as _;
@@ -1114,6 +1134,7 @@ fn the_takes_second_open_opens_a_folder_that_keeps_administrators_out_and_never_
     if !elevated_or_skip("T78: the take's second open below a held folder") {
         return;
     }
+    crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
     let root = tempfile::tempdir().unwrap();
     let (base, _undeny) = denied_entries(root.path());
     let target = sddl(&root.path().join("target"));

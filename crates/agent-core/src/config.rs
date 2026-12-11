@@ -11222,7 +11222,9 @@ tenant_id = "tid2"
         /// a policy that takes it from Administrators). The take answers a
         /// warning, and the look stops, saying that the folder could not be
         /// taken for Administrators: the save after the enroll could not
-        /// write there. Taken once the right may be had.
+        /// write there. Taken once the right may be had, from a process that
+        /// holds the rights that override a DACL disabled, as a prompt from
+        /// the Start menu and the service do.
         #[test]
         fn the_look_stops_at_a_machine_folder_this_process_may_not_open() {
             if !elevated_or_skip("the look at a machine folder this process may not open") {
@@ -11255,6 +11257,7 @@ tenant_id = "tid2"
                 }
                 other => panic!("the look stops before the token: {other:?}"),
             }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
             assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
             let taken = sddl(tree.folder());
             assert!(
@@ -11270,12 +11273,15 @@ tenant_id = "tid2"
         /// Administrators nor SYSTEM is taken with one, by the close that
         /// judges it as found before the take, whose own open then works.
         /// After the enroll: the save's take of a tree as a host with the
-        /// service and no enrollment has it asks nothing.
+        /// service and no enrollment has it asks nothing. The process holds
+        /// the rights that override a DACL disabled first, as a prompt from
+        /// the Start menu and the service do.
         #[test]
         fn a_take_asks_for_the_right_to_restore_only_where_its_first_open_is_refused() {
             if !elevated_or_skip("a take's ask for the right to restore files") {
                 return;
             }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
             for (case, dacl, asks) in [
                 (
                     "open",
@@ -11314,12 +11320,15 @@ tenant_id = "tid2"
         /// and it holds a machine folder Administrators own and closed, with
         /// the config's previous copy in it. Such a parent let Guests replace
         /// what it holds, so that copy is not the machine's: it is kept aside,
-        /// holding what it held, and the parent is taken.
+        /// holding what it held, and the parent is taken. The process holds
+        /// the rights that override a DACL disabled first, as a prompt from
+        /// the Start menu and the service do.
         #[test]
         fn a_take_of_a_parent_that_keeps_administrators_out_judges_its_machine_folder() {
             if !elevated_or_skip("a take of a parent that keeps Administrators out") {
                 return;
             }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
             for (case, dacl) in [
                 (
                     "read",

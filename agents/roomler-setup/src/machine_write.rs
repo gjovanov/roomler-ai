@@ -2356,10 +2356,13 @@ mod tests {
         /// neither (`none`), and no machine folder is there. An elevated Setup
         /// may take such a folder: before the enroll spends the token,
         /// Administrators own it, no entry on it names Guests, and Setup goes
-        /// on. No machine folder is made.
+        /// on. No machine folder is made. Each case runs in a child that holds
+        /// the rights that override a DACL disabled, as a prompt from the Start
+        /// menu and the service do ([`disable_the_override_privileges`]).
         #[test]
         fn setup_takes_a_parent_that_keeps_administrators_out_before_the_token() {
             if let Some(root) = std::env::var_os(ROOT) {
+                disable_the_override_privileges();
                 return the_take_before_the_token(Path::new(&root));
             }
             if !elevated_or_skip("Setup's take of a parent that keeps Administrators out") {
@@ -2396,10 +2399,12 @@ mod tests {
         /// protected DACL lets Administrators and SYSTEM read it and nothing
         /// more (`read`), or names neither (`none`). Before the enroll spends
         /// the token, Administrators own it, no entry on it names Guests, and
-        /// Setup goes on. Nothing is made in it.
+        /// Setup goes on. Nothing is made in it. Each case in a child that
+        /// holds the rights that override a DACL disabled, as for the parent.
         #[test]
         fn setup_takes_a_machine_folder_that_keeps_administrators_out_before_the_token() {
             if let Some(root) = std::env::var_os(ROOT) {
+                disable_the_override_privileges();
                 return the_take_before_the_token(Path::new(&root));
             }
             if !elevated_or_skip("Setup's take of a machine folder that keeps Administrators out") {
@@ -2444,6 +2449,76 @@ mod tests {
                     other => panic!("no such case: {other}"),
                 },
             );
+        }
+
+        /// FR-145 P3b-3 — this process's token as a prompt from the Start menu
+        /// and the service hold it: the rights to back up and restore files and
+        /// to take ownership held but disabled. A shell may start this process
+        /// with the first two enabled, and an open with backup intent then
+        /// passes on the process's own rights: here Setup's take has only what
+        /// it turns on for its own thread, and its second open reads the
+        /// entry's attributes through the folder above's list right, as in
+        /// production. Disabled, not removed, so that the take may turn the
+        /// right to restore on. Only in a child process that runs one case.
+        fn disable_the_override_privileges() {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+            use windows_sys::Win32::Security::{
+                AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+                SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+                TOKEN_QUERY,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: this process's pseudo-handle; `token` is written on
+            // success and closed below.
+            let opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                )
+            };
+            assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+            for name in [SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME] {
+                let mut luid = LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                };
+                // SAFETY: a NUL-terminated name, and a LUID to write.
+                let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) };
+                assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
+                // Attributes 0: disabled, still held.
+                let state = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: 0,
+                    }],
+                };
+                // SAFETY: a token opened for TOKEN_ADJUST_PRIVILEGES, one
+                // entry, and no previous state asked for.
+                let adjusted = unsafe {
+                    AdjustTokenPrivileges(
+                        token,
+                        0,
+                        &state,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                // Read before CloseHandle, which may set it again.
+                let said = std::io::Error::last_os_error();
+                // ERROR_NOT_ALL_ASSIGNED: the token does not hold it, as an
+                // elevated token does.
+                assert!(
+                    adjusted != 0 && said.raw_os_error() != Some(1300),
+                    "disabling a right an elevated token holds: {said}"
+                );
+            }
+            // SAFETY: the handle OpenProcessToken gave, closed once.
+            unsafe { CloseHandle(token) };
         }
 
         /// FR-145 P3b-3 — this process's token without the right to restore
