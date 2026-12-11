@@ -2203,6 +2203,11 @@ mod tests {
             fast_retransmits: 0,
             t3_expiries: 0,
             duration: Duration::from_millis(60),
+            step_p50: Duration::from_millis(1),
+            step_max: Duration::from_millis(2),
+            windows: 0,
+            windows_len: Duration::ZERO,
+            refused: 0,
         };
         assert_eq!(beside_reading(&nothing), None, "no round, no push-back");
         let floor = Probed {
@@ -6647,6 +6652,41 @@ pub(crate) mod shaped_link {
         slot: Arc<StallSlot>,
     ) -> (ShapedConn, ShapedConn) {
         let (a_out, b_inbox) = direction(bps, one_way, queue, 0, None);
+        let (b_out, a_inbox) = stalled_direction(bps, one_way, queue, slot);
+        let (a, b): (SocketAddr, SocketAddr) = (
+            "10.0.0.1:5000".parse().unwrap(),
+            "10.0.0.2:5000".parse().unwrap(),
+        );
+        (
+            ShapedConn {
+                out: a_out,
+                inbox: Mutex::new(a_inbox),
+                local: a,
+                remote: b,
+            },
+            ShapedConn {
+                out: b_out,
+                inbox: Mutex::new(b_inbox),
+                local: b,
+                remote: a,
+            },
+        )
+    }
+
+    /// FR-148 D98 — as [`shaped_stalled`], with the stall `slot` arms on both
+    /// ends' deliveries: what reaches the viewer waits as what reaches the
+    /// agent does, so the receiver acknowledges nothing of what arrived in
+    /// it until it ends, while the bottleneck's queue goes on draining. The
+    /// harness's own stalls held both ends at once, one process holding
+    /// both: SACK hands and the viewer's SACK departures stopped together
+    /// for 103 to 105 ms.
+    pub(crate) fn shaped_held(
+        bps: u64,
+        one_way: Duration,
+        queue: Duration,
+        slot: Arc<StallSlot>,
+    ) -> (ShapedConn, ShapedConn) {
+        let (a_out, b_inbox) = stalled_direction(bps, one_way, queue, Arc::clone(&slot));
         let (b_out, a_inbox) = stalled_direction(bps, one_way, queue, slot);
         let (a, b): (SocketAddr, SocketAddr) = (
             "10.0.0.1:5000".parse().unwrap(),

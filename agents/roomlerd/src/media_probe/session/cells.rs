@@ -626,7 +626,8 @@ async fn the_exit_lowers_the_window_and_turns_the_pacer_off_on_every_path() {
 
 /// The line: its fields in order, on one line, under 512 bytes, ran and
 /// skipped; its cost is at most one skip line each [`SKIP_EVERY`] and one
-/// ran line a probe.
+/// ran line a probe. FR-148 D98: its last three, the steps' spacing, the
+/// windows and the samples they refused, at their most.
 #[test]
 fn the_line_names_the_probe_and_stays_small() {
     let logged = |f: &dyn Fn()| {
@@ -657,6 +658,12 @@ fn the_line_names_the_probe_and_stays_small() {
             rounds: 64,
             noise: Noise::Capped,
             duration_ms: 2_500,
+            // FR-148 D98: the most each can read within a probe's 2.5 s:
+            // one step over all of it, a window every 40 ms, a sample
+            // refused at each millisecond's step.
+            step_us: (2_500_000, 2_500_000),
+            windows: (62, 2_500),
+            refused: 2_500,
         }),
     };
     let out = logged(&|| emit(&ran));
@@ -676,6 +683,9 @@ fn the_line_names_the_probe_and_stays_small() {
         "wire_bytes=600000",
         "noise=capped",
         "interval_s=64",
+        "step_ms=2500.0/2500.0",
+        "windows=62/2500",
+        "refused=2500",
     ] {
         let at = rest
             .find(want)

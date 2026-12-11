@@ -1008,6 +1008,41 @@ pub struct Ran {
     /// FR-148 D96 — the path's noise the probe was given.
     pub noise: Noise,
     pub duration_ms: u64,
+    /// FR-148 D98 — the spacing of the probe's steps, the median and the
+    /// most, µs: a lab read tells a coarse step by it.
+    pub step_us: (u64, u64),
+    /// FR-148 D98 — the windows the acknowledgement clock's gaps opened, and
+    /// their length within the probe, ms.
+    pub windows: (u32, u64),
+    /// FR-148 D98 — the samples the windows refused.
+    pub refused: u32,
+}
+
+/// FR-148 D98 — the steps' spacing as the line writes it, `step_ms`: the
+/// median and the most, ms to a tenth (`2.3/9.8`).
+struct StepMs((u64, u64));
+
+impl std::fmt::Display for StepMs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tenth = |us: u64| us % 1_000 / 100;
+        let (a, b) = self.0;
+        write!(f, "{}.{}/{}.{}", a / 1_000, tenth(a), b / 1_000, tenth(b))
+    }
+}
+
+/// FR-148 D98 — the windows as the line writes them, `windows`: how many,
+/// and their ms (`1/142`).
+struct GapWindows((u32, u64));
+
+impl std::fmt::Display for GapWindows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.0.0, self.0.1)
+    }
+}
+
+/// A duration in whole µs.
+fn whole_us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The wants as the line names them: `open+rate`, or `none`.
@@ -1062,6 +1097,9 @@ pub fn emit(line: &ProbeLine) {
             noise = %r.noise,
             duration_ms = r.duration_ms,
             interval_s,
+            step_ms = %StepMs(r.step_us),
+            windows = %GapWindows(r.windows),
+            refused = r.refused,
             "{LINE}"
         ),
     }
@@ -1220,6 +1258,9 @@ pub(super) async fn run<L: Link>(
                                 rounds: probed.rounds,
                                 noise: Noise::of(given.noise),
                                 duration_ms: super::whole_ms(took),
+                                step_us: (whole_us(probed.step_p50), whole_us(probed.step_max)),
+                                windows: (probed.windows, super::whole_ms(probed.windows_len)),
+                                refused: probed.refused,
                             }),
                         ));
                         state.note_session_reading(probed);
@@ -1305,7 +1346,7 @@ async fn beside<L: Link>(
             events,
         };
         match machine.step(t0.elapsed(), &meters.delivery(), &gauges, seen) {
-            BesideStep::Stopped(probed) => break Some(probed),
+            BesideStep::Stopped(probed) => break Some(*probed),
             BesideStep::Write(0) => {}
             BesideStep::Write(_) => {
                 let at = Instant::now();
