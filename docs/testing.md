@@ -560,6 +560,13 @@ lanes run under it:
   same tests run in full, the one ignored on Windows too, as the `webrtc` entry of `ci.yml`'s
   `vendored-tests` matrix ([below](#the-tests-of-the-vendored-forks-4503)). That matrix holds
   one entry per fork, so the Windows run is a job of `test-binds.yml`.
+- `test-binds.yml`'s `vendored-webrtc-ice-windows` (#4945): the vendored webrtc-ice fork's
+  reader cells, `agent_reader_test`, on the same triggers. One of them is Windows's own: a
+  host candidate that drew an ICMP port-unreachable, which Windows reports as WSAECONNRESET on
+  the socket's next receive, still answers a binding request
+  ([remote-control.md](remote-control.md#1124-a-candidates-reader-reads-on-past-an-error-about-an-earlier-datagram-4945)).
+  The rest of the fork's suite stays off Windows: its agents gather on every interface. On
+  Linux the cells run with the whole suite, as the `webrtc-ice` entry of the matrix.
 
 `arm` changes the machine's audit policy, so it refuses to run outside GitHub Actions unless it is
 given `-OnThisMachine`.
@@ -822,7 +829,7 @@ each a check named `Vendored <fork> tests`, so the two old checks keep their nam
 | `rtp` ([`:3396`](../.github/workflows/ci.yml#L3396)) | ubuntu-latest | `--lib` | none | 68 passed |
 | `scrap` ([`:3404`](../.github/workflows/ci.yml#L3404)) | ubuntu-latest, after the apt sets of `ci-linux-system-deps` | `--lib`. The fork has no tests: the entry builds its X11 arm, patched too, as a test binary, which links libxcb, so a test added to the fork runs from its first PR. The quartz and DXGI arms compile in the macOS and Windows jobs' agent builds | none | 0 |
 | `webrtc` ([`:3409`](../.github/workflows/ci.yml#L3409)) | ubuntu-latest | `--lib`, with the `webrtc-sctp`, `webrtc-ice` and `rtp` forks given as `--config` patches: the fork calls their patched API, and against crates.io's copies it does not compile. On Windows, `test-binds.yml` runs the same tests under the bind audit, where the one that binds off loopback on purpose, mDNS gathering, is ignored ([above](#how-tests-bind-4500)) | none | 154 passed, 1 ignored upstream (`test_rtp_transceiver_stopping`) |
-| `webrtc-ice` ([`:3418`](../.github/workflows/ci.yml#L3418)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof | none | 141 passed on ubuntu-latest, the four mDNS cells among them. By hand on a WSL2 host the four were skipped and each passed alone; `test_udp_mux` fails there, and `test_agent_restart_both_side` can hang (below) |
+| `webrtc-ice` ([`:3418`](../.github/workflows/ci.yml#L3418)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof. Since #4945, `agent_reader_test.rs` proves a candidate's reader; its Windows cell runs in `test-binds.yml` ([above](#how-tests-bind-4500)) | none | 145 passed on ubuntu-latest, the four mDNS cells and the four reader cells among them. By hand on a WSL2 host the four were skipped and each passed alone; `test_udp_mux` fails there, and `test_agent_restart_both_side` can hang (below) |
 | `webrtc-sctp` ([`:3422`](../.github/workflows/ci.yml#L3422)) | ubuntu-latest | `--lib` | `fuzz_artifact_test::packet_crash_artifacts` and `fuzz_artifact_test::param_crash_artifacts`: both read `fuzz/artifacts`, which the crates.io package does not ship | 181 passed |
 | `wintun-bindings` ([`:3438`](../.github/workflows/ci.yml#L3438)) | windows-latest | `--lib --all-features`: the features the agent ships (`tun` asks for `panic_on_unsent_packets`, `async`, `enable_inner_logging` and `winreg`) and `verify_binary_signature`, which the fork's one test needs. It checks the publisher's signature on the bundled `wintun/bin/amd64/wintun.dll`, with no driver, no admin and no revocation fetch | none | 1 passed, natively on Windows |
 

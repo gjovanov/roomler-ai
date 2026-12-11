@@ -12,6 +12,12 @@ name: Test binds
 #     entry, #4503), the three that bind off loopback on purpose (a STUN
 #     server on the internet, mDNS) too, since they are ignored on Windows
 #     only. That matrix holds one entry per fork, so this run is a job here;
+#   * the vendored webrtc-ice fork's reader cells on Windows (#4945). Their
+#     subject is a Windows socket's: an ICMP port-unreachable an earlier
+#     datagram drew comes back as WSAECONNRESET on the next receive, which an
+#     unconnected socket on Linux never reports. The matrix runs the fork's
+#     whole suite on Linux; the rest of it gathers on every interface and
+#     binds the mDNS port, so only the reader cells run here;
 #   * the audit report's own cases, on made-up events.
 #
 # Its own workflow, path-filtered to the webrtc forks and the audit's scripts:
@@ -76,8 +82,34 @@ jobs:
       - name: Build the fork's tests
         run: bash scripts/vendored-webrtc-test.sh --no-run
       # GNU `timeout`, by path (Windows has a timeout.exe that only waits):
-      # upstream's mDNS tests have hung for minutes on Windows (why ci.yml's
-      # vendored-tests matrix skips four in its webrtc-ice entry), and the
-      # report must still run after one.
+      # upstream's mDNS tests have hung for minutes on Windows, and the report
+      # must still run after one.
       - name: Run them under the bind audit
         run: bash scripts/test-binds-run.sh 'webrtc-*.exe' /usr/bin/timeout 1200 bash scripts/vendored-webrtc-test.sh
+
+  # #4945 — a local ICE candidate's reader reads on past an error about an
+  # earlier datagram. The cells on every platform run in ci.yml's
+  # vendored-tests matrix (its webrtc-ice entry), on Linux; the one whose
+  # subject is Windows's own (a host candidate that drew a port-unreachable
+  # still answers a binding request) runs only here. Seeded from the
+  # workspace's Cargo.lock, as the matrix entry is.
+  vendored-webrtc-ice-windows:
+    name: Vendored webrtc-ice reader cells on Windows, every bind on loopback
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      # Built first, outside the audit: the audit then covers the run alone.
+      - name: Build the fork's tests
+        run: |
+          cp Cargo.lock crates/vendored/webrtc-ice/Cargo.lock
+          cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib --no-run
+      - name: Run the reader cells under the bind audit
+        run: bash scripts/test-binds-run.sh 'webrtc_ice-*.exe' /usr/bin/timeout 600 cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib agent_reader_test

@@ -7645,6 +7645,56 @@ transform worker painted it, and the record that closes it (`closed`, `retried` 
 `abandoned`) when `<video>` did, so `video` is in the denominator. A read of
 `first_frame` records alone would leave out every attempt `<video>` painted.
 
+### 11.24 A candidate's reader reads on past an error about an earlier datagram (#4945)
+
+A session's direct path ([§4.3](#43-why-p2p-not-always-sfu)) rides one of the agent's local ICE candidates, and every local candidate has one reader: a task that receives on the candidate's conn and hands each datagram to the agent (`recv_loop`, `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:1482`). Upstream's ended on the first receive error of any kind, and the task that ran it dropped the reason unlogged (`:1408`). On Windows that first error is often not about the socket. An unconnected UDP socket reports an ICMP port-unreachable, drawn by one of its own earlier datagrams, as WSAECONNRESET (10054) on its next receive, and a datagram larger than the buffer as WSAEMSGSIZE (10040). The candidate then stayed advertised and paired, still sending, with nothing reading it, and a browser on the same LAN fell to the relay (roomler/roomler-ai#4945). The overlay's carrier socket and its MagicDNS resolver had died the same way, and read on since (`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:33`). The ICE readers take the same rule (`ReadPast`, `agent_internal.rs:1655`):
+
+```mermaid
+flowchart TD
+    R["receive on the candidate's conn"] -->|a datagram| H["hand it to the agent: a run of errors ends"]
+    H --> R
+    R -->|an error| C{"is the closed channel gone?"}
+    C -->|yes: a close| Q["end, saying nothing"]
+    C -->|no| T{"its own OS socket, and an error about an earlier datagram?"}
+    T -->|no| E["end, with one WARN naming the candidate and the error"]
+    T -->|yes| B{"more than 64 in a row?"}
+    B -->|no: read on, the first said once| R
+    B -->|yes| P["wait 10 ms first, said once"] --> R
+```
+
+| The candidate's conn | An error about an earlier datagram | Any other error | A close |
+|---|---|---|---|
+| its own OS socket: a host or server-reflexive candidate (bound at `agent_gather.rs:416`, `:639`, `:804`) | read on, said once per candidate | the reader ends, said once | the reader ends, saying nothing |
+| a relay candidate's: the TURN client's relay conn, whose errors report the session, so a closed session fails every receive | the reader ends, said once: reading on would spin | the reader ends, said once | the reader ends, saying nothing |
+
+"An error about an earlier datagram" is `ConnectionReset`, `ConnectionRefused`, `Interrupted`, `WouldBlock` or OS error 10040 (`recv_error_is_transient`, `agent_internal.rs:1729`): the overlay's set, so change both together. A close is told apart from an error the close caused by the closed channel: `CandidateBase::close` drops it before it closes the conn (`crates/vendored/webrtc-ice/src/candidate/candidate_base.rs:244-262`), and the reader looks at it before it judges an error (`closing`, `agent_internal.rs:1745`).
+
+**No busy loop.** Each such error reports one packet that arrived, an ICMP message or an oversized datagram, and the receive that reports it consumes it, so the reader turns once per packet, as it does for data. Should one repeat at once all the same, the reader reads on at once only 64 times with no datagram between; then it waits 10 ms before each read until a datagram comes (`READ_PAST_BURST`, `READ_PAST_PACE`, `agent_internal.rs:1624-1626`). That is at most 100 receives a second, and it never ends the reader.
+
+**Why a rule in the reader, not `SIO_UDP_CONNRESET` off.** The ioctl would be set at every bind, and the sockets reach the agent as webrtc-util's type-erased `Arc<dyn Conn>`, so each bind would need a downcast, `windows-sys` and `unsafe`. It would not cover 10040, and a reader that ended for any other reason would still say nothing. One rule in the one reader covers every local candidate, whatever bound its socket, and its cells reach it on every platform.
+
+**The lines** are said at WARN, which the daemon's default filter keeps (`crates/agent-core/src/logging.rs:496`), through `reader_warns` (`agent_internal.rs:1756`). `<candidate>` names the candidate's type and address:
+
+| When | The line |
+|---|---|
+| a host or server-reflexive reader reads past its first error | `[<agent>]: <candidate>: a receive reported an error about an earlier datagram (<error>); its reader reads on. Said once per candidate (#4945)` |
+| the 65th error in a row with no datagram between | `[<agent>]: <candidate>: 65 receive errors in a row with no datagram between them (<error>); its reader waits 10 ms before each read until a datagram comes. Said once per candidate (#4945)` |
+| a reader ends on an error | `[<agent>]: <candidate>: its reader ended on a receive error (<error>); the candidate stays advertised and paired, with nothing reading it (#4945)` |
+
+**Not covered.** turn 0.9's own client reads its TURN server on a socket of its own and ends that loop on its first error, saying so at DEBUG (`turn-0.9.0/src/client/mod.rs:249-253`, a crates.io crate, not vendored). The UDP mux's worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:163`) ends on any error too, and the agent sets up no mux.
+
+**The cells** (`crates/vendored/webrtc-ice/src/agent/agent_reader_test.rs`), each red on the unfixed reader:
+
+| Cell | Runs on | It proves |
+|---|---|---|
+| `a_host_or_srflx_reader_reads_on_past_an_error_about_an_earlier_datagram` | every platform | for 10054 as `ConnectionReset`, for `ConnectionRefused` and for 10040, a host and a server-reflexive reader read on, the datagram after the error reaches the agent whole, three errors make one line, and a close ends the reader with none |
+| `a_relay_reader_ends_on_a_reset_with_one_warning` | every platform | a relay reader ends on `ConnectionReset` and on turn's own `ConnectionAborted`, reads nothing after it, and says so once, naming the error |
+| `an_error_of_another_kind_ends_the_reader_with_one_warning` | every platform | `NotConnected`, `InvalidInput`, another io error and an error that is not the OS's each end a host reader, with one line naming its type and the error |
+| `an_error_that_repeats_at_once_does_not_spin_the_reader` | every platform | an error on every receive: 65 to 120 receives in 300 ms, two lines, the reader still running, and a close ends it |
+| `windows::a_host_candidate_that_drew_a_port_unreachable_still_answers_a_binding_request` | Windows | a real socket on loopback sends to three closed ports, and a browser's binding request after them is still answered, with one line naming 10054 |
+
+The four run on Linux with the fork's whole suite, in the `webrtc-ice` entry of `ci.yml`'s `vendored-tests` matrix; all five run on Windows in `test-binds.yml`'s `vendored-webrtc-ice-windows`, under the bind audit ([testing.md](testing.md#how-tests-bind-4500)).
+
 ## 12. Performance targets & budget
 
 ### 12.0 Input to photon, measured (FR-98)
