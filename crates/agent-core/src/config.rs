@@ -11976,6 +11976,123 @@ tenant_id = "tid2"
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
+
+        /// FR-145 P3b-3 (T85) — a DACL write that Setup's takes and seal make
+        /// before the token, or the save makes after the enroll, changes
+        /// nothing that a junction or a directory symbolic link inside the
+        /// tree leads to. Below a stand-in `%ProgramData%`, Guests own the
+        /// machine folder (`the machine folder`) or the parent (`the parent`),
+        /// each inheriting, and it holds a junction and a directory symbolic
+        /// link, each to a folder outside; the parent holds them beside the
+        /// machine folder. Each target inherits its DACL from a folder outside
+        /// that holds an entry of its own. The take of the parent, its seal,
+        /// the take of the machine folder and the look run, then the save's
+        /// take and the save; after each, every target keeps its owner and
+        /// DACL, read through its own path. The links themselves may change.
+        /// Controls: before the takes, each link reads as a reparse point,
+        /// and a DACL written on each target directly is seen by the same
+        /// comparison.
+        #[test]
+        fn setups_takes_seal_and_save_hand_nothing_down_through_a_junction_or_a_directory_symlink_inside()
+         {
+            use std::os::windows::fs::MetadataExt as _;
+            const REPARSE_POINT: u32 = 0x400;
+            const USERS: &str = "S-1-5-32-545";
+            if !elevated_or_skip("Setup's takes, seal and save with links inside") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for at in ["the machine folder", "the parent"] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                let outside = root.path().join("outside");
+                std::fs::create_dir(&outside).unwrap();
+                set_own_entries(&outside, "D:(A;OICI;0x1301bf;;;BU)");
+                let targets = [outside.join("junction"), outside.join("symlink")];
+                for target in &targets {
+                    std::fs::create_dir(target).unwrap();
+                }
+                let holder = if at == "the parent" {
+                    tree.parent()
+                } else {
+                    tree.folder()
+                };
+                let links = [holder.join("junction"), holder.join("symlink")];
+                junction(&links[0], &targets[0]);
+                std::os::windows::fs::symlink_dir(&targets[1], &links[1]).unwrap();
+                assert!(
+                    icacls(holder, &["/setowner", &format!("*{GUESTS}")]),
+                    "{at}"
+                );
+                stand_in(&tree);
+                // Controls: each link is a reparse point, and each target
+                // inherits the entry outside.
+                for link in &links {
+                    let attributes = std::fs::symlink_metadata(link).unwrap().file_attributes();
+                    assert_ne!(attributes & REPARSE_POINT, 0, "{at}: {}", link.display());
+                }
+                let mut seen: Vec<String> = targets.iter().map(|t| sddl(t)).collect();
+                for (target, found) in targets.iter().zip(&seen) {
+                    assert!(names(found, USERS), "{at}: {}: {found}", target.display());
+                }
+                let first = seen.clone();
+                type Step = fn(&std::path::Path) -> Result<(), String>;
+                let steps: [(&str, Step); 6] = [
+                    ("the take of the parent", |c| {
+                        take_machine_parent(c)
+                            .map(drop)
+                            .map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the seal", |c| {
+                        seal_machine_parent(c).map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the take of the machine folder", |c| {
+                        take_existing_machine_folder(c)
+                            .map(drop)
+                            .map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the look", |c| {
+                        check_machine_folder_before_the_token(c).map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the save's take", |c| take_machine_folder(c).map(drop)),
+                    ("the save", |c| {
+                        save_fresh(&c.to_path_buf(), &test_fixture()).map_err(|e| format!("{e:#}"))
+                    }),
+                ];
+                for (step, run) in steps {
+                    let said = run(&tree.config());
+                    println!("T85 {at}: {step}: {said:?}");
+                    // A step that stopped wrote nothing, and would pass the
+                    // comparison below for no reason.
+                    if let Err(e) = said {
+                        wrong.push(format!("{at}: {step} answered {e}"));
+                    }
+                    let now: Vec<String> = targets.iter().map(|t| sddl(t)).collect();
+                    for ((target, was), is) in targets.iter().zip(&seen).zip(&now) {
+                        if was != is {
+                            wrong.push(format!(
+                                "{at}: {step} changed {}: {was} -> {is}",
+                                target.display()
+                            ));
+                        }
+                    }
+                    seen = now;
+                }
+                let taken = sddl(holder);
+                if !same_account(&owner(&taken), "BA") {
+                    wrong.push(format!("{at}: not taken: {taken}"));
+                }
+                for (target, (was, is)) in targets.iter().zip(first.iter().zip(&seen)) {
+                    println!("SDDL P3b3-T85 {at} {}: {was} -> {is}", target.display());
+                }
+                // Control: a DACL written on a target directly is seen.
+                for (target, is) in targets.iter().zip(&seen) {
+                    set_dacl(target, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                    assert_ne!(&sddl(target), is, "{at}: written on {}", target.display());
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only
