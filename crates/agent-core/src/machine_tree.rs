@@ -1445,7 +1445,7 @@ fn adopt_machine_folder_unless(
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", folder.display());
     win::set_sd(&entry.file, true, None).map_err(|e| NotTaken::Other(taking(e)))?;
     if !win::is_administrator(&sd.owner) {
-        let before = win::read_sd(&entry.file).ok();
+        let before = read_before_the_dacl_write(&entry.file);
         if let Err(e) = write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected) {
             let now = win::read_sd(&entry.file);
             let written = matches!(
@@ -1483,6 +1483,20 @@ fn adopt_machine_folder_unless(
         closed.wrote(Closes::Folder);
     }
     Ok(true)
+}
+
+/// FR-145 P3b-3 — the read of the DACL of the entry a take writes, through
+/// its handle, before its DACL write ([`adopt_machine_parent_under`],
+/// [`adopt_machine_folder_unless`]): what tells whether a write that answers
+/// an error changed it. `None` where it fails. A test stands in here for such
+/// a failure (`test_support::fail_the_read_before_the_dacl_write`).
+#[cfg(windows)]
+fn read_before_the_dacl_write(file: &std::fs::File) -> Option<Sd> {
+    #[cfg(test)]
+    if test_support::the_read_before_the_dacl_write_fails() {
+        return None;
+    }
+    win::read_sd(file).ok()
 }
 
 /// The DACL write of a take of the machine folder
@@ -1682,7 +1696,7 @@ pub(crate) fn adopt_machine_parent_under(
     } else {
         return Ok(true);
     };
-    let before = win::read_sd(&entry.file).ok();
+    let before = read_before_the_dacl_write(&entry.file);
     if let Err(e) = write_the_parents_dacl(&entry.file, &dacl, sd.protected) {
         let now = win::read_sd(&entry.file);
         let written = matches!(
@@ -4032,6 +4046,36 @@ pub mod test_support {
         write_dacl(path, sddl, false);
     }
 
+    /// FR-145 P3b-3 — give the folder `path` exactly the protected DACL
+    /// `sddl` (`D:P…`), by name, on that folder alone: nothing is handed down
+    /// to what it holds (`SetFileSecurityW` hands nothing down), which keeps
+    /// what it inherited before. A test's stand-in for a folder above an
+    /// entry whose inheritable entries changed after that entry last
+    /// inherited.
+    #[cfg(test)]
+    pub fn set_dacl_here_alone(path: &Path, sddl: &str) {
+        use windows_sys::Win32::Security::{PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW};
+        let sd =
+            super::win::Descriptor::from_sddl(sddl).unwrap_or_else(|e| panic!("SDDL {sddl}: {e}"));
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated path, and the descriptor made above, freed
+        // when `sd` drops.
+        let ok = unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                sd.0,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "{} alone: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
     fn write_dacl(path: &Path, sddl: &str, protected: bool) {
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
@@ -4346,6 +4390,32 @@ pub mod test_support {
     #[cfg(test)]
     pub fn the_folders_dacl_write_fails() -> Option<bool> {
         FOLDERS_DACL_WRITE.with(|it| it.take())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Whether [`fail_the_read_before_the_dacl_write`] left a failure on
+        /// this thread.
+        static READ_BEFORE_THE_DACL_WRITE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// FR-145 P3b-3 — the next read of an entry's DACL that a take of the
+    /// parent or of the machine folder makes before its DACL write, on this
+    /// thread (`read_before_the_dacl_write`), fails, once: the take cannot
+    /// tell whether a DACL write that answers an error changed the DACL. A
+    /// test's stand-in for a read the system refuses on a handle that holds
+    /// `READ_CONTROL`.
+    #[cfg(test)]
+    pub fn fail_the_read_before_the_dacl_write() {
+        READ_BEFORE_THE_DACL_WRITE.with(|it| it.set(true));
+    }
+
+    /// Whether [`fail_the_read_before_the_dacl_write`] left a failure for
+    /// this read, once.
+    #[cfg(test)]
+    pub fn the_read_before_the_dacl_write_fails() -> bool {
+        READ_BEFORE_THE_DACL_WRITE.with(|it| it.replace(false))
     }
 
     #[cfg(test)]

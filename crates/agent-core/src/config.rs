@@ -11745,6 +11745,136 @@ tenant_id = "tid2"
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
+        /// FR-145 P3b-3 — a take whose read of the entry's DACL before its
+        /// DACL write fails, and whose DACL write then answers an error,
+        /// cannot tell whether that write changed the DACL. It judges every
+        /// state the entry may end in: as read after the write, and, where the
+        /// save's close holds the entry, with the DACL that close writes back.
+        /// Here the write wrote, and the folder above the entry had changed
+        /// what it hands down after the entry last inherited, so the state as
+        /// written is refused while the state as found passes:
+        /// - `parent`: Guests own it, and the stand-in `%ProgramData%` now
+        ///   hands down full control to Everyone;
+        /// - `machine folder`: Guests own it, with an entry of its own that
+        ///   gives them read only, below a sealed parent that now hands down
+        ///   to Users the right to add files and folders.
+        ///
+        /// Each is a stop before the token, whose words say what a start's
+        /// check says of it, and the command that resets it. The entry ends
+        /// as the write left it, which that check refuses. The failed read and
+        /// the refusal are stood in for (`fail_the_read_before_the_dacl_write`,
+        /// `fail_the_parents_dacl_write`, `fail_the_folders_dacl_write`), and
+        /// what the folder above hands down is changed on that folder alone
+        /// (`set_dacl_here_alone`).
+        #[test]
+        fn a_take_that_cannot_tell_what_its_failed_dacl_write_changed_stops_where_any_state_it_may_end_in_is_refused()
+         {
+            const EVERYONE: &str = "S-1-1-0";
+            if !elevated_or_skip("a take that cannot tell what its failed DACL write changed") {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let dacl_of = |path: &std::path::Path| {
+                let read = sddl(path);
+                read.find("D:")
+                    .map(|at| read[at..].to_string())
+                    .unwrap_or_default()
+            };
+            let mut wrong = Vec::new();
+            for case in ["parent", "machine folder"] {
+                let root = tempfile::tempdir().unwrap();
+                // The tree, the entry, the folder above it, the entry that
+                // folder now hands down, whom it names, and what a start's
+                // check says of the entry as written.
+                let (tree, entry, above, handed, named, reason) = if case == "parent" {
+                    let tree = half_take_tree(root.path(), false, GUESTS, "", true);
+                    let (entry, above) = (
+                        tree.parent().to_path_buf(),
+                        tree.program_data().to_path_buf(),
+                    );
+                    let reason = "rename or replace what it holds";
+                    (tree, entry, above, "(A;OICI;FA;;;WD)", EVERYONE, reason)
+                } else {
+                    let tree = waiting_tree(root.path());
+                    let folder = tree.folder().to_path_buf();
+                    assert!(
+                        icacls(&folder, &["/setowner", &format!("*{GUESTS}")]),
+                        "{case}"
+                    );
+                    set_own_entries(&folder, "D:(A;OICI;0x1200a9;;;BG)");
+                    stand_in(&tree);
+                    if let Err(e) = seal_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the seal: {e:?}"));
+                    }
+                    let above = tree.parent().to_path_buf();
+                    (
+                        tree,
+                        folder,
+                        above,
+                        "(A;OICI;0x116;;;BU)",
+                        USERS,
+                        "change it",
+                    )
+                };
+                set_dacl_here_alone(&above, &format!("{}{handed}", dacl_of(&above)));
+                // On that folder alone: the entry keeps what it inherited.
+                let found = sddl(&entry);
+                if names(&found, named) || !names(&sddl(&above), named) {
+                    wrong.push(format!(
+                        "{case}: the change is not on the folder above alone: {} / {found}",
+                        sddl(&above)
+                    ));
+                    continue;
+                }
+                fail_the_read_before_the_dacl_write();
+                let took = if case == "parent" {
+                    fail_the_parents_dacl_write(true);
+                    let took = take_machine_parent(&tree.config());
+                    if the_parents_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    took
+                } else {
+                    fail_the_folders_dacl_write(true);
+                    let took = take_existing_machine_folder(&tree.config());
+                    if the_folders_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    took
+                };
+                if the_read_before_the_dacl_write_fails() {
+                    wrong.push(format!(
+                        "{case}: the take never read the DACL before its write"
+                    ));
+                }
+                println!("P3b3 item 4 {case}: {took:?}");
+                let printed = stop_command(RESET_COMMAND, &entry);
+                match &took {
+                    Err(Untaken::Stopped(why)) => {
+                        for words in [
+                            "Administrators own it now",
+                            "could not be rewritten (Access is denied",
+                            reason,
+                            "so the install stops",
+                            printed.as_str(),
+                            "then run Setup again",
+                        ] {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    other => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                // It ends as the write left it, which a start's check refuses.
+                let left = sddl(&entry);
+                if !same_account(&owner(&left), "BA") || !names(&left, named) {
+                    wrong.push(format!("{case}: after the take: {left}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
         /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
         /// the close of a hold of its own, leave the tree as the same takes
         /// and seal leave it with nothing held: a machine folder another
