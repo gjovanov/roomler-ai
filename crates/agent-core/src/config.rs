@@ -11434,48 +11434,245 @@ tenant_id = "tid2"
         }
 
         /// FR-145 P3b-3 — Setup's take before the token of a machine folder
-        /// another account owns, holding an entry of its own for that account,
-        /// when the take's owner write succeeds and its DACL write is refused:
-        /// a warning. Where the write wrote nothing, its words say that
-        /// Administrators own the folder now and that its permissions were not
-        /// rewritten, with the error, and what happens next; the entry for
-        /// that account is still there. Where it wrote the DACL and then
-        /// answered an error, the folder is as a take that finished leaves it.
-        /// Either way the look passes it, and the save after the enroll seals
-        /// it: Administrators own it, its DACL is protected, no entry names
-        /// that account, and a start's check passes. The refusal is stood in
-        /// for at the one call (`fail_the_folders_dacl_write`).
+        /// Guests own, in Setup's order (the take of the parent, its seal, then
+        /// the take of the machine folder), when the take's owner write
+        /// succeeds and its DACL write is refused: the folder as the take and
+        /// the save's close leave it is judged as a start's check and the look
+        /// before the token judge it, whatever the save would do after the
+        /// token.
+        /// - `write-like`: an entry of its own gives Guests full control, and
+        ///   nothing is written: a stop before the token.
+        /// - `none` and `read-only none`: its protected DACL names neither
+        ///   Administrators nor SYSTEM, and nothing is written: a stop, never
+        ///   the warning that the save seals it. A start's check refuses the
+        ///   first; the look's open alone refuses the second.
+        /// - `read`: its entry of its own gives Guests read only, and nothing
+        ///   is written: a warning, whose words say that Administrators own it
+        ///   now, that its permissions were not rewritten, with the error, and
+        ///   that the machine config's save seals it.
+        /// - `written`: the DACL written, and then an error: a warning, as a
+        ///   take that finished leaves it.
+        ///
+        /// A stop's words name the reset; the reset, run as they print it, and
+        /// Setup again then leave a folder a start's check passes. After a
+        /// warning the look passes, the save after the enroll seals the folder
+        /// (Administrators own it, its DACL is protected, no entry names
+        /// Guests), and a start's check passes. The refusal is stood in for at
+        /// the one call (`fail_the_folders_dacl_write`), from a process that
+        /// holds the rights that override a DACL disabled, as a prompt from the
+        /// Start menu and the service do.
         #[test]
-        fn a_take_of_a_machine_folder_whose_dacl_write_fails_says_so_and_the_save_seals_it() {
-            use crate::machine_tree::private_machine_config;
+        fn a_take_of_a_machine_folder_whose_dacl_write_fails_stops_where_the_folder_as_left_is_refused()
+         {
+            use std::os::windows::process::CommandExt as _;
             if !elevated_or_skip("a take of a machine folder whose DACL write fails") {
                 return;
             }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
             let mut wrong = Vec::new();
-            for written in [false, true] {
-                let case = format!("the DACL written: {written}");
+            // The case, the folder's DACL, whether it is protected, whether the
+            // refused write wrote it, and what the take answers: a stop for
+            // this reason, or a warning in these words.
+            let stop = |reason: &'static str| Ok::<_, &'static [&'static str]>(reason);
+            for (case, dacl, protect, written, answer) in [
+                (
+                    "write-like",
+                    "D:(A;OICI;FA;;;BG)",
+                    false,
+                    false,
+                    stop("change it"),
+                ),
+                (
+                    "none",
+                    "D:P(A;OICI;FA;;;BG)",
+                    true,
+                    false,
+                    stop("change it"),
+                ),
+                (
+                    "read-only none",
+                    "D:P(A;OICI;0x1200a9;;;BG)",
+                    true,
+                    false,
+                    stop("this process may not open it to look at what it holds"),
+                ),
+                (
+                    "read",
+                    "D:(A;OICI;0x1200a9;;;BG)",
+                    false,
+                    false,
+                    Err(&[
+                        "Administrators own it now",
+                        "its permissions were not rewritten (Access is denied",
+                        "the machine config's save seals it",
+                    ][..]),
+                ),
+                (
+                    "written",
+                    "D:(A;OICI;FA;;;BG)",
+                    false,
+                    true,
+                    Err(&["taking it for Administrators: Access is denied"][..]),
+                ),
+            ] {
                 let root = tempfile::tempdir().unwrap();
                 let tree = waiting_tree(root.path());
-                assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
-                set_own_entries(tree.folder(), "D:(A;OICI;FA;;;BG)");
+                let folder = tree.folder().to_path_buf();
+                assert!(
+                    icacls(&folder, &["/setowner", &format!("*{GUESTS}")]),
+                    "{case}"
+                );
+                if protect {
+                    set_dacl(&folder, dacl);
+                } else {
+                    set_own_entries(&folder, dacl);
+                }
                 stand_in(&tree);
+                if let Err(e) = take_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the take of the parent: {e:?}"));
+                }
+                if let Err(e) = seal_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the seal: {e:?}"));
+                }
                 fail_the_folders_dacl_write(written);
                 let took = take_existing_machine_folder(&tree.config());
                 if the_folders_dacl_write_fails().is_some() {
                     wrong.push(format!("{case}: the take never reached its DACL write"));
                 }
-                let said: &[&str] = if written {
-                    &["taking it for Administrators: Access is denied"]
-                } else {
-                    &[
-                        "Administrators own it now",
-                        "its permissions were not rewritten (Access is denied",
-                        "the machine config's save seals it",
-                    ]
-                };
-                match &took {
-                    Err(Untaken::Failed(why)) => {
+                println!("P3b3 folder {case}: {took:?}");
+                let printed = stop_command(RESET_COMMAND, &folder);
+                match (&took, answer) {
+                    (Err(Untaken::Stopped(why)), Ok(reason)) => {
+                        for words in [
+                            "Administrators own it now",
+                            "could not be rewritten (Access is denied",
+                            reason,
+                            "so the install stops",
+                            printed.as_str(),
+                            "then run Setup again",
+                        ] {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    (Err(Untaken::Failed(why)), Err(said)) => {
                         for words in said {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    (other, _) => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                // Not written, the entry for Guests is still there; written, it
+                // is gone.
+                let taken = sddl(&folder);
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) == written {
+                    wrong.push(format!("{case}: after the take: {taken}"));
+                }
+                if answer.is_ok() {
+                    let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                        .raw_arg(format!("/d /c {printed}"))
+                        .output()
+                        .expect("cmd runs");
+                    if !ran.status.success() {
+                        wrong.push(format!(
+                            "{case}: `{printed}` failed: {}",
+                            String::from_utf8_lossy(&ran.stdout).trim()
+                        ));
+                    }
+                    let reset = sddl(&folder);
+                    if !same_account(&owner(&reset), "BA") || names(&reset, GUESTS) {
+                        wrong.push(format!("{case}: after the reset: {reset}"));
+                    }
+                    if let Err(e) = take_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the take of the parent again: {e:?}"));
+                    }
+                    if let Err(e) = seal_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the seal again: {e:?}"));
+                    }
+                }
+                match on_from_the_take(&tree) {
+                    Ok(Ok(())) => {}
+                    other => wrong.push(format!("{case}: Setup going on: {other:?}")),
+                }
+                let sealed = sddl(&folder);
+                if !same_account(&owner(&sealed), "BA")
+                    || !protected(&sealed)
+                    || names(&sealed, GUESTS)
+                {
+                    wrong.push(format!("{case}: after the save: {sealed}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 — Setup's take of a parent Guests own whose protected
+        /// DACL keeps Administrators out, when the take's owner write succeeds
+        /// and its DACL write is refused, writing nothing: the parent as left
+        /// is judged as a start's check and the look before the token judge
+        /// it. Its DACL gives Guests full control and names neither
+        /// Administrators nor SYSTEM (`none`, which a start's check refuses),
+        /// or holds no entry at all (`empty`, which that check passes and the
+        /// look's open refuses). Each is a stop before the token, whose words
+        /// say that Administrators own the parent now, that its permissions
+        /// could not be rewritten, with the error, what refuses it, and the
+        /// command that resets it, then to run Setup again. Had Setup gone on,
+        /// the look would have stopped. The command, run as the words print
+        /// it, and Setup again then leave a tree a start's check passes. The
+        /// refusal is stood in for at the one call (`fail_the_parents_dacl_write`),
+        /// from a process that holds the rights that override a DACL disabled.
+        #[test]
+        fn a_take_of_a_parent_that_keeps_administrators_out_whose_dacl_write_fails_stops_and_its_reset_recovers()
+         {
+            use std::os::windows::process::CommandExt as _;
+            if !elevated_or_skip(
+                "a take of a parent that keeps Administrators out, its write refused",
+            ) {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let mut wrong = Vec::new();
+            for (case, dacl, reason) in [
+                (
+                    "none",
+                    "D:P(A;OICI;FA;;;BG)",
+                    "rename or replace what it holds",
+                ),
+                (
+                    "empty",
+                    "D:P",
+                    "this process may not open it to look at what it holds",
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let parent = program_data(root.path()).join("roomler");
+                std::fs::create_dir(&parent).unwrap();
+                assert!(
+                    icacls(&parent, &["/setowner", &format!("*{GUESTS}")]),
+                    "{case}"
+                );
+                set_dacl(&parent, dacl);
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                fail_the_parents_dacl_write(false);
+                let took = take_machine_parent(&tree.config());
+                if the_parents_dacl_write_fails().is_some() {
+                    wrong.push(format!("{case}: the take never reached its DACL write"));
+                }
+                println!("P3b3 parent {case}: {took:?}");
+                let printed = stop_command(RESET_COMMAND, &parent);
+                match &took {
+                    Err(Untaken::Stopped(why)) => {
+                        for words in [
+                            "Administrators own it now",
+                            "could not be rewritten (Access is denied",
+                            reason,
+                            "so the install stops",
+                            printed.as_str(),
+                            "then run Setup again",
+                        ] {
                             if !why.contains(words) {
                                 wrong.push(format!("{case}: the words lack {words:?}: {why}"));
                             }
@@ -11483,35 +11680,43 @@ tenant_id = "tid2"
                     }
                     other => wrong.push(format!("{case}: the take answered {other:?}")),
                 }
-                // Not written, the entry for Guests is still there; written, it
-                // is gone.
-                let kept = !written;
-                let taken = sddl(tree.folder());
-                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) != kept {
+                // Administrators own it, and its DACL is as found.
+                let taken = sddl(&parent);
+                if !same_account(&owner(&taken), "BA")
+                    || !protected(&taken)
+                    || names(&taken, GUESTS) != (case == "none")
+                {
                     wrong.push(format!("{case}: after the take: {taken}"));
                 }
-                let look = check_machine_folder_before_the_token(&tree.config());
-                if look.is_err() {
-                    wrong.push(format!("{case}: the look answered {look:?}"));
+                // Why: had Setup gone on, its look would have stopped.
+                match check_machine_folder_before_the_token(&tree.config()) {
+                    Err(Untaken::Stopped(_)) => {}
+                    other => wrong.push(format!("{case}: had Setup gone on, the look: {other:?}")),
                 }
-                if let Err(e) = take_machine_folder(&tree.config()) {
-                    wrong.push(format!("{case}: the take after the enroll: {e}"));
+                let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                    .raw_arg(format!("/d /c {printed}"))
+                    .output()
+                    .expect("cmd runs");
+                if !ran.status.success() {
+                    wrong.push(format!(
+                        "{case}: `{printed}` failed: {}",
+                        String::from_utf8_lossy(&ran.stdout).trim()
+                    ));
                 }
-                if let Err(e) = save_fresh(&tree.config(), &test_fixture()) {
-                    wrong.push(format!("{case}: the save after the enroll: {e:#}"));
-                    continue;
-                }
-                let sealed = sddl(tree.folder());
-                if !same_account(&owner(&sealed), "BA")
-                    || !protected(&sealed)
-                    || names(&sealed, GUESTS)
+                let reset = sddl(&parent);
+                if !same_account(&owner(&reset), "BA") || names(&reset, GUESTS) || protected(&reset)
                 {
-                    wrong.push(format!("{case}: after the save: {sealed}"));
+                    wrong.push(format!("{case}: after the reset: {reset}"));
                 }
-                let _host_tick = private_machine_config(&tree, Switches::ON);
-                let start = private_machine_config(&tree, Switches::ON);
-                if start != Ok(()) {
-                    wrong.push(format!("{case}: a start's check answered {start:?}"));
+                if let Err(e) = take_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the take again: {e:?}"));
+                }
+                if let Err(e) = seal_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the seal: {e:?}"));
+                }
+                match on_from_the_take(&tree) {
+                    Ok(Ok(())) => {}
+                    other => wrong.push(format!("{case}: Setup again: {other:?}")),
                 }
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
