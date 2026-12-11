@@ -5737,33 +5737,44 @@ fn make_machine_parent(parent: &std::path::Path) -> std::result::Result<(), Stri
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 ///
 /// FR-145 P3b-3 — a take that wrote the parent's owner but not its DACL,
-/// whoever owned the parent, where the machine tree's check at a start would
-/// refuse the parent as the take leaves it, or it cannot be read
-/// (`machine_tree::NotTaken::OwnerOnly`), is [`Untaken::Stopped`]:
-/// Administrators own the parent, so the look before the token passes it,
-/// but an account other than SYSTEM or Administrators may still rename or
-/// replace what it holds. Nothing before the token takes an inherited entry
-/// away (no seal follows a take that failed), and a start then refuses the
-/// parent. The words say what the check says, and what to do: reset its
-/// permissions, which derives what it inherits for Administrators, then run
-/// Setup again. Any other failure of the take is [`Untaken::Failed`].
+/// whoever owned the parent, where the parent as the take leaves it is
+/// refused, or cannot be read (`machine_tree::NotTaken::OwnerOnly`), is
+/// [`Untaken::Stopped`] ([`untaken_before_the_token`]): the machine tree's
+/// check at a start would refuse it, as an account other than SYSTEM or
+/// Administrators may still rename or replace what it holds, or the look
+/// before the token would be refused its open of it. Nothing before the
+/// token takes an inherited entry away (no seal follows a take that failed).
+/// Any other failure of the take is [`Untaken::Failed`].
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
-    use crate::machine_tree::NotTaken;
     let Some((tree, closed)) = machine_tree_for_a_take(path).map_err(Untaken::Stopped)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
-    crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(|e| match e {
+    crate::machine_tree::adopt_machine_parent_under(&tree, &closed)
+        .map_err(|e| untaken_before_the_token(e, tree.parent()))
+}
+
+/// FR-145 P3b-3 — Setup's answer for a take before the token of the entry at
+/// `at`, the parent or the machine folder, that did not finish. Where its
+/// DACL write failed after its owner write and the entry as left is refused
+/// (`machine_tree::NotTaken::OwnerOnly`), [`Untaken::Stopped`], in words that
+/// say what refuses it, that the install stops, and what to do: reset its
+/// permissions, which derives what it inherits for Administrators, then run
+/// Setup again. Otherwise [`Untaken::Failed`], a warning.
+#[cfg(windows)]
+fn untaken_before_the_token(e: crate::machine_tree::NotTaken, at: &std::path::Path) -> Untaken {
+    use crate::machine_tree::NotTaken;
+    match e {
         NotTaken::OwnerOnly(why) => Untaken::Stopped(format!(
             "{why}, so the install stops. From an elevated prompt, reset its permissions ({}), \
              then run Setup again.",
-            stop_command(RESET_COMMAND, tree.parent())
+            stop_command(RESET_COMMAND, at)
         )),
         NotTaken::Other(why) => Untaken::Failed(why),
-    })
+    }
 }
 
 /// rc.52, #4488 — Setup's seal of `%ProgramData%\roomler`, the folder two
@@ -5803,6 +5814,16 @@ pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Un
 /// nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`; the look that
 /// follows ([`check_machine_folder_before_the_token`]) stops at a machine
 /// folder such an account still owns.
+///
+/// A take that wrote the folder's owner but not its DACL, where the folder as
+/// the take leaves it is refused, or cannot be read
+/// (`machine_tree::NotTaken::OwnerOnly`), is [`Untaken::Stopped`]
+/// ([`untaken_before_the_token`]): the machine tree's check at a start would
+/// refuse it, as an account other than SYSTEM or Administrators may still
+/// change it, or the look before the token would be refused its open of it.
+/// The save after the enroll would seal it, but that is after the token.
+/// Any other failure of the take is [`Untaken::Failed`]: where the write
+/// changed nothing, its words say that the machine config's save seals it.
 #[cfg(windows)]
 pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
     let Some((tree, closed)) = machine_tree_for_a_take(path).map_err(Untaken::Stopped)? else {
@@ -5811,7 +5832,8 @@ pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Resu
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
-    crate::machine_tree::adopt_foreign_machine_folder_under(&tree, &closed).map_err(Untaken::Failed)
+    crate::machine_tree::adopt_foreign_machine_folder_under(&tree, &closed)
+        .map_err(|e| untaken_before_the_token(e, tree.folder()))
 }
 
 /// FR-145 P3b — what Setup finds at the parent and the machine folder for the
@@ -6428,8 +6450,9 @@ pub enum Untaken {
     /// other than an administrator still owns stands at the parent or at the
     /// machine folder (the text names it and why), or one of the first
     /// three at `%ProgramData%` itself (the text says what was found there),
-    /// or the parent's take wrote its owner but not its DACL (the text says
-    /// what to do): the writer stops before it spends anything.
+    /// or the take of the parent or of the machine folder wrote its owner but
+    /// not its DACL and the entry as left is refused (the text says what to
+    /// do): the writer stops before it spends anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),

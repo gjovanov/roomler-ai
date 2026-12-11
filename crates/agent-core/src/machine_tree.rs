@@ -1371,7 +1371,7 @@ pub(crate) fn adopt_machine_folder_under(
     tree: &MachineTree,
     closed: &Closed,
 ) -> Result<bool, String> {
-    adopt_machine_folder_unless(tree, closed, trusted)
+    adopt_machine_folder_unless(tree, closed, trusted).map_err(|e| e.to_string())
 }
 
 /// FR-145 P3b-3 — Setup's take of an existing machine folder before the
@@ -1380,12 +1380,15 @@ pub(crate) fn adopt_machine_folder_under(
 /// administrator of this computer ([`win::is_administrator`]), and for no
 /// other, so that this take is always the trust transition. A folder an
 /// administrator's own account owns is left to the take after the enroll. It
-/// makes nothing: `Ok(false)` when the folder is not there.
+/// makes nothing: `Ok(false)` when the folder is not there. Why it did not
+/// finish, as at the parent ([`NotTaken`]): [`NotTaken::OwnerOnly`] where its
+/// DACL write failed after its owner write and the folder as left is refused
+/// ([`adopt_machine_folder_unless`]).
 #[cfg(windows)]
 pub(crate) fn adopt_foreign_machine_folder_under(
     tree: &MachineTree,
     closed: &Closed,
-) -> Result<bool, String> {
+) -> Result<bool, NotTaken> {
     adopt_machine_folder_unless(tree, closed, win::is_administrator)
 }
 
@@ -1393,59 +1396,89 @@ pub(crate) fn adopt_foreign_machine_folder_under(
 /// holds for its owner as found.
 ///
 /// FR-145 P3b-3 — the owner and the DACL are two writes on the one handle,
-/// the owner first. A DACL write that fails after the owner's is told apart,
-/// as at the parent ([`adopt_machine_parent_under`]), by the DACL read through
-/// that handle before and after it. Unchanged (or unreadable), the words say
-/// that Administrators own the folder now and that its permissions were not
-/// rewritten, with the error, and that the machine config's save seals it: a
-/// warning, since that save seals a folder Administrators own, and the account
-/// that owned it then keeps no entry there. Changed, the DACL was written, and
-/// it is the save's to keep (`Closed::wrote`), as when the take finishes.
+/// the owner first. A DACL write that fails after the owner's is judged, as
+/// at the parent ([`adopt_machine_parent_under`]), by the folder as Setup
+/// leaves it before the token: its owner and DACL as read through that handle
+/// after the write, or, where the save's close holds the folder and the write
+/// changed nothing, that owner with the DACL the close writes back, as found.
+/// The write changed it where the DACL read through that handle before and
+/// after it differs: it is then the save's to keep (`Closed::wrote`), as when
+/// the take finishes. Where a start's check would refuse that folder
+/// ([`verdict`] with [`WRITE_LIKE`], as `check_folders` asks it), or the
+/// look before the token would be refused its open of it, or it cannot be
+/// read ([`as_left`]): [`NotTaken::OwnerOnly`], whose words say what refuses
+/// it. No credit is given for the save after the enroll, which seals the
+/// folder: until then, an entry the account that owned it holds is its way
+/// back in. Otherwise [`NotTaken::Other`], a warning: where the write changed
+/// nothing, its words say that Administrators own the folder now and that its
+/// permissions were not rewritten, with the error, and that the machine
+/// config's save seals it, and the account that owned it then keeps no entry
+/// there.
 #[cfg(windows)]
 fn adopt_machine_folder_unless(
     tree: &MachineTree,
     closed: &Closed,
     left: fn(&str) -> bool,
-) -> Result<bool, String> {
+) -> Result<bool, NotTaken> {
     let folder = tree.folder();
-    let Some(entry) = open_to_take(tree.program_data(), folder, win::Kind::Dir)? else {
+    let Some(entry) =
+        open_to_take(tree.program_data(), folder, win::Kind::Dir).map_err(NotTaken::Other)?
+    else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Folder) {
         Some(sd) => sd.clone(),
-        None => win::read_sd(&entry.file)
-            .map_err(|e| format!("{}: reading its security: {e}", folder.display()))?,
+        None => win::read_sd(&entry.file).map_err(|e| {
+            NotTaken::Other(format!("{}: reading its security: {e}", folder.display()))
+        })?,
     };
     if left(&sd.owner) {
         return Ok(false);
     }
     if !entry.writable {
-        return Err(format!(
+        return Err(NotTaken::Other(format!(
             "{} is not taken for Administrators: this process may not change its owner",
             folder.display()
-        ));
+        )));
     }
     let taking =
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", folder.display());
-    win::set_sd(&entry.file, true, None).map_err(taking)?;
+    win::set_sd(&entry.file, true, None).map_err(|e| NotTaken::Other(taking(e)))?;
     if !win::is_administrator(&sd.owner) {
         let before = win::read_sd(&entry.file).ok();
         if let Err(e) = write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected) {
-            let now = win::read_sd(&entry.file).ok();
+            let now = win::read_sd(&entry.file);
             let written = matches!(
                 (&before, &now),
-                (Some(before), Some(now)) if before.dacl != now.dacl || before.protected != now.protected
+                (Some(before), Ok(now)) if before.dacl != now.dacl || before.protected != now.protected
             );
             if written {
                 closed.wrote(Closes::Folder);
-                return Err(taking(e));
             }
-            return Err(format!(
-                "{}: Administrators own it now, but its permissions were not rewritten ({e}); \
-                 the machine config's save seals it, and then the account that owned it keeps \
-                 no entry there",
-                folder.display()
-            ));
+            // The folder as Setup leaves it before the token: as the write
+            // left it, or, where the save's close holds it and the write
+            // changed nothing, with the DACL the close writes back, as found.
+            // The close writes no owner: the take's, Administrators, stays.
+            let left = now.map(|now| match closed.found(Closes::Folder) {
+                Some(found) if !written => Sd {
+                    protected: found.protected,
+                    dacl: found.dacl.clone(),
+                    ..now
+                },
+                _ => now,
+            });
+            let what = folder.display().to_string();
+            return Err(judged_as_left(&what, e, left, WRITE_LIKE, |e| {
+                if written {
+                    taking(e)
+                } else {
+                    format!(
+                        "{what}: Administrators own it now, but its permissions were not \
+                         rewritten ({e}); the machine config's save seals it, and then the \
+                         account that owned it keeps no entry there"
+                    )
+                }
+            }));
         }
         closed.wrote(Closes::Folder);
     }
@@ -1499,22 +1532,26 @@ pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
     adopt_machine_parent_under(tree, &Closed::nothing()).map_err(|e| e.to_string())
 }
 
-/// FR-145 P3b-3 — why a take of the parent ([`adopt_machine_parent_under`])
-/// did not finish. Its text names the parent and why.
+/// FR-145 P3b-3 — why a take of the parent ([`adopt_machine_parent_under`]),
+/// or Setup's take of the machine folder before the token
+/// ([`adopt_foreign_machine_folder_under`]), did not finish. Its text names
+/// the entry and why.
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
-    /// Administrators own the parent, but the DACL write that follows the
-    /// owner's failed, and the machine tree's check at a start would refuse
-    /// the parent as the take leaves it (or it could not be read again): an
-    /// account other than SYSTEM or Administrators may still rename or
-    /// replace what it holds, through an entry nothing before the token takes
-    /// away. Its text says what the check says.
+    /// Administrators own the entry, but the DACL write that follows the
+    /// owner's failed, and the entry as the take leaves it is refused
+    /// ([`as_left`]), or could not be read again: the machine tree's check at
+    /// a start would refuse it, as an account other than SYSTEM or
+    /// Administrators may still change it (the machine folder) or rename or
+    /// replace what it holds (the parent), through an entry nothing before
+    /// the token takes away; or the look before the token would be refused
+    /// its open of it. Its text says what refuses it.
     OwnerOnly(String),
     /// Anything else: nothing was written; or the DACL write failed, and the
-    /// check would pass the parent as the take leaves it. A DACL written
+    /// entry as the take leaves it is refused by neither. A DACL written
     /// although its write answered an error (as when only a hand-down below
-    /// the parent failed) leaves the parent as a take that finished leaves it.
+    /// the entry failed) leaves it as a take that finished leaves it.
     Other(String),
 }
 
@@ -1524,6 +1561,62 @@ impl std::fmt::Display for NotTaken {
         match self {
             Self::OwnerOnly(why) | Self::Other(why) => f.write_str(why),
         }
+    }
+}
+
+/// FR-145 P3b-3 — the one judge of the parent ([`adopt_machine_parent_under`],
+/// `counts` [`SWAP`]) and of the machine folder
+/// ([`adopt_machine_folder_unless`], [`WRITE_LIKE`]) as a take whose DACL
+/// write failed after its owner write leaves them before the token (`left`),
+/// asked in this order:
+/// - would a start's check refuse it ([`verdict`] with those counts, as
+///   `check_folders` asks it);
+/// - would the look before the token be refused its open of it, judged against
+///   `left` itself ([`held::the_look_may_open`]).
+///
+/// `Err` gives the first refusal, or that the open could not be judged, in
+/// words that follow the take's own.
+#[cfg(windows)]
+fn as_left(left: &Sd, counts: u32, what: &str) -> Result<(), String> {
+    verdict(left, counts, what).map_err(|refused| {
+        format!("as they stand Roomler would refuse to start with it ({refused})")
+    })?;
+    match held::the_look_may_open(left) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            Err("as they stand this process may not open it to look at what it holds".to_string())
+        }
+        Err(e) => Err(format!(
+            "whether this process may open it as they stand could not be judged ({e})"
+        )),
+    }
+}
+
+/// FR-145 P3b-3 — a take whose DACL write failed (`e`) after its owner write,
+/// at `what`, judged by [`as_left`] on the entry as it is left (`left`, as
+/// read again, or the error of that read): [`NotTaken::OwnerOnly`], in words
+/// that say what refuses it, where it is refused or cannot be read;
+/// otherwise [`NotTaken::Other`], with the warning `warned` gives for `e`.
+#[cfg(windows)]
+fn judged_as_left(
+    what: &str,
+    e: std::io::Error,
+    left: std::io::Result<Sd>,
+    counts: u32,
+    warned: impl FnOnce(std::io::Error) -> String,
+) -> NotTaken {
+    match left {
+        Ok(left) => match as_left(&left, counts, what) {
+            Ok(()) => NotTaken::Other(warned(e)),
+            Err(why) => NotTaken::OwnerOnly(format!(
+                "{what}: Administrators own it now, but its permissions could not be rewritten \
+                 ({e}), and {why}"
+            )),
+        },
+        Err(read) => NotTaken::OwnerOnly(format!(
+            "{what}: Administrators own it now, but its permissions could not be rewritten \
+             ({e}), nor read again ({read}): Roomler may refuse to start with it"
+        )),
     }
 }
 
@@ -1542,10 +1635,11 @@ impl std::fmt::Display for NotTaken {
 /// close holds the parent and the write changed nothing, that owner with the
 /// DACL the close writes back, as found. Where the machine tree's check at a
 /// start would refuse that parent ([`verdict`] with [`SWAP`], as
-/// `check_folders` asks it), or it cannot be read: [`NotTaken::OwnerOnly`],
-/// whose words say what the check says of it. Otherwise [`NotTaken::Other`],
-/// a warning. A DACL the write changed is the save's to keep
-/// (`Closed::wrote`), as when the take finishes.
+/// `check_folders` asks it), or the look before the token would be refused
+/// its open of it, or it cannot be read ([`as_left`]):
+/// [`NotTaken::OwnerOnly`], whose words say what refuses it. Otherwise
+/// [`NotTaken::Other`], a warning. A DACL the write changed is the save's to
+/// keep (`Closed::wrote`), as when the take finishes.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_parent_under(
     tree: &MachineTree,
@@ -1611,20 +1705,7 @@ pub(crate) fn adopt_machine_parent_under(
             _ => now,
         });
         let what = parent.display().to_string();
-        return Err(match left {
-            Ok(left) => match verdict(&left, SWAP, &what) {
-                Ok(()) => NotTaken::Other(taking(e)),
-                Err(refused) => NotTaken::OwnerOnly(format!(
-                    "{what}: Administrators own it now, but its permissions could not be \
-                     rewritten ({e}), and as they stand Roomler would refuse to start with it \
-                     ({refused})"
-                )),
-            },
-            Err(read) => NotTaken::OwnerOnly(format!(
-                "{what}: Administrators own it now, but its permissions could not be rewritten \
-                 ({e}), nor read again ({read}): Roomler may refuse to start with it"
-            )),
-        });
+        return Err(judged_as_left(&what, e, left, SWAP, taking));
     }
     closed.wrote(Closes::Parent);
     Ok(true)
@@ -2601,7 +2682,7 @@ mod win {
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
 
-    use super::{ACE_ALLOW, ACE_DENY, Ace, Sd};
+    use super::{ACE_ALLOW, ACE_DENY, Ace, INHERIT_ONLY, Sd, map_generic};
 
     const WRITE_DAC: u32 = 0x4_0000;
     const WRITE_OWNER: u32 = 0x8_0000;
@@ -3093,6 +3174,29 @@ mod win {
             // SAFETY: the one descriptor ConvertStringSecurityDescriptor… made.
             unsafe { LocalFree(self.0 as _) };
         }
+    }
+
+    /// FR-145 P3b-3 — a descriptor for an access check of an entry whose
+    /// owner is `owner` and whose DACL is `aces` (`held::the_look_may_open`):
+    /// that owner, the same SID as its group (the check needs one, and reads
+    /// none for a file), and, in their order, the DACL's allows and denies
+    /// that apply to the entry itself, each with its generic rights mapped to
+    /// the file rights they stand for ([`super::map_generic`]). An
+    /// inherit-only entry is left out: it does not apply to the entry. An
+    /// entry of any other kind is an `Err`.
+    pub(super) fn descriptor_of(
+        owner: &str,
+        protected: bool,
+        aces: &[Ace],
+    ) -> std::io::Result<Descriptor> {
+        let mut sddl = format!("O:{owner}G:{owner}D:{}", if protected { "P" } else { "" });
+        for ace in aces.iter().filter(|ace| ace.flags & INHERIT_ONLY == 0) {
+            sddl.push_str(&ace_sddl(&Ace {
+                mask: map_generic(ace.mask),
+                ..ace.clone()
+            })?);
+        }
+        Descriptor::from_sddl(&sddl)
     }
 
     /// One explicit ACE in SDDL. An inherited ACE is never written: the

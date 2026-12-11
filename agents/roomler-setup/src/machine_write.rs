@@ -489,10 +489,10 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// folder could not be closed while the save judges what it holds
 /// (`config::Untaken::Stopped`): the install stops there, before the enroll
 /// spends the token, saying so. So does (FR-145 P3b-3) a take that wrote the
-/// parent's owner but not its DACL, where the machine tree's check at a start
-/// would refuse the parent as the take leaves it: the look below judges the
-/// owner alone. The words say what the check says, and how to reset the
-/// parent's permissions.
+/// parent's owner but not its DACL, where the parent as the take leaves it is
+/// refused: the machine tree's check at a start would refuse it, or the look
+/// below would be refused its open of it. The words say what refuses it, and
+/// how to reset the parent's permissions.
 ///
 /// FR-145 P3b-3 — then an existing machine folder that an account other than
 /// an administrator owns is taken for Administrators
@@ -500,7 +500,10 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// account holds no right in it while the enroll runs; a take that fails is a
 /// warning, and one that wrote the folder's owner but not its DACL says so: the
 /// save after the enroll seals that folder, and that account then keeps no
-/// entry there. Last, whatever the takes and the seal answered, Setup looks at the
+/// entry there. Such a take stops the install instead, as at the parent, where
+/// the folder as it leaves it is refused: an entry that account still holds
+/// is its way back in until that save, after the token. The look below then
+/// does not run. Last, whatever the takes and the seal answered, Setup looks at the
 /// parent and the machine folder (`config::check_machine_folder_before_the_token`,
 /// which makes nothing): Setup spends the enrollment token only on a machine
 /// tree its save will accept. A link, an entry that is not a folder, or one

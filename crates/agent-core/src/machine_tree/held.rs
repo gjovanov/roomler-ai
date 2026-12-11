@@ -79,10 +79,11 @@ use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, HANDLE, LUID, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetTokenInformation, ImpersonateSelf,
-    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
-    SecurityImpersonation, SetKernelObjectSecurity, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
+    AccessCheck, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING,
+    GetTokenInformation, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SecurityIdentification, SecurityImpersonation,
+    SetKernelObjectSecurity, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
     TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_TYPE, TokenImpersonation, TokenType,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -153,8 +154,13 @@ const ERROR_NOT_ALL_ASSIGNED: i32 = 1300;
 /// `GetCurrentThread`'s pseudo-handle: the calling thread.
 const CURRENT_THREAD: HANDLE = -2isize as HANDLE;
 
-// FR-145 P3b-3 — the take's thread token ([`restoring`]): `OpenThreadToken`,
-// with windows-sys's own signature, which declares it in
+/// `GetCurrentProcess`'s pseudo-handle: this process.
+const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
+
+// FR-145 P3b-3 — the take's thread token ([`restoring`]): `OpenThreadToken`;
+// and this process's token, for the look's check of an entry as a take
+// leaves it ([`the_look_may_open`]): `OpenProcessToken`. Each with
+// windows-sys's own signature, which declares both in
 // `Win32_System_Threading`, a feature this crate's own build leaves out.
 // advapi32 is a KnownDLL, which every process of the daemon and of Setup
 // already imports.
@@ -166,6 +172,7 @@ unsafe extern "system" {
         open_as_self: BOOL,
         token: *mut HANDLE,
     ) -> BOOL;
+    fn OpenProcessToken(process: HANDLE, access: TOKEN_ACCESS_MASK, token: *mut HANDLE) -> BOOL;
 }
 
 // ─── the public shapes ────────────────────────────────────────────────────
@@ -1520,6 +1527,84 @@ fn restore_on_this_thread() -> std::io::Result<()> {
     // SAFETY: the handle OpenThreadToken gave, closed once.
     unsafe { CloseHandle(token) };
     said
+}
+
+/// FR-145 P3b-3 — whether the look before the token
+/// (`config::check_machine_folder_before_the_token`, through
+/// [`HeldPath::machine_owned_if_there`]) would be granted its open of an
+/// entry whose owner and DACL are `sd`: it opens each of the parent and the
+/// machine folder below the folder above it, with [`FOLDER`] and no backup
+/// intent, so the rights that override a DACL play no part. Asked of `sd`
+/// itself, with this process's own token (`AccessCheck`), never by an open:
+/// `sd` may be a state that the save's close has yet to write back.
+///
+/// `READ_ATTRIBUTES` is not asked: the system grants it to whoever may list
+/// the folder above, which the look holds open to list before it opens the
+/// entry. Only the allows and denies that apply to the entry itself count, in
+/// their order, each with its generic rights mapped to the file rights they
+/// stand for (`win::descriptor_of`); the owner's own rights count as the
+/// system counts them. A NULL DACL grants everything. An entry of any other
+/// kind is an `Err`, which a start's check refuses first (`verdict`).
+pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
+    const ASKED: u32 = FOLDER & !READ_ATTRIBUTES;
+    // The file rights each generic right stands for.
+    const FILE_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
+        GenericRead: 0x0012_0089,
+        GenericWrite: 0x0012_0116,
+        GenericExecute: 0x0012_00a0,
+        GenericAll: 0x001f_01ff,
+    };
+    let Some(aces) = &sd.dacl else {
+        return Ok(true);
+    };
+    let descriptor = win::descriptor_of(&sd.owner, sd.protected, aces)?;
+    let mut process: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's pseudo-handle; `process` is written on success
+    // and closed below.
+    if unsafe { OpenProcessToken(CURRENT_PROCESS, TOKEN_DUPLICATE | TOKEN_QUERY, &mut process) }
+        == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process token, opened for TOKEN_DUPLICATE; `token`, an
+    // impersonation token at the identification level, as the check needs
+    // one, is written on success and closed below.
+    let duplicated = unsafe { DuplicateToken(process, SecurityIdentification, &mut token) };
+    // Read before CloseHandle, which may set it again.
+    let error = std::io::Error::last_os_error();
+    // SAFETY: the handle OpenProcessToken gave, closed once.
+    unsafe { CloseHandle(process) };
+    if duplicated == 0 {
+        return Err(error);
+    }
+    // Room for the privileges a check may use: none of those asked needs one.
+    let mut privileges = [0u64; 16];
+    let mut length = std::mem::size_of_val(&privileges) as u32;
+    let mut granted = 0u32;
+    let mut status: BOOL = 0;
+    // SAFETY: a descriptor the system made from SDDL, with an owner and a
+    // group; a token from DuplicateToken, which holds TOKEN_QUERY; `length`
+    // bytes of 8-aligned room; and the answers to write.
+    let checked = unsafe {
+        AccessCheck(
+            descriptor.0,
+            token,
+            ASKED,
+            &FILE_MAPPING,
+            privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+            &mut length,
+            &mut granted,
+            &mut status,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: the handle DuplicateToken gave, closed once.
+    unsafe { CloseHandle(token) };
+    if checked == 0 {
+        return Err(error);
+    }
+    Ok(status != 0 && granted & ASKED == ASKED)
 }
 
 #[cfg(test)]
