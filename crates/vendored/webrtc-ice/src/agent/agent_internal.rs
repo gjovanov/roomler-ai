@@ -1559,3 +1559,9 @@ impl AgentInternal {
         }
     }
 }
+
+// VENDOR PATCH (#4945): the cells of a local candidate's reader, `recv_loop`.
+// A child of this module, so they drive the reader itself.
+#[cfg(test)]
+#[path = "agent_reader_test.rs"]
+mod agent_reader_test;
