@@ -469,9 +469,9 @@ them.
 - GitHub's Windows runners set `TEMP` to an 8.3 short path, so T4's control pins the `GetLongPathNameW` compare;
   without it every tempdir-based case would fail in CI.
 - ⚠️ `roomler-node-core`'s Windows cases run elevated in one step only, filtered to `machine_tree::tests` and three
-  others (`.github/workflows/ci.yml:2297-2299`; `ROOMLERD_TEST_REQUIRE_ELEVATED` job-wide at `:2240`). P1 adds
+  others (`.github/workflows/ci.yml:2411-2413`; `ROOMLERD_TEST_REQUIRE_ELEVATED` job-wide at `:2337`). P1 adds
   `machine_tree::held::tests` and `crash_recorder::tests` to that filter, or the new cases never run on Windows.
-  The `install_cleanup` cases run in the daemon's whole `--lib` step (`ci.yml:2164-2175`).
+  The `install_cleanup` cases run in the daemon's whole `--lib` step (`ci.yml:2249-2260`).
 
 | # | Test | Where | What it holds | Elevated | RED at the seam |
 |---|---|---|---|---|---|
@@ -508,7 +508,7 @@ the review's fix round: each failed on `41b7411f1`, the PR's head before that ro
 that head already did. They are unit tests with P3a's stand-ins: a folder another account owns, made in a
 temporary tree. T22–T26 and T44–T46 run in the elevated node-core step of the Windows recorder job, T27–T28 in the
 daemon's whole `--lib` step, T29–T31 in that job's step for the recording folder, and T40–T43 in the setup wizard's
-Windows step (`.github/workflows/ci.yml:2002`). Each of them but T46 requires elevation.
+Windows step (`.github/workflows/ci.yml:2086`). Each of them but T46 requires elevation.
 
 | # | Test | Where | What it holds |
 |---|---|---|---|
@@ -534,8 +534,8 @@ P3b-2's: T32–T36 each fail at one of its PR's two seam commits, with every sit
 T33–T36 at the second), and T37–T39 are the gate's own. T47–T50 came with the fixes after them, each failing on the
 commit before its fix, and T51–T55 pin what P3b does at the keep-aside and at the look before the token. T32,
 T34–T36 and T48 run in the daemon's whole `--lib` step of the Windows agent unit tests
-(`.github/workflows/ci.yml:2164`), T33, T47 and T50–T53 in the elevated node-core step of the Windows recorder job
-(`:2297-2299`), T49, T54 and T55 in the setup wizard's Windows step (`:2002`), and T37–T39 in the Linux unit lane's
+(`.github/workflows/ci.yml:2249`), T33, T47 and T50–T53 in the elevated node-core step of the Windows recorder job
+(`:2411-2413`), T49, T54 and T55 in the setup wizard's Windows step (`:2086`), and T37–T39 in the Linux unit lane's
 node-core step (`:580`) and in that recorder step. T32–T35 and T49–T55 require elevation, T33–T35 in a child as
 P2's site tests run; T36–T39, T47 and T48 need none. P2's `only_a_role_process_with_the_switch_on_holds_its_log_folder`
 now turns the switch off by its alias, as T47 and T48 do, so it holds the service log's WARN. The gate is also shown
@@ -604,7 +604,7 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
 
 | phase | what | kill switch | status |
 |---|---|---|---|
-| P1 | the seam commit with T11–T15 failing; `machine_tree::held` with T1–T10; the crash records (create, write, rename, quarantine, reads, the uploader's deletes); the clean-up's per-Machine arm, per-user arm and vacated-folder sweep on `HeldPath`; the per-user arm's profile by SID; #3743's readers (D6); the CI filter (`ci.yml:2299`) | `ROOMLERD_MACHINE_TREE_HELD=0`: the crash recorder writes as today, with a WARN. None for the clean-up | merged: [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) |
+| P1 | the seam commit with T11–T15 failing; `machine_tree::held` with T1–T10; the crash records (create, write, rename, quarantine, reads, the uploader's deletes); the clean-up's per-Machine arm, per-user arm and vacated-folder sweep on `HeldPath`; the per-user arm's profile by SID; #3743's readers (D6); the CI filter (`ci.yml:2413`) | `ROOMLERD_MACHINE_TREE_HELD=0`: the crash recorder writes as today, with a WARN. None for the clean-up | merged: [#3758](https://github.com/gjovanov/roomler-ai/pull/3758) |
 | P2 | service logs: `HeldRollingWriter` and every other `service-logs` writer (the prune, the panic and stderr files, the caps cache, the install outcome, the wedged MSI log, the update marker) | the same switch: `RollingFileAppender` and today's writers | merged: [#4493](https://github.com/gjovanov/roomler-ai/pull/4493) (2026-11-27). The crash recorder's SYSTEM-worker arm and the verdicts ledger keep P1's own walk |
 | P3a | the writers: the attempt record, the machine attention file, the launch marker, the presence lock and its reader (D4), the machine config's saves (the config, its `.prev`, the copy of a config that does not load); the opens of the repair, the adoption, Setup's seal of the parent and a save's close, onto a walk from the base. Each writer of the machine folder or its parent holds it with `HeldPath::machine_owned`, which refuses a parent or machine folder an account other than an administrator owns before anything changes | the same switch: each site's write by path, with one WARN per site | merged: [#4872](https://github.com/gjovanov/roomler-ai/pull/4872) (2026-12-05) |
 | P3b-1 | the last writers: a save's close and its rename, the restart record, the unattended `recordings` folder, Setup's probe, the take's and the seal's makes, and Setup's look at the machine folder before the token; D7's retirement of the segment move; their tests, red at a seam commit, and the review's, red on the head before its fix round; its PR lists every write left by path, with why | the same switch: each site's write by path, with one WARN per site. None for D7's retirement | merged: [#4883](https://github.com/gjovanov/roomler-ai/pull/4883) (2026-12-06) |
