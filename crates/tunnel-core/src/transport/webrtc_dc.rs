@@ -523,4 +523,128 @@ mod tests {
         assert!(peer.dc(0).is_some());
         assert!(peer.dc(POOL_SIZE - 1).is_some());
     }
+
+    /// #4947 — the addresses webrtc-ice gathers host candidates on, as it
+    /// reads them on Windows. webrtc-util 0.10.0 builds each IPv6 address of
+    /// the OS's list from `in6_addr` read as eight native-endian 16-bit
+    /// groups (`src/ifaces/ffi/windows/mod.rs:267`), so on Windows every
+    /// group came out byte-reversed; the fork's `local_interfaces` puts each
+    /// back, and gathers no link-local address
+    /// (`crates/vendored/webrtc-ice/src/util/mod.rs`). Nothing here binds.
+    #[cfg(windows)]
+    mod windows_host_addresses {
+        use std::collections::HashSet;
+        use std::net::{IpAddr, SocketAddr};
+        use std::sync::Arc;
+
+        use webrtc::ice::agent::agent_config::IpFilterFn;
+        use webrtc::ice::network_type::NetworkType;
+        use webrtc::ice::util::local_interfaces;
+        use webrtc::util::vnet::interface::Interface;
+        use webrtc::util::vnet::net::Net;
+
+        const BOTH: [NetworkType; 2] = [NetworkType::Udp4, NetworkType::Udp6];
+
+        fn ip(s: &str) -> IpAddr {
+            s.parse().expect("an address")
+        }
+
+        fn link_local_or_reversed(a: &IpAddr) -> bool {
+            matches!(a, IpAddr::V6(v6)
+                if v6.segments()[0] & 0xffc0 == 0xfe80 || v6.segments()[0] == 0x80fe)
+        }
+
+        /// Every check that does not hold, by name: one run shows them all.
+        fn failed<const N: usize>(checks: [(bool, &'static str); N]) -> Vec<&'static str> {
+            checks
+                .into_iter()
+                .filter(|(held, _)| !held)
+                .map(|(_, what)| what)
+                .collect()
+        }
+
+        /// The loopback pseudo-interface holds `::1` on every Windows host, so
+        /// its bytes are known. Listed reversed it read `::100`, which is not
+        /// loopback: the loopback rule let it through to a bind that failed
+        /// with 10049 (WSAEADDRNOTAVAIL), as did every other IPv6 address,
+        /// a link-local `fe80::…` listed as `80fe::…` among them.
+        #[tokio::test]
+        async fn the_os_list_holds_each_ipv6_address_as_the_host_does() {
+            let net = Arc::new(Net::new(None));
+            let with = local_interfaces(&net, &None, &None, &BOTH, true).await;
+            let without = local_interfaces(&net, &None, &None, &BOTH, false).await;
+            let failed = failed([
+                (
+                    with.contains(&ip("::1")),
+                    "the IPv6 loopback is listed as ::1",
+                ),
+                (
+                    !with.contains(&ip("::100")),
+                    "nothing is listed byte-reversed: ::1 as ::100",
+                ),
+                (
+                    with.contains(&ip("127.0.0.1")),
+                    "the IPv4 loopback is listed as before",
+                ),
+                (
+                    !without.iter().any(|a| a.is_loopback() || *a == ip("::100")),
+                    "the loopback rule judges the address the host holds",
+                ),
+                (
+                    !without.iter().any(link_local_or_reversed),
+                    "no link-local address is gathered, in either byte order",
+                ),
+            ]);
+            assert!(
+                failed.is_empty(),
+                "{failed:#?}\nwith loopback: {with:?}\nwithout: {without:?}"
+            );
+        }
+
+        /// The overlay's own ULA, listed the way webrtc-util hands a Windows
+        /// interface's addresses over, reaches the gather's address filter in
+        /// its real form, so the footprint keeps it out. That is the rule a
+        /// session's filter applies to an IPv6 address (`RcOverlay::keeps_local`
+        /// reads `overlay_footprint::is_overlay_addr_now`). Every other address
+        /// comes back as the host holds it, and with no filter, as a device
+        /// that lets remote desktop ride the overlay has, so does the ULA.
+        #[tokio::test]
+        async fn the_overlay_ula_stays_out_of_the_host_addresses() {
+            // Each as the OS's list hands it over, every group byte-reversed.
+            let listed = [
+                "72fd:6f6f:6c6d::4164:2204", // the overlay's fd72:6f6f:6d6c::6441:422
+                "fd::100",                   // a home router's ULA, fd00::1
+                "120:b80d::700",             // a global address, 2001:db8::7
+            ];
+            let addrs = listed
+                .iter()
+                .map(|a| Interface::convert(SocketAddr::new(ip(a), 0), None).expect("a /128"))
+                .collect();
+            let net = Arc::new(Net::Ifs(vec![Interface::new(String::new(), addrs)]));
+
+            let off_the_mesh: IpFilterFn =
+                Box::new(|a| !crate::overlay_footprint::is_overlay_addr_now(a));
+            let got = local_interfaces(&net, &None, &Some(off_the_mesh), &BOTH, false).await;
+            let unfiltered = local_interfaces(&net, &None, &None, &BOTH, false).await;
+            let ula = ip("fd72:6f6f:6d6c::6441:422");
+            let failed = failed([
+                (
+                    !got.contains(&ula) && !got.contains(&ip(listed[0])),
+                    "the overlay's ULA is filtered out, in either byte order",
+                ),
+                (
+                    got == HashSet::from([ip("fd00::1"), ip("2001:db8::7")]),
+                    "every other address comes back as the host holds it",
+                ),
+                (
+                    unfiltered.contains(&ula),
+                    "with no filter the ULA comes back as the host holds it",
+                ),
+            ]);
+            assert!(
+                failed.is_empty(),
+                "{failed:#?}\nfiltered: {got:?}\nunfiltered: {unfiltered:?}"
+            );
+        }
+    }
 }
