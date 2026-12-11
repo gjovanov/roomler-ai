@@ -2460,7 +2460,7 @@ policies decide, and the destination (`FlowSession`, `flows.rs:91`). It leaves t
 table when its exit refuses it, when either side closes it, and when its session ends
 on this pod (`remove`, `end_session`, `flows.rs:299`, `:317`). Each re-check first
 drops the flows of a session this pod holds no part of: not its origin's reply path,
-not in its exit's set of sessions and not kept (`recheck_here`, `flows.rs:1030`). The
+not in its exit's set of sessions and not kept (`recheck_here`, `flows.rs:1036`). The
 table holds at most 4096 flows of one session (`MAX_FLOWS_PER_SESSION`,
 `crates/tunnel-core/src/live_flows.rs:36`) and 262,144 in all (`MAX_FLOWS_PER_POD`,
 `flows.rs:80`). A flow past either bound is admitted as the gate decided and is not
@@ -2523,7 +2523,7 @@ The device ends the flow when the frame arrives.
 1. `rc:tunnel.tcp.end` or `rc:tunnel.udp.end` `{session_id, flow_id}`
    (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3679`,
    `:3688`) is sent to the flow's exit, and to its origin when the origin is another
-   device, each through its connection to this pod.
+   device, each through its connection, to this pod or to another (below).
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
    `crates/remote_control/src/models.rs:1309`), read at registration and at each caps
@@ -2531,8 +2531,8 @@ The device ends the flow when the frame arrives.
    equality. A connection without the verb is sent nothing, with a DEBUG line, and the
    flow goes on there.
 3. Once per connection: the send and the connection's memory of it are one step under
-   the hub entry's lock. A flow whose send failed, or whose device is not connected to
-   this pod, is sent at the next pass, and a device's next connection is told again.
+   the hub entry's lock. A flow whose send failed, or whose device is connected to no
+   pod, is sent at the next pass, and a device's next connection is told again.
    The memory holds 4096 flows a connection, the oldest forgotten first
    (`TOLD_PER_CONNECTION`, `hub/access.rs:331`); a flow told again ends nothing more.
 4. A tunnel client is sent nothing: its exit ends the flow, and the client's end of it
@@ -2554,6 +2554,51 @@ sequenceDiagram
     X-->>C: the flow's end on the data path
     X->>P: rc:tunnel.tcp.closed / rc:tunnel.udp.closed, server_terminated
     Note over P: the flow leaves the table
+```
+
+**A device connected to another pod (D11).** With R3's grace on
+(`rc.tunnel_grace_secs` above 0; it is 0 by default), an exit whose control socket
+comes back on another pod within the grace keeps its sessions, and the pod that
+admitted their flows keeps their records, while the exit's socket is on the other pod.
+A device origin can be connected to another pod too. So a pass tells each device on
+whichever pod holds its socket: after its own tells, it reads the presence records of
+the devices not connected to this pod, in one read, and asks the pod each record names
+on the `PodBus` class `net.flow_end` (`ask_away`, `FLOW_END`,
+`crates/modules/network/src/flows/other_pods.rs:397`, `:54`):
+
+- one ask a device and a pass, naming each flow the device is to be told, at most 1024
+  an ask (`MAX_FLOWS_PER_ASK`, `:57`), at most 16 asks at once (`MAX_ASKS_IN_FLIGHT`,
+  `:60`), each within the bus's 2 s deadline;
+- the asked pod decides nothing: it tells the device each flow through its own hub,
+  once per connection and only for the org the ask names, and answers what each tell
+  did (`answer_ask`, `:225`, answering from the module's init, `wire`, `:250`); with
+  `rc.device_access_ends` off there, it tells nothing;
+- the asking pod counts each end sent there as one sent here, and writes the flow's
+  `rc access ended` line the first time the flow is told, whichever pod told it
+  (`first_end`, `flows.rs:1000`);
+- a device with no record, or a record naming the asking pod, is asked for nowhere,
+  and the next pass tells it where it is connected then;
+- records that cannot be read, and each pod that does not answer, are one WARN a pass
+  with `alert = rc_access_unreached`; a pod that did not answer is asked no more in
+  that pass, and the next pass asks again.
+
+The record stays on the pod that admitted the flow until a close or the session's end
+takes it out, so a later pass asks again and is answered that the connection was told
+already.
+
+```mermaid
+sequenceDiagram
+    participant P as Pod that admitted the flow
+    participant R as Redis
+    participant Q as Pod that holds the exit's socket
+    participant X as Exit device
+    Note over P: a pass refuses the flow, and the exit is not connected here
+    P->>R: MGET the presence records of the devices not connected to P
+    R-->>P: the exit's record names Q
+    P->>Q: PodBus net.flow_end {tenant_id, agent_id, flows}
+    Q->>X: rc:tunnel.tcp.end / rc:tunnel.udp.end, once per connection
+    Q-->>P: told, for each flow: sent, already_told, no_verb, away, failed or off
+    Note over P: each end sent is counted, and the flow's line written once
 ```
 
 **On the device** (the arm, `agents/roomlerd/src/signaling.rs:7815`; `end_tunnel_flow`,
@@ -2603,15 +2648,15 @@ verb answers a claim it settles, and a repeated answer, with `rc:tunnel.flows
 not ended, each with its flow id, protocol and destination, at most 4096
 (`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8288`; `ClientMsg::TunnelFlows`,
 `crates/remote_control/src/signaling.rs:1983`). The server takes the report only to end
-flows (`take_report`, `crates/modules/network/src/flows.rs:1107`, from the device
+flows (`take_report`, `crates/modules/network/src/flows.rs:1113`, from the device
 socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 
 - it is read only from the session's exit, a device of the session's org, for a
   session kept live on this pod; any other report is dropped, with a DEBUG line;
 - its flows are recorded under the kept session's own origin, owner and org, never the
   report's, TCP and UDP only, at most 4096 (`report_session`, `record_report`,
-  `flows.rs:1148`, `:1167`); a row whose host is longer than 255 bytes is dropped and
-  counted before anything is recorded (`report_rows`, `:1069`);
+  `flows.rs:1154`, `:1173`); a row whose host is longer than 255 bytes is dropped and
+  counted before anything is recorded (`report_rows`, `:1075`);
 - nothing is admitted or sent on its word: the next pass whose scope holds the flows
   decides them through the gate, the pod's re-check at the latest;
 - with `rc.device_access_ends` off, nothing is read.
@@ -2620,23 +2665,26 @@ A server that does not know the tag ignores the frame and keeps the connection
 (`crates/modules/fleet/src/socket.rs:1187`).
 
 **The lines and the switch.** Each pod writes one INFO line per recorded flow, the
-first time it sends that flow's end, `rc access ended`, with `user`, `agent` (the exit),
-`session`, `flow`, `proto`, `dst`, `cause` and `why` (`ended`,
+first time it has that flow's end sent, through its own hub or another pod's,
+`rc access ended`, with `user`, `agent` (the exit), `session`, `flow`, `proto`, `dst`,
+`cause` and `why` (`ended`,
 `crates/modules/fleet/src/access.rs:116`). `rc.device_access_ends` (default `true`) is
 the kill switch: off, no flow is recorded and none is ended. Who a new forward admits
 does not depend on it.
 
 | Test | What it locks |
 |---|---|
+| `access_ends_on_devices_tests::an_exit_back_on_another_pod_within_the_grace_is_sent_the_end` (`crates/tests/src/access_ends_on_devices_tests.rs:559`) | with R3's grace on, a tunnel client's flow through an exit whose control socket came back on the other pod within the grace: the pod that admitted the flow keeps its session and its record, and at a removal it has the exit sent the flow's end on the pod that holds the exit's socket, and counts it |
 | `access_ends_forwards_tests::a_removal_ends_the_flows_the_holders_grant_admitted_and_no_other` (`crates/tests/src/access_ends_forwards_tests.rs:259`) | on webrtc-dc-v1 and quic-v1, TCP and UDP: within 10 s of a removal, the exit and the device origin are each sent the end of every flow a grant naming the owner admitted, and of no flow a grant to the device admits |
 | `…::a_role_taken_ends_the_flow_the_role_admitted` (`:302`) | a role taken: the end of the flow a grant to that role admitted, and of no other |
 | `…::a_pod_that_drops_the_message_ends_the_flow_at_its_recheck` (`:344`) | a pod that drops the change message sends the end at its re-check |
 | `…::an_exit_without_the_word_is_sent_nothing` (`:408`) | an exit without `tunnel-flow-end` is sent nothing, and is counted once at each pass that refuses the flow, while the device origin, which has it, is sent its end once |
 | `…::with_the_switch_off_nothing_ends` (`:456`) | with `rc.device_access_ends` off, no flow is recorded and none ends, while the removal refuses the person's next forward |
 | `…::a_removal_closes_the_connection_the_holders_grant_admitted_and_no_other` (`:489`) | both devices' own signalling loops, over quic-v1: the connection a grant naming the owner admitted closes within 10 s of the removal, and one a grant to the device admits carries bytes on |
-| `flows::tests` (`crates/modules/network/src/flows/tests.rs:392`) | the table on each close path, its bounds and its host bound, a pass's scope and the sweep, which keeps a kept session's flows while its exit is away; the decision's outcomes, each read once per pass, a read that fails and its one WARN a pass; the subject the gate and a pass build alike, for each kind of subject; a host longer than the bound refused by the gate and ended by a pass alike, TCP and UDP, and one of the bound admitted by both (`the_gate_and_a_pass_refuse_a_host_longer_than_the_bound_alike`, `:1401`); the end sent once per connection to the exit and a device origin, an exit without the verb, a device away; a report taken only from a kept session's exit, bounded, and decided by the gate |
+| `flows::tests` (`crates/modules/network/src/flows/tests.rs:392`) | the table on each close path, its bounds and its host bound, a pass's scope and the sweep, which keeps a kept session's flows while its exit is away; the decision's outcomes, each read once per pass, a read that fails and its one WARN a pass; the subject the gate and a pass build alike, for each kind of subject; a host longer than the bound refused by the gate and ended by a pass alike, TCP and UDP, and one of the bound admitted by both (`the_gate_and_a_pass_refuse_a_host_longer_than_the_bound_alike`, `:1865`); the end sent once per connection to the exit and a device origin, an exit without the verb, a device away; a report taken only from a kept session's exit, bounded, and decided by the gate |
 | `hub::access::tests::a_flow_is_told_once_per_connection` (`crates/modules/fleet/src/hub/access.rs:695`), `…::a_flow_whose_send_failed_is_told_at_the_next_pass` (`:768`) | the connection's memory of the flows it was told |
 | `dao::agent::tests::an_access_pass_reads_a_forwards_devices_on_the_primary`, `dao::tunnel_client::tests::an_access_pass_reads_a_forwards_tunnel_client_on_the_primary`, `dao::tenant::tests::an_access_pass_reads_a_membership_on_the_primary`, `dao::tunnel_policy::tests::an_access_pass_reads_an_orgs_policies_on_the_primary` | each of the pass's reads goes to the primary under a connection string that prefers otherwise |
+| `flows::tests::a_device_on_another_pod_is_asked_for_there_once_a_pass_with_all_its_flows`, `…::a_device_with_no_record_or_one_naming_this_pod_is_asked_for_nowhere`, `…::an_ask_that_fails_is_one_warn_a_pass_and_is_asked_again_at_the_next`, `…::the_asked_pod_tells_through_its_hub_and_decides_nothing` (`crates/modules/network/src/flows/tests.rs:1189`, `:1271`, `:1320`, `:1396`) | a device on another pod asked for there once a pass, with all its flows, an exit and a device origin alike, and each end counted and its line written once; a device with no record, or one naming this pod, asked for nowhere; a pod that does not answer, and records that cannot be read, one WARN a pass each and asked again at the next; the asked pod's answer, told through its hub for the org the ask names, nothing with the switch off, and a body that is not an ask refused |
 | `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2356`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4351`, `:4414`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
 | `udp::tests::an_origins_dc_udp_flow_ends_at_the_servers_end`, `…::an_origins_quic_udp_flow_ends_at_the_servers_end` (`crates/tunnel-core/src/udp.rs:685`, `:728`) | an origin's UDP flow ends at the server's end, with `server_terminated`, on both data planes |
 | `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:985`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |

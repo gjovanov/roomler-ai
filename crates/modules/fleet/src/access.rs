@@ -54,8 +54,8 @@ use crate::pass_queue::{PASS_DELAY, PassQueue};
 /// the pass queued ([`wire_exec_recheck`]).
 pub const EXEC_ACCESS_RECHECK: &str = "rc.exec_access_recheck";
 
-/// The `alert` field of the line about a pod a change could not reach.
-const ALERT_UNREACHED: &str = "rc_access_unreached";
+/// The `alert` field of a line about a pod a change or a flow's end did not reach.
+pub const ALERT_UNREACHED: &str = "rc_access_unreached";
 
 /// What an access refusal or end answers to: the `cause` field of its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
