@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15921`,
-  `:16011`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:14350`,
+  `:14440`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -1080,8 +1080,9 @@ With the probe dropped in the input handler before it reaches the source, the te
 ### L4 in the real viewer
 
 The same probe, timed by the browser that a person would actually use, on whatever paints the
-frames. That is one of the two decode workers (the data-channel worker, one for every codec since
-FR-135 R3, or the RTP transform's), or the plain `<video>` element on the RTP track.
+frames. That is the data-channel decode worker (one for every codec since FR-135 R3), or the
+plain `<video>` element on the RTP track. The RTP transform's worker was a third until FR-135
+R13's second PR deleted it.
 
 ```mermaid
 sequenceDiagram
@@ -1132,14 +1133,14 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
 - ⚠️ **A run's records are filed under the names it started with** (#4664). A run is one input
   channel, which opens only once its session was created. When it opens, the viewer reads the org
   the records go under (the page's, else the device's), the device and the session
-  (`startBench`, `ui/src/composables/useRemoteControl.ts:7878`). Every end clears one of them
+  (`startBench`, `ui/src/composables/useRemoteControl.ts:6959`). Every end clears one of them
   before `teardown()` stops the bench: Disconnect, a failure and a final `rc:terminate` or
   `rc:ended` drop the device, the ladder drops the session id, and a view that unmounts on its
   way off the org's routes no longer has the org in its URL. Read at the flush, a run's last batch
   went out with `agent_id: null` or no `session_id`, or was never posted, and a read by device
   missed it.
 - ⚠️ **A run's last batch is capped apart from the full ones** (`BENCH_UPLOAD_FINAL_MAX_PER_MIN`,
-  `ui/src/composables/rcBench.ts:60`; the uploader `:538`). Under the full batches' cap of 6 a
+  `ui/src/composables/rcBench.ts:60`; the uploader `:540`). Under the full batches' cap of 6 a
   minute, a stop within ~6.5 s of a run's last full batch made it the seventh record of the minute,
   and it was dropped. A run ends once, so its own cap of 6 a minute binds only a session that flaps,
   and the bench never posts more than 12 records a minute, FR-22's ceiling.

@@ -8864,21 +8864,21 @@ flowchart LR
 **The viewer's count.** The assembler names a frame a key frame when a message completes it, from its
 record's flags byte, as the agent reads it (`finish`, `ui/src/workers/rc-chunk-framing.ts:375`). The
 worker counts it on the channel the completing message came on, by the page's flag on it
-(`ui/src/workers/rc-dc-worker.ts:689`). A frame evicted, abandoned or overtaken while partial never
+(`ui/src/workers/rc-dc-worker.ts:688`). A frame evicted, abandoned or overtaken while partial never
 completes, and a straggler's chunks are discarded, so a key frame `video-deadline` lost part of is never
 counted. Since FR-148 P4b-6 each channel has an assembler of its own, so a key frame is overtaken only
 by a newer frame on its own channel, and one that completes behind the frames the frame order handed on
 still counts: it came whole off the wire, though the order drops it
 ([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)).
-The worker's stats carry the pair on a framed session alone (`rc-dc-worker.ts:483`), and `rc:decodestat`
+The worker's stats carry the pair on a framed session alone (`rc-dc-worker.ts:482`), and `rc:decodestat`
 carries it as `kf` when it is two non-negative integers (`decodeStatWireMessage`,
-`ui/src/composables/useRemoteControl.ts:2693`). The agent keeps the newest under `shadow` and `on`, and
+`ui/src/composables/useRemoteControl.ts:2687`). The agent keeps the newest under `shadow` and `on`, and
 a report without it leaves the last in place.
 
 **How P4b-5 read O20.** At a session's last line, `kf_written.1 − viewer_kf.1`, less the key frames
 written within one report period before the line, was the key frames written on `video-deadline` that
 the viewer never completed: the wire's losses. The worker posts its stats at most once a second, at a
-chunk or at a decoded frame (`STATS_EMIT_INTERVAL_MS`, `rc-dc-worker.ts:369`), so the newest
+chunk or at a decoded frame (`STATS_EMIT_INTERVAL_MS`, `rc-dc-worker.ts:368`), so the newest
 `viewer_kf` can lag the agent's count by that second and the report's trip. On the data-channel pumps a
 still screen still sends its keepalive every 60 ms ([below](#the-wake-lines-fr-148-p4b-5a-d60)), so that
 bound holds through a session, except while a pump holds its frames: then no stats come, and nothing is

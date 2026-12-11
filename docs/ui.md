@@ -21,7 +21,7 @@ flowchart LR
         WS["useWebSocket → /ws"]
         MS["mediasoup-client<br/>(conference)"]
         RC["useRemoteControl<br/>(remote desktop viewer)"]
-        WK["decode workers<br/>webcodecs · hevc · vp9-444"]
+        WK["decode worker<br/>rc-dc-worker (the data channel)"]
     end
 
     views --> state
@@ -69,23 +69,23 @@ fail closed) and `growth`.
 The largest module in the frontend — the browser side of the pipeline documented in
 [encoders.md](encoders.md).
 
-**Render paths** (user-switchable, persisted, feature-probed):
+**Render paths**, one per transport, chosen by the codec rank
+([remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)):
 
 ```mermaid
 flowchart TB
-    IN["incoming session"] --> Q{"transport ×<br/>codec support probes"}
-    Q -->|default| V["&lt;video&gt; element<br/>RTP → Chrome jitter buffer (~80 ms floor)"]
-    Q -->|"WebCodecs path"| W["RTCRtpScriptTransform →<br/>VideoDecoder → OffscreenCanvas"]
+    IN["incoming session"] --> Q{"the codec rank<br/>(one table, one rank)"}
+    Q -->|"RTP track"| V["&lt;video&gt; element<br/>RTP → Chrome jitter buffer (~80 ms floor)"]
     Q -->|"DC: VP9 · AV1 · H.264 · HEVC"| DC["video-bytes DataChannel →<br/>rc-dc-worker decode → canvas"]
-    W & DC --> HUD["per-hop stats: fwd · decode · paint<br/>(rc-hop-stats, opt-in diag HUD)"]
+    DC --> HUD["per-hop stats: fwd · decode · paint<br/>(rc-hop-stats, opt-in diag HUD)"]
 ```
 
-- **Decode workers** (`ui/src/workers/`): `rc-webcodecs-worker` (the RTP transform)
-  and `rc-dc-worker`, the one worker for every codec over the data channel (two
-  until FR-135 R3:
-  [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3)),
-  with `rc-hop-stats` shared hop-timing instrumentation. Each
-  tells its decoder the agent's BT.601 limited colour space through
+- **Decode worker** (`ui/src/workers/`): `rc-dc-worker`, the one worker for every
+  codec over the data channel (two until FR-135 R3:
+  [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3);
+  the RTP transform's `rc-webcodecs-worker` went with FR-135 R13's second PR), with
+  `rc-hop-stats` hop-timing instrumentation. It tells its decoder the agent's BT.601
+  limited colour space through
   `rc-decoder-config` (FR-130 P2; kill switch `roomler-rc-colorspace=off`):
   [remote-control.md §18.6.2](remote-control.md#1862-the-decoder-is-told-the-colour-space-fr-130-p2).
   The data-channel worker also keeps `rc-media-window`: decode, paint, hop,
@@ -99,9 +99,10 @@ flowchart TB
   and a page whose move the worker does not confirm relays from then on.
   The default is the relay until FR-135's S11 reads the move
   ([remote-control.md §11.14.1](remote-control.md#11141-the-channel-in-the-worker-roomler-rc-dc-worker)).
-- **Support probes** per codec (H.264/HEVC/AV1/VP9): software + hardware decode
-  detection; HEVC-over-DC is offered only when *agent hardware encode × viewer
-  hardware decode* both hold.
+- **The codec rank** (FR-135 R13): one table of this browser's decode answers, asked
+  once a page, and one rank over the device's cells decide both the picker and
+  connect, so a pick the picker offers is the pick that runs
+  ([remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)).
 - **Transport control**: auto-pick, priority dial (balanced / sharper / smoother),
   the codec × chroma picker, stored per device as one value per pair, and per browser
   as the default of a device with no override of its own
@@ -158,15 +159,15 @@ flowchart TB
   ([recording.md](recording.md) §10).
 - **Remote apps**: list / focus / launch on the controlled host — and, on a
   host that cannot, the reason ([`remote-apps.md`](remote-apps.md)).
-- **Diagnostics**: stats polling, jank detector, long-task observer, inbound-RTP
-  diagnostics, agent-log fetch — surfaced in an opt-in HUD.
+- **Diagnostics**: stats polling, jank detector, long-task observer, agent-log
+  fetch — surfaced in an opt-in HUD.
 - **Resilience**: reconnect with backoff, decode-pressure shedding.
 
 ### The frame-rate picker (FR-119)
 
 The Video tab of the viewer's settings offers **Frame rate**, with 60, 120 and
 144, only for an agent whose hello carries `fps-high`
-(`views/remote/RemoteControl.vue:1779`). The agent's side, the grant and its
+(`views/remote/RemoteControl.vue:1765`). The agent's side, the grant and its
 step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-the-viewer-asks-the-host-proves-it-fr-119).
 
 - **The options** (`frameRateOptions`, `composables/frameRate.ts:52`): 60 is
@@ -175,7 +176,7 @@ step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-t
   60 Hz").
 - **The pick** is stored per browser (`roomler-rc-fps`,
   `composables/frameRate.ts:30`) and sent again each time the control channel
-  opens (`sendFrameRatePreference`, `composables/useRemoteControl.ts:8440`), so
+  opens (`sendFrameRatePreference`, `composables/useRemoteControl.ts:7520`), so
   a reload asks again without a click.
 - **The hint under it is the agent's answer**, from `rc:video-info`
   (`frameRateSummary`, `composables/frameRate.ts:149`): "120 fps"; "120 fps, on
@@ -185,7 +186,7 @@ step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-t
   …)". A reason word from a newer agent is shown as it came. With no session
   open, the hint reads "Above 60 only where this device has shown it can sustain
   it".
-- **"Try N fps again"** (`views/remote/RemoteControl.vue:1789`) appears under
+- **"Try N fps again"** (`views/remote/RemoteControl.vue:1775`) appears under
   the picker for an `unproven` refusal, from an agent that advertises
   `fps-retry` (`frameRateCanRetry`, `composables/frameRate.ts:166`). It re-sends
   the pick with `retry: true`, and the agent trials the step-down again from the
@@ -305,7 +306,7 @@ up: an element marked `data-unsaved` (the machine key `GrowthChannels.vue:222` a
 ephemeral enrollment key `EnrollKeysSection.vue:179`, each shown once), an upload in flight
 anywhere on the page (`uploadsInProgress`, `api/client.ts:251`), and a remote session that
 ended within 5 minutes, or whose rating prompt is still up (`RC_ENDED_HOLD_MS`,
-`useRemoteControl.ts:493`). The call page counts as a call whatever the store says
+`useRemoteControl.ts:487`). The call page counts as a call whatever the store says
 (`AppLayout.vue:794`): it leaves and rejoins on a pod roll and stays after the call ends, and a
 reload there asks "Reload site?".
 
@@ -328,7 +329,7 @@ inside a fullscreen viewer too).
 | the person's hands | a plain reload waits until no key, click or wheel for 5 s | `BUSY_MS`, `staleBuildWatch.ts:72` |
 
 **The resume.** A remote session that a cut put on its redial (`scheduleReconnect`) is handed
-over: its pending retry is stopped (`holdRedial`, `useRemoteControl.ts:10322`), the args its
+over: its pending retry is stopped (`holdRedial`, `useRemoteControl.ts:9133`), the args its
 redial would have used (with the held session it replaces, FR-138's `replaces`,
 [remote-control.md §11.17](remote-control.md#1117-a-session-outlives-its-control-socket-the-viewers-half-fr-138-p1c))
 are written to sessionStorage with the time, the path and the
@@ -338,17 +339,17 @@ reload that has not happened 20 s later gives the redial back and deletes the re
 or an F5 inside the minute would open the session a second time beside the redial. The next
 load takes the record out of storage before any page renders (`installStaleBuildWatch`,
 `staleBuildWatch.ts:515`, called before the router at `main.ts:46`). The viewer claims it once
-it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5465`): once,
+it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5426`): once,
 under a minute old, on the first page that load rendered, for the same person, device,
 organization and path (`resumeArgsFor`, `staleBuildPolicy.ts:318`). It resumes through the
-redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:10347`), never as a first
+redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:9158`), never as a first
 connect: a first connect starts the ladder at 0, and `rc:error` retries `agent_offline` only
 past it, so a tab that reloaded while its device restarted for an update would have stopped
 there, where the redial keeps trying. Its record is `after_drop`, out of FR-22's
 first-attempt numbers ([remote-control.md §11.15](remote-control.md#1115-a-new-build-takes-over-a-redial-3582)).
 
 - ⚠️ **Only on the redial path.** A request or a consent prompt in flight reads `live`
-  (`rcReloadState`, `useRemoteControl.ts:468`). A reload then would abandon a question the
+  (`rcReloadState`, `useRemoteControl.ts:462`). A reload then would abandon a question the
   host may be reading, and the resume would ask it again. On the redial path the device
   decides consent as it would have for the redial, so a resume asks the host nothing more.
 - ⚠️ **Never an external session.** Its login opened one session, and another costs the
@@ -363,7 +364,7 @@ first-attempt numbers ([remote-control.md §11.15](remote-control.md#1115-a-new-
   redial too: they live in this page's memory only.
 
 **The instrument.** Every `rc.connect` record names the page's build (`fields.build`,
-`rcConnectTimingUpload.ts:261`; the record is `v` 2), so a field read can tell a stale
+`rcConnectTimingUpload.ts:264`; the record is `v` 2), so a field read can tell a stale
 viewer from a bug directly
 ([remote-control.md §12.1.5](remote-control.md#1215-persisted-marks-part-4--where-a-stalls-phase-outlives-the-tab)).
 
@@ -628,7 +629,7 @@ by their own subject. So every such page, and each dialog it owns, keeps four ru
 | It watches its org from the start | A `watch` with `{ immediate: true }` replaces a one-shot load on mount. A routed view watches its `tenantId` computed, never a `ref` of the route param, which setup reads once (`views/invite/InviteManageView.vue:266` held one). A section watches `() => props.tenantId` | `views/rooms/RoomList.vue:197`, `components/admin/RolesSection.vue:471` |
 | A change closes what was opened under the previous org | An editor, a prompt or a dialog closes, because its save would go to the new org, and a secret minted there goes with its dialog. What names the previous org's rows resets: a device filter, a grid's search and its page. A paging grid fetches again, because nothing fires its `@update:options` on a change of org | `components/admin/EnrollKeysSection.vue:351`, `components/admin/MembersSection.vue:535` |
 | A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:231-251` |
-| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5311`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1148`, `:1335`, `:1564`, `:1642`, `:1897`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
+| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5272`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1148`, `:1335`, `:1564`, `:1642`, `:1897`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
 
 Never gate a fetch on an empty list: a list that holds another org's rows is not empty. The
 stores that record their org: the devices and the org's people (`stores/agents.ts:1092`,
@@ -780,7 +781,7 @@ its desktop height** for the same data.
 | **A tab window over wide content takes `:touch="false"`; a tab row that can overflow takes `show-arrows`** | `GrowthView.vue`, `AnalyticsView.vue`, the viewer's Settings tabs | a sideways swipe across a wide table switched the **tab**; and below 1280 px Vuetify hides the arrows unless asked, so tabs past the edge gave no sign of themselves |
 | **A number or caption that must be read never sits at the end of a card title** on a phone — it moves into the card's text | `GrowthView.vue` (the weekly-active-orgs north star) | a title never wraps: at 360 px the caption pushed the number off the card |
 | **While a session runs, the remote viewer's toolbar holds only Back, the device's name, Disconnect and Fullscreen**, at every width; the session's state chips and every tool ride their own row under it (`#rc-tb-strip`, one `<Teleport>`: one instance of each control, moved, never copied), state first, scrolling sideways; from 960 px the stats readout comes last, in whole pills only, so it never pushes a tool out of view. Connect's phases keep the one row (below 960 px its items in flex `order`). The stage's alerts overlay the stage | `RemoteControl.vue` (`rc-tb-*`, `sessionToolsOnStrip`, `.rc-stage-alerts`) | the title went to 0 px and Disconnect started off-screen; with every tool still in that one row, the row overflowed and the name was held at its 96 px minimum on a phone ("FR-…" at 360 px) and at 0 px on a 1300 px desktop, with the state chips past the edge or squeezed to stubs (FR-116 P5c); each alert's coming and going resized the frame, re-sent `rc:resolution` and rebuilt the agent's encoder |
-| **On a phone held sideways, a running session takes the whole screen** (FR-125): with a coarse pointer, a page wider than tall and under 500 px tall (`isPhoneSideways`, `composables/useImmersiveViewer.ts:31`), the app bar hides (`AppLayout.vue:414`), the viewer's toolbar and tools strip become an overlay out of view (still mounted: the strip is the session tools' Teleport target), and the stage card loses its margin, border and corners. A pull-tab at the stage's top edge slides the bars back down **over** the stage; they hide again after 4 s without a touch, or on a tap on the stage. A per-browser setting in Settings → Display turns the mode off | `useImmersiveViewer.ts`, `RemoteControl.vue` (`immersive`, `:2799`; the pull-tab, `:949`; `.rc-immersive`, `:5865`) | the bars took 149 of a 340–412 px page, leaving the remote desktop 146–254 px, and every built-in touch preset ran off the stage's top (measured on production at six sizes, FR-125 §2) |
+| **On a phone held sideways, a running session takes the whole screen** (FR-125): with a coarse pointer, a page wider than tall and under 500 px tall (`isPhoneSideways`, `composables/useImmersiveViewer.ts:31`), the app bar hides (`AppLayout.vue:414`), the viewer's toolbar and tools strip become an overlay out of view (still mounted: the strip is the session tools' Teleport target), and the stage card loses its margin, border and corners. A pull-tab at the stage's top edge slides the bars back down **over** the stage; they hide again after 4 s without a touch, or on a tap on the stage. A per-browser setting in Settings → Display turns the mode off | `useImmersiveViewer.ts`, `RemoteControl.vue` (`immersive`, `:2785`; the pull-tab, `:949`; `.rc-immersive`, `:5820`) | the bars took 149 of a 340–412 px page, leaving the remote desktop 146–254 px, and every built-in touch preset ran off the stage's top (measured on production at six sizes, FR-125 §2) |
 | **Text that cannot break still wraps** (`overflow-wrap: anywhere`) | message content (`MessageBubble.vue`), stacked table values | one long URL or email widened a whole list past the screen |
 | **Sign-in fields say what they are**: `autocapitalize="none"`, `autocorrect="off"`, `spellcheck="false"` on the username, `autocomplete` on every credential | `LoginView.vue`, `RegisterView.vue` | iOS capitalised the username, and the server matches it exactly |
 | **The public landing page's sections are a ☰ menu below 960 px**, and its wordmark never shrinks (`flex-0-0` on the title) | `LandingView.vue` | the links were hidden below 600 px with no other way to them, and the wordmark was clipped to "Roo" |
