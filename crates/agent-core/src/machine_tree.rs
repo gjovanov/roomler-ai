@@ -1403,7 +1403,9 @@ pub(crate) fn adopt_foreign_machine_folder_under(
 /// changed nothing, that owner with the DACL the close writes back, as found.
 /// The write changed it where the DACL read through that handle before and
 /// after it differs: it is then the save's to keep (`Closed::wrote`), as when
-/// the take finishes. Where a start's check would refuse that folder
+/// the take finishes. Where the read before it failed, whether it did cannot
+/// be told, and every state the folder may end in is judged
+/// ([`as_it_may_end`]). Where a start's check would refuse that folder
 /// ([`verdict`] with [`WRITE_LIKE`], as `check_folders` asks it), or the
 /// look before the token would be refused its open of it, or it cannot be
 /// read ([`as_left`]): [`NotTaken::OwnerOnly`], whose words say what refuses
@@ -1448,35 +1450,21 @@ fn adopt_machine_folder_unless(
         let before = read_before_the_dacl_write(&entry.file);
         if let Err(e) = write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected) {
             let now = win::read_sd(&entry.file);
-            let written = matches!(
-                (&before, &now),
-                (Some(before), Ok(now)) if before.dacl != now.dacl || before.protected != now.protected
-            );
-            if written {
+            let written = changed(before.as_ref(), &now);
+            if written == Some(true) {
                 closed.wrote(Closes::Folder);
             }
-            // The folder as Setup leaves it before the token: as the write
-            // left it, or, where the save's close holds it and the write
-            // changed nothing, with the DACL the close writes back, as found.
-            // The close writes no owner: the take's, Administrators, stays.
-            let left = now.map(|now| match closed.found(Closes::Folder) {
-                Some(found) if !written => Sd {
-                    protected: found.protected,
-                    dacl: found.dacl.clone(),
-                    ..now
-                },
-                _ => now,
-            });
+            let left = as_it_may_end(now, closed.found(Closes::Folder), written);
             let what = folder.display().to_string();
             return Err(judged_as_left(&what, e, left, WRITE_LIKE, |e| {
-                if written {
-                    taking(e)
-                } else {
+                if written == Some(false) {
                     format!(
                         "{what}: Administrators own it now, but its permissions were not \
                          rewritten ({e}); the machine config's save seals it, and then the \
                          account that owned it keeps no entry there"
                     )
+                } else {
+                    taking(e)
                 }
             }));
         }
@@ -1606,21 +1594,68 @@ fn as_left(left: &Sd, counts: u32, what: &str) -> Result<(), String> {
     }
 }
 
+/// FR-145 P3b-3 — whether a take's DACL write that answered an error changed
+/// the entry's DACL, by the DACL read through its handle before the write
+/// (`before`) and after it (`now`). `None` where the read before it failed:
+/// that cannot be told. `Some(false)` where the read after it failed, which
+/// is judged as such ([`judged_as_left`]).
+#[cfg(windows)]
+fn changed(before: Option<&Sd>, now: &std::io::Result<Sd>) -> Option<bool> {
+    match (before, now) {
+        (Some(before), Ok(now)) => {
+            Some(before.dacl != now.dacl || before.protected != now.protected)
+        }
+        (None, Ok(_)) => None,
+        (_, Err(_)) => Some(false),
+    }
+}
+
+/// FR-145 P3b-3 — every state in which an entry whose take's DACL write
+/// failed may stand before the token: as the write left it (`now`, as read
+/// after it); or, where the save's close holds it (`found`, its owner and
+/// DACL as found) and the write changed nothing (`written`, [`changed`]),
+/// with the DACL the close writes back, as found. The close writes no owner:
+/// the take's, Administrators, stays. Where it cannot be told whether the
+/// write changed the DACL, both, since the close then leaves the entry as a
+/// write it was not told of left it, or writes it back, as the DACL then
+/// reads (`Closed`'s drop). The error of the read, where `now` could not be
+/// read.
+#[cfg(windows)]
+fn as_it_may_end(
+    now: std::io::Result<Sd>,
+    found: Option<&Sd>,
+    written: Option<bool>,
+) -> std::io::Result<Vec<Sd>> {
+    now.map(|now| {
+        let written_back = found.map(|found| Sd {
+            protected: found.protected,
+            dacl: found.dacl.clone(),
+            ..now.clone()
+        });
+        match (written, written_back) {
+            (Some(false), Some(written_back)) => vec![written_back],
+            (None, Some(written_back)) => vec![now, written_back],
+            _ => vec![now],
+        }
+    })
+}
+
 /// FR-145 P3b-3 — a take whose DACL write failed (`e`) after its owner write,
-/// at `what`, judged by [`as_left`] on the entry as it is left (`left`, as
-/// read again, or the error of that read): [`NotTaken::OwnerOnly`], in words
-/// that say what refuses it, where it is refused or cannot be read;
-/// otherwise [`NotTaken::Other`], with the warning `warned` gives for `e`.
+/// at `what`, judged by [`as_left`] on every state the entry may stand in
+/// before the token (`left`, [`as_it_may_end`], or the error of the read
+/// after the write): [`NotTaken::OwnerOnly`], in words that say what refuses
+/// it, where any is refused or it cannot be read; otherwise
+/// [`NotTaken::Other`], with the warning `warned` gives for `e`.
 #[cfg(windows)]
 fn judged_as_left(
     what: &str,
     e: std::io::Error,
-    left: std::io::Result<Sd>,
+    left: std::io::Result<Vec<Sd>>,
     counts: u32,
     warned: impl FnOnce(std::io::Error) -> String,
 ) -> NotTaken {
     match left {
-        Ok(left) => match as_left(&left, counts, what) {
+        Ok(left) => match left.iter().try_for_each(|left| as_left(left, counts, what)) {
             Ok(()) => NotTaken::Other(warned(e)),
             Err(why) => NotTaken::OwnerOnly(format!(
                 "{what}: Administrators own it now, but its permissions could not be rewritten \
@@ -1647,8 +1682,10 @@ fn judged_as_left(
 /// parent, by the parent as Setup leaves it before the token: its owner and
 /// DACL as read through that handle after the write, or, where the save's
 /// close holds the parent and the write changed nothing, that owner with the
-/// DACL the close writes back, as found. Where the machine tree's check at a
-/// start would refuse that parent ([`verdict`] with [`SWAP`], as
+/// DACL the close writes back, as found. Where the read before the write
+/// failed, whether the write changed the DACL cannot be told, and every state
+/// the parent may end in is judged ([`as_it_may_end`]). Where the machine
+/// tree's check at a start would refuse that parent ([`verdict`] with [`SWAP`], as
 /// `check_folders` asks it), or the look before the token would be refused
 /// its open of it, or it cannot be read ([`as_left`]):
 /// [`NotTaken::OwnerOnly`], whose words say what refuses it. Otherwise
@@ -1699,25 +1736,11 @@ pub(crate) fn adopt_machine_parent_under(
     let before = read_before_the_dacl_write(&entry.file);
     if let Err(e) = write_the_parents_dacl(&entry.file, &dacl, sd.protected) {
         let now = win::read_sd(&entry.file);
-        let written = matches!(
-            (&before, &now),
-            (Some(before), Ok(now)) if before.dacl != now.dacl || before.protected != now.protected
-        );
-        if written {
+        let written = changed(before.as_ref(), &now);
+        if written == Some(true) {
             closed.wrote(Closes::Parent);
         }
-        // The parent as Setup leaves it before the token: as the write left
-        // it, or, where the save's close holds it and the write changed
-        // nothing, with the DACL the close writes back, as found. The close
-        // writes no owner: the take's, Administrators, stays.
-        let left = now.map(|now| match closed.found(Closes::Parent) {
-            Some(found) if !written => Sd {
-                protected: found.protected,
-                dacl: found.dacl.clone(),
-                ..now
-            },
-            _ => now,
-        });
+        let left = as_it_may_end(now, closed.found(Closes::Parent), written);
         let what = parent.display().to_string();
         return Err(judged_as_left(&what, e, left, SWAP, taking));
     }
