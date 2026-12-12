@@ -43,6 +43,21 @@
 //! know it answers `STATUS_INVALID_PARAMETER`, and the open is made again
 //! without it (remembered for the process). Nothing relies on it alone.
 //!
+//! FR-145 P3b-3 — a link whose own DACL keeps this process out cannot be
+//! opened as itself, so no open reads what it is. Where a walk's open of a
+//! name is refused access, the held folder's own listing is read: a name it
+//! shows as a reparse point is refused as a link ([`Why::Link`]), as a link
+//! this process may open is. A listing that cannot be read leaves the
+//! system's answer as it is.
+//!
+//! FR-145 P3b-3 — a take of the parent or of the machine folder whose open
+//! the system refuses opens the same name again below the same held folder,
+//! with backup intent, while the right to restore files and directories is
+//! in effect on that thread alone, for that open alone
+//! ([`HeldPath::open_any_below_to_take`], [`restoring`]): never through a
+//! link, its final path checked, as every open here. The process token is
+//! never changed.
+//!
 //! Windows only. The machine folder's own repair and check stay FR-94's
 //! (`super::repair`, `super::check`).
 
@@ -56,15 +71,20 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileRenameInformation, NtCreateFile, NtSetInformationFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
 };
-use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    BOOL, CloseHandle, HANDLE, LUID, RtlNtStatusToDosError, UNICODE_STRING,
+};
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, SetKernelObjectSecurity, TOKEN_TYPE, TokenImpersonation,
-    TokenType,
+    AccessCheck, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING,
+    GetTokenInformation, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SecurityIdentification, SecurityImpersonation,
+    SetKernelObjectSecurity, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_TYPE, TokenImpersonation, TokenType,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -124,8 +144,36 @@ const STATUS_FILE_IS_A_DIRECTORY: i32 = status(0xC000_00BA);
 const STATUS_NOT_A_DIRECTORY: i32 = status(0xC000_0103);
 const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = status(0xC000_050B);
 
+const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const ERROR_DIR_NOT_EMPTY: i32 = 145;
+/// The token does not hold a privilege asked for: `AdjustTokenPrivileges`
+/// answers success, and sets this.
+const ERROR_NOT_ALL_ASSIGNED: i32 = 1300;
+
+/// `GetCurrentThread`'s pseudo-handle: the calling thread.
+const CURRENT_THREAD: HANDLE = -2isize as HANDLE;
+
+/// `GetCurrentProcess`'s pseudo-handle: this process.
+const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
+
+// FR-145 P3b-3 — the take's thread token ([`restoring`]): `OpenThreadToken`;
+// and this process's token, for the look's check of an entry as a take
+// leaves it ([`the_look_may_open`]): `OpenProcessToken`. Each with
+// windows-sys's own signature, which declares both in
+// `Win32_System_Threading`, a feature this crate's own build leaves out.
+// advapi32 is a KnownDLL, which every process of the daemon and of Setup
+// already imports.
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn OpenThreadToken(
+        thread: HANDLE,
+        access: TOKEN_ACCESS_MASK,
+        open_as_self: BOOL,
+        token: *mut HANDLE,
+    ) -> BOOL;
+    fn OpenProcessToken(process: HANDLE, access: TOKEN_ACCESS_MASK, token: *mut HANDLE) -> BOOL;
+}
 
 // ─── the public shapes ────────────────────────────────────────────────────
 
@@ -1021,15 +1069,19 @@ impl HeldPath {
                             None,
                         ) {
                             Ok((file, _)) => (file, false, true),
-                            Err(code) => return Err(self.refuse_at(name, why_of(code, Kind::Dir))),
+                            Err(code) => return Err(self.refused(name, code, Kind::Dir)),
                         }
                     }
-                    Err(code) => return Err(self.refuse_at(name, why_of(code, Kind::Dir))),
+                    Err(code) => return Err(self.refused(name, code, Kind::Dir)),
                 }
             }
             Step::Make(seal) => {
-                let (file, created) =
-                    self.make(name, FOLDER, FILE_OPEN_IF, FILE_DIRECTORY_FILE, seal)?;
+                let (file, created) = self
+                    .make(name, FOLDER, FILE_OPEN_IF, FILE_DIRECTORY_FILE, seal)
+                    .map_err(|r| Refusal {
+                        why: self.as_listed(name, r.why),
+                        at: r.at,
+                    })?;
                 (file, created, false)
             }
             Step::Leaf(seal) => return self.leaf(name, seal).map(Some),
@@ -1053,17 +1105,18 @@ impl HeldPath {
             }) => {
                 let file = self
                     .open_entry_raw(name, MOVE, FILE_NON_DIRECTORY_FILE)
-                    .map_err(|code| self.refuse_at(name, why_of(code, Kind::File)))?;
+                    .map_err(|code| self.refused(name, code, Kind::File))?;
                 return self.move_aside_and_make(file, name, "is not a folder", seal);
             }
             // SYSTEM may not open it whole: enough to read its owner and
-            // move it aside.
+            // move it aside. A link it may not open even for that is refused
+            // as a link (`refused`).
             Err(Refusal {
                 why: Why::Io(ref e),
                 ..
             }) if e.kind() == std::io::ErrorKind::PermissionDenied => self
                 .open_entry_raw(name, MOVE, FILE_DIRECTORY_FILE)
-                .map_err(|code| self.refuse_at(name, why_of(code, Kind::Dir)))?,
+                .map_err(|code| self.refused(name, code, Kind::Dir))?,
             Err(r) => return Err(r),
         };
         if is_link(&found).map_err(|e| self.refuse_at(name, Why::Io(e)))? {
@@ -1202,7 +1255,7 @@ impl HeldPath {
         let file = match self.open_entry_raw(name, access, options) {
             Ok(file) => file,
             Err(code) if is_absent(code) => return Ok(None),
-            Err(code) => return Err(self.refuse_at(name, why_of(code, kind))),
+            Err(code) => return Err(self.refused(name, code, kind)),
         };
         if is_link(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))? {
             return Err(self.refuse_at(name, Why::Link));
@@ -1215,7 +1268,9 @@ impl HeldPath {
     /// `access` and its attributes, its final path checked: for the opens of
     /// `machine_tree::open_by_walk`, which judge its kind themselves and
     /// change its owner or DACL through the handle. `Ok(None)`: it is not
-    /// there.
+    /// there. FR-145 P3b-3 — an open refused access of an entry this folder's
+    /// own listing shows as a reparse point is [`Below::Link`]
+    /// ([`HeldPath::as_listed`]).
     pub(super) fn open_any_below(&self, name: &str, access: u32) -> Result<Option<File>, Below> {
         let file = match open_below(
             self.handle(),
@@ -1229,15 +1284,63 @@ impl HeldPath {
             Err(code) if is_absent(code) => return Ok(None),
             Err(code) => {
                 // SAFETY: a pure conversion of a status code.
-                let dos = unsafe { RtlNtStatusToDosError(code) };
-                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos as i32)));
+                let dos = unsafe { RtlNtStatusToDosError(code) } as i32;
+                if dos == ERROR_ACCESS_DENIED && self.lists_a_link(name) {
+                    return Err(Below::Link);
+                }
+                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos)));
             }
         };
+        self.ends_here(name, file).map(Some)
+    }
+
+    /// FR-145 P3b-3 — the take's second open (`machine_tree::open_to_take`):
+    /// `name` below this folder opened again, after the system refused
+    /// [`HeldPath::open_any_below`] access to it, as an elevated
+    /// administrator may open it to take it: with backup intent, while the
+    /// right to restore files and directories is in effect on this thread
+    /// alone, for this one open alone ([`restoring`]). Otherwise as
+    /// `open_any_below` opens it: as itself (a link as the link, never what
+    /// it leads to), with `access` and its attributes, its final path checked
+    /// once the thread acts as itself again; the caller judges its kind.
+    /// `Ok(None)`: it is not there. [`Below::Failed`]: the right could not be
+    /// had, or the system's answer to the open.
+    pub(super) fn open_any_below_to_take(
+        &self,
+        name: &str,
+        access: u32,
+    ) -> Result<Option<File>, Below> {
+        let opened = restoring(|| {
+            open_below(
+                self.handle(),
+                name,
+                access | READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+                None,
+            )
+        })
+        .map_err(Below::Failed)?;
+        let file = match opened {
+            Ok((file, _)) => file,
+            Err(code) if is_absent(code) => return Ok(None),
+            Err(code) => {
+                // SAFETY: a pure conversion of a status code.
+                let dos = unsafe { RtlNtStatusToDosError(code) } as i32;
+                return Err(Below::Failed(std::io::Error::from_raw_os_error(dos)));
+            }
+        };
+        self.ends_here(name, file).map(Some)
+    }
+
+    /// `file`, opened below this folder by `name`, whose final path must be
+    /// this folder's plus that name; otherwise [`Below::Elsewhere`].
+    fn ends_here(&self, name: &str, file: File) -> Result<File, Below> {
         let final_path = final_path(&file).map_err(Below::Failed)?;
         if !same_path(&final_path, &self.checked.join(name)) {
             return Err(Below::Elsewhere(final_path));
         }
-        Ok(Some(file))
+        Ok(file)
     }
 
     fn open_entry_raw(&self, name: &str, access: u32, options: u32) -> Result<File, i32> {
@@ -1250,6 +1353,39 @@ impl HeldPath {
             None,
         )
         .map(|(file, _)| file)
+    }
+
+    /// The refusal of an open of `name` below this folder that the system
+    /// answered `code`, read as [`HeldPath::as_listed`] reads it.
+    fn refused(&self, name: &str, code: i32, kind: Kind) -> Refusal {
+        self.refuse_at(name, self.as_listed(name, why_of(code, kind)))
+    }
+
+    /// FR-145 P3b-3 — `why`, the refusal of an open of `name` below this
+    /// folder, read against this folder's own listing: an open refused
+    /// access (`ERROR_ACCESS_DENIED`) of an entry that the listing shows as a
+    /// reparse point is [`Why::Link`]. That is a junction or a symbolic link
+    /// whose own DACL keeps this process out, which no open of it as itself
+    /// can read. Any other answer stays as it is, and so does this one where
+    /// the listing cannot be read (a folder held for its name alone).
+    fn as_listed(&self, name: &str, why: Why) -> Why {
+        let denied = matches!(&why, Why::Io(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED));
+        if denied && self.lists_a_link(name) {
+            Why::Link
+        } else {
+            why
+        }
+    }
+
+    /// This folder's own listing shows `name` as a reparse point, the name
+    /// matched as the walk matches names, without regard to case. `false`
+    /// when the listing cannot be read.
+    fn lists_a_link(&self, name: &str) -> bool {
+        list(self.handle()).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.is_link && same_path(Path::new(&e.name), Path::new(name)))
+        })
     }
 }
 
@@ -1273,6 +1409,202 @@ fn impersonating() -> bool {
         )
     };
     ok == 0 || kind == TokenImpersonation
+}
+
+/// FR-145 P3b-3 — `open`, the one open of a take that the system refused this
+/// process ([`HeldPath::open_any_below_to_take`]), run while the right to
+/// restore files and directories (`SeRestorePrivilege`) is in effect on this
+/// thread alone, for that open alone:
+///
+/// 1. A thread that already acts as another account is refused
+///    ([`impersonating`]): its token would be replaced, and the revert would
+///    end what it acts as.
+/// 2. `ImpersonateSelf` gives this thread a copy of the process token of its
+///    own, and a guard ([`Reverted`]) has it act as itself again on every
+///    way out, a panic included. Should that ever fail, the process ends: no
+///    thread runs on with the right in effect.
+/// 3. The right is turned on in that copy alone (`AdjustTokenPrivileges`),
+///    and the copy's handle closed. A token that does not hold it, as where
+///    a policy takes "Restore files and directories" from Administrators, is
+///    an `Err` (`ERROR_NOT_ALL_ASSIGNED`), and `open` never runs.
+/// 4. `open` runs, and nothing else: no `.await`, no log line.
+/// 5. The guard reverts, and the copy goes, with the right in it.
+///
+/// The process token is never changed: the right this turns on reaches no
+/// other thread, and no other open on this one, so an open with backup
+/// intent anywhere else in the process is checked as it was before.
+fn restoring<T>(open: impl FnOnce() -> T) -> std::io::Result<T> {
+    #[cfg(test)]
+    {
+        super::test_support::count_a_restore();
+        if super::test_support::the_restore_is_refused() {
+            return Err(std::io::Error::from_raw_os_error(ERROR_NOT_ALL_ASSIGNED));
+        }
+    }
+    if impersonating() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "this thread acts as another account",
+        ));
+    }
+    // SAFETY: the impersonation level alone; on success this thread holds a
+    // token of its own until the guard below reverts it.
+    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _reverted = Reverted;
+    restore_on_this_thread()?;
+    Ok(open())
+}
+
+/// [`restoring`]'s guard: this thread acts as itself again when it drops,
+/// however the scope ends.
+struct Reverted;
+
+impl Drop for Reverted {
+    fn drop(&mut self) {
+        // SAFETY: no arguments; this thread impersonates (`ImpersonateSelf`).
+        if unsafe { RevertToSelf() } == 0 {
+            // A thread that cannot give the right back never runs on.
+            std::process::abort();
+        }
+    }
+}
+
+/// The right to restore files and directories turned on in this thread's own
+/// token ([`restoring`], after `ImpersonateSelf`).
+fn restore_on_this_thread() -> std::io::Result<()> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: this thread's pseudo-handle; `token` is written on success and
+    // closed below.
+    let opened = unsafe {
+        OpenThreadToken(
+            CURRENT_THREAD,
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            1,
+            &mut token,
+        )
+    };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: a NUL-terminated name, and a LUID to write.
+    let said =
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            let state = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: this thread's own token, opened for
+            // TOKEN_ADJUST_PRIVILEGES; one entry, and no previous state asked for.
+            let adjusted = unsafe {
+                AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &state,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            // Read before CloseHandle, which may set it again.
+            let error = std::io::Error::last_os_error();
+            if adjusted == 0 || error.raw_os_error() == Some(ERROR_NOT_ALL_ASSIGNED) {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        };
+    // SAFETY: the handle OpenThreadToken gave, closed once.
+    unsafe { CloseHandle(token) };
+    said
+}
+
+/// FR-145 P3b-3 — whether the look before the token
+/// (`config::check_machine_folder_before_the_token`, through
+/// [`HeldPath::machine_owned_if_there`]) would be granted its open of an
+/// entry whose owner and DACL are `sd`: it opens each of the parent and the
+/// machine folder below the folder above it, with [`FOLDER`] and no backup
+/// intent, so the rights that override a DACL play no part. Asked of `sd`
+/// itself, with this process's own token (`AccessCheck`), never by an open:
+/// `sd` may be a state that the save's close has yet to write back.
+///
+/// `READ_ATTRIBUTES` is not asked: the system grants it to whoever may list
+/// the folder above, which the look holds open to list before it opens the
+/// entry. Only the allows and denies that apply to the entry itself count, in
+/// their order, each with its generic rights mapped to the file rights they
+/// stand for (`win::descriptor_of`); the owner's own rights count as the
+/// system counts them. A NULL DACL grants everything. An entry of any other
+/// kind is an `Err`, which a start's check refuses first (`verdict`).
+pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
+    const ASKED: u32 = FOLDER & !READ_ATTRIBUTES;
+    // The file rights each generic right stands for.
+    const FILE_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
+        GenericRead: 0x0012_0089,
+        GenericWrite: 0x0012_0116,
+        GenericExecute: 0x0012_00a0,
+        GenericAll: 0x001f_01ff,
+    };
+    let Some(aces) = &sd.dacl else {
+        return Ok(true);
+    };
+    let descriptor = win::descriptor_of(&sd.owner, sd.protected, aces)?;
+    let mut process: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's pseudo-handle; `process` is written on success
+    // and closed below.
+    if unsafe { OpenProcessToken(CURRENT_PROCESS, TOKEN_DUPLICATE | TOKEN_QUERY, &mut process) }
+        == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process token, opened for TOKEN_DUPLICATE; `token`, an
+    // impersonation token at the identification level, as the check needs
+    // one, is written on success and closed below.
+    let duplicated = unsafe { DuplicateToken(process, SecurityIdentification, &mut token) };
+    // Read before CloseHandle, which may set it again.
+    let error = std::io::Error::last_os_error();
+    // SAFETY: the handle OpenProcessToken gave, closed once.
+    unsafe { CloseHandle(process) };
+    if duplicated == 0 {
+        return Err(error);
+    }
+    // Room for the privileges a check may use: none of those asked needs one.
+    let mut privileges = [0u64; 16];
+    let mut length = std::mem::size_of_val(&privileges) as u32;
+    let mut granted = 0u32;
+    let mut status: BOOL = 0;
+    // SAFETY: a descriptor the system made from SDDL, with an owner and a
+    // group; a token from DuplicateToken, which holds TOKEN_QUERY; `length`
+    // bytes of 8-aligned room; and the answers to write.
+    let checked = unsafe {
+        AccessCheck(
+            descriptor.0,
+            token,
+            ASKED,
+            &FILE_MAPPING,
+            privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+            &mut length,
+            &mut granted,
+            &mut status,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: the handle DuplicateToken gave, closed once.
+    unsafe { CloseHandle(token) };
+    if checked == 0 {
+        return Err(error);
+    }
+    Ok(status != 0 && granted & ASKED == ASKED)
 }
 
 #[cfg(test)]
@@ -1332,6 +1664,10 @@ pub(super) enum Below {
     Failed(std::io::Error),
     /// It opened, and its final path is not the name it was reached by.
     Elsewhere(PathBuf),
+    /// FR-145 P3b-3 — the open was refused access, and the folder's own
+    /// listing shows the name as a reparse point: a link
+    /// ([`HeldPath::as_listed`]).
+    Link,
 }
 
 fn is_absent(code: i32) -> bool {

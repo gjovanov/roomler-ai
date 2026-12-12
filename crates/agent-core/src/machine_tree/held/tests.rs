@@ -9,10 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{HeldPath, Seal, Why};
+use super::{Below, HeldPath, Seal, Why};
 use crate::machine_tree::test_support::{
-    between_check_and_use, elevated_or_skip, icacls, junction, local_guest, owner, protected, sddl,
-    sealed,
+    between_check_and_use, elevated_or_skip, icacls, junction, local_guest, owner, protected,
+    same_account, sddl, sealed,
 };
 
 const CHECKED: &str = "held-path case: checked";
@@ -442,7 +442,7 @@ fn a_leaf_another_account_owns_is_moved_aside() {
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(names_in(&moved[0]), ["keep.txt"]);
     let kept = owner(&sddl(&moved[0]));
-    assert!(kept == guest || kept == "LG", "its owner is kept: {kept}");
+    assert!(same_account(&kept, &guest), "its owner is kept: {kept}");
     let shape = sddl(&crashes);
     assert!(sealed(&shape, true) && owner(&shape) == "BA", "{shape}");
     assert!(names_in(&crashes).is_empty());
@@ -864,4 +864,309 @@ fn obj_dont_reparse_is_measured_and_never_relied_on_alone() {
     println!("OBJ_DONT_REPARSE honoured: {answer} ({build})");
     let refused = held.walk(&["j"]).expect_err("the junction is refused");
     assert!(matches!(refused.why, Why::Link), "{refused}");
+}
+
+/// Each entry's deny entries for Administrators, taken out when a case ends,
+/// passed or failed: the entry's owner may always change its DACL.
+struct Undeny(Vec<PathBuf>);
+
+impl Drop for Undeny {
+    fn drop(&mut self) {
+        for entry in &self.0 {
+            icacls(entry, &["/remove:d", "*S-1-5-32-544", "/L"]);
+        }
+    }
+}
+
+/// `base`, under `root`, holding `Link`, a junction, and `plain`, a folder,
+/// each denying Administrators every right, and `closed`, a folder that
+/// denies them its listing, holding `link`, a junction that denies them every
+/// right. No privilege is needed: each entry is this process's own, and an
+/// owner may still read and change its DACL.
+fn denied_entries(root: &Path) -> (PathBuf, Undeny) {
+    let base = root.join("base");
+    let target = root.join("target");
+    std::fs::create_dir_all(base.join("plain")).unwrap();
+    std::fs::create_dir_all(base.join("closed")).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    junction(&base.join("Link"), &target);
+    junction(&base.join("closed").join("link"), &target);
+    let undeny = Undeny(vec![
+        base.join("closed"),
+        base.join("Link"),
+        base.join("plain"),
+        base.join("closed").join("link"),
+    ]);
+    for entry in &undeny.0[1..] {
+        let denied = icacls(entry, &["/deny", "*S-1-5-32-544:(F)", "/L"]);
+        assert!(denied, "{}", entry.display());
+    }
+    assert!(icacls(&undeny.0[0], &["/deny", "*S-1-5-32-544:(RD)"]));
+    (base, undeny)
+}
+
+/// The system's own refusal of an open, access denied.
+fn denied(why: &Why) -> bool {
+    matches!(why, Why::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// FR-145 P3b-3 — a walk's open, refused access, of an entry that the held
+/// folder's own listing shows as a reparse point is refused as a link, the
+/// name matched without regard to case: a junction whose own DACL keeps
+/// this process out, which no open of it as itself can read. Opened, made
+/// where it is not there, or given the leaf policy, alike, and nothing is
+/// made where it leads. Controls: a plain folder that denies the same stays
+/// the system's answer, and so does the junction below a folder the walk
+/// holds without its listing.
+#[test]
+fn a_walk_refuses_as_a_link_an_entry_it_may_not_open_that_its_folder_lists_as_one() {
+    let root = tempfile::tempdir().unwrap();
+    let (base, _undeny) = denied_entries(root.path());
+    let held = base_of(&base);
+    let refused = held
+        .open_dir("link")
+        .expect_err("a junction it may not open is refused");
+    assert!(matches!(refused.why, Why::Link), "{refused}");
+    assert!(named(&refused.at, "link"), "{refused}");
+    let made = held
+        .open_or_make_dir("link", Seal::Private)
+        .expect_err("a junction it may not open is refused");
+    assert!(matches!(made.why, Why::Link), "{made}");
+    let leaf = held
+        .sealed_dir("link", Seal::Private)
+        .expect_err("a junction it may not open to move is refused");
+    assert!(matches!(leaf.why, Why::Link), "{leaf}");
+    assert!(
+        names_in(&root.path().join("target")).is_empty(),
+        "nothing made where it leads"
+    );
+
+    let plain = held
+        .open_dir("plain")
+        .expect_err("a folder it may not open is refused");
+    assert!(denied(&plain.why), "{plain}");
+    let unlisted = held
+        .walk(&["closed", "link"])
+        .expect_err("a junction it may not open is refused");
+    assert!(denied(&unlisted.why), "{unlisted}");
+}
+
+/// FR-145 P3b-3 — the same entry, opened as `machine_tree::open_by_walk`
+/// opens the last name (the takes, the parent's seal, a save's close), is
+/// answered as a link too. Control: the plain folder that denies the same
+/// stays the system's answer.
+#[test]
+fn an_open_any_below_refused_on_an_entry_its_folder_lists_as_a_link_is_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let (base, _undeny) = denied_entries(root.path());
+    let held = base_of(&base);
+    let below = held.open_any_below("link", super::READ_CONTROL);
+    assert!(matches!(below, Err(Below::Link)), "{below:?}");
+    let plain = held.open_any_below("plain", super::READ_CONTROL);
+    assert!(
+        matches!(&plain, Err(Below::Failed(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{plain:?}"
+    );
+}
+
+/// `GetCurrentProcessToken`'s pseudo-handle: this process's token, to query.
+const PROCESS_TOKEN: windows_sys::Win32::Foundation::HANDLE = -4isize as _;
+/// `GetCurrentThreadToken`'s pseudo-handle: this thread's own token, to query.
+const THREAD_TOKEN: windows_sys::Win32::Foundation::HANDLE = -5isize as _;
+
+/// The attributes `SeRestorePrivilege` has in `token` (`TokenPrivileges`), or
+/// `None` where the token does not hold it or cannot be read.
+fn restore_attributes(token: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows_sys::Win32::Foundation::LUID;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_RESTORE_NAME,
+        TOKEN_PRIVILEGES, TokenPrivileges,
+    };
+    let mut luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: a NUL-terminated name, and a LUID to write.
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) } == 0 {
+        return None;
+    }
+    let mut len = 0u32;
+    // SAFETY: a size query: no buffer, and `len` to write.
+    unsafe { GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut len) };
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `buf` holds `len` bytes, aligned for the struct.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    let privileges = buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+    // SAFETY: the struct the call wrote, and the count of entries it holds,
+    // each within `buf`.
+    let held: &[LUID_AND_ATTRIBUTES] = unsafe {
+        std::slice::from_raw_parts(
+            (*privileges).Privileges.as_ptr(),
+            (*privileges).PrivilegeCount as usize,
+        )
+    };
+    held.iter()
+        .find(|p| p.Luid.LowPart == luid.LowPart && p.Luid.HighPart == luid.HighPart)
+        .map(|p| p.Attributes)
+}
+
+/// FR-145 P3b-3 (T78) — the take's second open runs with the right to restore
+/// files and directories in effect on its own thread alone, for that open
+/// alone (`restoring`): inside, the thread acts on a token of its own in which
+/// the right is on; the process token holds the right disabled before, inside
+/// and after; and afterwards the thread acts as itself again, a panic inside
+/// included. The process is first put where a prompt from the Start menu and
+/// the service are, the right held but disabled, whatever shell started it
+/// and whatever ran before: from there only the take can turn it on.
+#[test]
+fn the_take_turns_the_restore_right_on_for_its_thread_alone_and_reverts() {
+    use windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
+    if !elevated_or_skip("T78: the take's right to restore files, on its thread alone") {
+        return;
+    }
+    crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+    let disabled = |at: &str| {
+        let attributes = restore_attributes(PROCESS_TOKEN);
+        assert!(
+            attributes.is_some_and(|it| it & SE_PRIVILEGE_ENABLED == 0),
+            "{at}, the process token holds the right, disabled: {attributes:?}"
+        );
+    };
+    disabled("before");
+    let process = restore_attributes(PROCESS_TOKEN);
+    assert!(!super::impersonating(), "the test thread acts as itself");
+    let inside = super::restoring(|| {
+        (
+            super::impersonating(),
+            restore_attributes(THREAD_TOKEN),
+            restore_attributes(PROCESS_TOKEN),
+        )
+    })
+    .expect("an elevated token may turn the right on");
+    assert!(inside.0, "inside, the thread acts on a token of its own");
+    assert!(
+        inside.1.is_some_and(|it| it & SE_PRIVILEGE_ENABLED != 0),
+        "the right is on in the thread's own token: {:?}",
+        inside.1
+    );
+    assert!(
+        inside.2.is_some_and(|it| it & SE_PRIVILEGE_ENABLED == 0),
+        "inside, the process token holds the right, disabled: {:?}",
+        inside.2
+    );
+    assert_eq!(inside.2, process, "inside, the process token is unchanged");
+    assert!(!super::impersonating(), "after, the thread acts as itself");
+    disabled("after");
+    assert_eq!(restore_attributes(PROCESS_TOKEN), process, "after too");
+    let panicked = std::panic::catch_unwind(|| {
+        super::restoring::<()>(|| panic!("T78: a panic inside the take's second open"))
+    });
+    assert!(panicked.is_err(), "the panic came out");
+    assert!(
+        !super::impersonating(),
+        "the thread acts as itself after a panic inside"
+    );
+    disabled("after a panic inside");
+    assert_eq!(
+        restore_attributes(PROCESS_TOKEN),
+        process,
+        "and the process token is unchanged"
+    );
+    println!("{CHECKED}: restoring");
+}
+
+/// FR-145 P3b-3 (T78) — a thread that already acts as another account is
+/// refused the take's second open, which never runs; what the thread acts as
+/// is left as it was. Control: the same thread, itself again, is not
+/// impersonating.
+#[test]
+fn the_take_refuses_its_second_open_to_a_thread_that_acts_as_another_account() {
+    use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // SAFETY: ends this thread's impersonation; no arguments.
+            unsafe { RevertToSelf() };
+        }
+    }
+    assert!(!super::impersonating(), "the test thread acts as itself");
+    // SAFETY: the impersonation level alone; reverted by the guard below.
+    let on = unsafe { ImpersonateSelf(SecurityImpersonation) };
+    assert_ne!(on, 0, "{}", std::io::Error::last_os_error());
+    let revert = Revert;
+    let mut ran = false;
+    let refused = super::restoring(|| ran = true);
+    assert!(
+        refused.is_err() && !ran,
+        "refused, and never run: {refused:?}"
+    );
+    assert!(
+        super::impersonating(),
+        "what the thread acts as is left as it was"
+    );
+    drop(revert);
+    assert!(!super::impersonating(), "itself again");
+}
+
+/// FR-145 P3b-3 (T78) — the take's second open opens what the first could
+/// not, below the same held folder, and never through a link: a folder that
+/// denies Administrators every right is opened, a plain folder; a junction
+/// that denies them every right is opened as the junction itself (the caller
+/// refuses it as a link), and what it leads to keeps its owner and DACL. The
+/// process holds the rights that override a DACL disabled first, as a prompt
+/// from the Start menu and the service do: the open has only what the take
+/// turns on for its own thread.
+#[test]
+fn the_takes_second_open_opens_a_folder_that_keeps_administrators_out_and_never_a_link_through() {
+    use std::os::windows::fs::MetadataExt as _;
+    const WRITE: u32 = super::READ_CONTROL | super::WRITE_DAC | super::WRITE_OWNER;
+    if !elevated_or_skip("T78: the take's second open below a held folder") {
+        return;
+    }
+    crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+    let root = tempfile::tempdir().unwrap();
+    let (base, _undeny) = denied_entries(root.path());
+    let target = sddl(&root.path().join("target"));
+    let held = base_of(&base);
+    let first = held.open_any_below("plain", WRITE);
+    assert!(
+        matches!(&first, Err(Below::Failed(e)) if e.raw_os_error() == Some(5)),
+        "the first open is refused: {first:?}"
+    );
+    let plain = held
+        .open_any_below_to_take("plain", WRITE)
+        .expect("the second open opens it")
+        .expect("it is there");
+    let meta = plain.metadata().unwrap();
+    assert!(
+        meta.is_dir() && meta.file_attributes() & super::FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "a plain folder"
+    );
+    let link = held
+        .open_any_below_to_take("Link", WRITE)
+        .expect("the second open opens the junction itself")
+        .expect("it is there");
+    assert_ne!(
+        link.metadata().unwrap().file_attributes() & super::FILE_ATTRIBUTE_REPARSE_POINT,
+        0,
+        "the junction itself, never what it leads to"
+    );
+    drop((plain, link));
+    assert_eq!(
+        sddl(&root.path().join("target")),
+        target,
+        "what it leads to keeps its owner and DACL"
+    );
+    println!("{CHECKED}: the second open");
 }
