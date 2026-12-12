@@ -397,9 +397,9 @@ impl Module for NetworkState {
         // FR-158 P2 — the sweep of kept tunnel sessions nobody ended at their
         // `resume_by`. Spawned only while the tunnel window is on.
         tunnel_resume::spawn(state.clone());
-        // FR-163 P2 — the SSH access ends: this pod's answer to another's
-        // request, and its own re-check (not spawned while the switch is off).
+        // FR-163 P2 — the access ends: the answers to other pods, and the re-check.
         access::wire_recheck(&state);
+        flows::other_pods::wire(&state);
         access::spawn_recheck(&state);
         // C-3/C-5 — the directory heartbeat for this module's classes
         // (tunnel sessions, derp registrations). The agent-presence half is

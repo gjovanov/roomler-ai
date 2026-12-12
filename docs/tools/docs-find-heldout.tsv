@@ -1,0 +1,85 @@
+# Eighty questions held out from the tuning of the search: sessions that had
+# never seen docs/tools/docs-find.cjs wrote them from the docs, 2026-12-12.
+# `node docs/tools/docs-find.cjs --bench docs/tools/docs-find-heldout.tsv` reads them.
+# Never tune the ranking on this file: tune on docs-find-cases.tsv and read this
+# one for the answer. Same four fields, a TAB between them.
+encoders	In what order are hardware and software encoders tried when a session opens?	docs/encoders.md	Selection at session time
+encoders	Which GPU encoders can change bitrate mid-stream without reopening and a keyframe?	docs/encoders.md	A rate move, per backend (FR-62)
+encoders	Why does full-chroma VP9 call the codec library directly instead of a wrapper crate?	docs/encoders.md	Appendix — why VP9 4:4:4 uses raw libvpx FFI
+encoders	What do the viewer's sharper and smoother quality options actually change?	docs/rate-control.md	The Priority dial
+encoders	How often may the viewer force a recovery keyframe on a thin link?	docs/rate-control.md	The key frame rule (FR-148 P4b-4) — recovery costs at most a quarter of the path
+encoders	Should the installer pick a daemon binary matching the machine's graphics card?	docs/adr/0001-encoder-backends-compiled-in-discovered-at-runtime.md	Every hardware encoder backend is compiled into every build and discovered at runtime
+keys	Why are characters typed twice when a tablet also has a hardware keyboard?	docs/remote-control.md	6.3 One owner per key — the soft keyboard beside a hardware keyboard (#2888)
+keys	Shifted letters come out lowercase when typing fast into a Windows host	docs/remote-control.md	6.4 Typed text and the target's key state (#3047)
+keys	Typing does nothing until the remote's input language is switched by hand	docs/remote-control.md	18.3.1 Keyboard-layout auto-switch + rc:layout (0.3.0-rc.227)
+keys	Why do Ctrl+C and Ctrl+V from a Windows browser fail on Mac hosts?	docs/fr/FR-13-rc-keyboard-hid-mapping-mac-chords.md	Bug B — Ctrl chords are injected literally; macOS shortcuts are Cmd
+keys	How does viewer keyboard and mouse input reach a GNOME Wayland desktop?	docs/linux-capture.md	5.2 Input: mutter's own RemoteDesktop (FR-93 P4)
+keys	How can a phone user send Esc, Tab or arrow keys to the host?	docs/touch-controls.md	On-screen controls
+clipboard	What record does an organisation get of text and files moved in a session?	docs/remote-control.md	11.3a What crossed the clipboard and file channels (FR-101 P3)
+clipboard	Can a device owner switch off copy and paste for incoming sessions?	docs/remote-control.md	11.3b Clipboard, files and audio by policy (FR-101 P2)
+clipboard	How do copied images and formatted text travel between browser and host?	docs/remote-control.md	18.2 Data-channel handlers (0.1.31 → 0.1.33)
+clipboard	Which folder receives a file a controller sends to the controlled machine?	docs/desktop-companion.md	9. Where files dropped from a remote viewer land
+clipboard	Why did running the unit tests replace what I had copied locally?	docs/testing.md	Tests that change a real desktop (#3813)
+clipboard	Why does copy and paste break after the virtual desktop's X server restarts?	docs/linux-capture.md	2.4 What an X server exit does to everything that was open (#3671, #3918)
+network	How does a node learn it sits behind symmetric NAT before dialing?	docs/overlay-nat-traversal.md	4. Skip a punch that can't work (NAT-type probe)
+network	How does routing all traffic through another machine avoid cutting our own control connection?	docs/overlay-exit-nodes.md	The self-wedge safety model
+network	Who decides whether a port forward to a device is allowed?	docs/tunnels.md	Policy — two independent gates
+network	When does a forward stuck on a fallback transport retry the faster one?	docs/tunnels.md	Re-upgrade: probe → promote → drain (FR-86 P2)
+network	How does the SSH client know it reached the right device on first connect?	docs/roomler-ssh.md	Host-key verification, not TOFU (P6a — shipped)
+network	Which path carries packets when both machines can only use outbound TCP?	docs/overlay-communication.md	UC-5 · Both sides UDP-blocked, TCP-only — **DERP**
+conference	How is a call's participant count kept right when a tab just closes?	docs/real-time.md	The call session: join, leave, socket close, sweep (#3416)
+conference	Does the server forward video for participants whose tiles are off screen?	docs/real-time.md	A meeting receives what is visible (FR-127 P1)
+conference	What happens to people in a meeting when an admin removes the channel?	docs/real-time.md	A room deleted mid-call ends its call
+conference	Why can I still hear participants whose video tile is not shown?	docs/ui.md	Who plays the call's sound (#3563)
+conference	Signalling works on my own server but no meeting video arrives	docs/self-hosting.md	Conference media — the one part that is not a proxy problem
+conference	Does a channel's message total still include deleted chat messages?	docs/data-model.md	A room's `message_count` is its live messages (#4448)
+install	How do I choose between the setup wizard and the terminal script?	docs/installation.md	Which installer do I want?
+install	Which system libraries does the daemon's Debian package need on a minimal server?	docs/installation.md	What a bare host needs (#3204)
+install	Why must uninstall stop services before deleting any files?	docs/installation.md	The order is the design
+install	How do hosts without apt or dpkg, like Fedora, receive daemon updates?	docs/linux-self-update.md	Decision: a self-contained tarball as the universal path
+install	Could a tampered release manifest make devices install a genuinely signed older build?	docs/code-signing.md	7b. What the AGENT verifies before installing an update
+install	What does the daemon do after an update makes it crash repeatedly?	docs/remote-control.md	19.3 SHA256 verification + automatic rollback (0.1.52)
+deploy	How does a merge to master become the production server image?	docs/deployment.md	The hosted image pipeline (FR-73)
+deploy	Why does a promote push two commits thirty seconds apart?	docs/deployment.md	The pre-pull: the image lands before the roll (FR-28)
+deploy	How do we change the token signing secret without re-enrolling every device?	docs/deployment.md	Rotating the JWT secret
+deploy	Why does CI drop the whole build output folder instead of pruning files?	docs/build-caches.md	4. Growth control: the accretion GC
+deploy	How does a self-hosted server move to a newer release?	docs/self-hosting.md	Upgrading
+deploy	Why is restarting pods with kubectl unreliable in our cluster?	docs/multi-pod-scale-out.md	Ops notes
+fr	How do I reserve the next requirement number without colliding with another session?	docs/fr/README.md	Claiming a number
+fr	Should the tracking issue be closed before or after the final spec PR merges?	docs/fr/README.md	Closing an FR — the docs are part of the close (standing rule, operator, 2026-09-05)
+fr	What steps start a new feature spec and its tracking issue?	docs/fr/README.md	Functional Requirements (FR) workflow — STANDING RULE (operator, 2026-08-27)
+fr	Which licence was chosen for code shared by the server and the daemon?	docs/fr/FR-24-licensing-split.md	Decision on SHARED: MPL-2.0
+fr	What was settled to stop server restarts freezing relay-carried sessions?	docs/fr/FR-28-derp-drain-on-pod-roll.md	The decision (2026-11-02)
+fr	How does the server refuse an update pin older than the device's version?	docs/fr/FR-2-pin-update-downgrade-guard.md	Key design (anchors verified against master @ `6defb220`)
+encoders	Windows daemon leaks threads and handles on every resolution change in a session	docs/encoders.md	Ending a Media Foundation encoder
+encoders	How does on-screen text turn sharp again shortly after motion stops?	docs/rate-control.md	Crisp at rest
+encoders	Which browsers can play full-chroma video for each codec?	docs/fr/FR-77-encoder-chroma-matrix.md	What the browser can decode (Chromium / Firefox / WebKit sources, 2026-09-07)
+encoders	Why are frames skipped on an even grid when encoding is too slow?	docs/remote-desktop-latency.md	3. P5 — encode cost & cadence
+keys	When does the viewer capture the pointer automatically for a game?	docs/relative-mouse.md	Switching on by itself (P3)
+keys	On a phone my finger covers the spot I want to click	docs/touch-controls.md	Trackpad mode
+keys	Pressing CapsLock in the viewer types a 9 on the host	docs/fr/FR-13-rc-keyboard-hid-mapping-mac-chords.md	Bug A — the `Key::Other` fallback reinterprets HID usages as native keycodes
+keys	Ctrl+C prints a copyright sign in a Windows terminal on non-US layouts	docs/remote-control.md	18.4 Input fix — Windows VK path (0.1.34)
+clipboard	What was planned for copy and paste under GNOME and KDE Wayland?	docs/fr/FR-93-wayland-out-of-the-box.md	4.8 Clipboard (P7)
+clipboard	Can a controller read files the signed-in person themselves could not?	docs/security-baseline.md	A viewer's file transfer acts as the person at the screen (#3048, #3669, #3688)
+clipboard	Could a crafted transfer identifier make the daemon write outside its staging folder?	docs/security-baseline.md	An upload's id is one plain name (#3688)
+clipboard	Folder listing times out while a big sent file is still being placed	docs/desktop-companion.md	An upload's end, off the read loop (#4082)
+network	Where does an organisation choose its mesh DNS suffix and forwarding resolvers?	docs/magicdns.md	Who sets the domain and the upstreams
+network	A Windows work laptop can dial out over the mesh but never answers inbound	docs/overlay-wfp.md	The problem
+network	What can an employer learn from hosting the relay for staff sessions?	docs/peer-relays.md	What the relay operator can see — tell customers this
+network	How do I move an organisation's devices onto a different address block?	docs/multi-org.md	4.3 The renumber runbook
+conference	Picking someone after typing @ in chat throws an error	docs/fr/FR-25-call-layout-mentions-pip.md	1. Mentions crash the editor — prosemirror-model installed five times
+conference	Why can't others in a call tell I switched my camera off?	docs/fr/FR-30-camera-state-signalling.md	Why the receiver cannot know
+conference	How does a call tile decide a webcam's lens is covered?	docs/fr/FR-124-black-call-tile-says-why.md	3.1 The detector (`ui/src/utils/blackPicture.ts`, new)
+conference	What happens when one client floods the server with call signalling messages?	docs/real-time.md	A socket's `media:*` frames are limited
+install	How do I join a headless server to an organisation from a shell?	docs/device-pairing.md	13 · Terminal pairing
+install	Unattended Debian upgrade stops, asking which version of a changed file to keep	docs/linux-self-update.md	Every package install keeps an edited configuration file and asks nothing (#3932)
+install	How can a locked-down fleet trust our binaries using a self-made certificate?	docs/code-signing.md	8. Enterprise pilot path (before/without the public cert)
+install	How does a machine with only the command-line client update itself?	docs/tunnel-install.md	10. Keeping the CLI current
+deploy	Why did running a query shell in the database pod kill the database?	docs/production-mongo-reads.md	1. Why the client must not run inside `mongodb-0`
+deploy	Admin statistics show every visitor's location as unknown after an image build	docs/deployment.md	The country database the image carries (#1896)
+deploy	What must a self-hosted operator save to recover after losing the disk?	docs/self-hosting.md	Backups
+deploy	CI Linux jobs hang installing system packages when the runner's resolver fails	docs/build-caches.md	5. How apt reaches the mirrors
+fr	Where is the list of every FR with its title and status?	docs/fr/README.md	Registry
+fr	Why does the FR say a recovered device keeps showing a crash-loop warning?	docs/fr/FR-53-stale-rollback-sentinel.md	Root cause, with anchors
+fr	How does the privacy FR stop the person at the machine typing?	docs/fr/FR-99-privacy-mode.md	3b. Blocking local input, without hooks
+fr	Which approaches did the name-resolver FR rule out, and on what evidence?	docs/fr/FR-72-magicdns-without-an-os-port.md	Rejected, with the measurement that rejected it

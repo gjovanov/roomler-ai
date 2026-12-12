@@ -807,7 +807,8 @@ impl Line {
         let high = self.get("high_bps").parse::<u64>().ok().map(mbps);
         format!(
             "{:6.1}s ran  wants={} stop={} start={:.3} target={:.3} pipe={:.3} low={:.3} high={} \
-             moved={} lent={:.3} written={} wire={} rounds={} noise={} ms={} interval_s={}",
+             moved={} lent={:.3} written={} wire={} rounds={} noise={} ms={} interval_s={} \
+             step_ms={} windows={} refused={}",
             self.t.as_secs_f64(),
             self.get("wants"),
             self.get("stop"),
@@ -824,6 +825,9 @@ impl Line {
             self.get("noise"),
             self.num("duration_ms"),
             self.get("interval_s"),
+            self.get("step_ms"),
+            self.get("windows"),
+            self.get("refused"),
         )
     }
 }

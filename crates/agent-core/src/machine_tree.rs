@@ -427,6 +427,18 @@ pub fn parent_seal(sd: &Sd) -> Result<Vec<Ace>, String> {
         }
         plan.push(ace.clone());
     }
+    Ok(with_full_control(plan))
+}
+
+/// [`parent_seal`]'s last two steps on `plan`, a DACL's own entries in their
+/// order: for SYSTEM, then Administrators, among the entries that hand down to
+/// folders and files and say nothing more (exactly `(OI)(CI)`), each deny up to
+/// the first allow is dropped, and that allow becomes full control in place;
+/// with no such allow, a full-control `(OI)(CI)` allow goes before the first
+/// allow whose flags hold both `OI` and `CI`, or at the end. Then an entry the
+/// same as one before it is dropped.
+fn with_full_control(mut plan: Vec<Ace>) -> Vec<Ace> {
+    const OICI: u8 = OBJECT_INHERIT | CONTAINER_INHERIT;
     for sid in [SYSTEM, ADMINISTRATORS] {
         let full = Ace {
             kind: ACE_ALLOW,
@@ -462,7 +474,31 @@ pub fn parent_seal(sd: &Sd) -> Result<Vec<Ace>, String> {
             kept.push(ace);
         }
     }
-    Ok(kept)
+    kept
+}
+
+/// FR-145 P3b-3 — the DACL the take of a folder of the machine tree writes
+/// when its owner as found is not an administrator ([`adopt_machine_parent`],
+/// [`adopt_machine_folder`]; the owner rule of [`closed_as_found`]): the take
+/// is the trust transition, after which the account that owned the folder
+/// holds no right in it. Of the folder's own entries (none inherited), only the
+/// allows for SYSTEM and Administrators are kept, in their order: every other
+/// account's entries go, allows and denies alike, and every deny goes, one that
+/// names SYSTEM or Administrators included, since an account that was not an
+/// administrator set it. SYSTEM and Administrators are then given full control
+/// as [`parent_seal`] gives it, so that no take leaves either without it (a
+/// protected DACL that held the former owner's entries alone would otherwise be
+/// written empty). A NULL DACL has no entries of its own. Whether it is
+/// protected stays as found.
+pub fn taken_dacl(sd: &Sd) -> Vec<Ace> {
+    with_full_control(
+        sd.dacl
+            .iter()
+            .flatten()
+            .filter(|a| a.flags & INHERITED == 0 && a.kind == ACE_ALLOW && trusted(&a.sid))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Whether `sid` is an account of this computer: its account domain
@@ -535,7 +571,9 @@ pub fn held_switch_on(site: &'static str) -> bool {
 /// the entry's opened below the one above it, and the entry opened below
 /// that handle as itself, its final path checked. A link anywhere on the way
 /// is refused, never followed; the entry is judged in [`win::open`]'s own
-/// words, so what is left and why reads as before. With
+/// words, so what is left and why reads as before. FR-145 P3b-3 — an entry
+/// this process may not open that the folder above lists as a link is a link
+/// in those words too. With
 /// `ROOMLERD_MACHINE_TREE_HELD=0`, [`win::open`].
 #[cfg(windows)]
 fn open_by_walk(
@@ -544,9 +582,62 @@ fn open_by_walk(
     kind: win::Kind,
     write: bool,
 ) -> Result<Option<win::Entry>, String> {
+    open_walked(
+        base,
+        path,
+        kind,
+        if write { Asks::Write } else { Asks::Read },
+    )
+}
+
+/// FR-145 P3b-3 — the open of every take of the parent and of the machine
+/// folder ([`adopt_machine_parent_under`], [`adopt_machine_folder_unless`]:
+/// Setup's before the token, and the save's after it), and of the close of a
+/// save that takes ([`close_and_keep_aside_for_a_take`]): [`open_by_walk`] for
+/// writing, and where the system refuses this process the rights to change
+/// the entry's owner and DACL (`ERROR_ACCESS_DENIED`), the same name opened
+/// again below the same held folder with backup intent, while the right to
+/// restore files and directories is in effect on this thread alone, for that
+/// one open alone (`HeldPath::open_any_below_to_take`): an elevated
+/// administrator may take an entry whose DACL keeps Administrators out. That
+/// open is as the first: as itself, never through a link, its final path
+/// checked, and its kind judged here. It is never asked where the first open
+/// works, nor for an entry that is not there, a link, or one that ends
+/// elsewhere, so a tree that gives Administrators what a take needs never
+/// asks it. Where the right cannot be had, the entry is opened to be read, as
+/// [`open_by_walk`] opens it, and the take answers as before. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, [`win::open`]: no folder is held there, and
+/// the second open is never tried. The service's own repair and saves never
+/// take, and never ask it.
+#[cfg(windows)]
+fn open_to_take(base: &Path, path: &Path, kind: win::Kind) -> Result<Option<win::Entry>, String> {
+    open_walked(base, path, kind, Asks::Take)
+}
+
+/// What [`open_walked`] asks of the entry it opens.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// Its owner and DACL, to be read.
+    Read,
+    /// The rights to change them too, where this process has them.
+    Write,
+    /// [`Asks::Write`], with the take's second open where the system refuses
+    /// them ([`open_to_take`]).
+    Take,
+}
+
+/// [`open_by_walk`] and [`open_to_take`].
+#[cfg(windows)]
+fn open_walked(
+    base: &Path,
+    path: &Path,
+    kind: win::Kind,
+    asks: Asks,
+) -> Result<Option<win::Entry>, String> {
     use held::Below;
     if !held_switch_on("machine tree") {
-        return win::open(path, kind, false, write);
+        return win::open(path, kind, false, asks != Asks::Read);
     }
     // A name that is not valid Unicode refuses the path, as HeldPath's walks do.
     let names: Option<Vec<&str>> = crate::appdirs::names_below(path, base)
@@ -578,11 +669,24 @@ fn open_by_walk(
             path.display(),
             final_path.display()
         )),
+        Err(Below::Link) => Err(win::a_link(path, kind)),
     };
     const READ_CONTROL: u32 = 0x2_0000;
     const WRITE_DAC: u32 = 0x4_0000;
     const WRITE_OWNER: u32 = 0x8_0000;
-    let (file, writable) = match write.then(|| open(READ_CONTROL | WRITE_DAC | WRITE_OWNER)) {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const WRITE: u32 = READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+    let written = match asks {
+        Asks::Read => None,
+        Asks::Write => Some(folder.open_any_below(last, WRITE)),
+        Asks::Take => Some(match folder.open_any_below(last, WRITE) {
+            Err(Below::Failed(e)) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                folder.open_any_below_to_take(last, WRITE)
+            }
+            first => first,
+        }),
+    };
+    let (file, writable) = match written {
         Some(Ok(Some(file))) => (file, true),
         _ => match open(READ_CONTROL)? {
             Some(file) => (file, false),
@@ -605,6 +709,14 @@ fn switched_off(suffix: &str) -> bool {
 /// by path while it is off names it in its one WARN.
 pub fn held_switch_turned_off_by() -> Option<String> {
     turned_off_by("MACHINE_TREE_HELD")
+}
+
+/// FR-145 P3b-3 — the variable that turned [`Switches::repair`] off, with its
+/// value, as `ROOMLERD_MACHINE_TREE_REPAIR=0` ([`turned_off_by`]); `None` while
+/// the repair is on. Setup names it where a folder it would have taken for
+/// Administrators stops the install.
+pub fn repair_switch_turned_off_by() -> Option<String> {
+    turned_off_by("MACHINE_TREE_REPAIR")
 }
 
 /// The variable that switched the knob `suffix` off, with its value, as
@@ -1233,45 +1345,167 @@ fn key_files(keys: &Path) -> Vec<PathBuf> {
 /// have made it before the service ever ran, and such a device would wait for
 /// its machine enrollment.
 ///
-/// The owner and nothing else, in one call: the DACL is the repair's to write,
-/// and nothing below the folder changes hands (what another account made there
-/// keeps its owner). A plain folder only: anything else is an `Err` naming it,
-/// and is never taken over. `Ok(true)` when it was taken; `Ok(false)` when it
-/// is not there, or SYSTEM or Administrators own it. The daemon never calls
-/// this: its own saves and repairs take nothing over.
+/// The owner, first, and nothing below the folder changes hands (what another
+/// account made there keeps its owner). Its DACL is the repair's to write,
+/// except where the owner as found is not an administrator (FR-145 P3b-3):
+/// then the take is the trust transition, and it writes the folder's DACL
+/// ([`taken_dacl`]) so that the account that owned it holds no right in it. A
+/// plain folder only: anything else is an `Err` naming it, and is never taken
+/// over. `Ok(true)` when it was taken; `Ok(false)` when it is not there, or
+/// SYSTEM or Administrators own it. The daemon never calls this: its own saves
+/// and repairs take nothing over. FR-145 P3b-3 — opened as every take opens
+/// the entry it takes ([`open_to_take`]), so a folder whose DACL keeps
+/// Administrators out is taken too, where the right to restore files and
+/// directories may be had.
 #[cfg(windows)]
 pub fn adopt_machine_folder(tree: &MachineTree) -> Result<bool, String> {
     adopt_machine_folder_under(tree, &Closed::nothing())
 }
 
 /// [`adopt_machine_folder`] in a save that may hold the folder ([`Closed`]):
-/// whether it is taken is decided on its owner as found.
+/// whether it is taken, and the DACL a trust transition writes, are decided on
+/// its owner and DACL as found. A DACL it writes is the save's to keep: it is
+/// told so (`Closed::wrote`), and leaves the folder as the take wrote it.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_folder_under(
     tree: &MachineTree,
     closed: &Closed,
 ) -> Result<bool, String> {
+    adopt_machine_folder_unless(tree, closed, trusted).map_err(|e| e.to_string())
+}
+
+/// FR-145 P3b-3 — Setup's take of an existing machine folder before the
+/// enroll spends the token (`config::take_existing_machine_folder`):
+/// [`adopt_machine_folder_under`] for a folder whose owner as found is not an
+/// administrator of this computer ([`win::is_administrator`]), and for no
+/// other, so that this take is always the trust transition. A folder an
+/// administrator's own account owns is left to the take after the enroll. It
+/// makes nothing: `Ok(false)` when the folder is not there. Why it did not
+/// finish, as at the parent ([`NotTaken`]): [`NotTaken::OwnerOnly`] where its
+/// DACL write failed after its owner write and the folder as left is refused
+/// ([`adopt_machine_folder_unless`]).
+#[cfg(windows)]
+pub(crate) fn adopt_foreign_machine_folder_under(
+    tree: &MachineTree,
+    closed: &Closed,
+) -> Result<bool, NotTaken> {
+    adopt_machine_folder_unless(tree, closed, win::is_administrator)
+}
+
+/// The two takes of the machine folder: it is left as it is where `left`
+/// holds for its owner as found.
+///
+/// FR-145 P3b-3 — the owner and the DACL are two writes on the one handle,
+/// the owner first. A DACL write that fails after the owner's is judged, as
+/// at the parent ([`adopt_machine_parent_under`]), by the folder as Setup
+/// leaves it before the token: its owner and DACL as read through that handle
+/// after the write, or, where the save's close holds the folder and the write
+/// changed nothing, that owner with the DACL the close writes back, as found.
+/// The write changed it where the DACL read through that handle before and
+/// after it differs: it is then the save's to keep (`Closed::wrote`), as when
+/// the take finishes. Where the read before it failed, whether it did cannot
+/// be told, and every state the folder may end in is judged
+/// ([`as_it_may_end`]). Where a start's check would refuse that folder
+/// ([`verdict`] with [`WRITE_LIKE`], as `check_folders` asks it), or the
+/// look before the token would be refused its open of it, or it cannot be
+/// read ([`as_left`]): [`NotTaken::OwnerOnly`], whose words say what refuses
+/// it. No credit is given for the save after the enroll, which seals the
+/// folder: until then, an entry the account that owned it holds is its way
+/// back in. Otherwise [`NotTaken::Other`], a warning: where the write changed
+/// nothing, its words say that Administrators own the folder now and that its
+/// permissions were not rewritten, with the error, and that the machine
+/// config's save seals it, and the account that owned it then keeps no entry
+/// there.
+#[cfg(windows)]
+fn adopt_machine_folder_unless(
+    tree: &MachineTree,
+    closed: &Closed,
+    left: fn(&str) -> bool,
+) -> Result<bool, NotTaken> {
     let folder = tree.folder();
-    let Some(entry) = open_by_walk(tree.program_data(), folder, win::Kind::Dir, true)? else {
+    let Some(entry) =
+        open_to_take(tree.program_data(), folder, win::Kind::Dir).map_err(NotTaken::Other)?
+    else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Folder) {
         Some(sd) => sd.clone(),
-        None => win::read_sd(&entry.file)
-            .map_err(|e| format!("{}: reading its security: {e}", folder.display()))?,
+        None => win::read_sd(&entry.file).map_err(|e| {
+            NotTaken::Other(format!("{}: reading its security: {e}", folder.display()))
+        })?,
     };
-    if trusted(&sd.owner) {
+    if left(&sd.owner) {
         return Ok(false);
     }
     if !entry.writable {
-        return Err(format!(
+        return Err(NotTaken::Other(format!(
             "{} is not taken for Administrators: this process may not change its owner",
             folder.display()
-        ));
+        )));
     }
-    win::set_sd(&entry.file, true, None)
-        .map_err(|e| format!("{}: taking it for Administrators: {e}", folder.display()))?;
+    let taking =
+        |e: std::io::Error| format!("{}: taking it for Administrators: {e}", folder.display());
+    win::set_sd(&entry.file, true, None).map_err(|e| NotTaken::Other(taking(e)))?;
+    if !win::is_administrator(&sd.owner) {
+        let before = read_before_the_dacl_write(&entry.file);
+        if let Err(e) = write_the_folders_dacl(&entry.file, &taken_dacl(&sd), sd.protected) {
+            let now = win::read_sd(&entry.file);
+            let written = changed(before.as_ref(), &now);
+            if written == Some(true) {
+                closed.wrote(Closes::Folder);
+            }
+            let left = as_it_may_end(now, closed.found(Closes::Folder), written);
+            let what = folder.display().to_string();
+            return Err(judged_as_left(&what, e, left, WRITE_LIKE, |e| {
+                if written == Some(false) {
+                    format!(
+                        "{what}: Administrators own it now, but its permissions were not \
+                         rewritten ({e}); the machine config's save seals it, and then the \
+                         account that owned it keeps no entry there"
+                    )
+                } else {
+                    taking(e)
+                }
+            }));
+        }
+        closed.wrote(Closes::Folder);
+    }
     Ok(true)
+}
+
+/// FR-145 P3b-3 — the read of the DACL of the entry a take writes, through
+/// its handle, before its DACL write ([`adopt_machine_parent_under`],
+/// [`adopt_machine_folder_unless`]): what tells whether a write that answers
+/// an error changed it. `None` where it fails. A test stands in here for such
+/// a failure (`test_support::fail_the_read_before_the_dacl_write`).
+#[cfg(windows)]
+fn read_before_the_dacl_write(file: &std::fs::File) -> Option<Sd> {
+    #[cfg(test)]
+    if test_support::the_read_before_the_dacl_write_fails() {
+        return None;
+    }
+    win::read_sd(file).ok()
+}
+
+/// The DACL write of a take of the machine folder
+/// ([`adopt_machine_folder_unless`]), its owner left as it is. FR-145 P3b-3 —
+/// a test stands in here for a refusal of this write that the system gives
+/// (`test_support::fail_the_folders_dacl_write`).
+#[cfg(windows)]
+fn write_the_folders_dacl(
+    file: &std::fs::File,
+    dacl: &[Ace],
+    protected: bool,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(written) = test_support::the_folders_dacl_write_fails() {
+        if written {
+            win::set_sd(file, false, Some((dacl, protected)))?;
+        }
+        // ERROR_ACCESS_DENIED.
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    win::set_sd(file, false, Some((dacl, protected)))
 }
 
 /// The same for `%ProgramData%\roomler`, the parent, which a person's daemon
@@ -1283,58 +1517,256 @@ pub(crate) fn adopt_machine_folder_under(
 /// beside it, through `config::take_machine_folder`).
 ///
 /// The owner, and what the parent inherits derived again for that owner, so
-/// the creator's entry names Administrators: its own entries and its
-/// protection stay as they are, and nothing below it changes hands. A plain
-/// folder only: anything else is an `Err` naming it, and is never taken over.
-/// `Ok(true)` when it was taken; `Ok(false)` when it is not there, or SYSTEM or
-/// Administrators own it. The daemon never calls this.
+/// the creator's entry names Administrators: its protection stays as it is,
+/// and nothing below it changes hands. Its own entries stay as they are where
+/// an administrator owned it (an administrator's own account: an administrator
+/// set them). FR-145 P3b-3 — where the owner as found is not an administrator,
+/// the take is the trust transition: the DACL it writes keeps, of the parent's
+/// own entries, only the allows for SYSTEM and Administrators, with full
+/// control for both ([`taken_dacl`]), so that the account that owned it holds
+/// no right in it. A plain folder only: anything else is an `Err` naming it,
+/// and is never taken over. `Ok(true)` when it was taken; `Ok(false)` when it
+/// is not there, or SYSTEM or Administrators own it. The daemon never calls
+/// this. FR-145 P3b-3 — opened as every take opens the entry it takes
+/// ([`open_to_take`]).
 #[cfg(windows)]
 pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
-    adopt_machine_parent_under(tree, &Closed::nothing())
+    adopt_machine_parent_under(tree, &Closed::nothing()).map_err(|e| e.to_string())
+}
+
+/// FR-145 P3b-3 — why a take of the parent ([`adopt_machine_parent_under`]),
+/// or Setup's take of the machine folder before the token
+/// ([`adopt_foreign_machine_folder_under`]), did not finish. Its text names
+/// the entry and why.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTaken {
+    /// Administrators own the entry, but the DACL write that follows the
+    /// owner's failed, and the entry as the take leaves it is refused
+    /// ([`as_left`]), or could not be read again: the machine tree's check at
+    /// a start would refuse it, as an account other than SYSTEM or
+    /// Administrators may still change it (the machine folder) or rename or
+    /// replace what it holds (the parent), through an entry nothing before
+    /// the token takes away; or the look before the token would be refused
+    /// its open of it. Its text says what refuses it.
+    OwnerOnly(String),
+    /// Anything else: nothing was written; or the DACL write failed, and the
+    /// entry as the take leaves it is refused by neither. A DACL written
+    /// although its write answered an error (as when only a hand-down below
+    /// the entry failed) leaves it as a take that finished leaves it.
+    Other(String),
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnerOnly(why) | Self::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+/// FR-145 P3b-3 — the one judge of the parent ([`adopt_machine_parent_under`],
+/// `counts` [`SWAP`]) and of the machine folder
+/// ([`adopt_machine_folder_unless`], [`WRITE_LIKE`]) as a take whose DACL
+/// write failed after its owner write leaves them before the token (`left`),
+/// asked in this order:
+/// - would a start's check refuse it ([`verdict`] with those counts, as
+///   `check_folders` asks it);
+/// - would the look before the token be refused its open of it, judged against
+///   `left` itself ([`held::the_look_may_open`]).
+///
+/// `Err` gives the first refusal, or that the open could not be judged, in
+/// words that follow the take's own.
+#[cfg(windows)]
+fn as_left(left: &Sd, counts: u32, what: &str) -> Result<(), String> {
+    verdict(left, counts, what).map_err(|refused| {
+        format!("as they stand Roomler would refuse to start with it ({refused})")
+    })?;
+    match held::the_look_may_open(left) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            Err("as they stand this process may not open it to look at what it holds".to_string())
+        }
+        Err(e) => Err(format!(
+            "whether this process may open it as they stand could not be judged ({e})"
+        )),
+    }
+}
+
+/// FR-145 P3b-3 — whether a take's DACL write that answered an error changed
+/// the entry's DACL, by the DACL read through its handle before the write
+/// (`before`) and after it (`now`). `None` where the read before it failed:
+/// that cannot be told. `Some(false)` where the read after it failed, which
+/// is judged as such ([`judged_as_left`]).
+#[cfg(windows)]
+fn changed(before: Option<&Sd>, now: &std::io::Result<Sd>) -> Option<bool> {
+    match (before, now) {
+        (Some(before), Ok(now)) => {
+            Some(before.dacl != now.dacl || before.protected != now.protected)
+        }
+        (None, Ok(_)) => None,
+        (_, Err(_)) => Some(false),
+    }
+}
+
+/// FR-145 P3b-3 — every state in which an entry whose take's DACL write
+/// failed may stand before the token: as the write left it (`now`, as read
+/// after it); or, where the save's close holds it (`found`, its owner and
+/// DACL as found) and the write changed nothing (`written`, [`changed`]),
+/// with the DACL the close writes back, as found. The close writes no owner:
+/// the take's, Administrators, stays. Where it cannot be told whether the
+/// write changed the DACL, both, since the close then leaves the entry as a
+/// write it was not told of left it, or writes it back, as the DACL then
+/// reads (`Closed`'s drop). The error of the read, where `now` could not be
+/// read.
+#[cfg(windows)]
+fn as_it_may_end(
+    now: std::io::Result<Sd>,
+    found: Option<&Sd>,
+    written: Option<bool>,
+) -> std::io::Result<Vec<Sd>> {
+    now.map(|now| {
+        let written_back = found.map(|found| Sd {
+            protected: found.protected,
+            dacl: found.dacl.clone(),
+            ..now.clone()
+        });
+        match (written, written_back) {
+            (Some(false), Some(written_back)) => vec![written_back],
+            (None, Some(written_back)) => vec![now, written_back],
+            _ => vec![now],
+        }
+    })
+}
+
+/// FR-145 P3b-3 — a take whose DACL write failed (`e`) after its owner write,
+/// at `what`, judged by [`as_left`] on every state the entry may stand in
+/// before the token (`left`, [`as_it_may_end`], or the error of the read
+/// after the write): [`NotTaken::OwnerOnly`], in words that say what refuses
+/// it, where any is refused or it cannot be read; otherwise
+/// [`NotTaken::Other`], with the warning `warned` gives for `e`.
+#[cfg(windows)]
+fn judged_as_left(
+    what: &str,
+    e: std::io::Error,
+    left: std::io::Result<Vec<Sd>>,
+    counts: u32,
+    warned: impl FnOnce(std::io::Error) -> String,
+) -> NotTaken {
+    match left {
+        Ok(left) => match left.iter().try_for_each(|left| as_left(left, counts, what)) {
+            Ok(()) => NotTaken::Other(warned(e)),
+            Err(why) => NotTaken::OwnerOnly(format!(
+                "{what}: Administrators own it now, but its permissions could not be rewritten \
+                 ({e}), and {why}"
+            )),
+        },
+        Err(read) => NotTaken::OwnerOnly(format!(
+            "{what}: Administrators own it now, but its permissions could not be rewritten \
+             ({e}), nor read again ({read}): Roomler may refuse to start with it"
+        )),
+    }
 }
 
 /// [`adopt_machine_parent`] in a save that may hold the parent ([`Closed`]):
-/// whether it is taken, and what is derived again, is decided on its owner and
-/// DACL as found.
+/// whether it is taken, and the DACL it writes, are decided on its owner and
+/// DACL as found. A DACL it writes is the save's to keep: it is told so
+/// (`Closed::wrote`), whatever the protection. A seal that follows plans
+/// from what the take left, in a close of its own.
+///
+/// FR-145 P3b-3 — the owner and the DACL are two writes on the one handle,
+/// the owner first: a write that inherits derives what the parent inherits
+/// for the owner at that moment (`%ProgramData%`'s CREATOR OWNER entry). A
+/// DACL write that fails after the owner's is judged, whoever owned the
+/// parent, by the parent as Setup leaves it before the token: its owner and
+/// DACL as read through that handle after the write, or, where the save's
+/// close holds the parent and the write changed nothing, that owner with the
+/// DACL the close writes back, as found. Where the read before the write
+/// failed, whether the write changed the DACL cannot be told, and every state
+/// the parent may end in is judged ([`as_it_may_end`]). Where the machine
+/// tree's check at a start would refuse that parent ([`verdict`] with [`SWAP`], as
+/// `check_folders` asks it), or the look before the token would be refused
+/// its open of it, or it cannot be read ([`as_left`]):
+/// [`NotTaken::OwnerOnly`], whose words say what refuses it. Otherwise
+/// [`NotTaken::Other`], a warning. A DACL the write changed is the save's to
+/// keep (`Closed::wrote`), as when the take finishes.
 #[cfg(windows)]
 pub(crate) fn adopt_machine_parent_under(
     tree: &MachineTree,
     closed: &Closed,
-) -> Result<bool, String> {
+) -> Result<bool, NotTaken> {
     let parent = tree.parent();
-    let Some(entry) = open_by_walk(tree.program_data(), parent, win::Kind::Dir, true)? else {
+    let Some(entry) =
+        open_to_take(tree.program_data(), parent, win::Kind::Dir).map_err(NotTaken::Other)?
+    else {
         return Ok(false);
     };
     let sd = match closed.found(Closes::Parent) {
         Some(sd) => sd.clone(),
-        None => win::read_sd(&entry.file)
-            .map_err(|e| format!("{}: reading its security: {e}", parent.display()))?,
+        None => win::read_sd(&entry.file).map_err(|e| {
+            NotTaken::Other(format!("{}: reading its security: {e}", parent.display()))
+        })?,
     };
     if trusted(&sd.owner) {
         return Ok(false);
     }
     if !entry.writable {
-        return Err(format!(
+        return Err(NotTaken::Other(format!(
             "{} is not taken for Administrators: this process may not change its owner",
             parent.display()
-        ));
+        )));
     }
     let taking =
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", parent.display());
     // The owner first: what is inherited is then derived for Administrators.
-    win::set_sd(&entry.file, true, None).map_err(taking)?;
-    if !sd.protected {
-        let own: Vec<Ace> = sd
-            .dacl
+    win::set_sd(&entry.file, true, None).map_err(|e| NotTaken::Other(taking(e)))?;
+    let dacl: Vec<Ace> = if !win::is_administrator(&sd.owner) {
+        taken_dacl(&sd)
+    } else if !sd.protected {
+        sd.dacl
             .iter()
             .flatten()
             .filter(|ace| ace.flags & INHERITED == 0)
             .cloned()
-            .collect();
-        win::set_sd(&entry.file, false, Some((&own, false))).map_err(taking)?;
-        closed.wrote(Closes::Parent);
+            .collect()
+    } else {
+        return Ok(true);
+    };
+    let before = read_before_the_dacl_write(&entry.file);
+    if let Err(e) = write_the_parents_dacl(&entry.file, &dacl, sd.protected) {
+        let now = win::read_sd(&entry.file);
+        let written = changed(before.as_ref(), &now);
+        if written == Some(true) {
+            closed.wrote(Closes::Parent);
+        }
+        let left = as_it_may_end(now, closed.found(Closes::Parent), written);
+        let what = parent.display().to_string();
+        return Err(judged_as_left(&what, e, left, SWAP, taking));
     }
+    closed.wrote(Closes::Parent);
     Ok(true)
+}
+
+/// The DACL write of a take of the parent ([`adopt_machine_parent_under`]),
+/// its owner left as it is. FR-145 P3b-3 — a test stands in here for a
+/// refusal of this write that the system gives
+/// (`test_support::fail_the_parents_dacl_write`).
+#[cfg(windows)]
+fn write_the_parents_dacl(
+    file: &std::fs::File,
+    dacl: &[Ace],
+    protected: bool,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(written) = test_support::the_parents_dacl_write_fails() {
+        if written {
+            win::set_sd(file, false, Some((dacl, protected)))?;
+        }
+        // ERROR_ACCESS_DENIED.
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    win::set_sd(file, false, Some((dacl, protected)))
 }
 
 /// #4488 — Setup's seal of the parent, `%ProgramData%\roomler`, after its take
@@ -2287,7 +2719,7 @@ mod win {
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
 
-    use super::{ACE_ALLOW, ACE_DENY, Ace, Sd};
+    use super::{ACE_ALLOW, ACE_DENY, Ace, INHERIT_ONLY, Sd, map_generic};
 
     const WRITE_DAC: u32 = 0x4_0000;
     const WRITE_OWNER: u32 = 0x8_0000;
@@ -2375,23 +2807,34 @@ mod win {
         let meta = file
             .metadata()
             .map_err(|e| NotOpened::Failed(e.kind(), format!("{}: {e}", path.display())))?;
-        let noun = match kind {
-            Kind::Dir => "folder",
-            Kind::File => "file",
-        };
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(NotOpened::NotPlain(format!(
-                "{} is a link (a junction or a symbolic link), not a plain {noun}",
-                path.display()
-            )));
+            return Err(NotOpened::NotPlain(a_link(path, kind)));
         }
         if meta.is_dir() != (kind == Kind::Dir) {
             return Err(NotOpened::NotPlain(format!(
-                "{} is not a plain {noun}",
-                path.display()
+                "{} is not a plain {}",
+                path.display(),
+                noun(kind)
             )));
         }
         Ok(())
+    }
+
+    /// `path` is a link (a junction or a symbolic link) where a plain `kind`
+    /// was asked for, in [`open`]'s words.
+    pub(super) fn a_link(path: &Path, kind: Kind) -> String {
+        format!(
+            "{} is a link (a junction or a symbolic link), not a plain {}",
+            path.display(),
+            noun(kind)
+        )
+    }
+
+    fn noun(kind: Kind) -> &'static str {
+        match kind {
+            Kind::Dir => "folder",
+            Kind::File => "file",
+        }
     }
 
     /// Read at most `max_len` bytes of `file`, opened with `read_data`.
@@ -2558,6 +3001,34 @@ mod win {
         // SAFETY: allocated by ConvertSidToStringSidW, freed once.
         unsafe { LocalFree(text as _) };
         Ok(s)
+    }
+
+    /// FR-145 P3b-3 — the SID `text` names, in full (`S-1-…`): `text` is a SID
+    /// string or one of SDDL's aliases for one (`BA`, `SY`, `LA`, …), each
+    /// turned by the system (`ConvertStringSidToSidW`, then
+    /// `ConvertSidToStringSidW`). `None` for text that names no SID. The
+    /// tests' helpers (`test_support::sid`) read accounts through it.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(super) fn sid_in_full(text: &str) -> Option<String> {
+        let wide_sid = wide(text);
+        let mut psid: PSID = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated string; on success `psid` is LocalAlloc'd,
+        // freed below.
+        if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut psid) } == 0 {
+            return None;
+        }
+        let full = sid_string(psid).ok();
+        // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+        unsafe { LocalFree(psid as _) };
+        full
+    }
+
+    /// FR-145 P3b-3 — whether `a` and `b`, each a SID string or an SDDL alias,
+    /// name one SID: compared as SIDs, never as spellings. `false` where
+    /// either names none.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(super) fn same_sid(a: &str, b: &str) -> bool {
+        matches!((sid_in_full(a), sid_in_full(b)), (Some(a), Some(b)) if a == b)
     }
 
     /// The owner and DACL of the entry behind `file`, read through its handle.
@@ -2740,6 +3211,29 @@ mod win {
             // SAFETY: the one descriptor ConvertStringSecurityDescriptor… made.
             unsafe { LocalFree(self.0 as _) };
         }
+    }
+
+    /// FR-145 P3b-3 — a descriptor for an access check of an entry whose
+    /// owner is `owner` and whose DACL is `aces` (`held::the_look_may_open`):
+    /// that owner, the same SID as its group (the check needs one, and reads
+    /// none for a file), and, in their order, the DACL's allows and denies
+    /// that apply to the entry itself, each with its generic rights mapped to
+    /// the file rights they stand for ([`super::map_generic`]). An
+    /// inherit-only entry is left out: it does not apply to the entry. An
+    /// entry of any other kind is an `Err`.
+    pub(super) fn descriptor_of(
+        owner: &str,
+        protected: bool,
+        aces: &[Ace],
+    ) -> std::io::Result<Descriptor> {
+        let mut sddl = format!("O:{owner}G:{owner}D:{}", if protected { "P" } else { "" });
+        for ace in aces.iter().filter(|ace| ace.flags & INHERIT_ONLY == 0) {
+            sddl.push_str(&ace_sddl(&Ace {
+                mask: map_generic(ace.mask),
+                ..ace.clone()
+            })?);
+        }
+        Descriptor::from_sddl(&sddl)
     }
 
     /// One explicit ACE in SDDL. An inherited ACE is never written: the
@@ -3411,19 +3905,30 @@ pub mod test_support {
             .collect()
     }
 
-    /// Whether any ACE of `sddl` names `sid` (a SID string, or SDDL's
-    /// two-letter alias for it).
+    /// FR-145 P3b-3 — the SID `text` names, in full (`S-1-…`): `text` is a
+    /// SID string or one of SDDL's aliases for one (`BA`, `SY`, `LA`, `LG`,
+    /// …). `None` for text that names no SID. SDDL text spells some
+    /// accounts with an alias where `whoami` and a SID read through the
+    /// system spell them in full, so a test compares accounts through this
+    /// ([`same_account`]), never spellings.
+    pub fn sid(text: &str) -> Option<String> {
+        super::win::sid_in_full(text)
+    }
+
+    /// Whether `a` and `b`, each a SID string or an SDDL alias, are one
+    /// account ([`sid`]).
+    pub fn same_account(a: &str, b: &str) -> bool {
+        super::win::same_sid(a, b)
+    }
+
+    /// Whether any ACE of `sddl` names `sid`: the account, whichever way
+    /// either spells it ([`same_account`]).
     pub fn names(sddl: &str, sid: &str) -> bool {
-        let alias = match sid {
-            GUESTS => "BG",
-            USERS => "BU",
-            super::SYSTEM => "SY",
-            super::ADMINISTRATORS => "BA",
-            other => other,
-        };
-        aces(sddl)
-            .iter()
-            .any(|a| a.rsplit(';').next() == Some(alias) || a.ends_with(&format!(";{sid}")))
+        aces(sddl).iter().any(|a| {
+            a.rsplit(';')
+                .next()
+                .is_some_and(|named| same_account(named, sid))
+        })
     }
 
     /// Run `icacls <path> <args>`; whether it succeeded.
@@ -3433,6 +3938,24 @@ pub mod test_support {
             .args(args)
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    /// FR-145 P3b-3 — `path`'s own owner and DACL (`O:<sid>D:…`), read
+    /// through a handle to the entry itself: a link as the link, never where
+    /// it leads, as [`sddl`] reads it.
+    pub fn own_sddl(path: &Path) -> String {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const READ_CONTROL: u32 = 0x2_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap_or_else(|e| panic!("opening {} itself: {e}", path.display()));
+        let (sd, dacl) = super::win::read_found(&file)
+            .unwrap_or_else(|e| panic!("reading {}'s own security: {e}", path.display()));
+        format!("O:{}{dacl}", sd.owner)
     }
 
     /// Make `link` a junction to `target` (`mklink /J`, no privilege needed).
@@ -3544,6 +4067,36 @@ pub mod test_support {
     /// and what the folder above it hands down after them.
     pub fn set_own_entries(path: &Path, sddl: &str) {
         write_dacl(path, sddl, false);
+    }
+
+    /// FR-145 P3b-3 — give the folder `path` exactly the protected DACL
+    /// `sddl` (`D:P…`), by name, on that folder alone: nothing is handed down
+    /// to what it holds (`SetFileSecurityW` hands nothing down), which keeps
+    /// what it inherited before. A test's stand-in for a folder above an
+    /// entry whose inheritable entries changed after that entry last
+    /// inherited.
+    #[cfg(test)]
+    pub fn set_dacl_here_alone(path: &Path, sddl: &str) {
+        use windows_sys::Win32::Security::{PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW};
+        let sd =
+            super::win::Descriptor::from_sddl(sddl).unwrap_or_else(|e| panic!("SDDL {sddl}: {e}"));
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated path, and the descriptor made above, freed
+        // when `sd` drops.
+        let ok = unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                sd.0,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "{} alone: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
     }
 
     fn write_dacl(path: &Path, sddl: &str, protected: bool) {
@@ -3813,6 +4366,137 @@ pub mod test_support {
         if let Some(f) = f {
             f();
         }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// What [`fail_the_parents_dacl_write`] left on this thread.
+        static PARENTS_DACL_WRITE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// FR-145 P3b-3 — the next DACL write of a take of the machine folder's
+    /// parent on this thread (`adopt_machine_parent_under`, after its owner
+    /// write) answers `ERROR_ACCESS_DENIED`, once: having written the DACL
+    /// when `written`, having written nothing otherwise. A test's stand-in for
+    /// a refusal it cannot make the system give on a handle that holds
+    /// `WRITE_DAC`, right after the owner write on it succeeded.
+    #[cfg(test)]
+    pub fn fail_the_parents_dacl_write(written: bool) {
+        PARENTS_DACL_WRITE.with(|it| it.set(Some(written)));
+    }
+
+    /// What [`fail_the_parents_dacl_write`] left for this write, once.
+    #[cfg(test)]
+    pub fn the_parents_dacl_write_fails() -> Option<bool> {
+        PARENTS_DACL_WRITE.with(|it| it.take())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// What [`fail_the_folders_dacl_write`] left on this thread.
+        static FOLDERS_DACL_WRITE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// FR-145 P3b-3 — the next DACL write of a take of the machine folder on
+    /// this thread (`adopt_machine_folder_unless`, after its owner write)
+    /// answers `ERROR_ACCESS_DENIED`, once: having written the DACL when
+    /// `written`, having written nothing otherwise. The folder's stand-in for
+    /// what [`fail_the_parents_dacl_write`] stands in for at the parent.
+    #[cfg(test)]
+    pub fn fail_the_folders_dacl_write(written: bool) {
+        FOLDERS_DACL_WRITE.with(|it| it.set(Some(written)));
+    }
+
+    /// What [`fail_the_folders_dacl_write`] left for this write, once.
+    #[cfg(test)]
+    pub fn the_folders_dacl_write_fails() -> Option<bool> {
+        FOLDERS_DACL_WRITE.with(|it| it.take())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Whether [`fail_the_read_before_the_dacl_write`] left a failure on
+        /// this thread.
+        static READ_BEFORE_THE_DACL_WRITE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// FR-145 P3b-3 — the next read of an entry's DACL that a take of the
+    /// parent or of the machine folder makes before its DACL write, on this
+    /// thread (`read_before_the_dacl_write`), fails, once: the take cannot
+    /// tell whether a DACL write that answers an error changed the DACL. A
+    /// test's stand-in for a read the system refuses on a handle that holds
+    /// `READ_CONTROL`.
+    #[cfg(test)]
+    pub fn fail_the_read_before_the_dacl_write() {
+        READ_BEFORE_THE_DACL_WRITE.with(|it| it.set(true));
+    }
+
+    /// Whether [`fail_the_read_before_the_dacl_write`] left a failure for
+    /// this read, once.
+    #[cfg(test)]
+    pub fn the_read_before_the_dacl_write_fails() -> bool {
+        READ_BEFORE_THE_DACL_WRITE.with(|it| it.replace(false))
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Whether a [`refuse_the_restore`] answer lives on this thread.
+        static RESTORE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// FR-145 P3b-3 — while the answer lives, a take on this thread may not
+    /// turn on the right to restore files, as where a policy takes "Restore
+    /// files and directories" from Administrators: a test's stand-in, on its
+    /// own thread, for a token that does not hold the privilege. The process
+    /// token, which the tests beside it share, is never changed.
+    #[cfg(test)]
+    pub fn refuse_the_restore() -> RestoreRefused {
+        RESTORE_REFUSED.with(|it| it.set(true));
+        RestoreRefused(())
+    }
+
+    /// [`refuse_the_restore`]'s answer: the refusal ends when it is dropped.
+    #[cfg(test)]
+    pub struct RestoreRefused(());
+
+    #[cfg(test)]
+    impl Drop for RestoreRefused {
+        fn drop(&mut self) {
+            RESTORE_REFUSED.with(|it| it.set(false));
+        }
+    }
+
+    /// Whether a [`refuse_the_restore`] answer lives on this thread: the
+    /// take's privileged open (`held::restoring`) is refused there.
+    #[cfg(test)]
+    pub(crate) fn the_restore_is_refused() -> bool {
+        RESTORE_REFUSED.with(std::cell::Cell::get)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// How many times a take on this thread asked for the right to
+        /// restore files and directories ([`restores_asked`]).
+        static RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// FR-145 P3b-3 — what `f` returns, and how many times a take on this
+    /// thread asked for the right to restore files and directories while `f`
+    /// ran (`held::restoring`, refused or not).
+    #[cfg(test)]
+    pub fn restores_asked<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = RESTORES.with(std::cell::Cell::get);
+        let out = f();
+        (out, RESTORES.with(std::cell::Cell::get) - before)
+    }
+
+    /// One ask, for [`restores_asked`].
+    #[cfg(test)]
+    pub(crate) fn count_a_restore() {
+        RESTORES.with(|it| it.set(it.get() + 1));
     }
 
     #[cfg(test)]
@@ -4308,25 +4992,96 @@ pub(crate) fn close_and_keep_aside(
     outgoing: Outgoing<'_>,
     switches: Switches,
 ) -> Result<Closed, String> {
+    close_and_keep_aside_with(tree, outgoing, switches, Asks::Write)
+}
+
+/// FR-145 P3b-3 — [`close_and_keep_aside`] in a save that takes the parent or
+/// the machine folder (Setup's takes before the token, and the take of the
+/// save after it): the two are opened as the take opens them
+/// ([`open_to_take`]), so that one whose DACL keeps Administrators out is
+/// closed, and what it holds judged as found, before the take gives it to
+/// Administrators: no take skips the keep-aside that a folder Administrators
+/// may open gets. Where the walk to the machine folder is refused, as below a
+/// parent that keeps Administrators out, the parent is closed first, as
+/// found, and the walk tried once more, so that what the machine folder
+/// holds is judged against the parent as found. `peer-auth\` is opened as
+/// before. The service's own saves, and Setup's seal of the parent, never
+/// take, and open as before.
+#[cfg(windows)]
+pub(crate) fn close_and_keep_aside_for_a_take(
+    tree: &MachineTree,
+    outgoing: Outgoing<'_>,
+    switches: Switches,
+) -> Result<Closed, String> {
+    close_and_keep_aside_with(tree, outgoing, switches, Asks::Take)
+}
+
+/// [`close_and_keep_aside`] and [`close_and_keep_aside_for_a_take`]: `opens`
+/// is how the parent and the machine folder are opened.
+#[cfg(windows)]
+fn close_and_keep_aside_with(
+    tree: &MachineTree,
+    outgoing: Outgoing<'_>,
+    switches: Switches,
+    opens: Asks,
+) -> Result<Closed, String> {
     if !switches.repair {
         return Ok(Closed::nothing());
     }
     let base = tree.program_data();
-    let Ok(Some(parent)) = open_by_walk(base, tree.parent(), win::Kind::Dir, true) else {
+    let Ok(Some(parent)) = open_walked(base, tree.parent(), win::Kind::Dir, opens) else {
         return Ok(Closed::nothing());
     };
-    let Ok(Some(folder)) = open_by_walk(base, tree.folder(), win::Kind::Dir, true) else {
-        return Ok(Closed::nothing());
-    };
-    if !folder.writable {
-        return Ok(Closed::nothing());
-    }
-    let keys_path = tree.keys();
     let read = |path: &Path, entry: &win::Entry| {
         win::read_found(&entry.file)
             .map_err(|e| format!("{}: reading its security: {e}", path.display()))
     };
     let parent_found = read(tree.parent(), &parent);
+    // An entry whose security could not be read is not closed: the judgment
+    // below refuses it, and what it holds is kept aside.
+    let open_as_found = |found: &Result<(Sd, String), String>, path: &Path, counts: u32| {
+        found.as_ref().is_ok_and(|(sd, _)| {
+            closed_as_found(
+                sd,
+                counts,
+                &path.display().to_string(),
+                win::is_administrator,
+            )
+            .is_err()
+        })
+    };
+    let mut closed = Closed::nothing();
+    // Dropped on every way out below that answers nothing closed, `closed`
+    // writes back what it holds as found.
+    let (parent, folder) = match open_walked(base, tree.folder(), win::Kind::Dir, opens) {
+        Ok(Some(folder)) => (Some(parent), folder),
+        // FR-145 P3b-3 — a take's close where the walk to the machine folder
+        // is refused, as below a parent whose DACL keeps Administrators out,
+        // which the take's open opened: the parent is closed first, from its
+        // owner and DACL as found, and the walk tried once more. The parent's
+        // judgment, and so the chain from it to what the machine folder
+        // holds, is never skipped because Administrators could not walk
+        // through it before its take.
+        Err(_)
+            if opens == Asks::Take
+                && parent.writable
+                && open_as_found(&parent_found, tree.parent(), REPLACE) =>
+        {
+            let Ok(found) = parent_found.clone() else {
+                return Ok(Closed::nothing());
+            };
+            closed.close(Closes::Parent, tree.parent(), parent, found)?;
+            match open_walked(base, tree.folder(), win::Kind::Dir, opens) {
+                Ok(Some(folder)) => (None, folder),
+                _ => return Ok(Closed::nothing()),
+            }
+        }
+        _ => return Ok(Closed::nothing()),
+    };
+    if !folder.writable {
+        return Ok(Closed::nothing());
+    }
+    let keys_path = tree.keys();
     let folder_found = read(tree.folder(), &folder);
     let (keys_found, keys) = match open_by_walk(base, &keys_path, win::Kind::Dir, true) {
         Ok(None) => (KeysFound::Absent, None),
@@ -4344,27 +5099,15 @@ pub(crate) fn close_and_keep_aside(
         KeysFound::Found(found) => Some(sd_of(found)),
         KeysFound::Absent | KeysFound::Refused(_) => None,
     };
-    let mut closed = Closed::nothing();
     let inherits = |sd: Option<&Sd>| sd.is_some_and(|sd| !sd.protected);
     closed.inherits = [
         inherits(parent_sd.as_ref().ok()),
         inherits(folder_sd.as_ref().ok()),
         inherits(keys_sd.as_ref().and_then(|sd| sd.as_ref().ok())),
     ];
-    // An entry whose security could not be read is not closed: the judgment
-    // below refuses it, and what it holds is kept aside.
-    let open_as_found = |found: &Result<(Sd, String), String>, path: &Path, counts: u32| {
-        found.as_ref().is_ok_and(|(sd, _)| {
-            closed_as_found(
-                sd,
-                counts,
-                &path.display().to_string(),
-                win::is_administrator,
-            )
-            .is_err()
-        })
-    };
-    if open_as_found(&parent_found, tree.parent(), REPLACE)
+    // Closed here unless the take's close closed it above.
+    if let Some(parent) = parent
+        && open_as_found(&parent_found, tree.parent(), REPLACE)
         && let Ok(found) = parent_found
     {
         closed.close(Closes::Parent, tree.parent(), parent, found)?;
@@ -5700,6 +6443,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// FR-145 P3b-3 — the take's trust transition keeps, of a folder's own
+    /// entries, only the allows for SYSTEM and Administrators, in their
+    /// order: another account's allows and denies go, so does a deny that
+    /// names Administrators, and so does every inherited entry. SYSTEM and
+    /// Administrators then hold full control as the seal gives it, so the
+    /// former owner's entries alone are never written as an empty DACL.
+    #[test]
+    fn the_takes_dacl_keeps_only_system_and_administrators_allows_with_full_control() {
+        let found = |protected: bool, own: &str| {
+            let mut aces = sddl_aces(own);
+            aces.push(ace(ACE_ALLOW, OICI | INHERITED, READ_EXECUTE, USERS));
+            sd(ACCOUNT, protected, aces)
+        };
+        assert_eq!(
+            taken_dacl(&found(
+                false,
+                "(A;OICI;FA;;;BG)(D;OICI;0x40;;;BA)(A;;0x1200a9;;;BA)(D;;FA;;;WD)"
+            )),
+            sddl_aces("(A;;0x1200a9;;;BA)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+            "another account's entries, every deny and what is inherited go"
+        );
+        assert_eq!(
+            taken_dacl(&found(true, "(A;OICI;FA;;;BG)")),
+            sddl_aces("(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+            "the former owner's entry alone: SYSTEM and Administrators with full control"
+        );
+        assert_eq!(
+            taken_dacl(&found(
+                false,
+                "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BG)"
+            )),
+            sddl_aces("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            "full control already: kept in its order"
+        );
+        let null = Sd {
+            owner: ACCOUNT.into(),
+            protected: false,
+            dacl: None,
+        };
+        assert_eq!(
+            taken_dacl(&null),
+            sddl_aces("(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+            "a NULL DACL"
+        );
+    }
+
     /// FR-145 — the switch's WARN names the variable that turned the switch
     /// off: `ROOMLER_NODE_MACHINE_TREE_HELD=0` when that alias did, never the
     /// `ROOMLERD_` name nobody set. A child process runs it: the switch is read
@@ -5749,6 +6538,38 @@ pub(crate) mod tests {
         );
         assert!(out.status.success(), "{said}");
         assert!(said.contains(CHECKED), "the child ran the case: {said}");
+    }
+
+    /// FR-145 P3b-3 — the tests compare accounts, never spellings. SDDL text
+    /// spells some accounts with a two-letter alias (`LG` for this computer's
+    /// built-in Guest, `LA` for its built-in Administrator, `BG`, `BA`, `SY`,
+    /// …), where `whoami` and a SID read through the system spell them in
+    /// full: an entry names an account whichever way either side spells it.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_names_its_account_whatever_the_spelling() {
+        use super::test_support::{GUESTS, local_guest, names, same_account};
+        let Some(guest) = local_guest() else {
+            panic!("this test needs an account of this computer: this process runs as none");
+        };
+        for spelled in ["LG", guest.as_str()] {
+            let found = format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{spelled})");
+            assert!(names(&found, &guest), "{found} names {guest}");
+            assert!(!names(&found, GUESTS), "{found} names no entry for Guests");
+        }
+        assert!(names("D:(A;;FA;;;BG)", GUESTS), "BG is Guests");
+        assert!(
+            names(&format!("D:(A;;FA;;;{GUESTS})"), "BG"),
+            "Guests in full is BG"
+        );
+        // A runner that runs as this computer's built-in Administrator owns
+        // what it makes as `LA` in SDDL, and as its SID in `whoami`.
+        let (domain, _) = guest.rsplit_once('-').unwrap();
+        assert!(
+            same_account("LA", &format!("{domain}-500")),
+            "LA is RID 500"
+        );
+        assert!(!same_account("LA", &guest), "and not the Guest account");
     }
 
     #[cfg(windows)]
@@ -7373,9 +8194,11 @@ pub(crate) mod tests {
         /// A machine folder another account made (a person's daemon stages
         /// received files below it before the service ever ran) keeps the
         /// device waiting: the repair never takes it over. An elevated save
-        /// of the machine config does, the owner and nothing else, before it
-        /// writes; then the repair and the check pass, and what that account
-        /// made below the folder keeps its owner.
+        /// of the machine config does before it writes: Administrators own
+        /// it, and its own entries keep only full control for SYSTEM and
+        /// Administrators, its protection and its inherited entries as found.
+        /// Then the repair and the check pass, and what that account made
+        /// below the folder keeps its owner.
         #[test]
         fn an_elevated_save_takes_the_machine_folder_and_nothing_below_it() {
             if !elevated_or_skip("the machine folder taken by an elevated save") {
@@ -7404,7 +8227,13 @@ pub(crate) mod tests {
             assert_eq!(adopt_machine_folder(&tree), Ok(true));
             let adopted = sddl(tree.folder());
             assert_eq!(owner(&adopted), "BA", "{adopted}");
-            assert_eq!(aces(&adopted), aces(&before), "the owner only: {adopted}");
+            let mut taken = vec!["A;OICI;FA;;;BA".to_string(), "A;OICI;FA;;;SY".to_string()];
+            taken.extend(aces(&before));
+            assert_eq!(
+                aces(&adopted),
+                taken,
+                "full control for SYSTEM and Administrators, then the inherited entries: {adopted}"
+            );
             assert_eq!(protected(&adopted), protected(&before), "{adopted}");
             repair(&tree, true);
             assert_eq!(check(&tree), Ok(()));
