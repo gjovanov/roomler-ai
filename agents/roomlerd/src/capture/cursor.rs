@@ -14,10 +14,18 @@
 //!
 //! ```text
 //! { "t": "cursor:pos",   "id": u64, "x": i32, "y": i32 }
-//! { "t": "cursor:shape", "id": u64, "w": u32, "h": u32,
-//!                        "hx": i32, "hy": i32, "bgra": "<base64>" }
+//! { "t": "cursor:shape", "id": u64, "w": u32, "h": u32, "hx": i32,
+//!                        "hy": i32, "bgra": "<base64>", "css": str|null }
 //! { "t": "cursor:hide" }
 //! ```
+//!
+//! The pump in `peer.rs` polls every [`DEFAULT_POLL`] and sends what changed
+//! (#4679). `cursor:shape` goes out when the pointer changes to another image,
+//! before its position. `cursor:pos` goes out when the viewer's copy would
+//! change: a new image id, a new place in the encoded picture's pixels, or the
+//! pointer showing again. While it stays the same, the shown `cursor:pos` goes
+//! out again every [`POS_RESTATE`]. `cursor:hide` goes out once when the
+//! pointer goes ([`PosGate`]).
 //!
 //! `id` is the hash of the cursor HCURSOR handle — constant for the
 //! duration of a shape, changes on I-beam / resize / link click etc.
@@ -30,7 +38,7 @@
 //! its hotspot, since neither has a handle that names a shape.
 
 use crate::capture::CursorInfo;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// FR-98 C4 — the cursor poller's period unless `ROOMLERD_CURSOR_POLL_MS`
 /// says otherwise: 8 ms, 125 Hz (rc.38).
@@ -106,9 +114,9 @@ impl CursorTracker {
         }
     }
 
-    /// Non-blocking poll. Called at the capture cadence (30 Hz today).
-    /// Cheap — the Windows implementation is two user32 syscalls per
-    /// frame plus a GetDIBits when the shape changes.
+    /// Non-blocking poll, once a tick of the cursor channel's pump (every
+    /// [`DEFAULT_POLL`] unless set). Cheap — the Windows implementation is two
+    /// user32 syscalls per poll plus a GetDIBits when the shape changes.
     pub fn poll(&mut self) -> Option<CursorTick> {
         #[cfg(all(target_os = "windows", feature = "mf-encoder"))]
         {
@@ -779,5 +787,741 @@ mod windows_impl {
             // the browser uses the streamed bitmap.
             assert_eq!(tracker.classify(HCURSOR(std::ptr::null_mut())), None);
         }
+    }
+}
+
+/// What one data-channel message carries to every peer: a webrtc-rs reader
+/// reads each message into a 65 535-byte buffer (`DATA_CHANNEL_BUFFER_SIZE`
+/// in the vendored `webrtc` crate), and the agent's SCTP stack refuses to
+/// send one over 65 536 bytes (`ErrOutboundPacketTooLarge`). #4121 measured
+/// both.
+pub const PEER_MESSAGE_MAX: usize = 65_535;
+
+/// #4207 — the most a `cursor:shape` message may serialize to. The fit
+/// measures the whole serialized message, so the margin under
+/// [`PEER_MESSAGE_MAX`] is not slack for an estimate: it keeps the message
+/// off the limit's exact edge, and costs a scaled pointer about 1% of its
+/// edge (an edge scales with the square root of the budget).
+pub const SHAPE_MESSAGE_BUDGET: usize = 64_000;
+
+const _: () = assert!(SHAPE_MESSAGE_BUDGET < PEER_MESSAGE_MAX);
+
+/// #4207 — the `cursor:shape` message for one shape, as the pump in
+/// `peer.rs` sends it on the `cursor` channel when the tracker reports a new
+/// shape. It always fits one data-channel message.
+///
+/// A shape whose message would pass [`SHAPE_MESSAGE_BUDGET`] (a bitmap of
+/// about 110×110 px or more: an enlarged accessibility pointer, a large
+/// application cursor, a high DPI) goes out with its bitmap scaled down,
+/// keeping its aspect, until the message fits. `w`, `h`, `hx`, `hy` and
+/// `bgra` then all describe the scaled bitmap, so the viewer draws it as it
+/// draws any other, only smaller than the host's pointer, and `css` is
+/// kept. A shape that fits goes out exactly as before: the wire is
+/// unchanged.
+pub fn shape_message(shape_id: u64, shape: &CursorInfo) -> String {
+    let as_is = shape_message_as_is(shape_id, shape);
+    if as_is.len() <= SHAPE_MESSAGE_BUDGET || shape.width == 0 || shape.height == 0 {
+        return as_is;
+    }
+    // Everything in the message but the bitmap's base64 stays (its numbers
+    // only lose digits), and base64 spends 4 characters on 3 bytes, at 4
+    // bytes a pixel: the pixels the rest of the budget holds.
+    let rest = as_is.len().saturating_sub(shape.bgra.len().div_ceil(3) * 4);
+    let pixels = SHAPE_MESSAGE_BUDGET.saturating_sub(rest) / 4 * 3 / 4;
+    let (w, h) = (shape.width, shape.height);
+    let f = (pixels as f64 / (f64::from(w) * f64::from(h))).sqrt();
+    let edge = |n: u32| ((f64::from(n) * f).floor() as u32).clamp(1, n);
+    let (mut sw, mut sh) = (edge(w), edge(h));
+    loop {
+        let msg = shape_message_as_is(shape_id, &scaled(shape, sw, sh));
+        // The arithmetic fits on the first pass, except where an edge
+        // clamps to one pixel (a pointer hundreds of times wider than
+        // tall); shrinking both edges by an eighth ends it whatever the
+        // shape.
+        if msg.len() <= SHAPE_MESSAGE_BUDGET || (sw, sh) == (1, 1) {
+            tracing::debug!(
+                shape_id,
+                w,
+                h,
+                scaled_w = sw,
+                scaled_h = sh,
+                bytes = msg.len(),
+                "cursor:shape scaled down to fit one data-channel message (#4207)"
+            );
+            return msg;
+        }
+        let shrink = |n: u32| (n - n / 8).saturating_sub(1).max(1);
+        (sw, sh) = (shrink(sw), shrink(sh));
+    }
+}
+
+/// `shape` with its bitmap scaled down to `w`×`h`, the hotspot with it.
+fn scaled(shape: &CursorInfo, w: u32, h: u32) -> CursorInfo {
+    CursorInfo {
+        width: w,
+        height: h,
+        hotspot_x: scaled_hotspot(shape.hotspot_x, shape.width, w),
+        hotspot_y: scaled_hotspot(shape.hotspot_y, shape.height, h),
+        bgra: area_average(&shape.bgra, (shape.width, shape.height), (w, h)),
+        css: shape.css,
+    }
+}
+
+/// A hotspot coordinate on an edge of `from` pixels, moved to the same
+/// edge scaled to `to`: rounded, and kept inside the image.
+fn scaled_hotspot(at: i32, from: u32, to: u32) -> i32 {
+    let at = (f64::from(at) * f64::from(to) / f64::from(from)).round();
+    at.clamp(0.0, f64::from(to - 1)) as i32
+}
+
+/// A top-down, straight-alpha BGRA bitmap of `from` (width, height) scaled
+/// down to `to`: each output pixel is the mean of the source pixels it
+/// covers, each weighted by the share of it that it fills (a box filter,
+/// which does not alias on a downscale).
+///
+/// The mean is taken over PREMULTIPLIED colour, then divided back by the
+/// mean alpha. A mean of straight colour would mix the colour of the
+/// transparent pixels round a pointer (black, in most) into its edge, and
+/// leave a dark fringe on every pointer drawn on a transparent ground.
+fn area_average(src: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+    let cols = coverage(from.0, to.0);
+    let rows = coverage(from.1, to.1);
+    let mut out = Vec::with_capacity(to.0 as usize * to.1 as usize * 4);
+    for row in &rows {
+        for col in &cols {
+            // Premultiplied blue, green and red, then alpha.
+            let mut sum = [0.0f64; 4];
+            for &(y, wy) in row {
+                for &(x, wx) in col {
+                    let at = (y as usize * from.0 as usize + x as usize) * 4;
+                    // A bitmap shorter than its size reads as transparent.
+                    let Some(px) = src.get(at..at + 4) else {
+                        continue;
+                    };
+                    let a = f64::from(px[3]) * wy * wx;
+                    for (s, &c) in sum.iter_mut().zip(&px[..3]) {
+                        *s += f64::from(c) * a;
+                    }
+                    sum[3] += a;
+                }
+            }
+            let alpha = sum[3];
+            if alpha > 0.0 {
+                out.extend(
+                    sum[..3]
+                        .iter()
+                        .map(|s| (s / alpha).round().min(255.0) as u8),
+                );
+            } else {
+                out.extend_from_slice(&[0, 0, 0]);
+            }
+            out.push(alpha.round().min(255.0) as u8);
+        }
+    }
+    out
+}
+
+/// For each of the `to` output pixels along an edge of `from` source
+/// pixels, the source pixels it covers, each with the share of the output
+/// pixel it fills (the shares of one output pixel sum to 1).
+fn coverage(from: u32, to: u32) -> Vec<Vec<(u32, f64)>> {
+    let step = f64::from(from) / f64::from(to);
+    (0..to)
+        .map(|i| {
+            let (start, end) = (f64::from(i) * step, f64::from(i + 1) * step);
+            let last = (end.ceil() as u32).min(from);
+            (start.floor() as u32..last)
+                .filter_map(|j| {
+                    let share = (end.min(f64::from(j + 1)) - start.max(f64::from(j))) / step;
+                    (share > 0.0).then_some((j, share))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The message with the bitmap as the host drew it.
+fn shape_message_as_is(shape_id: u64, shape: &CursorInfo) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    serde_json::json!({
+        "t": "cursor:shape",
+        "id": shape_id,
+        "w": shape.width,
+        "h": shape.height,
+        "hx": shape.hotspot_x,
+        "hy": shape.hotspot_y,
+        "bgra": BASE64.encode(&shape.bgra),
+        // Optional CSS `cursor` keyword for stock system cursors ("text",
+        // "default", …); null for app-custom cursors. Lets the browser
+        // render the viewer's native OS cursor instead of this bitmap.
+        // Additive — old browsers ignore it.
+        "css": shape.css,
+    })
+    .to_string()
+}
+
+/// #4679 — how long a still pointer's `cursor:pos` waits to go out again.
+/// While the pointer shows and the viewer's copy stays the same, the shown
+/// `cursor:pos` goes out again once this long has passed since the last
+/// `cursor:pos` sent, a change or a re-statement alike. It is for viewers
+/// from before #4679, which place a drawn pointer from page sizes that only a
+/// new message makes them read again: such a viewer re-places its pointer
+/// within this long of a window resize. A newer viewer drops the identical
+/// message. Not a knob.
+pub const POS_RESTATE: Duration = Duration::from_secs(1);
+
+/// #4679 — what one poll sends after the shape, as [`PosGate::poll`] decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PosSend {
+    /// `cursor:pos` for a change of the viewer's copy: a new image id, a new
+    /// place in the encoded picture's pixels, or the pointer showing for the
+    /// first time or again after a `cursor:hide`.
+    Changed(String),
+    /// The shown `cursor:pos` again, unchanged for [`POS_RESTATE`]: the same
+    /// bytes as the change that showed it.
+    Restated(String),
+    /// `cursor:hide`: the pointer went.
+    Hide(String),
+}
+
+/// What the viewer's copy of the pointer is, as this channel last told it.
+#[derive(Debug, Clone, Copy, Default)]
+enum ViewerCopy {
+    /// Nothing sent yet.
+    #[default]
+    Unsent,
+    Hidden,
+    /// Shown at this image id and place in the encoded picture's pixels, by
+    /// the `cursor:pos` sent at `sent`.
+    Shown {
+        pos: (u64, i32, i32),
+        sent: Instant,
+    },
+}
+
+/// #4679 — the cursor channel's send gate. The pump polls the pointer every
+/// [`DEFAULT_POLL`], so a move still leaves within one poll, and this decides
+/// what each poll sends after the shape: `cursor:pos` when the viewer's copy
+/// would change, the shown one again every [`POS_RESTATE`] while it does not,
+/// and one `cursor:hide` when the pointer goes. Before it, every poll that saw
+/// a pointer sent its `cursor:pos`, moved or not: 125 messages a second on a
+/// still desktop.
+///
+/// The channel is reliable and ordered, and the viewer keeps its copy until
+/// the session is torn down, so no change is lost in between. The poll's time
+/// comes in as an argument, so the cells run on a made-up clock.
+#[derive(Debug, Default)]
+pub struct PosGate {
+    copy: ViewerCopy,
+}
+
+impl PosGate {
+    /// One poll. `pointer` is the tracker's tick as (image id, x, y) in the
+    /// capture's native pixels, or `None` when it sees no pointer; `scale` is
+    /// the encoded picture's size over the native one; `now` is the poll's
+    /// time. The place compared and sent is in the encoded picture's pixels,
+    /// rounded as the viewer gets it, so a new encoded size moves a still
+    /// pointer, and two native places that round to one encoded pixel send
+    /// one message.
+    pub fn poll(
+        &mut self,
+        pointer: Option<(u64, i32, i32)>,
+        scale: (f32, f32),
+        now: Instant,
+    ) -> Option<PosSend> {
+        let Some((id, x, y)) = pointer else {
+            if matches!(self.copy, ViewerCopy::Hidden) {
+                return None;
+            }
+            self.copy = ViewerCopy::Hidden;
+            return Some(PosSend::Hide(hide_message()));
+        };
+        let pos = (
+            id,
+            (x as f32 * scale.0).round() as i32,
+            (y as f32 * scale.1).round() as i32,
+        );
+        let send = match self.copy {
+            ViewerCopy::Shown { pos: shown, sent } if shown == pos => {
+                if now.saturating_duration_since(sent) < POS_RESTATE {
+                    return None;
+                }
+                PosSend::Restated
+            }
+            _ => PosSend::Changed,
+        };
+        self.copy = ViewerCopy::Shown { pos, sent: now };
+        Some(send(pos_message(pos)))
+    }
+}
+
+/// `cursor:pos`, built as the pump built it before #4679: the same bytes.
+fn pos_message((id, x, y): (u64, i32, i32)) -> String {
+    serde_json::json!({ "t": "cursor:pos", "id": id, "x": x, "y": y }).to_string()
+}
+
+/// `cursor:hide`, built as the pump built it before #4679: the same bytes.
+fn hide_message() -> String {
+    serde_json::json!({ "t": "cursor:hide" }).to_string()
+}
+
+#[cfg(test)]
+mod shape_message_tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    /// What one data-channel message carries to every peer (#4121): a
+    /// webrtc-rs reader reads each message into a 65 535-byte buffer, and
+    /// the agent's SCTP stack refuses to send one over 65 536 bytes. The
+    /// tests keep their own copy rather than trust the code's.
+    const ONE_MESSAGE: usize = 65_535;
+
+    /// Every pixel opaque, the colours varied across the image.
+    fn opaque(w: u32, h: u32) -> CursorInfo {
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(&[x as u8, y as u8, (x ^ y) as u8, 255]);
+            }
+        }
+        CursorInfo {
+            width: w,
+            height: h,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra,
+            css: None,
+        }
+    }
+
+    /// An opaque white disc on fully transparent black: the edge a resample
+    /// must not darken.
+    fn transparent_edged(w: u32, h: u32) -> CursorInfo {
+        let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+        let r = f64::from(w.min(h)) / 2.0 - 2.0;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (f64::from(x) + 0.5 - cx, f64::from(y) + 0.5 - cy);
+                let inside = dx * dx + dy * dy <= r * r;
+                bgra.extend_from_slice(&if inside { [255; 4] } else { [0; 4] });
+            }
+        }
+        CursorInfo {
+            width: w,
+            height: h,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra,
+            css: None,
+        }
+    }
+
+    /// The message for `shape`, checked to be one `cursor:shape` that a peer
+    /// takes in one message and whose bitmap is `w`×`h`×4 bytes, as the
+    /// viewer reads it (`applyCursorShape` drops a shorter one).
+    fn sent(shape: &CursorInfo, what: &str) -> (serde_json::Value, Vec<u8>) {
+        let msg = shape_message(7, shape);
+        assert!(
+            msg.len() <= ONE_MESSAGE,
+            "{what}: the message is {} bytes, over the {ONE_MESSAGE} a peer takes in one",
+            msg.len()
+        );
+        let v: serde_json::Value = serde_json::from_str(&msg).expect("the message is JSON");
+        assert_eq!(v["t"], "cursor:shape", "{what}");
+        assert_eq!(v["id"], 7, "{what}");
+        let (w, h) = (v["w"].as_u64().unwrap(), v["h"].as_u64().unwrap());
+        assert!(w >= 1 && h >= 1, "{what}: {w}x{h}");
+        let bgra = BASE64.decode(v["bgra"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            bgra.len() as u64,
+            w * h * 4,
+            "{what}: bgra is not w*h*4 bytes"
+        );
+        (v, bgra)
+    }
+
+    #[test]
+    fn a_128_px_pointer_fits_one_message() {
+        sent(&opaque(128, 128), "opaque 128x128");
+        sent(&transparent_edged(128, 128), "transparent-edged 128x128");
+    }
+
+    #[test]
+    fn a_256_px_pointer_fits_one_message() {
+        sent(&opaque(256, 256), "opaque 256x256");
+        sent(&transparent_edged(256, 256), "transparent-edged 256x256");
+    }
+
+    #[test]
+    fn a_64_px_pointer_is_sent_byte_for_byte_as_before() {
+        for css in [None, Some("text")] {
+            let mut shape = transparent_edged(64, 64);
+            (shape.hotspot_x, shape.hotspot_y, shape.css) = (3, 5, css);
+            // The pump's own build before #4207 (`peer.rs`, `6168d66fa`).
+            let before = serde_json::to_string(&serde_json::json!({
+                "t": "cursor:shape",
+                "id": 42u64,
+                "w": shape.width,
+                "h": shape.height,
+                "hx": shape.hotspot_x,
+                "hy": shape.hotspot_y,
+                "bgra": BASE64.encode(&shape.bgra),
+                "css": shape.css,
+            }))
+            .unwrap();
+            assert_eq!(shape_message(42, &shape), before, "css {css:?}");
+            sent(&shape, "64x64");
+        }
+    }
+
+    #[test]
+    fn a_pointer_that_fits_is_sent_unchanged() {
+        // 100×100 is 40 000 bytes of bitmap, 53 336 in base64: it fits.
+        let mut shape = transparent_edged(100, 100);
+        (shape.hotspot_x, shape.hotspot_y, shape.css) = (50, 7, Some("pointer"));
+        let (v, bgra) = sent(&shape, "100x100");
+        assert_eq!((v["w"].as_u64(), v["h"].as_u64()), (Some(100), Some(100)));
+        assert_eq!((v["hx"].as_i64(), v["hy"].as_i64()), (Some(50), Some(7)));
+        assert_eq!(v["css"], "pointer");
+        assert_eq!(bgra, shape.bgra);
+        assert_eq!(shape_message(7, &shape), shape_message_as_is(7, &shape));
+    }
+
+    #[test]
+    fn a_scaled_pointer_keeps_its_aspect_and_its_hotspot_inside() {
+        // The top-left stays put, the middle stays the middle, the last
+        // pixel stays the last, and a hotspot off the image comes inside it.
+        for (hx, hy) in [(0, 0), (128, 128), (255, 255), (300, -4)] {
+            let mut shape = opaque(256, 256);
+            (shape.hotspot_x, shape.hotspot_y) = (hx, hy);
+            let (v, _) = sent(&shape, "256x256");
+            let (w, h) = (v["w"].as_i64().unwrap(), v["h"].as_i64().unwrap());
+            let (sx, sy) = (v["hx"].as_i64().unwrap(), v["hy"].as_i64().unwrap());
+            assert!(w < 256 && w == h, "{w}x{h}");
+            assert!(
+                (0..w).contains(&sx) && (0..h).contains(&sy),
+                "({hx}, {hy}) became ({sx}, {sy}), outside {w}x{h}"
+            );
+            match (hx, hy) {
+                (0, 0) => assert_eq!((sx, sy), (0, 0)),
+                (128, 128) => assert!(
+                    (sx - w / 2).abs() <= 1 && (sy - h / 2).abs() <= 1,
+                    "the middle became ({sx}, {sy}) in {w}x{h}"
+                ),
+                (255, 255) => assert_eq!((sx, sy), (w - 1, h - 1)),
+                _ => assert_eq!((sx, sy), (w - 1, 0)),
+            }
+        }
+        // A wide pointer stays four times as wide as it is tall.
+        let (v, _) = sent(&opaque(512, 128), "512x128");
+        let (w, h) = (v["w"].as_f64().unwrap(), v["h"].as_f64().unwrap());
+        assert!(w < 512.0 && (w / h - 4.0).abs() < 0.1, "{w}x{h}");
+    }
+
+    #[test]
+    fn the_css_keyword_survives_the_scale() {
+        for css in [Some("text"), Some("nwse-resize"), None] {
+            let mut shape = opaque(256, 256);
+            shape.css = css;
+            let (v, _) = sent(&shape, "256x256");
+            assert!(v["w"].as_u64().unwrap() < 256, "the bitmap was scaled");
+            assert_eq!(v["css"].as_str(), css);
+        }
+    }
+
+    #[test]
+    fn a_scaled_pointer_has_no_dark_fringe() {
+        let (v, bgra) = sent(&transparent_edged(256, 256), "transparent-edged 256x256");
+        let w = v["w"].as_u64().unwrap() as usize;
+        assert!(w < 256, "the bitmap was scaled");
+        // A mean of straight colour would turn the rim grey: white mixed
+        // with the transparent black round it.
+        let mut rim = 0;
+        for px in bgra.chunks_exact(4).filter(|px| px[3] > 0) {
+            assert_eq!(
+                px[..3],
+                [255, 255, 255],
+                "a visible pixel is not white: {px:?}"
+            );
+            rim += usize::from(px[3] < 255);
+        }
+        assert!(rim > 0, "the disc's rim is partly covered");
+        let middle = (w / 2 * w + w / 2) * 4;
+        assert_eq!(
+            (bgra[middle + 3], bgra[3]),
+            (255, 0),
+            "the middle opaque, a corner clear"
+        );
+    }
+
+    #[test]
+    fn the_fit_ends_on_any_size() {
+        // Large, and hundreds of times wider than tall: there an edge clamps
+        // to one pixel, so the first guess does not fit and the loop shrinks.
+        for (w, h) in [(1024, 1024), (40_000, 1), (1, 40_000), (300, 70)] {
+            sent(&opaque(w, h), &format!("{w}x{h}"));
+        }
+        // A bitmap shorter than its size says: the missing pixels are clear.
+        let mut shape = opaque(256, 256);
+        shape.bgra.truncate(100_000);
+        let (_, bgra) = sent(&shape, "256x256 with 100 000 bytes");
+        assert!(bgra.chunks_exact(4).any(|px| px[3] == 255));
+        assert!(bgra.chunks_exact(4).any(|px| px[3] == 0));
+    }
+}
+
+/// #4679 — the send gate's cells. Pure: no channel and no tracker. A poll is
+/// run as the pump runs it: the shape first when the tick carries one, then
+/// what the gate decides. The tick carries a shape as `CursorTracker::poll`
+/// does: on a tick whose image id is not the last one it advertised.
+#[cfg(test)]
+mod pos_gate_tests {
+    use super::*;
+
+    /// One message the pump sends, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Sent {
+        Shape(u64),
+        Pos(u64, i32, i32),
+        Restated(u64, i32, i32),
+        Hide,
+    }
+    use Sent::{Hide, Pos, Restated, Shape};
+
+    const ONE: (f32, f32) = (1.0, 1.0);
+
+    /// The pump's order over polls on a made-up clock: the shape as the
+    /// tracker carries it, then the gate's message.
+    struct Pump {
+        gate: PosGate,
+        advertised: Option<u64>,
+        t0: Instant,
+    }
+
+    impl Pump {
+        fn new() -> Self {
+            Self {
+                gate: PosGate::default(),
+                advertised: None,
+                t0: Instant::now(),
+            }
+        }
+
+        /// The poll at `at_ms` on the clock, with the pointer as (image id,
+        /// native x, native y) or `None`, at `scale`.
+        fn poll(
+            &mut self,
+            at_ms: u64,
+            pointer: Option<(u64, i32, i32)>,
+            scale: (f32, f32),
+        ) -> Vec<Sent> {
+            let mut out = Vec::new();
+            if let Some((id, _, _)) = pointer
+                && self.advertised != Some(id)
+            {
+                self.advertised = Some(id);
+                out.push(Shape(id));
+            }
+            let now = self.t0 + Duration::from_millis(at_ms);
+            match self.gate.poll(pointer, scale, now) {
+                Some(PosSend::Changed(s)) => out.push(pos(&s, Pos)),
+                Some(PosSend::Restated(s)) => out.push(pos(&s, Restated)),
+                Some(PosSend::Hide(s)) => {
+                    assert_eq!(s, r#"{"t":"cursor:hide"}"#);
+                    out.push(Hide);
+                }
+                None => {}
+            }
+            out
+        }
+
+        /// The same pointer polled every 8 ms (the default period) from
+        /// `from_ms`, `n` times.
+        fn still(&mut self, from_ms: u64, n: u64, pointer: Option<(u64, i32, i32)>) -> Vec<Sent> {
+            (0..n)
+                .flat_map(|i| self.poll(from_ms + i * 8, pointer, ONE))
+                .collect()
+        }
+    }
+
+    /// A `cursor:pos` as the viewer reads it.
+    fn pos(text: &str, kind: fn(u64, i32, i32) -> Sent) -> Sent {
+        let v: serde_json::Value = serde_json::from_str(text).expect("JSON");
+        assert_eq!(v["t"], "cursor:pos", "{text}");
+        let at = |k: &str| i32::try_from(v[k].as_i64().expect(k)).expect(k);
+        kind(v["id"].as_u64().expect("id"), at("x"), at("y"))
+    }
+
+    #[test]
+    fn a_still_pointer_polled_1000_times_sends_a_shape_a_position_and_a_restatement_a_second() {
+        // 1,000 polls at 8 ms span 7.992 s: seven whole seconds after the first.
+        let mut pump = Pump::new();
+        let sent = pump.still(0, 1_000, Some((7, 300, 200)));
+        let mut want = vec![Shape(7), Pos(7, 300, 200)];
+        want.extend([Restated(7, 300, 200); 7]);
+        assert_eq!(sent, want);
+    }
+
+    #[test]
+    fn moves_send_one_position_per_new_place_and_repeats_send_none() {
+        let mut pump = Pump::new();
+        let mut sent = Vec::new();
+        for (at, x, y) in [
+            (0, 10, 10),
+            (8, 10, 10),
+            (16, 11, 10),
+            (24, 11, 10),
+            (32, 11, 10),
+            (40, 11, 12),
+            (48, 10, 10),
+            (56, 10, 10),
+        ] {
+            sent.extend(pump.poll(at, Some((1, x, y)), ONE));
+        }
+        assert_eq!(
+            sent,
+            [
+                Shape(1),
+                Pos(1, 10, 10),
+                Pos(1, 11, 10),
+                Pos(1, 11, 12),
+                Pos(1, 10, 10)
+            ]
+        );
+    }
+
+    #[test]
+    fn two_native_places_that_round_to_one_encoded_pixel_send_one_message() {
+        // At half scale, x 101 and x 102 are both pixel 51 in the encoded
+        // picture (50.5 rounds away from zero), and x 103 is pixel 52.
+        let half = (0.5, 0.5);
+        let mut pump = Pump::new();
+        let mut sent = pump.poll(0, Some((1, 101, 40)), half);
+        sent.extend(pump.poll(8, Some((1, 102, 40)), half));
+        sent.extend(pump.poll(16, Some((1, 103, 40)), half));
+        assert_eq!(sent, [Shape(1), Pos(1, 51, 20), Pos(1, 52, 20)]);
+    }
+
+    #[test]
+    fn a_new_scale_at_the_same_native_place_sends_one_position_at_the_new_pixels() {
+        // The encode drops from 1920x1080 to 1280x720 while the pointer
+        // stands at the native picture's bottom-right corner.
+        let down = (1280.0 / 1920.0, 720.0 / 1080.0);
+        let mut pump = Pump::new();
+        let corner = Some((3, 1920, 1080));
+        let mut sent = pump.poll(0, corner, ONE);
+        sent.extend(pump.poll(8, corner, down));
+        sent.extend(pump.poll(16, corner, down));
+        sent.extend(pump.poll(24, corner, down));
+        assert_eq!(sent, [Shape(3), Pos(3, 1920, 1080), Pos(3, 1280, 720)]);
+    }
+
+    #[test]
+    fn a_new_image_at_the_same_place_sends_its_position_after_its_shape() {
+        let mut pump = Pump::new();
+        let mut sent = pump.poll(0, Some((1, 50, 60)), ONE);
+        sent.extend(pump.poll(8, Some((2, 50, 60)), ONE));
+        sent.extend(pump.poll(16, Some((2, 50, 60)), ONE));
+        // Back to the first image: the tracker carries its shape again (it
+        // advertised the second one last), and the viewer keeps its cache.
+        sent.extend(pump.poll(24, Some((1, 50, 60)), ONE));
+        assert_eq!(
+            sent,
+            [
+                Shape(1),
+                Pos(1, 50, 60),
+                Shape(2),
+                Pos(2, 50, 60),
+                Shape(1),
+                Pos(1, 50, 60)
+            ]
+        );
+    }
+
+    #[test]
+    fn shown_then_hidden_twice_then_shown_at_the_same_place_sends_pos_one_hide_pos() {
+        let at = Some((4, 640, 360));
+        let mut pump = Pump::new();
+        let mut sent = pump.poll(0, at, ONE);
+        sent.extend(pump.poll(8, None, ONE));
+        sent.extend(pump.poll(16, None, ONE));
+        sent.extend(pump.poll(24, at, ONE));
+        assert_eq!(sent, [Shape(4), Pos(4, 640, 360), Hide, Pos(4, 640, 360)]);
+    }
+
+    #[test]
+    fn a_pointer_never_seen_sends_exactly_one_hide() {
+        // macOS, Linux portal and mutter capture: the tracker never sees one.
+        let mut pump = Pump::new();
+        assert_eq!(pump.still(0, 1_000, None), [Hide]);
+    }
+
+    #[test]
+    fn a_still_pointer_restates_at_1_s_not_before_a_change_restarts_the_second_a_hide_stops_it() {
+        let a = Some((5, 100, 100));
+        let b = Some((5, 101, 100));
+        let mut pump = Pump::new();
+        assert_eq!(pump.poll(0, a, ONE), [Shape(5), Pos(5, 100, 100)]);
+        // Re-stated at 1 s and not before.
+        assert_eq!(pump.poll(992, a, ONE), []);
+        assert_eq!(pump.poll(999, a, ONE), []);
+        assert_eq!(pump.poll(1_000, a, ONE), [Restated(5, 100, 100)]);
+        // The second counts from the last `cursor:pos` sent, a re-statement too.
+        assert_eq!(pump.poll(1_999, a, ONE), []);
+        assert_eq!(pump.poll(2_000, a, ONE), [Restated(5, 100, 100)]);
+        // A change starts the second again: 1 s after the re-statement is
+        // only 0.4 s after the move.
+        assert_eq!(pump.poll(2_600, b, ONE), [Pos(5, 101, 100)]);
+        assert_eq!(pump.poll(3_000, b, ONE), []);
+        assert_eq!(pump.poll(3_599, b, ONE), []);
+        assert_eq!(pump.poll(3_600, b, ONE), [Restated(5, 101, 100)]);
+        // A hide is sent once and never re-stated, nor is the pointer it hid.
+        assert_eq!(pump.poll(3_700, None, ONE), [Hide]);
+        assert_eq!(pump.still(3_708, 1_000, None), []);
+        // Shown again: a change, and the second starts from it.
+        assert_eq!(pump.poll(12_000, b, ONE), [Pos(5, 101, 100)]);
+        assert_eq!(pump.poll(12_999, b, ONE), []);
+        assert_eq!(pump.poll(13_000, b, ONE), [Restated(5, 101, 100)]);
+    }
+
+    #[test]
+    fn the_messages_are_the_bytes_the_pump_built_before() {
+        // The pump's own build before #4679 (`peer.rs` on 9a253a47b), at a
+        // scale that rounds.
+        let (shape_id, x, y, sx, sy) = (42u64, 1001, 333, 0.5f32, 0.75f32);
+        let before = serde_json::to_string(&serde_json::json!({
+            "t": "cursor:pos",
+            "id": shape_id,
+            "x": (x as f32 * sx).round() as i32,
+            "y": (y as f32 * sy).round() as i32,
+        }))
+        .unwrap();
+        let hide_before =
+            serde_json::to_string(&serde_json::json!({ "t": "cursor:hide" })).unwrap();
+        let t0 = Instant::now();
+        let mut gate = PosGate::default();
+        let Some(PosSend::Changed(change)) = gate.poll(Some((shape_id, x, y)), (sx, sy), t0) else {
+            panic!("the first sight of a pointer is a change");
+        };
+        // Byte for byte as the pump built it, the keys in the order written
+        // (`bson` turns on serde_json's `preserve_order` in this crate).
+        assert_eq!(change, before);
+        assert_eq!(change, r#"{"t":"cursor:pos","id":42,"x":501,"y":250}"#);
+        // A re-statement is the change's bytes.
+        let Some(PosSend::Restated(again)) =
+            gate.poll(Some((shape_id, x, y)), (sx, sy), t0 + POS_RESTATE)
+        else {
+            panic!("a still pointer is re-stated after POS_RESTATE");
+        };
+        assert_eq!(again, change);
+        assert_eq!(
+            gate.poll(None, (sx, sy), t0 + POS_RESTATE),
+            Some(PosSend::Hide(hide_before.clone()))
+        );
+        assert_eq!(hide_before, r#"{"t":"cursor:hide"}"#);
+        assert_eq!(POS_RESTATE, Duration::from_secs(1));
     }
 }

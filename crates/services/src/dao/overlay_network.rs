@@ -2,8 +2,10 @@
 // Copyright (C) 2026 G ROX EOOD
 use bson::{DateTime, doc, oid::ObjectId};
 use mongodb::Database;
-use mongodb::options::ReturnDocument;
-use roomler_ai_remote_control::models::{BlockList, OverlayAclMode, OverlayNetwork, PeerRelayMode};
+use mongodb::options::{ReadPreference, ReturnDocument, SelectionCriteria};
+use roomler_ai_remote_control::models::{
+    BlockList, OverlayAclMode, OverlayNetwork, PeerRelayMode, RetiredKeyMode,
+};
 
 use super::base::{BaseDao, DaoError, DaoResult};
 use super::overlay_block::OverlayBlockDao;
@@ -115,6 +117,9 @@ impl OverlayNetworkDao {
             // so that turning the feature on can never black-hole a live mesh.
             acl_mode: OverlayAclMode::default(),
             peer_relay_mode: Default::default(),
+            // FR-40 P2 — and retired keys are refused only once an admin
+            // opts the org in.
+            retired_key_mode: Default::default(),
             created_at: now,
             updated_at: now,
         };
@@ -314,6 +319,27 @@ impl OverlayNetworkDao {
         self.allocate_host(network_id, grown.capacity()).await
     }
 
+    /// FR-40 P2 — set the org's retired-key posture (`off` | `warn` |
+    /// `enforce`). Same shape as [`Self::set_acl_mode`], including creating
+    /// the row. Read at each join and DERP registration, so a change disturbs
+    /// no live session: it applies to the next one.
+    pub async fn set_retired_key_mode(
+        &self,
+        tenant_id: ObjectId,
+        mode: RetiredKeyMode,
+    ) -> DaoResult<bool> {
+        self.get_or_create(tenant_id).await?;
+        self.base
+            .update_one(
+                doc! { "tenant_id": tenant_id },
+                doc! { "$set": {
+                    "retired_key_mode": bson::to_bson(&mode).unwrap_or(bson::Bson::Null),
+                    "updated_at": DateTime::now(),
+                }},
+            )
+            .await
+    }
+
     /// FR-19 gate 1 — set the tenant's peer-relay posture (`off` | `warn` |
     /// `on`). Same shape as [`Self::set_acl_mode`], including creating the
     /// row, so an admin can stage the posture before the first node joins.
@@ -457,5 +483,20 @@ impl OverlayNetworkDao {
             )
             .await?;
         Ok(res.modified_count > 0)
+    }
+
+    /// [`Self::find_for_tenant`], read on the primary whatever the connection
+    /// string prefers. For an org's archive (network's `tenant_archived`,
+    /// #4674), which releases the nodes of the network it finds.
+    pub async fn find_for_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+    ) -> DaoResult<Option<OverlayNetwork>> {
+        Ok(self
+            .base
+            .collection()
+            .find_one(doc! { "tenant_id": tenant_id })
+            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            .await?)
     }
 }

@@ -45,3 +45,81 @@ await-holding-invalid-types = [
     { path = "dashmap::iter::Iter", reason = "collect what the await needs and drop the iterator first (root clippy.toml)" },
     { path = "dashmap::iter::IterMut", reason = "collect what the await needs and drop the iterator first (root clippy.toml)" },
 ]
+
+# A removed thing answers nothing (#3327, docs/security-baseline.md).
+#
+# Soft-deleted rows stay in their collection with a `deleted_at`, so a lookup
+# by id finds them unless it asks for live rows. `BaseDao::find_by_id_in_tenant`
+# answers live rows only. The tombstone-inclusive lookup is
+# `find_any_by_id_in_tenant`, and only a reader whose job is the tombstone may
+# use it: a refusal that must tell a removed device why (or it retries a bare
+# 401 forever), and an audit view of a removed thing. Each such reader is a
+# named DAO method (the `find_any_in_tenant`s) carrying
+# `#[expect(clippy::disallowed_methods, reason = "...")]` and a doc comment
+# saying why. A route that called it directly (through `base`) is how the
+# External access routes reopened the device hole after #1821 (#3322).
+#
+# ⚠️ This catches a call of that method, not every way to read a tombstone:
+# the tenant-less `BaseDao::find_by_id` and a hand-written `find_one` filter
+# are not covered.
+disallowed-methods = [
+    { path = "roomler_ai_services::dao::base::BaseDao::find_any_by_id_in_tenant", reason = "the tombstone-inclusive lookup: call it only from a named DAO reader that says why it must see a removed row, under #[expect] (root clippy.toml, #3327)" },
+
+    # A console line is coloured only on a terminal (#3938, docs/installation.md).
+    #
+    # tracing-subscriber's fmt layer never asks what its writer is. Left to
+    # itself it colours every line unless `NO_COLOR` holds a value, so a pipe, a
+    # file, the journal and every script's capture of a Roomler binary stored
+    # the escape codes. A console layer takes
+    # `with_ansi(colour(<its stream>.is_terminal(), NO_COLOR))` from one of the
+    # rule's four homes: the server (`crates/api/src/logging.rs`), the daemon,
+    # the companion and the Setup wizard (`roomler_node_core::logging::colour`),
+    # and a copy each in the DERP relay and the CLI. Every place that starts a
+    # fmt layer or subscriber carries
+    # `#[expect(clippy::disallowed_methods, reason = "...")]` saying which it
+    # is: a console under the rule, a file or a buffer (never coloured), or a
+    # test's capture. A new console that skips the rule fails clippy instead of
+    # shipping escape codes into a pipe.
+    #
+    # ⚠️ This catches a call of these constructors, not every way to start one:
+    # the `Default` impls of `fmt::Layer`, `fmt::Subscriber` and
+    # `fmt::SubscriberBuilder` are not covered. A path can name only the
+    # trait's `default`, which would forbid every type's.
+    { path = "tracing_subscriber::fmt::fmt", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+    { path = "tracing_subscriber::fmt::layer", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+    { path = "tracing_subscriber::fmt::Layer::new", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+    { path = "tracing_subscriber::fmt::Subscriber::builder", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+    { path = "tracing_subscriber::fmt::Subscriber::new", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+    { path = "tracing_subscriber::fmt::init", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+    { path = "tracing_subscriber::fmt::try_init", reason = "a console colours only on a terminal: start it under #[expect] that says how it takes colour or why it is plain (root clippy.toml, #3938)" },
+
+    # A test reads its own log lines through one helper (#3403, docs/testing.md).
+    #
+    # tracing caches a callsite's interest once per process, and a capture is per
+    # thread. With one dispatcher registered, a line takes its interest from the
+    # default of whichever thread reaches it first, so a capture misses a line its
+    # own thread logged, for good, when a test beside it with no subscriber got
+    # there first. `roomler-log-capture` (crates/log-capture, a dev-dependency
+    # only) holds a second registered dispatcher for the capture's whole life, and
+    # it is the one place a test sets a scoped default. Until it, each capture
+    # copied that by hand, and the ones without it lost lines (#3317, #4351).
+    #
+    # These six paths set a scoped default. Three production callers carry
+    # `#[expect(clippy::disallowed_methods, reason = "...")]` saying why, and none
+    # of them is a capture: roomlerd's `clipboard::quietly_drop` and enigo's
+    # `Job::Gone` drop (Linux) quiet a dead X connection's ERRORs (#3918), and the
+    # node core's `held_logs::keeping_its_lines` keeps the start's WARN lines until
+    # the subscriber exists. `WithSubscriber::with_current_subscriber` is left out
+    # on purpose: it hands the caller's dispatcher to a spawned future, which is
+    # how production passes a subscriber on, and it captures nothing.
+    #
+    # ⚠️ This catches these calls, not every way to install a subscriber: a
+    # process-global one (`set_global_default`, `init`, `try_init`) is another
+    # class and is not covered.
+    { path = "tracing::subscriber::set_default", reason = "a test reads its own log lines through roomler-log-capture, which holds the second dispatcher; production code says why under #[expect] (root clippy.toml, #3403)" },
+    { path = "tracing::subscriber::with_default", reason = "a test reads its own log lines through roomler-log-capture, which holds the second dispatcher; production code says why under #[expect] (root clippy.toml, #3403)" },
+    { path = "tracing::dispatcher::set_default", reason = "a test reads its own log lines through roomler-log-capture, which holds the second dispatcher; production code says why under #[expect] (root clippy.toml, #3403)" },
+    { path = "tracing::dispatcher::with_default", reason = "a test reads its own log lines through roomler-log-capture, which holds the second dispatcher; production code says why under #[expect] (root clippy.toml, #3403)" },
+    { path = "tracing::instrument::WithSubscriber::with_subscriber", reason = "a test reads its own log lines through roomler-log-capture, which holds the second dispatcher; production code says why under #[expect] (root clippy.toml, #3403)" },
+    { path = "tracing_subscriber::util::SubscriberInitExt::set_default", reason = "a test reads its own log lines through roomler-log-capture, which holds the second dispatcher; production code says why under #[expect] (root clippy.toml, #3403)" },
+]

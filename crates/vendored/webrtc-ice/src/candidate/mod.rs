@@ -28,6 +28,7 @@ use tokio::sync::{broadcast, Mutex};
 use crate::error::Result;
 use crate::network_type::*;
 use crate::tcp_type::*;
+use crate::url::{ProtoType, SchemeType};
 
 pub(crate) const RECEIVE_MTU: usize = 8192;
 pub(crate) const DEFAULT_LOCAL_PREFERENCE: u16 = 65535;
@@ -86,6 +87,14 @@ pub trait Candidate: fmt::Display {
     fn set_ip(&self, ip: &IpAddr) -> Result<()>;
     fn get_conn(&self) -> Option<&Arc<dyn util::Conn + Send + Sync>>;
     fn get_closed_ch(&self) -> Arc<Mutex<Option<broadcast::Sender<()>>>>;
+
+    /// roomler (FR-148 P0): the transport and the scheme of the TURN URL a
+    /// relay candidate's allocation was made over, as the gather that made it
+    /// stamped them. `None` on a candidate of any other type, on a remote
+    /// candidate, and on a relay whose gather did not say.
+    fn relay_transport(&self) -> Option<(ProtoType, SchemeType)> {
+        None
+    }
 }
 
 /// Represents the type of candidate `CandidateType` enum.
@@ -234,6 +243,15 @@ pub struct CandidatePair {
     pub(crate) binding_request_count: AtomicU16,
     pub(crate) state: AtomicU8, // convert it to CandidatePairState,
     pub(crate) nominated: AtomicBool,
+    /// Roomler patch (FR-148 P4 step 2, phase B of D49, B1): the checks this
+    /// pair has sent above a selection that rides the mesh, on that budget of
+    /// its own (`agent_config::ROUTE_MOVE_CHECKS`).
+    pub(crate) move_checks: AtomicU16,
+    /// Roomler patch (FR-148 P4 step 2, phase B of D49, B2): the controlling
+    /// agent's latest check on this pair nominated it before this agent had
+    /// validated it, and this agent answered. Taken when this agent's own check
+    /// on the pair succeeds (`AgentInternal::answers_before_validating`).
+    pub(crate) nomination_pending: AtomicBool,
 }
 
 impl Default for CandidatePair {
@@ -245,6 +263,8 @@ impl Default for CandidatePair {
             state: AtomicU8::new(CandidatePairState::Waiting as u8),
             binding_request_count: AtomicU16::new(0),
             nominated: AtomicBool::new(false),
+            move_checks: AtomicU16::new(0),
+            nomination_pending: AtomicBool::new(false),
         }
     }
 }
@@ -297,6 +317,8 @@ impl CandidatePair {
             state: AtomicU8::new(CandidatePairState::Waiting as u8),
             binding_request_count: AtomicU16::new(0),
             nominated: AtomicBool::new(false),
+            move_checks: AtomicU16::new(0),
+            nomination_pending: AtomicBool::new(false),
         }
     }
 

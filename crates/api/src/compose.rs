@@ -35,7 +35,8 @@ use std::sync::Arc;
 use axum::Router;
 use roomler_ai_config::Settings;
 use roomler_core::{
-    Core, IndexSet, Job, Module, Role, WsCtx, WsHandler, WsHandlerSpec, graph, job::Cadence,
+    Core, IndexSet, Job, Module, PeriodicJobs, Role, WsCtx, WsHandler, WsHandlerSpec, graph,
+    job::Cadence,
 };
 use tracing::{error, info, warn};
 
@@ -53,12 +54,6 @@ pub const EXTRACTED: &[&str] = &[
     "remote",
     #[cfg(feature = "network")]
     "network",
-    #[cfg(feature = "hive")]
-    "hive",
-    #[cfg(feature = "vault")]
-    "vault",
-    #[cfg(feature = "knowhow")]
-    "knowhow",
 ];
 
 /// The modules this build links, initialised — `None` where the operator
@@ -86,19 +81,6 @@ pub struct Modules {
     /// tunnel routes are absent).
     #[cfg(feature = "network")]
     pub network: Option<roomler_ai_mod_network::NetworkState>,
-    /// FR-90 — agent sessions, built on `fleet`; `None` when switched off
-    /// (the default): the session routes are absent and a device's
-    /// `rc:hive.*` frames reach no handler.
-    #[cfg(feature = "hive")]
-    pub hive: Option<roomler_ai_mod_hive::HiveState>,
-    /// FR-90 P3-1 — the vault, on core alone; `None` when switched off (the
-    /// default): its routes are absent.
-    #[cfg(feature = "vault")]
-    pub vault: Option<roomler_ai_mod_vault::VaultState>,
-    /// FR-90 P4-1 — knowhow, the organization's map, on core alone; `None`
-    /// when switched off (the default): its routes are absent.
-    #[cfg(feature = "knowhow")]
-    pub knowhow: Option<roomler_ai_mod_knowhow::KnowhowState>,
     /// Every mounted module's WebSocket namespace handlers, collected at
     /// init so the socket dispatch can look one up per message.
     ws: Vec<WsHandlerSpec>,
@@ -111,11 +93,7 @@ impl Modules {
     /// module that is not extracted yet — that switch unmounts nothing.
     pub async fn init(core: Core, settings: &Settings) -> anyhow::Result<Self> {
         for id in settings.switched_off() {
-            // A default-off module (FR-90 `hive`) that this build does not
-            // link is the default state, not something an operator did.
-            if !EXTRACTED.contains(&id)
-                && !roomler_ai_config::ModulesSettings::DEFAULT_OFF.contains(&id)
-            {
+            if !EXTRACTED.contains(&id) {
                 warn!(
                     module = id,
                     "[modules] switch is OFF in config but that module is not yet extracted — \
@@ -191,56 +169,6 @@ impl Modules {
                 }
             }
         }
-        #[cfg(feature = "hive")]
-        {
-            // `hive → fleet`, the same seam: a session's frames ride the
-            // agent socket, and its gate reads the Hub's per-connection caps.
-            // `hive → chat` (P0d): a session is a room. Chat is stateless and
-            // hive re-creates what it needs of it, but a session nobody could
-            // read is no session — so chat switched off means no `hive` too.
-            if let Some(fleet) = modules.fleet.clone() {
-                if modules.chat.is_some() {
-                    modules.hive =
-                        init_one::<roomler_ai_mod_hive::HiveState>(core.clone(), settings, fleet)
-                            .await?;
-                    if let Some(m) = &modules.hive {
-                        modules.ws.extend(m.ws().handlers);
-                    }
-                } else if settings.hive_on() {
-                    warn!(
-                        "module hive is switched on but chat is off — hive is not mounted \
-                         (a session is a chat room)"
-                    );
-                }
-            }
-        }
-        #[cfg(feature = "vault")]
-        {
-            // No module state as a dependency: its `vault → hive` edge
-            // (P3-3b) reads session records through hive's stateless DAO, so
-            // a vault mounted without hive simply finds no session to lease
-            // for. Its switch defaults off, like hive's.
-            modules.vault =
-                init_one::<roomler_ai_mod_vault::VaultState>(core.clone(), settings, ()).await?;
-            if let Some(m) = &modules.vault {
-                modules.ws.extend(m.ws().handlers);
-            }
-        }
-        #[cfg(feature = "knowhow")]
-        {
-            // The map's store, the people's routes, and (P4-2a) the fleet's
-            // devices heard through core. No module state as a dependency: its
-            // `knowhow → hive` edge (P4-4-1) reads session records through
-            // hive's stateless DAO, as the vault's does, so a knowhow mounted
-            // without hive finds no session to answer. Defaults off, like the
-            // vault.
-            modules.knowhow =
-                init_one::<roomler_ai_mod_knowhow::KnowhowState>(core.clone(), settings, ())
-                    .await?;
-            if let Some(m) = &modules.knowhow {
-                modules.ws.extend(m.ws().handlers);
-            }
-        }
 
         // FR-129 A1 — the mounted set, copied into the core from the ONE
         // function `/api/capabilities` reads, so a module asking whether a
@@ -277,18 +205,6 @@ impl Modules {
         if self.network.is_some() {
             ids.push("network");
         }
-        #[cfg(feature = "hive")]
-        if self.hive.is_some() {
-            ids.push("hive");
-        }
-        #[cfg(feature = "vault")]
-        if self.vault.is_some() {
-            ids.push("vault");
-        }
-        #[cfg(feature = "knowhow")]
-        if self.knowhow.is_some() {
-            ids.push("knowhow");
-        }
         ids
     }
 
@@ -322,18 +238,6 @@ impl Modules {
         #[cfg(feature = "network")]
         if let Some(network) = &self.network {
             api = api.merge(network.routes().with_state(()));
-        }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            api = api.merge(hive.routes().with_state(()));
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            api = api.merge(vault.routes().with_state(()));
-        }
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            api = api.merge(knowhow.routes().with_state(()));
         }
         api
     }
@@ -397,8 +301,8 @@ impl Modules {
 
     /// P7b — register a browser connection with the remote-control Hub
     /// (fleet's) so `rc:*` replies find it, and pump those replies onto the
-    /// socket. `None` when fleet is not mounted: the tab has no controller
-    /// plane, and its `rc:*` frames fall through unhandled.
+    /// connection's queue (#4657). `None` when fleet is not mounted: the tab
+    /// has no controller plane, and its `rc:*` frames fall through unhandled.
     #[allow(unused_variables)]
     pub fn register_controller(
         &self,
@@ -408,9 +312,7 @@ impl Modules {
         #[cfg(feature = "fleet")]
         if let Some(fleet) = &self.fleet {
             let (tx, rx) = fleet.rc_hub.register_controller(user_id);
-            let pump = tokio::spawn(roomler_ai_mod_fleet::socket::pump_server_messages(
-                rx, sender,
-            ));
+            let pump = tokio::spawn(pump_controller_replies(rx, sender));
             return Some((tx, pump));
         }
         None
@@ -431,12 +333,12 @@ impl Modules {
     }
 
     /// P7b — apply one cross-pod rc control event (consent verdicts, admin
-    /// kicks) to the local Hub; a no-op without fleet.
+    /// kicks, FR-138's resume scope) to the local Hub; a no-op without fleet.
     #[allow(unused_variables)]
     pub fn apply_rc_ctrl(&self, ctrl: &serde_json::Value) {
         #[cfg(feature = "fleet")]
         if let Some(fleet) = &self.fleet {
-            roomler_ai_mod_fleet::ctrl::apply_rc_ctrl(&fleet.rc_hub, ctrl);
+            roomler_ai_mod_fleet::ctrl::apply_rc_ctrl_on(fleet, ctrl);
         }
     }
 
@@ -508,18 +410,6 @@ impl Modules {
         if let Some(network) = &self.network {
             root = root.merge(network.unlimited_routes().with_state(()));
         }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            root = root.merge(hive.unlimited_routes().with_state(()));
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            root = root.merge(vault.unlimited_routes().with_state(()));
-        }
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            root = root.merge(knowhow.unlimited_routes().with_state(()));
-        }
         root
     }
 
@@ -551,18 +441,6 @@ impl Modules {
         #[cfg(feature = "network")]
         if let Some(network) = &self.network {
             sets.extend(network.indexes());
-        }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            sets.extend(hive.indexes());
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            sets.extend(vault.indexes());
-        }
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            sets.extend(knowhow.indexes());
         }
         sets
     }
@@ -597,18 +475,6 @@ impl Modules {
         if let Some(network) = &self.network {
             sets.extend(network.indexes_for(multi_block));
         }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            sets.extend(hive.indexes_for(multi_block));
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            sets.extend(vault.indexes_for(multi_block));
-        }
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            sets.extend(knowhow.indexes_for(multi_block));
-        }
         sets
     }
 
@@ -639,18 +505,6 @@ impl Modules {
         #[cfg(feature = "network")]
         if let Some(network) = &self.network {
             jobs.extend(network.jobs());
-        }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            jobs.extend(hive.jobs());
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            jobs.extend(vault.jobs());
-        }
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            jobs.extend(knowhow.jobs());
         }
         jobs
     }
@@ -691,29 +545,13 @@ impl Modules {
             core.hooks
                 .register(roomler_ai_mod_network::NetworkState::ID, network.hooks());
         }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            core.hooks
-                .register(roomler_ai_mod_hive::HiveState::ID, hive.hooks());
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            core.hooks
-                .register(roomler_ai_mod_vault::VaultState::ID, vault.hooks());
-        }
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            core.hooks
-                .register(roomler_ai_mod_knowhow::KnowhowState::ID, knowhow.hooks());
-        }
     }
 
     /// Run every mounted module's startup jobs, in composition order — the
     /// leader-gated ones only when this pod holds the startup lease. A job
     /// that fails is logged and the next one runs: maintenance must never
-    /// keep a pod from serving. Periodic jobs are declared but not scheduled
-    /// by the host yet (no module needs one); a stray declaration is logged
-    /// so it cannot be silently ignored.
+    /// keep a pod from serving. Periodic jobs are not run here: they are
+    /// [`Modules::spawn_periodic_jobs`]'s.
     pub async fn run_startup_jobs(&self, leader: bool) {
         for job in self.jobs() {
             match job.cadence {
@@ -730,12 +568,25 @@ impl Modules {
                         Err(e) => error!(job = job.name, %e, "startup job failed"),
                     }
                 }
-                Cadence::Every(_) => warn!(
-                    job = job.name,
-                    "periodic module jobs are not scheduled by the host yet (FR-69) — declared, not run"
-                ),
+                Cadence::Every(_) => {}
             }
         }
+    }
+
+    /// Start every mounted module's periodic jobs on this pod's runtime
+    /// ([`PeriodicJobs`]: a jittered first run, each next run one period after
+    /// the last one ended, a failed run logged, all of them ended by
+    /// [`PeriodicJobs::stop`] at shutdown). The host keeps what this returns
+    /// until it stops: dropping it stops the jobs.
+    ///
+    /// Only jobs that are not leader-gated run. A leader-gated periodic job is
+    /// logged as declared and not run: the host's only lease is the startup
+    /// one, 120 s at boot, and a job that must run on one pod at a time needs a
+    /// lease it renews while it runs. #4448's `room-message-count-sweep` and
+    /// #4609's `room-member-count-sweep` are ungated: each of their writes is
+    /// a compare on what it read.
+    pub fn spawn_periodic_jobs(&self) -> PeriodicJobs {
+        PeriodicJobs::spawn(self.jobs())
     }
 
     /// The handler a module registered for this role and message type, if
@@ -760,18 +611,6 @@ impl Modules {
     /// Orderly stop of every mounted module, in REVERSE composition order
     /// (a module stops before the ones it depends on).
     pub async fn shutdown(&self) {
-        #[cfg(feature = "knowhow")]
-        if let Some(knowhow) = &self.knowhow {
-            knowhow.shutdown().await;
-        }
-        #[cfg(feature = "vault")]
-        if let Some(vault) = &self.vault {
-            vault.shutdown().await;
-        }
-        #[cfg(feature = "hive")]
-        if let Some(hive) = &self.hive {
-            hive.shutdown().await;
-        }
         #[cfg(feature = "network")]
         if let Some(network) = &self.network {
             network.shutdown().await;
@@ -890,11 +729,37 @@ pub struct NetworkGauges {
 
 /// What [`Modules::register_controller`] hands the user socket: the tab's
 /// Hub sender (the `rc:*` dispatch addresses replies to it) and the task
-/// pumping the Hub's replies onto the socket, aborted at close.
+/// pumping the Hub's replies onto the connection's queue, aborted at close.
 pub type ControllerRegistration = (
     roomler_ai_remote_control::session::ClientTx,
     tokio::task::JoinHandle<()>,
 );
+
+/// #4657 — the user socket's pump: each of the Hub's replies to a tab goes on
+/// the tab's connection queue, serialised, and the connection's writer sends
+/// it. The pump ends with the Hub's sender, or once the connection takes
+/// nothing more; a reply that finds the queue full ends the connection, as
+/// any delivery does. Fleet's `pump_server_messages` is the agent socket's
+/// (#4675): the same shape, on a queue that drops a message that does not fit.
+#[cfg(feature = "fleet")]
+async fn pump_controller_replies(
+    mut rx: tokio::sync::mpsc::Receiver<roomler_ai_remote_control::ServerMsg>,
+    sender: roomler_core::ws::storage::WsSender,
+) {
+    while let Some(msg) = rx.recv().await {
+        let json = match serde_json::to_string(&msg) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(%e, "serializing ServerMsg failed");
+                continue;
+            }
+        };
+        let queued = sender.send(axum::extract::ws::Message::text(json));
+        if queued != roomler_core::ws::writer::Queued::Yes {
+            break;
+        }
+    }
+}
 
 /// 503 for a socket role whose module this pod does not mount: the caller
 /// dialed the right place with the right credential and must not read the
@@ -928,4 +793,83 @@ async fn init_one<M: Module>(
     let module = M::init(core, settings, deps).await?;
     info!(module = M::ID, "module mounted");
     Ok(Some(module))
+}
+
+#[cfg(all(test, feature = "fleet"))]
+mod tests {
+    use super::*;
+    use axum::extract::ws::Message;
+    use futures::StreamExt;
+    use roomler_ai_remote_control::ServerMsg;
+    use roomler_core::ws::writer::{
+        Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WsSender, write_side,
+    };
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// What a cell allows the runtime.
+    const SLACK: Duration = Duration::from_secs(1);
+    /// A period or a deadline no cell reaches.
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The Hub's replies to a tab go on its connection's queue, serialised
+    /// and in order, and the connection's writer sends them. The pump ends
+    /// with the Hub's sender.
+    #[tokio::test]
+    async fn the_hubs_replies_go_on_the_queue_in_order() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (sender, queue) = WsSender::new();
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let _writer = tokio::spawn(write_side(
+            sink,
+            queue,
+            Some(HOUR),
+            SendDeadline::fixed(HOUR),
+        ));
+        let pump = tokio::spawn(pump_controller_replies(rx, sender));
+
+        for id in 1..=3 {
+            tx.send(ServerMsg::Pong { id }).await.unwrap();
+        }
+        for id in 1..=3 {
+            let frame = timeout(SLACK, written.next())
+                .await
+                .expect("the reply is written")
+                .expect("the writer runs");
+            let Message::Text(text) = &frame else {
+                panic!("not a text frame: {frame:?}");
+            };
+            let want = serde_json::to_string(&ServerMsg::Pong { id }).unwrap();
+            assert_eq!(text.as_str(), want);
+        }
+
+        drop(tx);
+        timeout(SLACK, pump)
+            .await
+            .expect("the pump ends with the Hub's sender")
+            .unwrap();
+    }
+
+    /// A reply that finds the connection's queue full ends the connection,
+    /// and the pump returns at once.
+    #[tokio::test]
+    async fn a_reply_that_finds_the_queue_full_ends_the_connection() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        // A queue of one that no writer reads.
+        let (sender, _queue) = WsSender::with_limits(1, USER_SOCKET_QUEUE_BYTES);
+        let pump = tokio::spawn(pump_controller_replies(rx, sender.clone()));
+
+        tx.send(ServerMsg::Pong { id: 1 }).await.unwrap();
+        tx.send(ServerMsg::Pong { id: 2 }).await.unwrap();
+
+        timeout(SLACK, pump)
+            .await
+            .expect("the pump returns at once")
+            .unwrap();
+        assert_eq!(
+            sender.send(Message::text("later")),
+            Queued::Ended,
+            "the connection has ended"
+        );
+    }
 }

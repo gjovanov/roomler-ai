@@ -15,7 +15,13 @@ export interface RcMediaStep {
   to: string
   why: string
   at_ms: number
+  /** FR-135 R17 — `capture` on an arrow the device's capture wrote, which names
+   *  no cell. Absent on every other arrow, and on an older device's. */
+  kind?: string
 }
+
+/** The `kind` of an arrow the capture wrote, matched by equality. */
+const CAPTURE = 'capture'
 
 export interface RcMediaPlan {
   epoch: number
@@ -62,7 +68,15 @@ export function parseMediaPlan(obj: Record<string, unknown>): RcMediaPlan | null
     ladder: ladder.flatMap((s) => {
       const step = record(s)
       return step && typeof step.from === 'string' && typeof step.to === 'string'
-        ? [{ from: step.from, to: step.to, why: text(step.why), at_ms: finite(step.at_ms) ?? 0 }]
+        ? [
+            {
+              from: step.from,
+              to: step.to,
+              why: text(step.why),
+              at_ms: finite(step.at_ms) ?? 0,
+              ...(typeof step.kind === 'string' ? { kind: step.kind } : {}),
+            },
+          ]
         : []
     }),
     stopped: stopped && typeof stopped.why === 'string' ? { why: stopped.why, detail: text(stopped.detail) } : null,
@@ -134,13 +148,15 @@ function listed(items: string[]): string {
 export function describeMediaStop(plan: Pick<RcMediaPlan, 'stopped' | 'ladder'>): MediaStopCopy | null {
   const s = plan.stopped
   if (!s) return null
+  // The capture's arrows (FR-135 R17) name no cell, so neither the list nor the faulted cell reads them.
+  const ladder = plan.ladder.filter((l) => l.kind !== CAPTURE)
   // What fell to `none` and the arrows before it: every cell this session tried. A
   // cell on this list may have opened earlier: the ladder spans every open, so a
   // rebuild that fails lists the cell it ran on. The words must hold for that too.
-  const tried = [...new Set(plan.ladder.filter((l) => !l.from.endsWith(' fps') && l.from !== 'gpu' && l.from !== 'cpu').map((l) => l.from))]
+  const tried = [...new Set(ladder.filter((l) => !l.from.endsWith(' fps') && l.from !== 'gpu' && l.from !== 'cpu').map((l) => l.from))]
   // The device's own arrow, when a full ladder did not drop it. The list above can't
   // say which cell it was: after rebuilds there and back, the cell is not its last.
-  const last = plan.ladder[plan.ladder.length - 1]
+  const last = ladder[ladder.length - 1]
   const faulted = last?.to === 'none' ? last.from : ''
   switch (s.why) {
     case 'no_encoder':

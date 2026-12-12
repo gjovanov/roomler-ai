@@ -53,7 +53,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
 };
 use bson::{DateTime, oid::ObjectId};
 use roomler_ai_db::models::role::permissions;
@@ -65,7 +65,7 @@ use roomler_ai_remote_control::{
     },
     permissions::Permissions,
 };
-use roomler_ai_services::dao::base::PaginationParams;
+use roomler_ai_services::dao::base::{DaoError, PaginationParams};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -388,7 +388,8 @@ pub struct ExternalPrincipalBody {
 pub struct ConnectCodeResponse {
     /// Display form, `XXXX-XXXX-XXXX`.
     pub connect_code: String,
-    pub rotated_at: DateTime,
+    /// RFC 3339, as the device's `connect_code_rotated_at` reads (#4189).
+    pub rotated_at: String,
 }
 
 /// One device's connect code, as its External access dialog reads it.
@@ -439,12 +440,15 @@ pub async fn get_settings(
 /// `PUT /api/tenant/{tenant_id}/external-access` — gate 1.
 ///
 /// `MANAGE_TENANT`, not `MANAGE_AGENTS`: this decides whether the org can be
-/// reached from outside at all.
+/// reached from outside at all. It is decided before the body is read
+/// (#4254): a caller without it gets the gate's answer whatever the body is,
+/// and a holder is answered one that does not parse as the `Json` extractor
+/// answered it.
 pub async fn set_enabled(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<ExternalAccessEnabledBody>,
+    body: Result<Json<ExternalAccessEnabledBody>, JsonRejection>,
 ) -> Result<Json<ExternalAccessEnabledBody>, ApiError> {
     let tid = tenant_of(&tenant_id)?;
     require_permission(
@@ -455,6 +459,7 @@ pub async fn set_enabled(
         "MANAGE_TENANT",
     )
     .await?;
+    let Json(body) = body?;
     state
         .tenants
         .base
@@ -463,11 +468,26 @@ pub async fn set_enabled(
             bson::doc! { "$set": { "settings.external_rc_enabled": body.enabled } },
         )
         .await?;
+    // FR-52 decision 16 — off means out: an admin flipping this in an incident
+    // believes everyone has gone, and their sessions have no standing left. After
+    // the write, and on a repeat too, for `set_principal`'s reason.
+    let ended_here = if body.enabled {
+        0
+    } else {
+        let ended = state.rc_hub.terminate_external_in(tid);
+        crate::ctrl::publish_rc_ctrl(
+            &state,
+            "terminate_external_org",
+            serde_json::json!({ "tenant_id": tid.to_hex() }),
+        )
+        .await;
+        ended
+    };
     // WARN rather than INFO: this is the switch that decides whether strangers
     // can reach this org's machines, and it should be visible in a log an
     // operator skims.
     warn!(
-        tenant = %tenant_id, admin = %auth.user_id, enabled = body.enabled,
+        tenant = %tenant_id, admin = %auth.user_id, enabled = body.enabled, ended_here,
         "external access: org switch changed"
     );
     Ok(Json(body))
@@ -494,9 +514,10 @@ pub async fn set_policy(
         .get_member_permissions(tid, auth.user_id)
         .await?;
 
-    // Tenant-scoped, so an agent id from another org is a 404 rather than a
-    // cross-tenant read.
-    let agent = state.agents.base.find_by_id_in_tenant(tid, aid).await?;
+    // Live and tenant-scoped, so an agent id from another org is a 404 rather
+    // than a cross-tenant read, and so is a removed device (#1821): a tombstone
+    // revives whole, so an approval written here would come back with it.
+    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
     // Parsed BEFORE the decision, so a malformed instant is a 400 about the
     // field rather than a policy refusal — and so it never leaves a
@@ -545,13 +566,32 @@ pub async fn set_policy(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
-    state
+    // `false`: the removal won the race with the lookup above, and nothing was
+    // approved.
+    if !state
         .agents
         .update_external_access_policy(tid, aid, &requested)
-        .await?;
+        .await?
+    {
+        return Err(DaoError::NotFound.into());
+    }
+    // FR-52 decision 16 — cleared, not narrowed. A ceiling or an expiry applies
+    // from the next session, and the approval they sit under still stands.
+    let ended_here = if requested.approved {
+        0
+    } else {
+        let ended = state.rc_hub.terminate_external_on(aid, tid);
+        crate::ctrl::publish_rc_ctrl(
+            &state,
+            "terminate_external_device",
+            serde_json::json!({ "agent_id": aid.to_hex(), "tenant_id": tid.to_hex() }),
+        )
+        .await;
+        ended
+    };
     warn!(
         tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
-        approved = requested.approved, ceiling = %spec.ceiling().wire_names(),
+        approved = requested.approved, ceiling = %spec.ceiling().wire_names(), ended_here,
         "external access: device approval changed"
     );
     Ok(Json(body))
@@ -588,11 +628,7 @@ pub async fn get_connect_code(
     .await?;
     // Live and tenant-scoped, like the list this stands in for: a foreign id or
     // a removed device 404s. A tombstone still holds its code.
-    let agent = state
-        .agents
-        .base
-        .find_live_by_id_in_tenant(tid, aid)
-        .await?;
+    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
     Ok(Json(DeviceConnectCode {
         connect_code: agent
             .connect_code
@@ -629,8 +665,9 @@ pub async fn rotate_connect_code(
         "MANAGE_AGENTS",
     )
     .await?;
-    // Tenant-scoped: a foreign agent id 404s rather than getting a code.
-    state.agents.base.find_by_id_in_tenant(tid, aid).await?;
+    // Live and tenant-scoped: a foreign agent id or a removed device 404s rather
+    // than getting a code (#1821). The tombstone keeps the one it has, unused.
+    state.agents.find_live_in_tenant(tid, aid).await?;
 
     let mut last_err = None;
     for _ in 0..CODE_MINT_ATTEMPTS {
@@ -640,7 +677,9 @@ pub async fn rotate_connect_code(
             ApiError::Internal("could not generate a connect code".to_string())
         })?;
         match state.agents.set_connect_code(tid, aid, &code).await {
-            Ok(_) => {
+            // The removal won the race with the lookup above: no code was minted.
+            Ok(false) => return Err(DaoError::NotFound.into()),
+            Ok(true) => {
                 warn!(
                     tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
                     "external access: connect code rotated"
@@ -675,7 +714,7 @@ pub async fn rotate_connect_code(
                 // membership.
                 return Ok(Json(ConnectCodeResponse {
                     connect_code: connect_code::format_grouped(&code),
-                    rotated_at: DateTime::now(),
+                    rotated_at: fmt_dt(DateTime::now()),
                 }));
             }
             Err(e) => last_err = Some(e),
@@ -817,8 +856,9 @@ pub async fn set_principal(
         .tenants
         .get_member_permissions(tid, auth.user_id)
         .await?;
-    // Tenant-scoped: an agent id from another org is a 404.
-    state.agents.base.find_by_id_in_tenant(tid, aid).await?;
+    // Live and tenant-scoped: an agent id from another org is a 404, and so is a
+    // removed device (#1821). The removal already ended its sessions.
+    state.agents.find_live_in_tenant(tid, aid).await?;
 
     let event = |denied: Option<ExternalRcDenyReason>| ExternalRcAuditEvent {
         id: None,

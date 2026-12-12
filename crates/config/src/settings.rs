@@ -49,19 +49,6 @@ pub struct Settings {
     /// exactly today's server.
     #[serde(default)]
     pub modules: ModulesSettings,
-    /// FR-90 P1g — which organizations agent sessions serve once
-    /// `[modules] hive` is on. Absent ⇒ every one.
-    #[serde(default)]
-    pub hive: HiveSettings,
-    /// FR-90 P3-1 — the vault: which organizations it serves once
-    /// `[modules] vault` is on, and its key-encryption key. Absent ⇒ every
-    /// organization, and no KEK.
-    #[serde(default)]
-    pub vault: VaultSettings,
-    /// FR-90 P4-1 — knowhow, the organization's map: which organizations it
-    /// keeps one for once `[modules] knowhow` is on. Absent ⇒ every one.
-    #[serde(default)]
-    pub knowhow: KnowhowSettings,
     /// #1731 — the stall watchdog. Absent ⇒ on, with its defaults.
     #[serde(default)]
     pub diag: DiagSettings,
@@ -79,6 +66,10 @@ pub struct Settings {
     /// installers and the download cards. Absent ⇒ every switch off.
     #[serde(default)]
     pub setup: SetupSettings,
+    /// FR-162 — how many sockets one identity holds on a pod. Absent ⇒
+    /// `shadow`: sockets are counted and none is ended.
+    #[serde(default)]
+    pub ws: WsSettings,
 }
 
 /// FR-129 B1-s — `[setup]`, env `ROOMLER__SETUP__*`: the switches
@@ -86,8 +77,9 @@ pub struct Settings {
 /// `setup_features`). Each is the operator's assertion about a RELEASED
 /// client, not a fact about this server, so each defaults **off** and is
 /// flipped in the deploy env — later a default change — once the field run
-/// that proves the client is on record.
-#[derive(Debug, Deserialize, Clone, Default)]
+/// that proves the client is on record. The one exception is
+/// `wizard_reinstall_guard`, a kill switch for a guard, which ships on.
+#[derive(Debug, Deserialize, Clone)]
 pub struct SetupSettings {
     /// "The released Roomler Setup installs the full daemon on Linux, and it
     /// is field-proven" (FR-129 B1; AC11). One switch per OS (B1-s2), so
@@ -123,6 +115,44 @@ pub struct SetupSettings {
     /// Env: `ROOMLER__SETUP__WIZARD_PAIRING`.
     #[serde(default)]
     pub wizard_pairing: bool,
+    /// FR-141 P3 — the wizard's one-row guard: on a Mac whose root daemon
+    /// says it is one row already, the released wizard installs nothing and
+    /// pairs nothing (`agents/roomler-setup/src/reinstall_guard.rs`). Unlike
+    /// the claims above it is a kill switch for a guard, so it ships **on**,
+    /// and a wizard reads anything but a JSON `false` as on. `false` gives
+    /// back the wizard's install from before the guard, which over a one-row
+    /// Mac leaves three rows (FR-141 P0, cell M5).
+    /// Env: `ROOMLER__SETUP__WIZARD_REINSTALL_GUARD`.
+    #[serde(default = "reinstall_guard_default_on")]
+    pub wizard_reinstall_guard: bool,
+    /// FR-141 P2 — "the released Roomler Setup makes a new Mac ONE device row
+    /// (FR-43): root's daemon, supervising the person's screen worker, from
+    /// one token and one approval — and that is field-proven." While it is
+    /// on, the macOS daemon card with "Join the overlay network" ticked (the
+    /// macOS default) installs one row on a Mac that is not enrolled yet;
+    /// off, it installs the two rows of FR-129 B2, as before. An enrolled Mac
+    /// keeps its layout either way. A claim like the others above: default
+    /// **off**, flipped by the operator after P2's field read.
+    /// Env: `ROOMLER__SETUP__WIZARD_MACOS_ONE_ROW`.
+    #[serde(default)]
+    pub wizard_macos_one_row: bool,
+}
+
+impl Default for SetupSettings {
+    fn default() -> Self {
+        Self {
+            wizard_linux_daemon: false,
+            wizard_macos_daemon: false,
+            wizard_unix_daemon: false,
+            wizard_pairing: false,
+            wizard_reinstall_guard: reinstall_guard_default_on(),
+            wizard_macos_one_row: false,
+        }
+    }
+}
+
+fn reinstall_guard_default_on() -> bool {
+    true
 }
 
 impl SetupSettings {
@@ -210,256 +240,6 @@ impl Default for PairingSettings {
     }
 }
 
-/// FR-90 P3-1 — `[vault]`, env `ROOMLER__VAULT__*`.
-///
-/// ⚠️ `kek` is the vault's root secret: whoever holds it and a copy of the
-/// database reads every secret. `Debug` is written by hand so it never
-/// prints, and nothing that reports settings may serialise this struct.
-#[derive(Deserialize, Clone, Default)]
-pub struct VaultSettings {
-    /// The organizations the vault serves, as comma-separated ids
-    /// (`ROOMLER__VAULT__TENANTS=<id>,<id>`), with `hive.tenants`'s rules:
-    /// empty or `*` is every organization, a list is only those, and an
-    /// entry that is no id matches nothing.
-    ///
-    /// ⚠️ A list switches the module ON by itself ([`Settings::vault_on`]):
-    /// the form a hosted server uses, because it fails safe — no older image
-    /// reads it. Clearing the list is the kill switch.
-    #[serde(default)]
-    pub tenants: String,
-    /// The key-encryption key (`ROOMLER__VAULT__KEK`): an `age` X25519
-    /// identity, `AGE-SECRET-KEY-1…` as `age-keygen` writes it — or the
-    /// whole text of such a file. A hosted server mounts it from a sealed
-    /// secret.
-    #[serde(default)]
-    pub kek: String,
-    /// Or the path of an `age-keygen` identity file
-    /// (`ROOMLER__VAULT__KEK_FILE`). Both set is refused: the two may
-    /// disagree, and the vault does not guess.
-    #[serde(default)]
-    pub kek_file: String,
-    /// P3-3c — how often each pod checks the leases its connected devices
-    /// hold, in seconds (`ROOMLER__VAULT__REVOKE_SWEEP_SECS`): the longest a
-    /// session's end or move, or a change made on another pod, waits to be
-    /// pushed to the device. 0 or absent: 10.
-    #[serde(default)]
-    pub revoke_sweep_secs: u64,
-    /// P3-6b — the providers a dynamic secret is leased for, as
-    /// comma-separated names (`ROOMLER__VAULT__PROVIDERS=postgres`). Empty —
-    /// the default — or `*` is every provider this build knows; a list is
-    /// only those. A provider left out is refused `not_served`, and a word
-    /// that names no provider serves nothing: `none` turns them all off.
-    #[serde(default)]
-    pub providers: String,
-    /// P3-9-1 — the organizations whose PEOPLE the vault lends to through
-    /// `roomler connect` (`ROOMLER__VAULT__PEOPLE=<id>,<id>`): a person's
-    /// endpoint, decided by Cedar's `secret:connect` for the device's owner.
-    /// ⚠️ Opt-in, the opposite sense to `tenants`: empty — the default — is
-    /// NO organization, `*` every one the vault serves, a list only those.
-    /// An organization the vault serves for its sessions lends nothing to
-    /// its people until it is listed here too. Clearing it is the kill
-    /// switch: every person's live lease is taken back at its device's next
-    /// sweep.
-    #[serde(default)]
-    pub people: String,
-    /// FR-90 P3b-2 — the organizations whose sessions may hold a secret as
-    /// a PLACEHOLDER (`ROOMLER__VAULT__PLACEHOLDER=<id>,<id>`): the value
-    /// released to the device's daemon, which swaps it in at the session's
-    /// egress proxy toward the secret's audiences only, the session holding
-    /// an opaque token (design §8.5). ⚠️ Opt-in, as `people`: empty — the
-    /// default — is NO organization, `*` every one the vault serves, a list
-    /// only those. Clearing it is the kill switch: every live placeholder
-    /// lease is taken back at its device's next sweep.
-    #[serde(default)]
-    pub placeholder: String,
-}
-
-impl std::fmt::Debug for VaultSettings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VaultSettings")
-            .field("tenants", &self.tenants)
-            .field(
-                "kek",
-                &if self.kek.trim().is_empty() {
-                    "<unset>"
-                } else {
-                    "<redacted>"
-                },
-            )
-            .field("kek_file", &self.kek_file)
-            .field("revoke_sweep_secs", &self.revoke_sweep_secs)
-            .field("providers", &self.providers)
-            .field("people", &self.people)
-            .field("placeholder", &self.placeholder)
-            .finish()
-    }
-}
-
-/// FR-90 P4-1 — `[knowhow]`, env `ROOMLER__KNOWHOW__*`.
-#[derive(Debug, Deserialize, Clone, Default)]
-pub struct KnowhowSettings {
-    /// The organizations whose map knowhow keeps, as comma-separated ids
-    /// (`ROOMLER__KNOWHOW__TENANTS=<id>,<id>`), with `hive.tenants`'s rules:
-    /// empty or `*` is every organization, a list is only those, and an
-    /// entry that is no id matches nothing.
-    ///
-    /// ⚠️ A list switches the module ON by itself ([`Settings::knowhow_on`]),
-    /// as `vault.tenants` does: the form a hosted server uses, because it
-    /// fails safe — no older image reads it. Clearing the list is the kill
-    /// switch.
-    #[serde(default)]
-    pub tenants: String,
-    /// P4-2a — how often each pod reconciles its served organizations'
-    /// machines with the fleet's devices, in seconds
-    /// (`ROOMLER__KNOWHOW__SYNC_SECS`): the longest a change no hook carries
-    /// (a display name) waits to reach the map. 0 or absent: 600.
-    #[serde(default)]
-    pub sync_secs: u64,
-    /// P4-3a — how often each pod looks for scans asked of the devices
-    /// connected to it, in seconds (`ROOMLER__KNOWHOW__SCAN_SWEEP_SECS`):
-    /// the longest a scan asked on another pod waits to be delivered. 0 or
-    /// absent: 5.
-    #[serde(default)]
-    pub scan_sweep_secs: u64,
-    /// P4-5-3 — how many days a person's fact, or a session's proposal a
-    /// person or a probe confirmed, stays `active` with nothing confirming
-    /// it before it turns `stale` (`ROOMLER__KNOWHOW__STALE_DAYS`; decisions
-    /// 40 and 57). Absent: 30. `0`: never. The sync's facts and a scan's own
-    /// never turn stale.
-    #[serde(default)]
-    pub stale_days: Option<u64>,
-    /// P4-5-3 — how often each pod sweeps for facts to turn stale, in
-    /// seconds (`ROOMLER__KNOWHOW__STALE_SWEEP_SECS`). 0 or absent: 3600.
-    #[serde(default)]
-    pub stale_sweep_secs: u64,
-    /// P4-6-1 — how long a probe's finding counts as fresh for
-    /// `roomler_connect`, in seconds (`ROOMLER__KNOWHOW__CONNECT_FRESH_SECS`;
-    /// decision 60): a path is taken only when its device's last finding is
-    /// `ok` and this young. 0 or absent: 86400, a day.
-    #[serde(default)]
-    pub connect_fresh_secs: u64,
-}
-
-/// FR-90 P1g — `[hive]`, env `ROOMLER__HIVE__*`.
-#[derive(Debug, Deserialize, Clone)]
-pub struct HiveSettings {
-    /// The organizations agent sessions serve, as comma-separated ids
-    /// (`ROOMLER__HIVE__TENANTS=<id>,<id>`). Empty — the default — or `*` is
-    /// every organization; a list is only those, and every other one is
-    /// answered as if the module were not there for it. A hosted server opens
-    /// the pillar to a test organization this way before anyone else.
-    ///
-    /// ⚠️ A list switches the module ON by itself ([`Settings::hive_on`]),
-    /// with no `ROOMLER__MODULES__HIVE`. That is the form a hosted server
-    /// uses, because it fails safe: no older image reads a list as the
-    /// switch, so promoting one leaves the pillar off — where
-    /// `modules.hive = true` on an image from before P1g, which never reads
-    /// the list, would open it to every organization. Clearing the list is
-    /// the kill switch.
-    ///
-    /// ⚠️ `String`, not `Vec<String>`, for the reason on
-    /// [`JwtSettings::previous_secrets`]: an env var cannot become a sequence.
-    #[serde(default)]
-    pub tenants: String,
-    /// FR-90 P2c — the replicaset (`ROOMLER__HIVE__REPLICASET`): an
-    /// organization's replica policy, placement, and the frames that make a
-    /// device a member. Default OFF, P2's server kill switch: off, the policy
-    /// routes answer as if they were not there and no session gets a
-    /// replicaset, so a roll that ships it exposes nothing.
-    #[serde(default)]
-    pub replicaset: bool,
-    /// FR-90 P2e-3 — how long a promotion waits for the member it moves to
-    /// to answer its prepare (`ROOMLER__HIVE__PROMOTE_PREPARE_SECS`).
-    #[serde(default = "hive_default_promote_prepare_secs")]
-    pub promote_prepare_secs: u64,
-    /// FR-90 P2e-3 — how long it waits for the primary's `rc:hive.drained`.
-    /// ⚠️ Longer than the device's turn cut
-    /// (`hive::promote_limits::DRAIN_TURN_CUT_SECS`, 60 s), and a margin for
-    /// the last checkpoint: a shorter one fails every drain of a long turn.
-    #[serde(default = "hive_default_promote_drain_secs")]
-    pub promote_drain_secs: u64,
-    /// FR-90 P2e-3 — how long it waits for the member's copy to reach the
-    /// drained tip. A slow carrier (the DERP floor, a laptop on a corporate
-    /// network) is where an operator lengthens it.
-    #[serde(default = "hive_default_promote_sync_secs")]
-    pub promote_sync_secs: u64,
-    /// FR-90 P2f-1 — how long a teleport waits for its target's copy to
-    /// catch up with the primary's before it drains the session
-    /// (`ROOMLER__HIVE__PROMOTE_JOIN_SECS`): the whole copy moves in this
-    /// time, while the session still runs. ⚠️ Under the device's own
-    /// admission of the target's join (`hive::promote_limits::
-    /// TELEPORT_ADMISSION_SECS`, 30 min): a join re-sent after that is
-    /// refused `not_prepared`.
-    #[serde(default = "hive_default_promote_join_secs")]
-    pub promote_join_secs: u64,
-    /// FR-90 P2f-2b — a teleport's target may take the workspace's first
-    /// pack as one thin against what its folder's repository holds already
-    /// (`ROOMLER__HIVE__TELEPORT_HAVE_WANT`; git's have and want). Default
-    /// OFF until the operator confirms FR-90's decision 16: such a target
-    /// holds the checkpoint without its whole pack's blobs.
-    #[serde(default)]
-    pub teleport_have_want: bool,
-    /// FR-90 P2f-3 — how long a fork waits for its device's copy to reach
-    /// the session's last checkpoint, as its primary last reported it
-    /// (`ROOMLER__HIVE__FORK_COPY_SECS`), before it is refused
-    /// `copy_behind`: a fork is made at the last checkpoint the device's
-    /// copy holds. ⚠️ A member that follows the session reports where its
-    /// copy ends at once, then at most every
-    /// `replica_limits::TIP_INTERVAL_SECS` (5 s): a bound below that can
-    /// refuse a copy that holds the checkpoint but has not said so yet
-    /// (measured: 5.2 s, two checkpoints 13 ms apart).
-    #[serde(default = "hive_default_fork_copy_secs")]
-    pub fork_copy_secs: u64,
-    /// FR-90 P2g-3 — how often the server purges the sessions an
-    /// organization's `retention_days` no longer keeps
-    /// (`ROOMLER__HIVE__RETENTION_SWEEP_SECS`): one pod a cycle, by a claim
-    /// in the database. `0` is no sweep; with `replicaset` off there is none
-    /// either. An organization's `retention_days = 0` keeps its sessions for
-    /// ever whatever this says.
-    #[serde(default = "hive_default_retention_sweep_secs")]
-    pub retention_sweep_secs: u64,
-}
-
-fn hive_default_promote_prepare_secs() -> u64 {
-    30
-}
-
-fn hive_default_promote_join_secs() -> u64 {
-    600
-}
-
-fn hive_default_promote_drain_secs() -> u64 {
-    75
-}
-
-fn hive_default_promote_sync_secs() -> u64 {
-    120
-}
-
-fn hive_default_fork_copy_secs() -> u64 {
-    30
-}
-
-impl Default for HiveSettings {
-    fn default() -> Self {
-        Self {
-            tenants: String::new(),
-            replicaset: false,
-            promote_prepare_secs: hive_default_promote_prepare_secs(),
-            promote_drain_secs: hive_default_promote_drain_secs(),
-            promote_sync_secs: hive_default_promote_sync_secs(),
-            promote_join_secs: hive_default_promote_join_secs(),
-            teleport_have_want: false,
-            fork_copy_secs: hive_default_fork_copy_secs(),
-            retention_sweep_secs: hive_default_retention_sweep_secs(),
-        }
-    }
-}
-
-fn hive_default_retention_sweep_secs() -> u64 {
-    3600
-}
-
 /// #1731 — `[diag]`, env `ROOMLER__DIAG__*`: the stall watchdog.
 ///
 /// A `roomler2` pod went silent twice in 9 h — not one log line, `/health`
@@ -534,6 +314,18 @@ pub struct MeetingsSettings {
     /// maximum is 49), not a policy. Env: `ROOMLER__MEETINGS__VIEW_MAX`.
     #[serde(default = "meetings_default_view_max")]
     pub view_max: usize,
+    /// The per-socket limit on `media:*` frames, a token bucket: this many
+    /// frames at once. Sized from the deepest legitimate burst, a join into a
+    /// full Business meeting (one `media:consume` per producer already in the
+    /// call, back to back), measured in `conference_rate_tests`. `0` turns the
+    /// limit off. Env: `ROOMLER__MEETINGS__MEDIA_FRAME_BURST`.
+    #[serde(default = "meetings_default_media_frame_burst")]
+    pub media_frame_burst: u32,
+    /// The bucket's refill, in frames a second: what one socket may send for
+    /// as long as it likes. `0` turns the limit off.
+    /// Env: `ROOMLER__MEETINGS__MEDIA_FRAME_RATE`.
+    #[serde(default = "meetings_default_media_frame_rate")]
+    pub media_frame_rate: u32,
 }
 
 fn meetings_default_on() -> bool {
@@ -544,6 +336,14 @@ fn meetings_default_view_max() -> usize {
     49
 }
 
+fn meetings_default_media_frame_burst() -> u32 {
+    400
+}
+
+fn meetings_default_media_frame_rate() -> u32 {
+    20
+}
+
 impl Default for MeetingsSettings {
     fn default() -> Self {
         Self {
@@ -551,6 +351,8 @@ impl Default for MeetingsSettings {
             visible_tiles: meetings_default_on(),
             audio_dtx: meetings_default_on(),
             view_max: meetings_default_view_max(),
+            media_frame_burst: meetings_default_media_frame_burst(),
+            media_frame_rate: meetings_default_media_frame_rate(),
         }
     }
 }
@@ -644,26 +446,6 @@ pub struct ModulesSettings {
     pub network: bool,
     #[serde(default = "modules_default_on")]
     pub saas: bool,
-    /// FR-90 — agent sessions. **Default OFF**, like `vault`: it is the P0
-    /// kill switch while the pillar is built, so a roll that ships the code
-    /// exposes nothing until an operator turns it on
-    /// (`ROOMLER__MODULES__HIVE=true`, or a `hive.tenants` list — read
-    /// [`Settings::hive_on`], never this field alone). Listed in
-    /// [`Self::DEFAULT_OFF`].
-    #[serde(default)]
-    pub hive: bool,
-    /// FR-90 P3-1 — the vault. **Default OFF**, for the same reason:
-    /// `ROOMLER__MODULES__VAULT=true`, or a `vault.tenants` list — read
-    /// [`Settings::vault_on`], never this field alone. Listed in
-    /// [`Self::DEFAULT_OFF`].
-    #[serde(default)]
-    pub vault: bool,
-    /// FR-90 P4-1 — knowhow, the organization's map. **Default OFF**, as
-    /// `hive` and `vault` are: `ROOMLER__MODULES__KNOWHOW=true`, or a
-    /// `knowhow.tenants` list — read [`Settings::knowhow_on`], never this
-    /// field alone. Listed in [`Self::DEFAULT_OFF`].
-    #[serde(default)]
-    pub knowhow: bool,
 }
 
 fn modules_default_on() -> bool {
@@ -679,26 +461,14 @@ impl Default for ModulesSettings {
             remote: true,
             network: true,
             saas: true,
-            hive: false,
-            vault: false,
-            knowhow: false,
         }
     }
 }
 
 impl ModulesSettings {
-    /// Modules whose switch is OFF unless an operator turns it on. Their
-    /// absence from a build that does not link them is the default, not a
-    /// configuration worth a boot warning.
-    pub const DEFAULT_OFF: &'static [&'static str] = &["hive", "vault", "knowhow"];
-
     /// The module ids an operator has switched off, in the composition order
-    /// of `roomler_core::graph::MODULES` — including a default-off module
-    /// nobody switched on, so `modules = compiled − switched_off` holds.
-    ///
-    /// ⚠️ It cannot see a `hive.tenants`, `vault.tenants` or
-    /// `knowhow.tenants` list, which also switches its module on; the boot
-    /// log and `/api/capabilities` read [`Settings::switched_off`].
+    /// of `roomler_core::graph::MODULES`, so `modules = compiled − switched_off`
+    /// holds.
     pub fn switched_off(&self) -> Vec<&'static str> {
         let mut off = Vec::new();
         if !self.saas {
@@ -718,15 +488,6 @@ impl ModulesSettings {
         }
         if !self.network {
             off.push("network");
-        }
-        if !self.hive {
-            off.push("hive");
-        }
-        if !self.vault {
-            off.push("vault");
-        }
-        if !self.knowhow {
-            off.push("knowhow");
         }
         off
     }
@@ -1208,12 +969,22 @@ impl Default for ReleasesSettings {
 /// waits. Env: `ROOMLER__RC__WS_RX_DEADLINE_SECS` etc.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RcSettings {
-    /// Reap an agent/tunnel WS after this many seconds without ANY
-    /// inbound frame (the agent pings every 25 s and heartbeats every
-    /// 30 s, so a healthy leg is never silent this long).
+    /// Reap an agent WS after this many seconds without ANY inbound frame
+    /// (the agent pings every 25 s and heartbeats every 30 s, so a healthy
+    /// leg is never silent this long). A tunnel client's socket has its own
+    /// deadline, below.
     pub ws_rx_deadline_secs: u64,
     /// How often the read loop checks the deadline.
     pub ws_liveness_tick_secs: u64,
+    /// #4571 — a test's period for the server's keepalive Ping on a tunnel
+    /// client's socket, which then ends after three periods with no frame
+    /// from the client. `None` everywhere else: a deployment runs the
+    /// network module's own 30 s, so 90 s (`TUNNEL_PING_EVERY`,
+    /// `crates/modules/network/src/tunnel.rs`), and `serde(skip)` keeps this
+    /// out of the environment and every config file, so no deployment can
+    /// set it. The two-pod integration tests set it short.
+    #[serde(skip)]
+    pub tunnel_ping_every: Option<std::time::Duration>,
     /// P4 — per-tenant coalescing window for `device:presence` fan-out.
     /// A pod roll reconnects a whole fleet within seconds; batching turns
     /// that into one WS event per tenant instead of one per agent.
@@ -1309,6 +1080,16 @@ pub struct RcSettings {
     /// switch if it ever does. Env: `ROOMLER__RC__TOKEN_GENERATION_CHECK`.
     #[serde(default = "default_true")]
     pub token_generation_check: bool,
+    /// FR-155 — the token rotation, on by default since P1f. A device trades
+    /// its agent token for one of the next generation at
+    /// `POST /api/agent/self/rotate`, and its control socket, its relay and
+    /// its relay tickets admit only the generation its row holds. It runs
+    /// only while `token_generation_check` is on too. The kill switch is
+    /// `false`: a first call is answered 404 again and those checks stop; a
+    /// call asking again for a rotation the server has made is answered
+    /// either way. Env: `ROOMLER__RC__AGENT_TOKEN_ROTATION`.
+    #[serde(default = "default_true")]
+    pub agent_token_rotation: bool,
     /// FR-103 — the lifetime of a freshly minted agent or tunnel-client
     /// token, in seconds. Default one year. A test knob: the integration lane
     /// and a throwaway stack shorten it to prove expiry and the renewal grace.
@@ -1318,8 +1099,8 @@ pub struct RcSettings {
     /// #2267 — a removal tells a CONNECTED device at once: the kick queues
     /// `rc:goodbye AgentDeleted` on its socket, and its daemon stops as it
     /// would at its next connection. Default **true**. `false` is the kill
-    /// switch: the kick only takes the device out of the hub, and the device
-    /// keeps its socket until something else drops it, as before #2267.
+    /// switch: the device is not told. Either way the server ends the
+    /// device's control socket within 5 s of the kick (#4670).
     /// Env: `ROOMLER__RC__REMOVAL_GOODBYE`.
     #[serde(default = "default_true")]
     pub removal_goodbye: bool,
@@ -1346,10 +1127,187 @@ pub struct RcSettings {
     /// Env: `ROOMLER__RC__NEW_DEVICE_RC_OVERLAY_AUTO`.
     #[serde(default = "default_true")]
     pub new_device_rc_overlay_auto: bool,
+    /// FR-138 — how long a live remote session may outlive its device's
+    /// control socket, in seconds: the window the hub announces to a device
+    /// that advertises `rc-resume` and is in the resume scope (the platform
+    /// admin's list, `/api/admin/rc-resume-scope`). Default **0**: off. No
+    /// window is announced, a socket loss ends the session as it always has,
+    /// and the scope is not read. The setting is the ceiling and the
+    /// fleet-wide off; the scope says which devices get it; the device caps
+    /// it at 120 s. Env: `ROOMLER__RC__SESSION_RESUME_SECS`.
+    #[serde(default)]
+    pub session_resume_secs: u64,
+    /// FR-158 P2: how long a live quic-v1 tunnel session may outlive the
+    /// control socket of either of its two devices, in seconds: the window
+    /// the hub announces to a device that advertises `tunnel-resume` and is
+    /// in the resume scope (the platform admin's list,
+    /// `/api/admin/rc-resume-scope`). Default 0: off. No window is announced,
+    /// a socket loss ends the session as it always has, and a claim is
+    /// answered `rc:tunnel.terminate`. The device caps it at 120 s. Env:
+    /// `ROOMLER__RC__TUNNEL_RESUME_SECS`.
+    #[serde(default)]
+    pub tunnel_resume_secs: u64,
+    /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
+    /// the `gui_workers` counts in the org and platform overviews, the device
+    /// list's `?gui_worker=` filter, and the word in the device list's rows.
+    /// Default **false**: the overviews carry no `gui_workers`, the rows leave
+    /// the word out and the filter is refused with this switch's name, so
+    /// nothing a response says changes. The word is stored with the caps
+    /// either way. P4 turns it on once its field cells read green.
+    /// Env: `ROOMLER__RC__GUI_WORKER_READ`.
+    #[serde(default)]
+    pub gui_worker_read: bool,
+    /// FR-159 P1 — a tunnel-client enrollment that carries the client's own
+    /// `instance_id` is keyed by it: the row that holds it is revived, else an
+    /// unclaimed row with the request's `machine_id` is claimed once, else the
+    /// client gets a row of its own. Default **true**: a request without the
+    /// field is answered as before, and no client sends it before P2. `false`
+    /// is the kill switch for a P1 fault, not a setting to leave off: every
+    /// request is looked up by `machine_id` alone, no `instance_id` is written,
+    /// and a request that carried one is answered `keyed_by: machine_id`.
+    /// Env: `ROOMLER__RC__TUNNEL_INSTANCE_ID`.
+    #[serde(default = "default_true")]
+    pub tunnel_instance_id: bool,
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: `off`, `shadow` or `act`. It is told after the hello to a
+    /// device that advertises `ws-handover` (`rc:agent.handover`), and the
+    /// device then does the lower of this level and its own
+    /// `control_ws_handover` key. Default **shadow**: such a device opens a
+    /// second control socket at a network change, times it and closes it
+    /// unused. `off` is the fleet-wide switch: nothing is announced, and from
+    /// its next connection no device opens a second socket. A word that names
+    /// no level is read as `off`. Env: `ROOMLER__RC__CONTROL_WS_HANDOVER`.
+    #[serde(default = "default_control_ws_handover")]
+    pub control_ws_handover: String,
+    /// #4649 — a test's base send deadline for a tunnel client's socket: one
+    /// write to it may take this long plus its bytes' time at the floor rate
+    /// (#4680) before the socket ends as a lost link. `None` everywhere else:
+    /// a deployment runs the network module's 30 s (`TUNNEL_SEND_DEADLINE`, in
+    /// `crates/modules/network/src/tunnel.rs`), and `serde(skip)` keeps this out
+    /// of the environment and every config file. The tests set the base short.
+    #[serde(skip)]
+    pub tunnel_send_deadline: Option<std::time::Duration>,
+    /// #4600 — a test's period for the server's Ping on a user socket (`/ws`
+    /// with no `role`), which then ends after three periods with no frame from
+    /// the client. `None` everywhere else: a deployment runs core's own 30 s, so
+    /// 90 s (`USER_SOCKET_PING_EVERY`, `crates/core/src/ws/writer.rs`), and, as
+    /// for `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_ping_every: Option<std::time::Duration>,
+    /// #4657 — a test's send deadline for a user socket: how long one write to
+    /// it may take before the connection ends as a lost link. `None` everywhere
+    /// else: a deployment runs core's own 30 s (`USER_SOCKET_SEND_DEADLINE`,
+    /// `crates/core/src/ws/writer.rs`), and `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_send_deadline: Option<std::time::Duration>,
+    /// #4675 — a test's base send deadline for a device's control socket (the
+    /// agent socket): one write to it may take this long plus the time its
+    /// bytes take at the floor rate, before the socket ends as a lost link.
+    /// `None` everywhere else: a deployment runs the fleet module's own 30 s
+    /// (`AGENT_SOCKET_SEND_DEADLINE`, `crates/modules/fleet/src/socket.rs`),
+    /// and `serde(skip)` keeps this out of the environment and every config
+    /// file. It sets the base only; the floor rate stays. The integration tests
+    /// set it short.
+    #[serde(skip)]
+    pub agent_socket_send_deadline: Option<std::time::Duration>,
+    /// #4685 — a test's pause in a device's control-socket registration: right
+    /// after the Hub admits the connection, and before the registration reads
+    /// the device's row on the primary. `None` everywhere else: a deployment
+    /// never pauses there, and, as for `tunnel_ping_every`, `serde(skip)`
+    /// keeps this out of the environment and every config file. The
+    /// integration tests set it to change the row during the pause.
+    #[serde(skip)]
+    pub registration_row_check_pause: Option<std::time::Duration>,
+    /// FR-162 P1 — a test's pause in the upgrade of a device's control
+    /// socket: in front of the write of the credential's expiry, which the
+    /// upgrade waits for unless the socket budget ended the socket. `None`
+    /// everywhere else: a deployment never pauses there, and `serde(skip)`
+    /// keeps this out of the environment and every config file. The
+    /// integration tests set it to end a socket during the pause.
+    #[serde(skip)]
+    pub token_exp_stamp_pause: Option<std::time::Duration>,
+    /// #4704 — each pod's round, once a period of `presence_sweep_secs`,
+    /// reads the rows of the device control sockets it holds, whatever the
+    /// token rotation says, and ends a socket whose row is removed or
+    /// quarantined, or that two rounds in a row do not read. Default
+    /// **true**. `false` is the kill switch: the round is the token
+    /// rotation's alone, runs only while the rotation is on, and reads only
+    /// live rows. Env: `ROOMLER__RC__ROW_LIVENESS_CHECK`.
+    #[serde(default = "default_true")]
+    pub row_liveness_check: bool,
+    /// FR-156 P2a — an operator's update push carries a deadline: the device
+    /// may wait that long for its live work to end before it installs (900 s
+    /// unless the push names one, at most 7 h), and the dashboard offers the
+    /// choice. Default **true**. `false` is the kill switch: every push goes
+    /// out with `deadline_secs: 0`, so a device that waits installs at once
+    /// over work a restart would cut (it still waits out a network move), and
+    /// the dashboard offers no deadline (`/api/capabilities`
+    /// `features.update_wait`). Env: `ROOMLER__RC__UPDATE_WAIT`.
+    #[serde(default = "default_true")]
+    pub update_wait: bool,
+    /// #4600 — a test's period for the server's keepalive Ping on a DERP
+    /// socket (`/derp`), which then ends after three periods with no frame
+    /// from the node. `None` everywhere else: a deployment runs the network
+    /// module's own 30 s, so 90 s (`DERP_KEEPALIVE`,
+    /// `crates/modules/network/src/derp.rs`), and, as for
+    /// `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub derp_ping_every: Option<std::time::Duration>,
+    /// FR-163 — end a live remote session whose controller's membership of
+    /// the device's org, or right to control the device, does not admit
+    /// them: at a removal from the org; at a change of roles, of a role's
+    /// permissions, or of the device's allow-list or owner; on the pod that
+    /// holds the session; and at that pod's re-check every
+    /// `access_recheck_secs`. Default **true**. `false` is the kill switch:
+    /// none of these ends a session. Who a new session, a resume, an overlay
+    /// rule, a tunnel grant, a tunnel client or an owner's consent admits
+    /// does not depend on it. Env: `ROOMLER__RC__ACCESS_ENDS`.
+    #[serde(default = "default_true")]
+    pub access_ends: bool,
+    /// FR-163 — how often each pod re-checks its live remote sessions, its
+    /// Fleet RPC calls in flight, its devices' SSH grants and its tunnel
+    /// forwards' live flows against the memberships, rights and policies in
+    /// the database, in seconds (D2). Default
+    /// **60**. Read while `access_ends` or `device_access_ends` is on.
+    /// Env: `ROOMLER__RC__ACCESS_RECHECK_SECS`.
+    #[serde(default = "default_access_recheck_secs")]
+    pub access_recheck_secs: u64,
+    /// FR-163 — a test's: this pod drops the message another pod sends it
+    /// at a change, so only its own re-check can end the session.
+    /// `serde(skip)`, as for `derp_ping_every`: never in the environment or
+    /// a config file.
+    #[serde(skip)]
+    pub access_bus_drop: bool,
+    /// FR-163 P2 — end a Fleet RPC call in flight, or a roomler SSH grant's
+    /// sessions, once the person's membership of the device's org, right
+    /// there (`EXEC_DEVICE`, `SSH_DEVICE`) or place on its allow-list does
+    /// not admit them: at a removal, at a change of roles, rights or the
+    /// allow-list, on the pod that holds the device, and at its re-check
+    /// every `access_recheck_secs`. A call is answered and its command
+    /// cancelled; an SSH grant's device is told `rc:ssh.revoke`. A tunnel
+    /// forward's live flow ends the same way once the forward gate does not
+    /// admit it: its exit, and a device that originated it, are sent
+    /// `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`. Default **true**. `false` is
+    /// the kill switch: none of these ends anything, and no flow is recorded.
+    /// Who a new call, session or forward admits does not depend on it.
+    /// Env: `ROOMLER__RC__DEVICE_ACCESS_ENDS`.
+    #[serde(default = "default_true")]
+    pub device_access_ends: bool,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
+}
+
+fn default_access_recheck_secs() -> u64 {
+    60
+}
+
+fn default_control_ws_handover() -> String {
+    "shadow".to_string()
 }
 
 impl Default for RcSettings {
@@ -1357,6 +1315,7 @@ impl Default for RcSettings {
         Self {
             ws_rx_deadline_secs: 90,
             ws_liveness_tick_secs: 30,
+            tunnel_ping_every: None,
             presence_batch_ms: 2000,
             presence_sweep_secs: 30,
             rehome_direction_guard_ms: 5000,
@@ -1372,11 +1331,30 @@ impl Default for RcSettings {
             ssh_via_service: true,
             token_renewal: true,
             token_generation_check: true,
+            agent_token_rotation: true,
             agent_token_ttl_secs: default_agent_token_ttl_secs(),
             removal_goodbye: true,
             org_session_cap: true,
             session_slots: false,
             new_device_rc_overlay_auto: true,
+            session_resume_secs: 0,
+            tunnel_resume_secs: 0,
+            gui_worker_read: false,
+            tunnel_instance_id: true,
+            control_ws_handover: default_control_ws_handover(),
+            tunnel_send_deadline: None,
+            user_socket_ping_every: None,
+            user_socket_send_deadline: None,
+            agent_socket_send_deadline: None,
+            registration_row_check_pause: None,
+            token_exp_stamp_pause: None,
+            row_liveness_check: true,
+            update_wait: true,
+            derp_ping_every: None,
+            access_ends: true,
+            access_recheck_secs: default_access_recheck_secs(),
+            access_bus_drop: false,
+            device_access_ends: true,
         }
     }
 }
@@ -1574,6 +1552,16 @@ pub struct JwtSettings {
 #[derive(Debug, Deserialize, Clone)]
 pub struct RedisSettings {
     pub url: String,
+    /// #3840 — a command with no answer fails after this; 0 = no bound, 1-999 = 1000.
+    #[serde(default = "redis_bound_ms")]
+    pub response_timeout_ms: u64,
+    /// #3840 — one connection attempt gives up after this; 0 = no bound, 1-999 = 1000.
+    #[serde(default = "redis_bound_ms")]
+    pub connection_timeout_ms: u64,
+    /// #3952 — how often each subscriber publishes a probe to itself; two
+    /// probes in a row unheard and it subscribes again. 0 = off, 1-999 = 1000.
+    #[serde(default = "redis_probe_ms")]
+    pub subscriber_probe_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1797,54 +1785,207 @@ pub struct RelayCosts {
     pub sfu_participant_hour: Option<f64>,
 }
 
+/// FR-162 — `[ws]`, env `ROOMLER__WS__*`: how many sockets one identity holds
+/// on a pod (`roomler_core::ws::budget`). The section is optional, and an
+/// absent one counts sockets and ends none.
+#[derive(Debug, Deserialize, Clone)]
+pub struct WsSettings {
+    /// How far the socket budget goes: `off`, `shadow` or `act`.
+    ///
+    /// - `off` takes no permit: the code path of a build without the budget.
+    /// - `shadow` counts every socket by its identity, and marks the one
+    ///   `act` would have ended.
+    /// - `act` ends, for a role that has a number below, an identity's oldest
+    ///   socket that carries no work when a newer one is let in over that
+    ///   number. A role with no number is counted.
+    ///
+    /// A word that names no level is read as `off`. Default **shadow**. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET`.
+    #[serde(default = "ws_default_socket_budget")]
+    pub socket_budget: String,
+    /// A device's number: how many control sockets of one device that have
+    /// not said hello a pod holds. A number under
+    /// [`WS_SOCKET_BUDGET_DEVICE_FLOOR`] is read as the floor. Default **4**.
+    /// Env: `ROOMLER__WS__SOCKET_BUDGET_DEVICE`.
+    #[serde(default = "ws_default_socket_budget_device")]
+    pub socket_budget_device: usize,
+    /// A person's number: how many seats one person holds on a pod, one for
+    /// each page and one for each socket that names no page (FR-162 P2).
+    /// **Unset by default**: a person's seats are counted and none is ended.
+    /// A number under [`WS_SOCKET_BUDGET_PERSON_FLOOR`] is read as the floor.
+    /// Env: `ROOMLER__WS__SOCKET_BUDGET_PERSON`.
+    #[serde(default)]
+    pub socket_budget_person: Option<usize>,
+    /// A tunnel client's number: how many sockets of one tunnel client that
+    /// hold no session and took no overlay join a pod holds (FR-162 P3).
+    /// **Unset by default**: a tunnel client's sockets are counted and none is
+    /// ended over a number. A number under
+    /// [`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`] is read as the floor. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`.
+    #[serde(default)]
+    pub socket_budget_tunnel_client: Option<usize>,
+    /// How long a tunnel client's socket waits for its session or its
+    /// overlay join, in seconds, before `act` ends it (FR-162 P3). **Unset
+    /// by default**: the wait is the server's own and only counts. A number
+    /// under [`WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS`] is read as the
+    /// floor. Env: `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_SECS`.
+    #[serde(default)]
+    pub socket_budget_tunnel_client_wait_secs: Option<u64>,
+    /// A device's number on the relay: how many relay sockets of one device
+    /// that have sent no registration frame a pod holds (FR-162 P3).
+    /// **Unset by default**: a device's relay sockets are counted and none is
+    /// ended over a number. A number under [`WS_SOCKET_BUDGET_RELAY_FLOOR`]
+    /// is read as the floor. Env: `ROOMLER__WS__SOCKET_BUDGET_RELAY`.
+    #[serde(default)]
+    pub socket_budget_relay: Option<usize>,
+    /// How long a device's relay socket waits for its registration frame, in
+    /// seconds, before `act` ends it (FR-162 P3). **Unset by default**: the
+    /// wait is the server's own and only counts. A number under
+    /// [`WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS`] is read as the floor. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS`.
+    #[serde(default)]
+    pub socket_budget_relay_wait_secs: Option<u64>,
+}
+
+/// The least a person's number can be. A person's ordinary use is a few
+/// pages in a browser, the companion, a phone and a second machine, and a
+/// number that ordinary use reaches would end that person's own pages.
+pub const WS_SOCKET_BUDGET_PERSON_FLOOR: usize = 8;
+
+/// The least a device's number can be: one reconnect in flight, the
+/// replacement a daemon dials at a network change (FR-22 Part 5), and two
+/// attempts the daemon gave up that the server still holds.
+pub const WS_SOCKET_BUDGET_DEVICE_FLOOR: usize = 4;
+
+/// The least a tunnel client's number can be. Each `roomler forward` or
+/// `roomler socks5` process holds one socket, and a mesh process one for each
+/// device it reaches. After a roll all of them dial in the same second, and
+/// each waits until its session opens. A number that one client's own
+/// processes reach ends that client's own attempts, each of which then dials
+/// again by its growing wait.
+pub const WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR: usize = 8;
+
+/// The least a tunnel client's wait can be, in seconds: the time a released
+/// client gives its own attempt (`TUNNEL_OPEN_TIMEOUT`,
+/// `crates/tunnel-core/src/driver.rs`). A shorter wait would end a socket
+/// whose client is still waiting on it.
+pub const WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS: u64 = 15;
+
+/// The least a device's number on the relay can be. A daemon dials its relay
+/// again 1 s to 10 s after a lost one, and gives a dial up after 30 s with no
+/// upgrade, so one network change can leave a few of its dials at the pod
+/// before one registers. The same as a device's control sockets.
+pub const WS_SOCKET_BUDGET_RELAY_FLOOR: usize = 4;
+
+/// The least a relay socket's wait can be, in seconds. A daemon sends its
+/// registration as its first frame the moment its upgrade is done, so the
+/// wait holds only that frame's way to the pod: on a link that loses it,
+/// four retransmissions of a TCP segment (1 + 2 + 4 + 8 s).
+pub const WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS: u64 = 15;
+
+fn ws_default_socket_budget() -> String {
+    "shadow".to_string()
+}
+
+fn ws_default_socket_budget_device() -> usize {
+    WS_SOCKET_BUDGET_DEVICE_FLOOR
+}
+
+impl Default for WsSettings {
+    fn default() -> Self {
+        Self {
+            socket_budget: ws_default_socket_budget(),
+            socket_budget_device: ws_default_socket_budget_device(),
+            socket_budget_person: None,
+            socket_budget_tunnel_client: None,
+            socket_budget_tunnel_client_wait_secs: None,
+            socket_budget_relay: None,
+            socket_budget_relay_wait_secs: None,
+        }
+    }
+}
+
+impl WsSettings {
+    /// A device's number, never under the floor.
+    pub fn device_waiting_at_most(&self) -> usize {
+        self.socket_budget_device.max(WS_SOCKET_BUDGET_DEVICE_FLOOR)
+    }
+
+    /// A person's number, never under the floor, or `None` where a person's
+    /// seats are only counted.
+    pub fn person_seats_at_most(&self) -> Option<usize> {
+        self.socket_budget_person
+            .map(|n| n.max(WS_SOCKET_BUDGET_PERSON_FLOOR))
+    }
+
+    /// A tunnel client's number, never under the floor, or `None` where its
+    /// sockets are only counted.
+    pub fn tunnel_client_waiting_at_most(&self) -> Option<usize> {
+        self.socket_budget_tunnel_client
+            .map(|n| n.max(WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR))
+    }
+
+    /// A tunnel client's wait in seconds, never under the floor, or `None`
+    /// where the wait is the server's own and only counts.
+    pub fn tunnel_client_wait_secs(&self) -> Option<u64> {
+        self.socket_budget_tunnel_client_wait_secs
+            .map(|n| n.max(WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS))
+    }
+
+    /// A device's number on the relay, never under the floor, or `None`
+    /// where its relay sockets are only counted.
+    pub fn relay_waiting_at_most(&self) -> Option<usize> {
+        self.socket_budget_relay
+            .map(|n| n.max(WS_SOCKET_BUDGET_RELAY_FLOOR))
+    }
+
+    /// A relay socket's wait in seconds, never under the floor, or `None`
+    /// where the wait is the server's own and only counts.
+    pub fn relay_wait_secs(&self) -> Option<u64> {
+        self.socket_budget_relay_wait_secs
+            .map(|n| n.max(WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS))
+    }
+}
+
 impl Settings {
-    /// FR-90 P1g — whether agent sessions are on: `[modules] hive`, or a
-    /// `hive.tenants` list (see [`HiveSettings::tenants`] for why a list alone
-    /// is enough).
-    pub fn hive_on(&self) -> bool {
-        self.modules.hive || !self.hive.tenants.trim().is_empty()
-    }
-
-    /// FR-90 P3-1 — whether the vault is on: `[modules] vault`, or a
-    /// `vault.tenants` list ([`VaultSettings::tenants`]).
-    pub fn vault_on(&self) -> bool {
-        self.modules.vault || !self.vault.tenants.trim().is_empty()
-    }
-
-    /// FR-90 P4-1 — whether knowhow is on: `[modules] knowhow`, or a
-    /// `knowhow.tenants` list ([`KnowhowSettings::tenants`]).
-    pub fn knowhow_on(&self) -> bool {
-        self.modules.knowhow || !self.knowhow.tenants.trim().is_empty()
-    }
-
-    /// [`ModulesSettings::switched_off`], with `hive`, `vault` and `knowhow`
-    /// on wherever [`Self::hive_on`], [`Self::vault_on`] and
-    /// [`Self::knowhow_on`] say they are — what boot logs and
+    /// [`ModulesSettings::switched_off`] — what boot logs and
     /// `GET /api/capabilities` report, so `modules = compiled − switched_off`
-    /// still holds.
+    /// holds.
+    ///
+    /// FR-137 — a deployment still carrying `ROOMLER__MODULES__HIVE`,
+    /// `__VAULT` or `__KNOWHOW` (or their `ROOMLER__HIVE__*`-style lists)
+    /// loads cleanly: `ModulesSettings` and `Settings` deny no unknown key, so
+    /// the retired switches are ignored.
     pub fn switched_off(&self) -> Vec<&'static str> {
-        let mut off = self.modules.switched_off();
-        if self.hive_on() {
-            off.retain(|m| *m != "hive");
-        }
-        if self.vault_on() {
-            off.retain(|m| *m != "vault");
-        }
-        if self.knowhow_on() {
-            off.retain(|m| *m != "knowhow");
-        }
-        off
+        self.modules.switched_off()
     }
 
     pub fn load() -> Result<Self, ConfigError> {
-        let config = Config::builder()
-            .add_source(File::with_name("config/default").required(false))
-            .add_source(File::with_name("config/local").required(false))
-            // FR-20 P5 — unit costs, kept in their own file so a price edit
-            // is one line in one place. Optional: absent leaves every cost
-            // `None`, which renders as "not priced" rather than as zero.
-            .add_source(File::with_name("config/relay-costs").required(false))
-            .add_source(Environment::default().separator("__").prefix("ROOMLER"))
+        Self::load_from(
+            Config::builder()
+                .add_source(File::with_name("config/default").required(false))
+                .add_source(File::with_name("config/local").required(false))
+                // FR-20 P5 — unit costs, kept in their own file so a price edit
+                // is one line in one place. Optional: absent leaves every cost
+                // `None`, which renders as "not priced" rather than as zero.
+                .add_source(File::with_name("config/relay-costs").required(false))
+                .add_source(Self::environment()),
+        )
+    }
+
+    /// The deployment's variables: `ROOMLER__RC__AGENT_TOKEN_ROTATION` is
+    /// `rc.agent_token_rotation`.
+    fn environment() -> Environment {
+        Environment::default().separator("__").prefix("ROOMLER")
+    }
+
+    /// Every default the loader sets, under `sources`. `load` passes the
+    /// files and the environment; a test passes no source, or the
+    /// environment read from a map of its own.
+    fn load_from(
+        sources: config::ConfigBuilder<config::builder::DefaultState>,
+    ) -> Result<Self, ConfigError> {
+        let config = sources
             .set_default("app.host", "0.0.0.0")?
             .set_default("app.port", 3000)?
             .set_default("app.cors_origins", Vec::<String>::new())?
@@ -1895,11 +2036,22 @@ impl Settings {
             .set_default("rc.ssh_via_service", true)?
             .set_default("rc.token_renewal", true)?
             .set_default("rc.token_generation_check", true)?
+            .set_default("rc.agent_token_rotation", true)?
             .set_default("rc.agent_token_ttl_secs", 365 * 24 * 60 * 60)?
             .set_default("rc.removal_goodbye", true)?
             .set_default("rc.org_session_cap", true)?
             .set_default("rc.session_slots", false)?
             .set_default("rc.new_device_rc_overlay_auto", true)?
+            .set_default("rc.session_resume_secs", 0)?
+            .set_default("rc.tunnel_resume_secs", 0)?
+            .set_default("rc.gui_worker_read", false)?
+            .set_default("rc.tunnel_instance_id", true)?
+            .set_default("rc.control_ws_handover", "shadow")?
+            .set_default("rc.row_liveness_check", true)?
+            .set_default("rc.update_wait", true)?
+            .set_default("rc.access_ends", true)?
+            .set_default("rc.access_recheck_secs", 60)?
+            .set_default("rc.device_access_ends", true)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2087,23 +2239,6 @@ mod s6_tests {
 }
 
 #[cfg(test)]
-mod hive_settings_tests {
-    use super::HiveSettings;
-
-    /// FR-90 P2f-2b — a teleport's have and want ships OFF, both where the
-    /// settings are built whole and where a file leaves the key out: what
-    /// turns it on is the operator's word on decision 16, never an upgrade.
-    #[test]
-    fn a_teleports_have_and_want_is_off_until_turned_on() {
-        assert!(!HiveSettings::default().teleport_have_want);
-        let absent: HiveSettings = toml::from_str("").expect("every key defaults");
-        assert!(!absent.teleport_have_want, "a file without the key");
-        let on: HiveSettings = toml::from_str("teleport_have_want = true").unwrap();
-        assert!(on.teleport_have_want);
-    }
-}
-
-#[cfg(test)]
 mod pairing_settings_tests {
     use super::PairingSettings;
 
@@ -2128,6 +2263,25 @@ mod pairing_settings_tests {
             off.poll_interval_secs, 5,
             "the other keys keep their defaults"
         );
+    }
+}
+
+#[cfg(test)]
+mod modules_settings_tests {
+    use super::ModulesSettings;
+
+    /// FR-137 — production keeps `ROOMLER__MODULES__{HIVE,VAULT,KNOWHOW}` until
+    /// P1 is past its rollback window (decision D3), so a config that still
+    /// sets a retired switch must load, and must switch nothing.
+    #[test]
+    fn a_retired_module_switch_loads_and_switches_nothing() {
+        let m: ModulesSettings =
+            toml::from_str("hive = true\nvault = false\nknowhow = true\nchat = false")
+                .expect("retired switches load");
+        assert!(!m.chat, "a live switch still reads");
+        assert_eq!(m.switched_off(), vec!["chat"]);
+        let on: ModulesSettings = toml::from_str("hive = false").unwrap();
+        assert!(on.switched_off().is_empty());
     }
 }
 
@@ -2185,69 +2339,32 @@ mod setup_settings_tests {
             toml::from_str("wizard_unix_daemon = true\nwizard_macos_daemon = false").unwrap();
         assert!(legacy_and_off.macos_daemon());
     }
-}
 
-#[cfg(test)]
-mod vault_settings_tests {
-    use super::{ModulesSettings, VaultSettings};
-
-    /// FR-90 P3-1 — the vault ships OFF and listed as such, and a file that
-    /// leaves every key out is a vault with no KEK.
+    /// FR-141 P3 — the one-row guard's kill switch ships ON, built whole and
+    /// from a file without the key; only an explicit `false` turns it off,
+    /// and it is no claim about the daemon cards.
     #[test]
-    fn the_vault_is_off_until_turned_on() {
-        let m = ModulesSettings::default();
-        assert!(!m.vault);
-        assert!(ModulesSettings::DEFAULT_OFF.contains(&"vault"));
-        assert!(m.switched_off().contains(&"vault"));
-        let absent: VaultSettings = toml::from_str("").expect("every key defaults");
-        assert!(absent.tenants.is_empty() && absent.kek.is_empty() && absent.kek_file.is_empty());
-        // P3-9-1 — and lends to no organization's people.
-        assert!(absent.people.is_empty());
-        // P3b-2 — and releases no value as a placeholder.
-        assert!(absent.placeholder.is_empty());
+    fn the_reinstall_guard_is_on_until_turned_off() {
+        assert!(SetupSettings::default().wizard_reinstall_guard);
+        let absent: SetupSettings = toml::from_str("").expect("every key defaults");
+        assert!(absent.wizard_reinstall_guard, "a file without the key");
+        let off: SetupSettings = toml::from_str("wizard_reinstall_guard = false").unwrap();
+        assert!(!off.wizard_reinstall_guard);
+        assert!(!off.linux_daemon() && !off.macos_daemon() && !off.wizard_pairing);
     }
 
-    /// ⚠️ The KEK is the vault's root secret: whatever prints settings must
-    /// not print it.
+    /// FR-141 P2 — the one-row form is a claim about a released wizard: OFF
+    /// built whole and from a file without the key, on only when set, and
+    /// neither way does it touch the guard or the daemon cards.
     #[test]
-    fn the_kek_never_prints() {
-        // Not key-shaped on purpose: a secret scanner must not take a test's
-        // probe for a leaked key.
-        let key = "AGE-SECRET-KEY-1-REDACTION-PROBE-NOT-A-KEY";
-        let s = VaultSettings {
-            tenants: "65f0000000000000000000a1".into(),
-            kek: key.into(),
-            kek_file: String::new(),
-            revoke_sweep_secs: 0,
-            providers: String::new(),
-            people: String::new(),
-            placeholder: String::new(),
-        };
-        let shown = format!("{s:?} {s:#?}");
-        assert!(!shown.contains(key), "{shown}");
-        assert!(!shown.contains("REDACTION-PROBE"), "{shown}");
-        assert!(shown.contains("<redacted>"), "{shown}");
-        assert!(shown.contains("65f0000000000000000000a1"), "{shown}");
-        assert!(format!("{:?}", VaultSettings::default()).contains("<unset>"));
-    }
-}
-
-#[cfg(test)]
-mod knowhow_settings_tests {
-    use super::{KnowhowSettings, ModulesSettings};
-
-    /// FR-90 P4-1 — knowhow ships OFF and listed as such, and a file that
-    /// leaves every key out keeps a map for every organization once it is on.
-    #[test]
-    fn knowhow_is_off_until_turned_on() {
-        let m = ModulesSettings::default();
-        assert!(!m.knowhow);
-        assert!(ModulesSettings::DEFAULT_OFF.contains(&"knowhow"));
-        assert!(m.switched_off().contains(&"knowhow"));
-        let absent: KnowhowSettings = toml::from_str("").expect("every key defaults");
-        assert!(absent.tenants.is_empty());
-        let on: ModulesSettings = toml::from_str("knowhow = true").unwrap();
-        assert!(on.knowhow && !on.switched_off().contains(&"knowhow"));
+    fn the_macos_one_row_form_is_off_until_turned_on() {
+        assert!(!SetupSettings::default().wizard_macos_one_row);
+        let absent: SetupSettings = toml::from_str("").expect("every key defaults");
+        assert!(!absent.wizard_macos_one_row, "a file without the key");
+        let on: SetupSettings = toml::from_str("wizard_macos_one_row = true").unwrap();
+        assert!(on.wizard_macos_one_row);
+        assert!(on.wizard_reinstall_guard, "the guard stays on");
+        assert!(!on.macos_daemon(), "no claim about the macOS daemon card");
     }
 }
 
@@ -2384,5 +2501,360 @@ mod relay_cost_file_tests {
         // it is never what an operator means by filling this file in.
         assert!(c.derp_gb.unwrap() > 0.0);
         assert!(c.sfu_participant_hour.unwrap() > 0.0);
+    }
+}
+
+/// #3840 — the default of `ROOMLER__REDIS__RESPONSE_TIMEOUT_MS` and
+/// `ROOMLER__REDIS__CONNECTION_TIMEOUT_MS`: 3 s. The reasoning is in
+/// `crates/core/src/ws/redis_conn.rs` and `docs/multi-pod-scale-out.md`.
+fn redis_bound_ms() -> u64 {
+    3000
+}
+
+/// #3952 — the default of `ROOMLER__REDIS__SUBSCRIBER_PROBE_MS`: 15 s. The
+/// reasoning is in `crates/core/src/ws/sub_probe.rs` and
+/// `docs/multi-pod-scale-out.md`.
+fn redis_probe_ms() -> u64 {
+    15_000
+}
+
+#[cfg(test)]
+mod redis_bound_tests {
+    use super::RedisSettings;
+
+    /// A config that names only the URL (every deployment before #3840)
+    /// gets both bounds at 3 s; 0 is accepted and means no bound.
+    #[test]
+    fn the_redis_bounds_default_to_3_s_and_take_0() {
+        let s: RedisSettings =
+            serde_json::from_value(serde_json::json!({ "url": "redis://r:6379" })).unwrap();
+        assert_eq!(
+            (s.response_timeout_ms, s.connection_timeout_ms),
+            (3000, 3000)
+        );
+        let s: RedisSettings = serde_json::from_value(serde_json::json!({
+            "url": "redis://r:6379", "response_timeout_ms": 0, "connection_timeout_ms": 0
+        }))
+        .unwrap();
+        assert_eq!((s.response_timeout_ms, s.connection_timeout_ms), (0, 0));
+    }
+
+    /// #3952 — a config that names only the URL (every deployment before
+    /// #3952) probes its subscribers every 15 s; 0 (off) and a value under the
+    /// 1 s floor are taken as given here, and the floor is applied where the
+    /// setting is used (`roomler_core::ws::sub_probe`).
+    #[test]
+    fn the_subscriber_probe_defaults_to_15_s_and_takes_0() {
+        let s: RedisSettings =
+            serde_json::from_value(serde_json::json!({ "url": "redis://r:6379" })).unwrap();
+        assert_eq!(s.subscriber_probe_ms, 15_000);
+        for given in [0u64, 500, 1000, 60_000] {
+            let s: RedisSettings = serde_json::from_value(serde_json::json!({
+                "url": "redis://r:6379", "subscriber_probe_ms": given
+            }))
+            .unwrap();
+            assert_eq!(s.subscriber_probe_ms, given);
+            assert_eq!(
+                (s.response_timeout_ms, s.connection_timeout_ms),
+                (3000, 3000),
+                "the probe leaves #3840's bounds alone"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_resume_tests {
+    use super::RcSettings;
+
+    /// FR-158 P2: the tunnel window is off unless a deployment names one.
+    /// A guard: it holds before P2a's code and after it.
+    #[test]
+    fn the_tunnel_window_defaults_to_off() {
+        assert_eq!(RcSettings::default().tunnel_resume_secs, 0);
+        assert!(
+            include_str!("settings.rs").contains(".set_default(\"rc.tunnel_resume_secs\", 0)"),
+            "the loader names the default too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_wait_tests {
+    use super::RcSettings;
+
+    /// FR-156 P2a: a push carries its deadline unless a deployment turns the
+    /// switch off, and the loader names the default too.
+    #[test]
+    fn the_push_deadline_is_on_by_default() {
+        assert!(RcSettings::default().update_wait);
+        assert!(
+            include_str!("settings.rs").contains(".set_default(\"rc.update_wait\", true)"),
+            "the loader names the default too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ws_socket_budget_tests {
+    use super::{
+        WS_SOCKET_BUDGET_DEVICE_FLOOR, WS_SOCKET_BUDGET_PERSON_FLOOR, WS_SOCKET_BUDGET_RELAY_FLOOR,
+        WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS, WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR,
+        WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS, WsSettings,
+    };
+
+    /// FR-162 P3: a device's number and wait on the relay are unset by
+    /// default, so its relay sockets are counted and its wait ends none, and
+    /// each value given is never under its floor.
+    #[test]
+    fn a_relays_number_and_wait_are_unset_by_default_and_keep_their_floors() {
+        let read = |s: &WsSettings| (s.relay_waiting_at_most(), s.relay_wait_secs());
+        assert_eq!(read(&WsSettings::default()), (None, None));
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "act" })).unwrap();
+        assert_eq!(read(&level_only), (None, None));
+        assert_eq!(WS_SOCKET_BUDGET_RELAY_FLOOR, 4);
+        assert_eq!(WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS, 15);
+        for (given, read_as) in [(0usize, 4usize), (3, 4), (4, 4), (5, 5)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_relay": given }))
+                    .unwrap();
+            assert_eq!(read(&s), (Some(read_as), None), "given {given}");
+        }
+        for (given, read_as) in [(0u64, 15u64), (14, 15), (15, 15), (40, 40)] {
+            let s: WsSettings = serde_json::from_value(
+                serde_json::json!({ "socket_budget_relay_wait_secs": given }),
+            )
+            .unwrap();
+            assert_eq!(read(&s), (None, Some(read_as)), "given {given}");
+        }
+    }
+
+    /// FR-162 P3: a tunnel client's number and wait are unset by default, so
+    /// its sockets are counted and its wait ends none, and each value given
+    /// is never under its floor.
+    #[test]
+    fn a_tunnel_clients_number_and_wait_are_unset_by_default_and_keep_their_floors() {
+        let unset = |s: &WsSettings| {
+            (
+                s.tunnel_client_waiting_at_most(),
+                s.tunnel_client_wait_secs(),
+            )
+        };
+        assert_eq!(unset(&WsSettings::default()), (None, None));
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "act" })).unwrap();
+        assert_eq!(unset(&level_only), (None, None));
+        assert_eq!(WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR, 8);
+        assert_eq!(WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS, 15);
+        for (given, read_as) in [(0u64, 8u64), (1, 8), (8, 8), (9, 9), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_tunnel_client": given }))
+                    .unwrap();
+            let n = usize::try_from(read_as).unwrap();
+            assert_eq!(unset(&s), (Some(n), None), "given {given}");
+        }
+        for (given, read_as) in [(0u64, 15u64), (14, 15), (15, 15), (30, 30), (600, 600)] {
+            let s: WsSettings = serde_json::from_value(
+                serde_json::json!({ "socket_budget_tunnel_client_wait_secs": given }),
+            )
+            .unwrap();
+            assert_eq!(unset(&s), (None, Some(read_as)), "given {given}");
+        }
+    }
+
+    /// FR-162 P2: with no number a person's seats are only counted, and a
+    /// number is never under its floor.
+    #[test]
+    fn a_persons_number_is_unset_by_default_and_keeps_its_floor() {
+        assert_eq!(WsSettings::default().person_seats_at_most(), None);
+        assert_eq!(WS_SOCKET_BUDGET_PERSON_FLOOR, 8);
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "act" })).unwrap();
+        assert_eq!(level_only.person_seats_at_most(), None);
+        let null: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget_person": null })).unwrap();
+        assert_eq!(null.person_seats_at_most(), None);
+        for (given, read_as) in [(0usize, 8usize), (1, 8), (8, 8), (9, 9), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_person": given }))
+                    .unwrap();
+            assert_eq!(s.person_seats_at_most(), Some(read_as), "given {given}");
+            assert_eq!(s.device_waiting_at_most(), 4);
+        }
+    }
+
+    /// FR-162: a deployment that names nothing counts sockets and ends none,
+    /// and a device's number is never under its floor.
+    #[test]
+    fn an_absent_section_counts_and_a_devices_number_keeps_its_floor() {
+        let absent = WsSettings::default();
+        assert_eq!(absent.socket_budget, "shadow");
+        assert_eq!(absent.device_waiting_at_most(), 4);
+        assert_eq!(WS_SOCKET_BUDGET_DEVICE_FLOOR, 4);
+
+        // A section that names one key keeps the other's default.
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "off" })).unwrap();
+        assert_eq!(level_only.socket_budget, "off");
+        assert_eq!(level_only.device_waiting_at_most(), 4);
+
+        for (given, read_as) in [(0usize, 4usize), (1, 4), (4, 4), (5, 5), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_device": given }))
+                    .unwrap();
+            assert_eq!(s.device_waiting_at_most(), read_as, "given {given}");
+            assert_eq!(s.socket_budget, "shadow");
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_token_rotation_tests {
+    use super::{RcSettings, Settings};
+    use config::{Config, Map};
+
+    /// FR-155 P1f: the token rotation is on wherever a default is written,
+    /// with the generation check it needs (the fleet turns the rotation on
+    /// only while both are). The struct's own default first.
+    #[test]
+    fn the_rotation_is_on_in_the_struct_default() {
+        let rc = RcSettings::default();
+        assert_eq!(
+            (rc.agent_token_rotation, rc.token_generation_check),
+            (true, true)
+        );
+    }
+
+    /// The loader with no file and no variable: its own default.
+    #[test]
+    fn the_loader_with_no_source_turns_the_rotation_on() {
+        let s = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert_eq!(
+            (s.rc.agent_token_rotation, s.rc.token_generation_check),
+            (true, true)
+        );
+    }
+
+    /// An `[rc]` section that names only the keys with no serde default, and
+    /// so omits the switch: the field's own default.
+    #[test]
+    fn a_section_that_omits_the_rotation_turns_it_on() {
+        let rc: RcSettings = serde_json::from_value(serde_json::json!({
+            "ws_rx_deadline_secs": 90,
+            "ws_liveness_tick_secs": 30,
+            "presence_batch_ms": 2000,
+            "presence_sweep_secs": 30,
+            "rehome_direction_guard_ms": 5000,
+            "nudge_cooldown_secs": 60,
+            "nudge_max_attempts": 3,
+            "nudge_attempts_reset_secs": 600,
+            "nudge_requester_throttle_ms": 5000,
+            "tunnel_grace_secs": 0,
+            "ephemeral_reaper_enabled": false,
+            "ephemeral_reap_interval_secs": 60,
+            "ephemeral_default_ttl_secs": 900
+        }))
+        .expect("the section loads");
+        assert_eq!(
+            (rc.agent_token_rotation, rc.token_generation_check),
+            (true, true)
+        );
+    }
+
+    /// The control, and the kill switch: the deployment's variable set to
+    /// `false` turns the rotation off, and leaves the generation check on.
+    #[test]
+    fn the_variable_set_to_false_turns_the_rotation_off() {
+        let vars = Map::from([(
+            "ROOMLER__RC__AGENT_TOKEN_ROTATION".to_string(),
+            "false".to_string(),
+        )]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variable load");
+        assert_eq!(
+            (s.rc.agent_token_rotation, s.rc.token_generation_check),
+            (false, true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod access_ends_tests {
+    use super::{RcSettings, Settings};
+    use config::{Config, File, FileFormat, Map};
+
+    fn read(rc: &RcSettings) -> (bool, u64, bool) {
+        (rc.access_ends, rc.access_recheck_secs, rc.access_bus_drop)
+    }
+
+    /// FR-163 — the ends are on, the re-check runs every 60 s, and the test
+    /// seam is off, in the struct's default and in the loader's.
+    #[test]
+    fn the_ends_are_on_and_the_seam_is_off_by_default() {
+        assert_eq!(read(&RcSettings::default()), (true, 60, false));
+        let s = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert_eq!(read(&s.rc), (true, 60, false));
+    }
+
+    /// A deployment's variables and files set the kill switch and the
+    /// period, and never the test seam: `access_bus_drop` is read from
+    /// neither, and a source that names it still loads.
+    #[test]
+    fn a_deployment_sets_the_switch_and_the_period_and_never_the_seam() {
+        let vars = Map::from([
+            ("ROOMLER__RC__ACCESS_ENDS".to_string(), "false".to_string()),
+            (
+                "ROOMLER__RC__ACCESS_RECHECK_SECS".to_string(),
+                "5".to_string(),
+            ),
+            (
+                "ROOMLER__RC__ACCESS_BUS_DROP".to_string(),
+                "true".to_string(),
+            ),
+        ]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variables load");
+        assert_eq!(read(&s.rc), (false, 5, false));
+
+        let file = "[rc]\naccess_ends = false\naccess_recheck_secs = 7\naccess_bus_drop = true\n";
+        let s = Settings::load_from(
+            Config::builder().add_source(File::from_str(file, FileFormat::Toml)),
+        )
+        .expect("the defaults and the file load");
+        assert_eq!(read(&s.rc), (false, 7, false));
+    }
+
+    /// FR-163 P2 — the ends of Fleet RPC calls are on in the struct's default
+    /// and in the loader's, and a deployment's variable or file turns them
+    /// off without touching the switch of the session ends.
+    #[test]
+    fn the_device_ends_are_on_by_default_and_a_deployment_turns_them_off() {
+        assert!(RcSettings::default().device_access_ends);
+        let s = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert!(s.rc.device_access_ends);
+
+        let vars = Map::from([(
+            "ROOMLER__RC__DEVICE_ACCESS_ENDS".to_string(),
+            "false".to_string(),
+        )]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variable load");
+        assert!(!s.rc.device_access_ends);
+        assert!(s.rc.access_ends, "the session ends keep their own switch");
+
+        let file = "[rc]\ndevice_access_ends = false\n";
+        let s = Settings::load_from(
+            Config::builder().add_source(File::from_str(file, FileFormat::Toml)),
+        )
+        .expect("the defaults and the file load");
+        assert!(!s.rc.device_access_ends);
+        assert!(s.rc.access_ends);
     }
 }

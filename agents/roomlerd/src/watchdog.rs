@@ -15,14 +15,24 @@
 //! agent continues with its hung pump. Hard exit is the only signal
 //! that propagates to the supervisor's restart counter.
 //!
-//! ## Suspend / resume
+//! ## A freeze, a suspend (#3530)
 //!
-//! On a laptop close-lid → resume cycle, `Instant` is monotonic-but-
-//! paused, so a 4-hour suspend looks like a 4-hour stall to a naive
-//! scanner. The watchdog's `run` loop compares the actual sleep
-//! duration to the expected scan interval; a delta beyond
-//! [`SUSPEND_TOLERANCE`] is treated as a wall-clock jump and the
-//! pump heartbeats are reset instead of triggering a stall exit.
+//! Every clock here is `Instant`. It runs on while the process does not
+//! run: a SIGSTOP, a cgroup freeze (`systemctl freeze`, `docker pause`), a
+//! VM pause. On Windows it is QPC, which also counts the time the host
+//! sleeps. On Linux (`CLOCK_MONOTONIC`) and macOS (`CLOCK_UPTIME_RAW`) it
+//! stops while the host sleeps, and the watchdog's own sleeps stop with it.
+//! A naive scanner reads the gap it wakes to as a stall, so both loops
+//! measure their own sleep, and a sleep that came back late is the signal,
+//! whatever made it late:
+//!
+//! - the async `run` loop: a sleep more than [`SUSPEND_TOLERANCE`] past
+//!   [`SCAN_INTERVAL`] resets the pump heartbeats instead of judging them;
+//! - the watchdog-of-watchdog: a sleep more than
+//!   [`THREAD_WATCHDOG_LATE_AFTER`] late takes a new baseline.
+//!
+//! `docs/remote-control.md` §19.1 has the per-OS table and the bound's
+//! derivation.
 //!
 //! ## Watchdog-of-watchdog
 //!
@@ -30,7 +40,8 @@
 //! task) that wakes every 30 s and force-exits if the async
 //! watchdog's own heartbeat counter hasn't moved in 60 s. This is
 //! the absolute last resort against a fully-deadlocked tokio
-//! runtime.
+//! runtime. A sleep of its own that came back late is the whole process
+//! not running, not the runtime, so it takes a new baseline (#3530).
 //!
 //! ## What a stall leaves behind (#3018)
 //!
@@ -71,7 +82,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -150,7 +161,7 @@ pub const AGENT_DELETED_EXIT_CODE: i32 = 7;
 /// all. A "last run failed" task is a visible, actionable state. Do not revert
 /// to 0, which is ambiguous with a self-update.
 ///
-/// Emitted by the `AcquireOutcome::AlreadyRunning` arm in `main.rs`.
+/// Emitted by the `AcquireOutcome::AlreadyRunning` arm in `app.rs`.
 /// ⚠️ Three places must agree, in three different files, with nothing
 /// coupling them: this constant, the Linux units'
 /// `RestartPreventExitStatus`, and the Windows supervisor's `Stop` arm.
@@ -198,6 +209,55 @@ pub const ALREADY_RUNNING_EXIT_CODE: i32 = 8;
 /// per `supervision::RESTART_MIN_INTERVAL`, across process lifetimes.
 pub const RESTART_REQUESTED_EXIT_CODE: i32 = 9;
 
+/// #4119 — the code of an exit that AppKit began inside one of the macOS
+/// consent panel's window calls, and that our code did not choose: the exit
+/// net under the panel (`indicator::exit_net`) leaves with it in place of
+/// AppKit's 0.
+///
+/// **What emits it.** That net only, in a root process with the AppKit panel
+/// only (`viewer-indicator-macos`: a one-row Mac's daemon, a two-row Mac's
+/// root half). Its `atexit` hook acts when `exit` runs on the main thread
+/// while that thread is inside the probe window, the panel's window or the
+/// pump's event fetch and dispatch. After a log-out that killed the
+/// window-server port, AppKit ended such a process with exit 0 while it made
+/// a window (0.4.228), and launchd left it down until the next boot.
+///
+/// Per supervisor:
+///
+///   * **launchd** (`com.roomler.daemon`, `KeepAlive{SuccessfulExit:false}`)
+///     relaunches it, as any non-zero exit, throttled by `ThrottleInterval`
+///     (one start per 10 s at most).
+///   * **the FR-43 macOS supervisor** never sees it: its worker runs as the
+///     person at the console (`sudo -u '#<uid>'`, never uid 0), and the net
+///     arms in a root process only. A worker that exited with it would be an
+///     unnamed code there: a `SupervisorDetected` record
+///     (`macos_supervisor::crash_summary`) and a respawn after its backoff
+///     (1 s after a run of 30 s or more, else twice the last wait up to 30 s;
+///     five fast exits in a row and it gives up).
+///   * **systemd** and **the Windows supervisors** never see it: the net
+///     exists in the macOS panel build only.
+///
+/// **A crash, on purpose.** Unlike [`RESTART_REQUESTED_EXIT_CODE`], nothing
+/// marks a clean shutdown before it. So a run it ends inside
+/// `config::CLEAN_RUN_THRESHOLD_SECS` (5 healthy minutes) counts as a crash
+/// at the next start (`config::previous_run` reads the run's unhealthy mark
+/// and the boot, never the code), and `config::ROLLBACK_THRESHOLD_CRASHES` of
+/// them inside the crash window roll the release back. That is right: a
+/// release in which the net fires at every start must roll back. It is why
+/// this is not 9, which says "relaunch me, this was not a failure", and which
+/// the FR-43 and the Windows SCM supervisors both keep out of their crash
+/// records.
+///
+/// Why 32. No other code in the tree is 32: not 0 or 1, the sentinels above
+/// (2, 7, 8, 9), the stand-in's 10, the probe and portal helpers' 3 to 5, the
+/// no-enrollment 78, a panic's 101, nor the launchers' 127; and it is outside
+/// the Linux units' `RestartPreventExitStatus=7 8`. It is the lowest such code
+/// above Darwin's signal numbers (1 to 31), so it is not also a signal's
+/// number, as 9 is SIGKILL's; and it is below `sysexits.h` (64 to 78) and the
+/// shell's 126, 127 and 128 plus a signal, so no convention gives it another
+/// meaning. The tests below assert each of these.
+pub const APPKIT_ENDED_EXIT_CODE: i32 = 32;
+
 /// How often the watchdog-of-watchdog looks at the async watchdog's
 /// heartbeat.
 pub const THREAD_WATCHDOG_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -206,6 +266,24 @@ pub const THREAD_WATCHDOG_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// watchdog-of-watchdog declares the runtime stuck. With
 /// [`THREAD_WATCHDOG_CHECK_EVERY`], it fires 60–90 s into a stall.
 pub const THREAD_WATCHDOG_STUCK_AFTER: Duration = Duration::from_secs(60);
+
+/// #3530 — a sleep of the watchdog-of-watchdog that comes back later than
+/// this past its [`THREAD_WATCHDOG_CHECK_EVERY`] means the whole process did
+/// not run: a SIGSTOP, a cgroup freeze (`systemctl freeze`, `docker pause`),
+/// a VM pause, a host sleep that `Instant` counts. The async watchdog stood
+/// still for the same reason, so the thread takes a new baseline instead of
+/// reading the gap as a runtime stall.
+///
+/// It must stay under [`THREAD_WATCHDOG_STUCK_AFTER`] −
+/// [`THREAD_WATCHDOG_CHECK_EVERY`] (30 s). The baseline is the check the
+/// sleep began at, so a freeze of F s that begins φ s into a sleep brings it
+/// back φ + F − 30 s late with `stuck_for` = φ + F. A false exit needs
+/// `stuck_for` > 60 s, so it always comes back more than 30 s late. The
+/// async watchdog's [`SUSPEND_TOLERANCE`] (60 s) would miss it: a 70 s
+/// freeze that begins in the first 5 s of a sleep, before the async
+/// watchdog has ticked again, comes back 40–45 s late with `stuck_for` past
+/// 60 s (#3530's freeze loop).
+pub const THREAD_WATCHDOG_LATE_AFTER: Duration = Duration::from_secs(10);
 
 /// #3018 — how long a stall's exit waits for its evidence: a crash sidecar
 /// with every thread's stack. `sample` takes ~1.6 s on a Mac. The rest is
@@ -556,29 +634,48 @@ pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
         wd,
         THREAD_WATCHDOG_CHECK_EVERY,
         THREAD_WATCHDOG_STUCK_AFTER,
+        Instant::now,
+        std::thread::sleep,
         force_exit_on_runtime_stall,
     );
 }
 
-/// [`spawn_thread_watchdog`] with its cadence and its action injected, so a
-/// test can stop a runtime and watch it fire without the process exiting.
-/// `on_stuck` gets how long the heartbeat stood still. The thread ends after
-/// it, in the one case where it returns at all.
+/// [`spawn_thread_watchdog`] with its cadence, its clock, its sleep and its
+/// action injected, so a test can stop a runtime and watch it fire without
+/// the process exiting, or make one sleep come back late (#3530). `on_stuck`
+/// gets how long the heartbeat stood still. The thread ends after it, in the
+/// one case where it returns at all.
 pub(crate) fn spawn_thread_watchdog_with(
     wd: Arc<Watchdog>,
     check_every: Duration,
     stuck_after: Duration,
+    clock: impl Fn() -> Instant + Send + 'static,
+    mut sleep: impl FnMut(Duration) + Send + 'static,
     on_stuck: impl FnOnce(&Watchdog, Duration) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("roomlerd-watchdog-of-watchdog".into())
         .spawn(move || {
             let mut prev_count = wd.own_heartbeat();
-            let mut prev_at = Instant::now();
+            let mut prev_at = clock();
             loop {
-                std::thread::sleep(check_every);
+                let slept_from = clock();
+                sleep(check_every);
                 let now_count = wd.own_heartbeat();
-                let now_at = Instant::now();
+                let now_at = clock();
+                // #3530 — a sleep that came back this late is the whole process
+                // not running, and the async watchdog stood still for the same
+                // reason: the gap is no evidence. A new baseline, and a runtime
+                // that is really stuck is still caught, one check later at most.
+                let late = now_at
+                    .saturating_duration_since(slept_from)
+                    .saturating_sub(check_every);
+                if late > THREAD_WATCHDOG_LATE_AFTER {
+                    say_the_process_did_not_run(late, now_count != prev_count);
+                    prev_count = now_count;
+                    prev_at = now_at;
+                    continue;
+                }
                 if now_count != prev_count {
                     prev_count = now_count;
                     prev_at = now_at;
@@ -591,6 +688,47 @@ pub(crate) fn spawn_thread_watchdog_with(
                 }
             }
         })
+}
+
+/// #3530 — whether a line about a new baseline is being written.
+static PAUSE_LINE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// #3530 — log that the watchdog-of-watchdog took a new baseline, from a
+/// thread of its own. `tracing`'s stdout layer waits for whatever reads stdout
+/// (journald, a supervisor's pipe, a console nobody reads, #3438), and the
+/// watchdog-of-watchdog must never wait on anything. One line at a time, so a
+/// sink that never answers holds one thread, not one per pause.
+///
+/// `heartbeat_moved: false` marks the pause that would have been an exit
+/// before #3530: the async watchdog had not ticked since the check before it.
+fn say_the_process_did_not_run(late: Duration, heartbeat_moved: bool) {
+    if PAUSE_LINE_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("roomlerd-watchdog-pause-line".into())
+        .spawn(move || {
+            let _done = PauseLineDone;
+            tracing::warn!(
+                late_secs = late.as_secs(),
+                heartbeat_moved,
+                "watchdog-of-watchdog: its sleep came back {}s late, so this whole process did not \
+                 run (frozen or suspended); a new baseline, not a runtime stall",
+                late.as_secs()
+            );
+        });
+    if spawned.is_err() {
+        PAUSE_LINE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Clears [`PAUSE_LINE_IN_FLIGHT`] however the line's thread ends.
+struct PauseLineDone;
+
+impl Drop for PauseLineDone {
+    fn drop(&mut self) {
+        PAUSE_LINE_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 /// The watchdog-of-watchdog's action: the whole runtime has stood still for
@@ -606,8 +744,9 @@ fn force_exit_on_runtime_stall(wd: &Watchdog, stuck_for: Duration) {
     // P5/A2 — this exit bypasses RAII; drop any exit-node split-default
     // first so a stalled host doesn't stay blackholed until the supervisor's
     // restart reconciles it. First of all (#3018): the evidence below may
-    // take its whole budget.
-    crate::purge_exit_routes();
+    // take its whole budget. #3440 — bounded: the supervisor's restart is
+    // what this exit is for, and a slow DNS purge goes on in the replacement.
+    crate::purge_exit_routes_before_restart();
     let pumps = wd
         .pump_ages_now(Instant::now())
         .unwrap_or_else(|| "unknown, their lock is held".to_string());
@@ -698,8 +837,9 @@ pub fn force_exit_on_stall(stalled: &[(&'static str, Duration)]) -> bool {
 
     // P5/A2 — bypasses RAII; drop any exit-node split-default so the stall
     // doesn't leave the host blackholed until the supervisor restarts it.
-    // Before the evidence (#3018), which may take its whole budget.
-    crate::purge_exit_routes();
+    // Before the evidence (#3018), which may take its whole budget. #3440 —
+    // bounded, as the watchdog-of-watchdog's is.
+    crate::purge_exit_routes_before_restart();
 
     // Phase 1B (Task 9): emit a crash sidecar BEFORE process-exit
     // so the next agent startup can upload it to roomler.ai. Worker
@@ -1085,6 +1225,7 @@ mod tests {
             AGENT_DELETED_EXIT_CODE,
             ALREADY_RUNNING_EXIT_CODE,
             RESTART_REQUESTED_EXIT_CODE,
+            APPKIT_ENDED_EXIT_CODE,
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
@@ -1097,6 +1238,7 @@ mod tests {
         assert_eq!(AGENT_DELETED_EXIT_CODE, 7);
         assert_eq!(ALREADY_RUNNING_EXIT_CODE, 8);
         assert_eq!(RESTART_REQUESTED_EXIT_CODE, 9);
+        assert_eq!(APPKIT_ENDED_EXIT_CODE, 32);
         // 0 and 1 are the ordinary exits; a sentinel on either would be
         // ambiguous with "done" / "an error" to every supervisor.
         for code in all {
@@ -1104,11 +1246,50 @@ mod tests {
         }
     }
 
+    /// #4119 — the macOS panel's exit net leaves with a code of its own: no
+    /// other code in the tree, so neither a supervisor nor a person reading
+    /// `launchctl print` takes it for a requested restart (9) or for anything
+    /// else. Outside both units' `RestartPreventExitStatus`: the test below.
+    #[test]
+    fn the_appkit_ended_code_is_no_other_code_in_the_tree() {
+        let taken = [
+            0,
+            1,
+            STALL_EXIT_CODE,
+            AGENT_DELETED_EXIT_CODE,
+            ALREADY_RUNNING_EXIT_CODE,
+            RESTART_REQUESTED_EXIT_CODE,
+            crate::unenrolled::STAND_IN_LOST_EXIT_CODE,
+            crate::daemon_error::NO_ENROLLMENT_EXIT_CODE,
+            // The caps probe's and the portal helper's own exits.
+            3,
+            4,
+            5,
+            // A panic on the main thread.
+            101,
+            // `roomlerdw` and the CLI shim with no daemon to run.
+            127,
+        ];
+        assert!(
+            !taken.contains(&APPKIT_ENDED_EXIT_CODE),
+            "APPKIT_ENDED_EXIT_CODE ({APPKIT_ENDED_EXIT_CODE}) is taken: {taken:?}"
+        );
+        // Above Darwin's signal numbers (1 to 31), so not also a signal's
+        // number, as 9 is SIGKILL's; below sysexits.h (64 to 78) and the
+        // shell's 126, 127 and 128 plus a signal, so no convention gives it
+        // another meaning.
+        assert!(
+            (32..64).contains(&APPKIT_ENDED_EXIT_CODE),
+            "{APPKIT_ENDED_EXIT_CODE}"
+        );
+    }
+
     /// FR-84 D3 — the inverse of the test above for the restart sentinel: a
     /// requested restart MUST come back, so neither unit may list it in
     /// `RestartPreventExitStatus`. A unit that did would turn "Apply now" into
     /// "go offline" on every Linux host at once, with `systemctl is-active`
-    /// reading `inactive` and nothing logging why.
+    /// reading `inactive` and nothing logging why. #4119: nor the exit net's
+    /// code, an exit that must come back too wherever a supervisor sees it.
     #[test]
     fn shipped_linux_units_restart_the_restart_requested_sentinel() {
         for (name, unit) in [
@@ -1132,6 +1313,11 @@ mod tests {
             assert!(
                 !codes.contains(&RESTART_REQUESTED_EXIT_CODE),
                 "{name} must NOT list RESTART_REQUESTED_EXIT_CODE ({RESTART_REQUESTED_EXIT_CODE}); \
+                 got {codes:?}"
+            );
+            assert!(
+                !codes.contains(&APPKIT_ENDED_EXIT_CODE),
+                "{name} must NOT list APPKIT_ENDED_EXIT_CODE ({APPKIT_ENDED_EXIT_CODE}); \
                  got {codes:?}"
             );
             // And the policy must be one that restarts a non-zero exit at all.
@@ -1448,6 +1634,8 @@ mod tests {
             Arc::clone(&wd),
             Duration::from_millis(25),
             Duration::from_millis(200),
+            Instant::now,
+            std::thread::sleep,
             move |_, stuck_for| {
                 let _ = fired_tx.send(stuck_for);
             },
@@ -1470,6 +1658,8 @@ mod tests {
             wd,
             Duration::from_millis(25),
             Duration::from_millis(200),
+            Instant::now,
+            std::thread::sleep,
             move |_, stuck_for| {
                 let _ = fired_tx.send(stuck_for);
             },
@@ -1477,6 +1667,228 @@ mod tests {
         .unwrap();
         assert!(fired_rx.recv_timeout(Duration::from_millis(800)).is_err());
         rt.shutdown_background();
+    }
+
+    // ─── #3530: the watchdog-of-watchdog across a freeze ────────────────────
+
+    /// How a scripted watchdog-of-watchdog ended.
+    #[derive(Debug, PartialEq)]
+    enum Ended {
+        /// `on_stuck` ran at this check (counted from 1), with this `stuck_for`.
+        Fired(usize, Duration),
+        /// Every sleep of the script came back and nothing fired.
+        RanOut,
+    }
+
+    /// A real sleep comes back a little late, so a heartbeat that stands
+    /// still for two checks reads just past 60 s, as it does in production.
+    const OVERSHOOT: Duration = Duration::from_millis(1);
+
+    /// A sleep of the script that comes back on time. `ticked`: whether the
+    /// async watchdog ticked while it slept.
+    fn on_time(ticked: bool) -> (Duration, bool) {
+        (OVERSHOOT, ticked)
+    }
+
+    /// A sleep of the script that comes back `late` past the check interval.
+    fn late_by(late: Duration, ticked: bool) -> (Duration, bool) {
+        (late, ticked)
+    }
+
+    /// #3530 — run the watchdog-of-watchdog with its production cadence and
+    /// bound on a clock the script turns. Each sleep returns at once, after
+    /// moving the clock by the check interval plus the step's lateness, and
+    /// bumps the heartbeat when the step says the async watchdog ticked. When
+    /// the script runs out, the thread parks for good and the run reports
+    /// `RanOut`.
+    fn drive_thread_watchdog(script: Vec<(Duration, bool)>) -> Ended {
+        use std::sync::atomic::AtomicUsize;
+        let wd = Watchdog::new();
+        let base = Instant::now();
+        let elapsed = Arc::new(Mutex::new(Duration::ZERO));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<Ended>();
+        let clock = {
+            let elapsed = Arc::clone(&elapsed);
+            move || base + *elapsed.lock().unwrap()
+        };
+        let sleep = {
+            let (elapsed, checks, wd, tx) = (
+                Arc::clone(&elapsed),
+                Arc::clone(&checks),
+                Arc::clone(&wd),
+                tx.clone(),
+            );
+            let mut steps = script.into_iter();
+            move |asked: Duration| match steps.next() {
+                Some((late, ticked)) => {
+                    *elapsed.lock().unwrap() += asked + late;
+                    if ticked {
+                        wd.own_heartbeat.fetch_add(1, Ordering::Release);
+                    }
+                    checks.fetch_add(1, Ordering::SeqCst);
+                }
+                None => {
+                    let _ = tx.send(Ended::RanOut);
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            }
+        };
+        spawn_thread_watchdog_with(
+            wd,
+            THREAD_WATCHDOG_CHECK_EVERY,
+            THREAD_WATCHDOG_STUCK_AFTER,
+            clock,
+            sleep,
+            move |_, stuck_for| {
+                let _ = tx.send(Ended::Fired(checks.load(Ordering::SeqCst), stuck_for));
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the scripted watchdog-of-watchdog ended")
+    }
+
+    /// #3530 (a) — one sleep comes back 150 s late, and the heartbeat has not
+    /// moved since the check before it: the freeze began before the async
+    /// watchdog ticked again, as on the lab guest's 152 s SIGSTOP. The gap is
+    /// 180 s, three times `STUCK_AFTER`, which was an exit. It is a new
+    /// baseline now, and the runtime that ticks after the thaw keeps it quiet.
+    #[test]
+    fn a_sleep_150s_late_with_a_still_heartbeat_is_no_exit() {
+        let ended = drive_thread_watchdog(vec![
+            on_time(true),
+            late_by(Duration::from_secs(150), false),
+            on_time(false),
+            on_time(true),
+            on_time(true),
+        ]);
+        assert_eq!(ended, Ended::RanOut);
+    }
+
+    /// #3530 — the issue's freeze loop (70 s) at its worst phase: the freeze
+    /// begins in the first 5 s after a check, so the sleep comes back only
+    /// 40–45 s late and the gap is 70–75 s. A bound of `SUSPEND_TOLERANCE`
+    /// (60 s) would still exit here.
+    #[test]
+    fn the_70s_freeze_at_its_worst_phase_is_no_exit() {
+        for phase in [
+            Duration::from_millis(1),
+            Duration::from_secs(2),
+            Duration::from_millis(4_900),
+        ] {
+            let ended = drive_thread_watchdog(vec![
+                on_time(true),
+                late_by(Duration::from_secs(40) + phase, false),
+                on_time(true),
+            ]);
+            assert_eq!(ended, Ended::RanOut, "phase {phase:?}");
+        }
+    }
+
+    /// #3530 (b) — the heartbeat stands still past `STUCK_AFTER` across sleeps
+    /// that come back on time: a runtime that is really stuck. The thread
+    /// exits as it always did, at the second still check.
+    #[test]
+    fn a_still_heartbeat_across_on_time_sleeps_exits() {
+        let ended = drive_thread_watchdog(vec![
+            on_time(true),
+            on_time(false),
+            on_time(false),
+            on_time(false),
+        ]);
+        let Ended::Fired(check, stuck_for) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(check, 3);
+        assert!(stuck_for > THREAD_WATCHDOG_STUCK_AFTER, "{stuck_for:?}");
+        assert!(
+            stuck_for <= THREAD_WATCHDOG_STUCK_AFTER + THREAD_WATCHDOG_CHECK_EVERY,
+            "{stuck_for:?}"
+        );
+    }
+
+    /// #3530 — a sleep that comes back late but within the bound (a busy
+    /// host) is judged as before, so a still heartbeat still exits.
+    #[test]
+    fn sleeps_late_within_the_bound_still_exit_on_a_still_heartbeat() {
+        let late = THREAD_WATCHDOG_LATE_AFTER;
+        let ended = drive_thread_watchdog(vec![
+            on_time(true),
+            late_by(late, false),
+            late_by(late, false),
+            late_by(late, false),
+        ]);
+        let Ended::Fired(check, stuck_for) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(check, 3);
+        assert!(stuck_for > THREAD_WATCHDOG_STUCK_AFTER, "{stuck_for:?}");
+    }
+
+    /// #3530 (c) — a late sleep, then a runtime that never ticks again. The new
+    /// baseline costs one check at most: the same stall without the freeze
+    /// exits at the third check, and with it at the fourth.
+    #[test]
+    fn a_late_sleep_then_a_real_stall_exits_within_one_extra_check() {
+        let stall = |second: (Duration, bool)| {
+            drive_thread_watchdog(vec![
+                on_time(true),
+                second,
+                on_time(false),
+                on_time(false),
+                on_time(false),
+            ])
+        };
+        let Ended::Fired(without, _) = stall(on_time(false)) else {
+            panic!("the stall without a freeze must exit");
+        };
+        let ended = stall(late_by(Duration::from_secs(150), false));
+        let Ended::Fired(with, stuck_for) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(without, 3);
+        assert_eq!(with, without + 1);
+        assert!(stuck_for > THREAD_WATCHDOG_STUCK_AFTER, "{stuck_for:?}");
+        assert!(
+            stuck_for <= THREAD_WATCHDOG_STUCK_AFTER + THREAD_WATCHDOG_CHECK_EVERY,
+            "{stuck_for:?}"
+        );
+    }
+
+    /// #3530 — the bound's derivation, over every freeze: one of F s that
+    /// begins φ s into a sleep brings it back φ + F − CHECK_EVERY late with
+    /// `stuck_for` = φ + F. Every freeze that would read as a stall
+    /// (`stuck_for` > STUCK_AFTER) comes back more than LATE_AFTER late, and
+    /// `SUSPEND_TOLERANCE` as the bound would let some of them through.
+    #[test]
+    fn the_late_bound_catches_every_freeze_that_would_read_as_a_stall() {
+        assert!(
+            THREAD_WATCHDOG_LATE_AFTER + THREAD_WATCHDOG_CHECK_EVERY < THREAD_WATCHDOG_STUCK_AFTER
+        );
+        let check = THREAD_WATCHDOG_CHECK_EVERY.as_millis() as u64;
+        let mut missed_at_suspend_tolerance = 0;
+        for phi in (0..check).step_by(250) {
+            for freeze in (0..=600_000u64).step_by(500) {
+                let gap = phi + freeze;
+                if gap <= check {
+                    continue; // the freeze ended before the sleep did
+                }
+                let late = Duration::from_millis(gap - check);
+                if Duration::from_millis(gap) > THREAD_WATCHDOG_STUCK_AFTER {
+                    assert!(
+                        late > THREAD_WATCHDOG_LATE_AFTER,
+                        "phi={phi} ms, freeze={freeze} ms"
+                    );
+                    if late <= SUSPEND_TOLERANCE {
+                        missed_at_suspend_tolerance += 1;
+                    }
+                }
+            }
+        }
+        assert!(missed_at_suspend_tolerance > 0);
     }
 
     /// #3018 — the evidence gives way to the exit: evidence that hangs costs

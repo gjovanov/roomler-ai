@@ -16,7 +16,7 @@ use roomler_ai_remote_control::{
     models::{ConsentMode, RcOverlayMode},
     signaling::{ClientMsg, LocalRelayDescriptor, Role, ServerMsg},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::RemoteState;
 
@@ -63,17 +63,13 @@ pub async fn handle_controller_frame(state: &RemoteState, frame: ControllerFrame
     // Authorization + consent-mode gate for `rc:session.request`
     // (self-control / admin / REMOTE_CONTROL + per-device allowlist +
     // quarantine). A non-request rc:* message resolves to `Ok(Prompt)` and
-    // falls straight through to dispatch (the mode is unused for it).
+    // falls straight through to dispatch (the mode is unused for it). A
+    // refusal answers with its own code ([`GateRefusal::frame`]).
     let authz = match resolve_session_authz(state, frame.user_id, frame.text).await {
         Ok(a) => a,
-        Err(reason) => {
-            warn!(user_id = ?frame.user_id, %reason, "rc:session.request denied by authz gate");
-            let _ = frame.controller_tx.try_send(ServerMsg::Error {
-                session_id: None,
-                code: "permission_denied".to_string(),
-                message: reason,
-                open_nonce: None,
-            });
+        Err(refusal) => {
+            warn!(user_id = ?frame.user_id, reason = %refusal, "rc:session.request denied by authz gate");
+            let _ = frame.controller_tx.try_send(refusal.frame());
             return true;
         }
     };
@@ -177,6 +173,53 @@ pub async fn dispatch_controller_rc(
         return false;
     };
     let is_session_request = matches!(&parsed, ClientMsg::SessionRequest { .. });
+    // FR-162 P2 — a request marks its connection's seat before anything of it
+    // is done, and the session it makes keeps the mark (`crate::seat`). On a
+    // connection the budget ended first nothing is done and nothing answered:
+    // its socket is closing. Until a session keeps it, the mark is held here,
+    // through the probe and the relay below, and a refusal drops it as this
+    // function returns.
+    let mut mark = None;
+    if is_session_request {
+        match crate::seat::take(&state.core.socket_budget, user_id, connection_id) {
+            crate::seat::Seat::Busy(m) => mark = m,
+            crate::seat::Seat::Ended => {
+                debug!(%user_id, connection_id, "rc:session.request not taken: the socket budget ended its connection");
+                return true;
+            }
+        }
+    }
+    // FR-138 P1b-2 — the viewer's half of a held session, all of it inert at
+    // window 0. Its rejoin is answered here, on the pod its socket reached
+    // (`crate::rejoin`). A request first ends what it `replaces` and what is
+    // held for this person on that device, before the org's slot below is
+    // claimed. And an end the controller asks for of a session no hub here
+    // holds is written to the row (`crate::row_end`); the hub's own dispatch
+    // then finds nothing of it to end, as before.
+    match &parsed {
+        ClientMsg::SessionRejoin { session_id } => {
+            let viewer = crate::rejoin::Viewer {
+                user_id,
+                name: controller_name,
+                tx: controller_tx,
+                connection_id,
+            };
+            crate::rejoin::rejoin(state, viewer, *session_id).await;
+            return true;
+        }
+        ClientMsg::SessionRequest {
+            agent_id, replaces, ..
+        } => {
+            crate::row_end::before_request(state, user_id, *agent_id, *replaces, controller_tx)
+                .await;
+        }
+        ClientMsg::Terminate {
+            session_id, reason, ..
+        } => {
+            crate::row_end::controller_end(state, user_id, *session_id, *reason).await;
+        }
+        _ => {}
+    }
     // FR-115 P3b — on the pod that owns the device, the org's cap is a
     // cluster-wide slot, claimed here because the hub is synchronous: the
     // org's own sessions and the external ones run for it share one count.
@@ -238,7 +281,8 @@ pub async fn dispatch_controller_rc(
     };
     // …and so does the cross-pod relay, for the same reason.
     let relay_tenant_name = tenant_name;
-    let dispatched = hub.dispatch(&ctx, parsed);
+    let dispatched =
+        crate::relay::dispatch(state, &ctx, parsed, text, connection_id, &mut mark).await;
     // FR-115 P3b — a slot the hub did not take (it refused, or coalesced the
     // request into a session that already exists) goes back now.
     if let Some(lease) = &slot {
@@ -278,6 +322,9 @@ pub async fn dispatch_controller_rc(
             // No nudge on the relay path - an idle-nudge racing the
             // relayed create would tear the session it just built.
             if let Ok(frame_val) = serde_json::from_str::<serde_json::Value>(text) {
+                // FR-162 P2 — the session is made on that pod: the mark this
+                // request set is kept for the connection until its socket
+                // ends (`crate::seat`).
                 match crate::relay::relay_rc_frame(
                     state,
                     &owner_pod,
@@ -300,6 +347,14 @@ pub async fn dispatch_controller_rc(
                 .await
                 {
                     Ok(None) => {
+                        if let Some(mark) = mark.take() {
+                            crate::seat::keep_relayed(
+                                &state.rc_relay_marks,
+                                connection_id,
+                                controller_tx,
+                                mark,
+                            );
+                        }
                         info!(
                             %user_id,
                             agent = %agent_hex,
@@ -320,7 +375,22 @@ pub async fn dispatch_controller_rc(
                         });
                         return true;
                     }
-                    Err(()) => { /* relay unavailable - PR-1 path below */ }
+                    Err(failed) => {
+                        // Relay unavailable - PR-1 path below. FR-162 P2 —
+                        // with no answer from the owner, or a publish Redis
+                        // failed, the owner may have made the session for
+                        // this connection: the mark stays with it.
+                        if failed != crate::relay::RelayFailed::NotSent
+                            && let Some(mark) = mark.take()
+                        {
+                            crate::seat::keep_relayed(
+                                &state.rc_relay_marks,
+                                connection_id,
+                                controller_tx,
+                                mark,
+                            );
+                        }
+                    }
                 }
             }
             // PR-1 direction rule: only a correctly-keyed conn that is
@@ -377,16 +447,16 @@ pub async fn dispatch_controller_rc(
             let _ = controller_tx.try_send(ServerMsg::Error {
                 session_id: None,
                 code: "agent_on_other_pod".to_string(),
-                message: "agent is homed on another pod; re-dial and retry".to_string(),
+                message: "device is homed on another pod; re-dial and retry".to_string(),
                 open_nonce: None,
             });
             return true;
         }
-        // PR-2: a session-scoped frame (answer / ice / terminate) whose
-        // session lives on another pod - this conn relayed its create
-        // there. Forward it: the owner holding the session dispatches;
-        // an owner that lost it answers session_not_found, which is the
-        // honest surface either way.
+        // PR-2: a session-scoped frame (answer / ice) whose session lives
+        // on another pod - this conn relayed its create there. Forward it:
+        // the owner holding the session dispatches; an owner that lost it
+        // answers session_not_found, the honest surface either way. A
+        // hang-up never errs here: `crate::relay::dispatch` relays it.
         if matches!(
             &e,
             roomler_ai_remote_control::error::Error::SessionNotFound(_)
@@ -399,7 +469,7 @@ pub async fn dispatch_controller_rc(
             if !owners.is_empty()
                 && let Ok(frame_val) = serde_json::from_str::<serde_json::Value>(text)
             {
-                let mut refusal: Option<(String, String)> = None;
+                let mut said = crate::relay::Scoped::default();
                 for owner in owners {
                     match crate::relay::relay_rc_frame(
                         state,
@@ -423,17 +493,17 @@ pub async fn dispatch_controller_rc(
                     .await
                     {
                         Ok(None) => return true,
-                        Ok(Some(cm)) => refusal = Some(cm),
-                        Err(()) => {}
+                        Ok(Some(cm)) => said.refused(cm),
+                        Err(failed) => said.failed(failed),
                     }
                 }
-                if let Some((code, message)) = refusal {
-                    let _ = controller_tx.try_send(ServerMsg::Error {
-                        session_id: error_session_id(&e),
-                        code,
-                        message,
-                        open_nonce: None,
-                    });
+                if let Some(refusal) = said.refusal(error_session_id(&e)) {
+                    let _ = controller_tx.try_send(refusal);
+                    return true;
+                }
+                // #3840: Redis lost it on the way and no owner refused it: no
+                // word to the controller, whose timers recover a setup.
+                if said.dropped(&frame_val) {
                     return true;
                 }
             }
@@ -716,7 +786,7 @@ async fn far_turn_hint(
 /// Authorization + consent-mode gate for `rc:session.request` — the Hub can't
 /// do this because the `remote_control` crate sits below `services` in the dep
 /// graph and has no access to tenant roles. Returns `Ok(SessionAuthz)` for an
-/// allowed request, or `Err(reason)` to DENY. A non-`SessionRequest` rc:* message
+/// allowed request, or `Err(GateRefusal)` to DENY. A non-`SessionRequest` rc:* message
 /// returns `Ok(allow(Prompt))` — those are intra-session and the mode is unused.
 ///
 /// Layers (coarse→fine authz): quarantine → self-control → tenant capability
@@ -730,7 +800,7 @@ pub async fn resolve_session_authz(
     state: &RemoteState,
     controller_user_id: ObjectId,
     text: &str,
-) -> Result<SessionAuthz, String> {
+) -> Result<SessionAuthz, GateRefusal> {
     use roomler_ai_db::models::role::permissions;
     use roomler_ai_remote_control::models::AgentStatus;
 
@@ -758,16 +828,16 @@ pub async fn resolve_session_authz(
         _ => return Ok(SessionAuthz::allow(ConsentMode::Prompt)),
     };
 
-    // Unknown / soft-deleted agent → let the Hub answer with a clean
-    // AgentNotFound rather than surfacing a permission error (the mode is moot —
-    // create_session will fail on the agent lookup).
-    let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
-        Ok(a) if a.deleted_at.is_none() => a,
-        _ => return Ok(SessionAuthz::allow(ConsentMode::Prompt)),
-    };
+    // FR-163 — a session request is refused when its device's row is gone or
+    // cannot be read; a read that fails decides nothing ([`device_read`]).
+    let agent = device_read(
+        state.fleet.agents.base.find_by_id(agent_id).await,
+        |a| a.deleted_at.is_none(),
+        agent_id,
+    )?;
 
     if agent.status == AgentStatus::Quarantined {
-        return Err("device is quarantined; new sessions are blocked".to_string());
+        return Err(denied("device is quarantined; new sessions are blocked"));
     }
 
     // P6 — the device's input arbitration mode rides every allowed outcome.
@@ -796,7 +866,9 @@ pub async fn resolve_session_authz(
     // can refuse.
     let tenant = state.tenants.base.find_by_id(agent.tenant_id).await.ok();
     if tenant.as_ref().is_some_and(|t| t.is_archived) {
-        return Err("this organization is archived; new sessions are blocked".to_string());
+        return Err(denied(
+            "this organization is archived; new sessions are blocked",
+        ));
     }
     // FR-101 P2 — the org's session policy, from the same read. A row we
     // could not see refuses the features rather than guessing they are on.
@@ -840,7 +912,16 @@ pub async fn resolve_session_authz(
     // and nothing on screen said so. The UI now labels it, and this flag is how
     // an owner opts into being asked (a shared workstation, or field-testing the
     // attended modes without a second account).
-    if agent.owner_user_id == controller_user_id {
+    //
+    // FR-163 — owning the device admits its owner only while the owner is a
+    // member of the device's org. An owner who is not one is answered as any
+    // non-member is.
+    let member = state
+        .tenants
+        .get_member_permissions(agent.tenant_id, controller_user_id)
+        .await;
+    let is_owner = agent.owner_user_id == controller_user_id;
+    if crate::access::owner_admitted(is_owner, &member) {
         // FR-85 P3 — the owner may record their own device.
         return Ok(SessionAuthz::allow_with_input(
             agent.access_policy.owner_consent_mode(),
@@ -854,15 +935,36 @@ pub async fn resolve_session_authz(
         .lock_ask(lock_on_end)
         .capped(org_session_cap));
     }
+    if is_owner
+        && matches!(
+            member,
+            Err(roomler_ai_services::dao::base::DaoError::NotAMember)
+        )
+    {
+        crate::access::refused(
+            controller_user_id,
+            agent_id,
+            None,
+            crate::access::Cause::MemberRemoved,
+            "the device's owner is not a member of its organization",
+        );
+    }
 
     // The effective mode for an allowed non-owner controller (attended default).
-    let mode = agent.access_policy.effective_consent_mode();
+    // FR-163 — a mode that asks the device's owner asks them only while they
+    // are a member of the device's org (`access::consent_mode_for`).
+    let mode = crate::access::consent_mode_for(
+        state,
+        agent.tenant_id,
+        agent_id,
+        agent.owner_user_id,
+        agent.access_policy.effective_consent_mode(),
+    )
+    .await;
 
-    let perms = state
-        .tenants
-        .get_member_permissions(agent.tenant_id, controller_user_id)
-        .await
-        .unwrap_or(0);
+    // FR-163 — a membership read that fails decides nothing: the request is
+    // refused as one whose access could not be checked ([`member_bits`]).
+    let perms = member_bits(&member)?;
     if permissions::has(perms, permissions::ADMINISTRATOR) {
         // Phase 5 break-glass: an ADMINISTRATOR may SKIP consent, but only with a
         // non-empty reason. A blank/absent reason ⇒ the admin gets the device's
@@ -907,7 +1009,9 @@ pub async fn resolve_session_authz(
         .capped(org_session_cap));
     }
     if !permissions::has(perms, permissions::REMOTE_CONTROL) {
-        return Err("you don't have permission to control others' devices".to_string());
+        return Err(denied(
+            "you don't have permission to control others' devices",
+        ));
     }
     // FR-85 P3 — past the ADMINISTRATOR branch, recording is its own grant.
     let may_record = permissions::has(perms, permissions::RECORD_REMOTE_SCREEN);
@@ -941,11 +1045,16 @@ pub async fn resolve_session_authz(
         .lock_ask(lock_on_end)
         .capped(org_session_cap));
     }
+    // The roles the controller holds in the device's org NOW, as that org has
+    // them: an id their row still lists for a role deleted since, or one of
+    // another org, matches no allow-list entry. FR-163 — a read that fails
+    // decides nothing: the request is refused as one whose access could not
+    // be checked, never as a person off the allow-list.
     let role_ids = state
         .tenants
-        .member_role_ids(agent.tenant_id, controller_user_id)
+        .member_live_role_ids(agent.tenant_id, controller_user_id)
         .await
-        .unwrap_or_default();
+        .map_err(|e| GateRefusal::Unread(format!("the member's roles could not be read: {e}")))?;
     if policy.allowed_role_ids.iter().any(|r| role_ids.contains(r)) {
         return Ok(SessionAuthz::allow_with_input(
             mode,
@@ -959,7 +1068,7 @@ pub async fn resolve_session_authz(
         .lock_ask(lock_on_end)
         .capped(org_session_cap));
     }
-    Err("you're not on this device's control allowlist".to_string())
+    Err(denied("you're not on this device's control allowlist"))
 }
 /// Stable short code for the wire. Exhaustive match so a new
 /// `remote_control::Error` variant triggers a compile error here rather
@@ -984,6 +1093,8 @@ pub fn error_code(e: &roomler_ai_remote_control::Error) -> &'static str {
         // "update the agent" vs "the device stopped answering".
         ExecUnsupported(_) => "exec_unsupported",
         ExecTimeout(_) => "exec_timeout",
+        // FR-163 P2 — a Fleet RPC caller whose access ended.
+        AccessEnded(_) => "permission_denied",
         Mongo(_) => "internal",
         Bson(_) => "internal",
         Json(_) => "internal",
@@ -1002,10 +1113,404 @@ fn error_session_id(e: &roomler_ai_remote_control::Error) -> Option<bson::oid::O
     }
 }
 
+/// FR-138 — what the gate a request runs says, run again at a resume: the
+/// device's claim and the viewer's rejoin (spec §4.4). Three ways, so a read
+/// that fails is never taken for a yes or a no (P1b-1's review, H1): a
+/// session that is already running is neither resumed nor ended on a read
+/// that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResumeGate {
+    /// Allowed, with what a claim arms again: the org's maximum length and
+    /// its session cap.
+    Allow {
+        max_duration: Option<std::time::Duration>,
+        org_session_cap: Option<u32>,
+    },
+    /// Refused: the device or its org is gone, quarantined or archived, or
+    /// the person may no longer control the device.
+    /// FR-163 — the cause, when the refusal is the person's: not a member of
+    /// the device's org, or a member without the right
+    /// ([`crate::access::Cause`]).
+    Deny(String, Option<crate::access::Cause>),
+    /// A read failed, so the gate decided nothing. The caller refuses the
+    /// resume as `agent_disconnect` and writes nothing: the viewer's redial
+    /// then runs the whole gate, consent included.
+    Unknown(String),
+}
+
+/// One read the resume gate makes: a missing row (the device removed, the
+/// org gone, the person no longer a member) is a refusal; any other failure
+/// is no answer.
+fn gate_read<T>(
+    read: Result<T, roomler_ai_services::dao::base::DaoError>,
+    missing: &str,
+    what: &str,
+) -> Result<T, ResumeGate> {
+    use roomler_ai_services::dao::base::DaoError;
+    match read {
+        Ok(v) => Ok(v),
+        Err(DaoError::NotFound | DaoError::NotAMember) => {
+            Err(ResumeGate::Deny(missing.to_string(), None))
+        }
+        Err(e) => Err(ResumeGate::Unknown(format!("{what}: {e}"))),
+    }
+}
+
+impl ResumeGate {
+    /// FR-163 — the same answer, a refusal naming `cause`. Any other answer
+    /// is left as it is.
+    fn because(self, cause: crate::access::Cause) -> Self {
+        match self {
+            ResumeGate::Deny(why, _) => ResumeGate::Deny(why, Some(cause)),
+            other => other,
+        }
+    }
+}
+
+/// FR-138 — the gate a new `rc:session.request` runs, run again for a
+/// session `controller_user_id` already had on `agent_id`, a device of
+/// `tenant_id` (spec §4.4, "The claim"; the rejoin, §4.5): the device live
+/// in its org and not quarantined, the org there and not archived, and the
+/// person a member of the device's org who owns the device, is an
+/// ADMINISTRATOR, or holds `REMOTE_CONTROL` and is on the device's
+/// allowlist (FR-163: owning it counts only for a member). The same decisions
+/// as [`resolve_session_authz`] makes for a request. Consent is the one check
+/// not re-run: the session is the one the device decided on.
+pub(crate) async fn resume_gate(
+    state: &RemoteState,
+    controller_user_id: ObjectId,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> ResumeGate {
+    state
+        .resume_gate_runs
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    access_decision(state, controller_user_id, tenant_id, agent_id).await
+}
+
+/// FR-163 — [`resume_gate`]'s decision, which each pod's access re-check and
+/// the membership hooks also run (`crate::access`), uncounted. A refusal that
+/// is the person's names its cause.
+pub(crate) async fn access_decision(
+    state: &RemoteState,
+    controller_user_id: ObjectId,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> ResumeGate {
+    use crate::access::Cause;
+    use roomler_ai_db::models::role::permissions;
+    use roomler_ai_remote_control::models::AgentStatus;
+
+    let agent = match gate_read(
+        state
+            .fleet
+            .agents
+            .find_live_in_tenant(tenant_id, agent_id)
+            .await,
+        "the device was removed",
+        "the device could not be read",
+    ) {
+        Ok(a) => a,
+        Err(gate) => return gate,
+    };
+    if agent.status == AgentStatus::Quarantined {
+        return ResumeGate::Deny("the device is quarantined".to_string(), None);
+    }
+    let tenant = match gate_read(
+        state.tenants.base.find_by_id(agent.tenant_id).await,
+        "the organization is gone",
+        "the organization could not be read",
+    ) {
+        Ok(t) => t,
+        Err(gate) => return gate,
+    };
+    if tenant.is_archived {
+        return ResumeGate::Deny("the organization is archived".to_string(), None);
+    }
+    let allow = ResumeGate::Allow {
+        max_duration: tenant
+            .settings
+            .rc_limits
+            .max_secs
+            .map(|secs| std::time::Duration::from_secs(u64::from(secs))),
+        org_session_cap: if state.settings.rc.org_session_cap && state.plans_sold {
+            org_session_cap_of(&tenant)
+        } else {
+            None
+        },
+    };
+    // FR-163 — owning the device counts only for a member of its org.
+    let member = state
+        .tenants
+        .get_member_permissions(agent.tenant_id, controller_user_id)
+        .await;
+    if crate::access::owner_admitted(agent.owner_user_id == controller_user_id, &member) {
+        return allow;
+    }
+    let perms = match gate_read(
+        member,
+        "no longer a member of the device's organization",
+        "the membership could not be read",
+    ) {
+        Ok(p) => p,
+        Err(gate) => return gate.because(Cause::MemberRemoved),
+    };
+    if permissions::has(perms, permissions::ADMINISTRATOR) {
+        return allow;
+    }
+    if !permissions::has(perms, permissions::REMOTE_CONTROL) {
+        return ResumeGate::Deny(
+            "not allowed to control others' devices".to_string(),
+            Some(Cause::RightRemoved),
+        );
+    }
+    let policy = &agent.access_policy;
+    if (policy.allowed_user_ids.is_empty() && policy.allowed_role_ids.is_empty())
+        || policy.allowed_user_ids.contains(&controller_user_id)
+    {
+        return allow;
+    }
+    match gate_read(
+        state
+            .tenants
+            .member_live_role_ids(agent.tenant_id, controller_user_id)
+            .await,
+        "no longer a member of the device's organization",
+        "the member's roles could not be read",
+    ) {
+        Ok(roles) if policy.allowed_role_ids.iter().any(|r| roles.contains(r)) => allow,
+        Ok(_) => ResumeGate::Deny(
+            "not on the device's control allowlist".to_string(),
+            Some(Cause::RightRemoved),
+        ),
+        Err(gate) => gate.because(Cause::MemberRemoved),
+    }
+}
+
+/// Why [`resolve_session_authz`] refused a session request. Each refusal
+/// answers the controller with its own code ([`GateRefusal::frame`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateRefusal {
+    /// The person may not control the device: `permission_denied`, with the
+    /// sentence they read.
+    Denied(String),
+    /// FR-163 — the device's row is gone, or was never there: the answer a
+    /// device the hub does not hold gets (`agent_offline`).
+    NoDevice(ObjectId),
+    /// FR-163 — a read the gate needs failed: `internal`, with
+    /// [`ACCESS_UNCHECKED`]. The read decides nothing. What failed, and the
+    /// database's words, go to the server's line only.
+    Unread(String),
+}
+
+/// FR-163 — what a controller reads when a read its request needs failed.
+pub const ACCESS_UNCHECKED: &str =
+    "Your access to this device could not be checked just now. Try again in a moment.";
+
+impl GateRefusal {
+    /// The `rc:error` the controller reads.
+    pub fn frame(&self) -> ServerMsg {
+        let (code, message) = match self {
+            GateRefusal::Denied(why) => ("permission_denied", why.clone()),
+            GateRefusal::NoDevice(agent_id) => {
+                let e = roomler_ai_remote_control::Error::AgentOffline(agent_id.to_hex());
+                (error_code(&e), e.to_string())
+            }
+            GateRefusal::Unread(_) => ("internal", ACCESS_UNCHECKED.to_string()),
+        };
+        ServerMsg::Error {
+            session_id: None,
+            code: code.to_string(),
+            message,
+            open_nonce: None,
+        }
+    }
+}
+
+/// The server's line for a refusal.
+impl std::fmt::Display for GateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GateRefusal::Denied(why) => f.write_str(why),
+            GateRefusal::NoDevice(agent_id) => write!(f, "device {agent_id} has no live row"),
+            GateRefusal::Unread(what) => f.write_str(what),
+        }
+    }
+}
+
+fn denied(why: &str) -> GateRefusal {
+    GateRefusal::Denied(why.to_string())
+}
+
+/// FR-163 — the request gate's read of the device row. A live row is read
+/// on. A row that is gone, never there or removed, is refused with the answer
+/// a device the hub does not hold gets. A read that fails is refused as one
+/// whose access could not be checked, and decides nothing. Pure: the unit
+/// cells hand it any answer.
+fn device_read<T>(
+    read: Result<T, roomler_ai_services::dao::base::DaoError>,
+    live: impl Fn(&T) -> bool,
+    agent_id: ObjectId,
+) -> Result<T, GateRefusal> {
+    use roomler_ai_services::dao::base::DaoError;
+    match read {
+        Ok(row) if live(&row) => Ok(row),
+        Ok(_) | Err(DaoError::NotFound) => Err(GateRefusal::NoDevice(agent_id)),
+        Err(e) => Err(GateRefusal::Unread(format!(
+            "the device could not be read: {e}"
+        ))),
+    }
+}
+
+/// FR-163 — a controller's permissions in the device's org, from the
+/// membership read. A person who is not a member holds none. A read that
+/// fails decides nothing: it is refused as one whose access could not be
+/// checked, never as a person without the right. Pure: the unit cells hand
+/// it any answer.
+fn member_bits(
+    member: &Result<u64, roomler_ai_services::dao::base::DaoError>,
+) -> Result<u64, GateRefusal> {
+    use roomler_ai_services::dao::base::DaoError;
+    match member {
+        Ok(bits) => Ok(*bits),
+        Err(DaoError::NotAMember) => Ok(0),
+        Err(e) => Err(GateRefusal::Unread(format!(
+            "the membership could not be read: {e}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use roomler_ai_remote_control::signaling::LOCAL_RELAYS_MAX;
+
+    /// FR-138 (P1b-1's review, H1) — the resume gate's reads: a row that is
+    /// not there (the device removed, the org gone, the person not a member)
+    /// refuses; any other failure decides nothing, so a database that cannot
+    /// answer neither resumes a session nor ends a healthy one.
+    #[test]
+    fn a_resume_gate_read_refuses_a_missing_row_and_decides_nothing_on_a_failure() {
+        use roomler_ai_services::dao::base::DaoError;
+        assert_eq!(gate_read(Ok::<u8, DaoError>(7), "gone", "read"), Ok(7));
+        for missing in [DaoError::NotFound, DaoError::NotAMember] {
+            assert_eq!(
+                gate_read::<u8>(Err(missing), "gone", "read"),
+                Err(ResumeGate::Deny("gone".to_string(), None))
+            );
+        }
+        // FR-163 — a refusal that is the person's names its cause; an answer
+        // that decided nothing stays one.
+        assert_eq!(
+            ResumeGate::Deny("gone".to_string(), None).because(crate::access::Cause::MemberRemoved),
+            ResumeGate::Deny(
+                "gone".to_string(),
+                Some(crate::access::Cause::MemberRemoved)
+            )
+        );
+        assert_eq!(
+            ResumeGate::Unknown("read".to_string()).because(crate::access::Cause::RightRemoved),
+            ResumeGate::Unknown("read".to_string())
+        );
+        for failed in [
+            DaoError::Validation("x".into()),
+            DaoError::Forbidden("x".into()),
+            DaoError::Conflict("x".into()),
+        ] {
+            assert!(matches!(
+                gate_read::<u8>(Err(failed), "gone", "read"),
+                Err(ResumeGate::Unknown(_))
+            ));
+        }
+    }
+
+    /// FR-163 — a session request is refused when its device's row is gone
+    /// or cannot be read; a read that fails decides nothing. A row here is
+    /// whether it was removed.
+    #[test]
+    fn a_request_is_refused_when_its_device_row_is_gone_or_cannot_be_read() {
+        use roomler_ai_services::dao::base::DaoError;
+        let live = |removed: &bool| !*removed;
+        let id = ObjectId::new();
+        assert_eq!(
+            device_read(Ok::<bool, DaoError>(false), live, id),
+            Ok(false)
+        );
+
+        // Gone, removed or never there: the answer a device the hub does not
+        // hold gets, word for word.
+        let offline = roomler_ai_remote_control::Error::AgentOffline(id.to_hex());
+        for gone in [Ok(true), Err(DaoError::NotFound)] {
+            let refusal = device_read(gone, live, id).unwrap_err();
+            assert_eq!(refusal, GateRefusal::NoDevice(id));
+            let ServerMsg::Error {
+                session_id,
+                code,
+                message,
+                open_nonce,
+            } = refusal.frame()
+            else {
+                panic!("a refusal answers rc:error");
+            };
+            assert!(session_id.is_none() && open_nonce.is_none());
+            assert_eq!(code, error_code(&offline));
+            assert_eq!(code, "agent_offline");
+            assert_eq!(message, offline.to_string());
+        }
+
+        // A read that fails: refused as one whose access could not be
+        // checked. The database's words reach the server's line only.
+        for failed in [
+            DaoError::Validation("db words".into()),
+            DaoError::Forbidden("db words".into()),
+            DaoError::Conflict("db words".into()),
+        ] {
+            let refusal = device_read::<bool>(Err(failed), live, id).unwrap_err();
+            assert!(matches!(refusal, GateRefusal::Unread(_)), "{refusal:?}");
+            assert!(refusal.to_string().contains("db words"));
+            let ServerMsg::Error { code, message, .. } = refusal.frame() else {
+                panic!("a refusal answers rc:error");
+            };
+            assert_eq!(code, "internal");
+            assert_eq!(message, ACCESS_UNCHECKED);
+        }
+
+        // A person the gate does not admit reads the gate's own sentence.
+        let ServerMsg::Error { code, message, .. } = denied("not yours").frame() else {
+            panic!("a refusal answers rc:error");
+        };
+        assert_eq!(
+            (code.as_str(), message.as_str()),
+            ("permission_denied", "not yours")
+        );
+    }
+
+    /// FR-163 — the permissions a session request is decided on: a member's
+    /// mask, none for a person who is not a member, and a membership read
+    /// that fails decides nothing. It is refused as one whose access could not
+    /// be checked, with the device read's answer, never `permission_denied`.
+    #[test]
+    fn a_membership_read_that_fails_is_refused_as_unchecked() {
+        use roomler_ai_services::dao::base::DaoError;
+        assert_eq!(member_bits(&Ok(0b1010)), Ok(0b1010));
+        assert_eq!(member_bits(&Err(DaoError::NotAMember)), Ok(0));
+        for failed in [
+            DaoError::Validation("db words".into()),
+            DaoError::Forbidden("db words".into()),
+            DaoError::Conflict("db words".into()),
+        ] {
+            let refusal = member_bits(&Err(failed)).unwrap_err();
+            assert!(matches!(refusal, GateRefusal::Unread(_)), "{refusal:?}");
+            assert!(refusal.to_string().contains("db words"));
+            let ServerMsg::Error { code, message, .. } = refusal.frame() else {
+                panic!("a refusal answers rc:error");
+            };
+            assert_eq!(
+                (code.as_str(), message.as_str()),
+                ("internal", ACCESS_UNCHECKED)
+            );
+        }
+    }
 
     fn probed(agent_id: Option<String>) -> LocalRelayDescriptor {
         relay_at("100.64.0.9", agent_id)

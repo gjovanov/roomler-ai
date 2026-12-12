@@ -51,11 +51,20 @@ fn main() {
     // And before anything reads the environment or spawns a program: an
     // elevated run takes nothing from its user's own state.
     wizard_app::launch::start_clean();
+    // #3246 — the elevated half of a limited wizard's machine-wide install, which
+    // is all this copy is then: no window, no lock, no webview.
+    if let Some(code) = wizard_app::package_step::run_if_asked() {
+        std::process::exit(code);
+    }
 
     // Stderr-only tracing. The wizard is a foreground EXE the
     // operator launches manually; persistent logging is the daemon's
     // job, not ours. Operators who want wizard-side logs run from a
     // terminal and observe stderr.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the wizard's console: its colour from roomlerd::logging::colour, asked of stderr (root clippy.toml, #3938)"
+    )]
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -63,6 +72,12 @@ fn main() {
         )
         .with_target(false)
         .with_writer(std::io::stderr)
+        // #3938 — coloured only when stderr is a terminal and NO_COLOR is
+        // unset or empty: the daemon's rule (`roomler_node_core::logging`).
+        .with_ansi(roomlerd::logging::colour(
+            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            std::env::var_os("NO_COLOR").as_deref(),
+        ))
         .try_init();
 
     // FR-129 C3 — an elevated relaunch waits for the limited copy that asked
@@ -71,6 +86,7 @@ fn main() {
     // and quit.
     let launch = wizard_app::launch::LaunchArgs::from_env();
     wizard_app::launch::wait_for_parent(&launch);
+    wizard_app::launch::refuse_if_no_session_folder(&launch);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -147,7 +163,9 @@ fn main() {
         // While the privileged half runs the window does not close at all:
         // the exit would remove that directory — the script a terminal step
         // has yet to run, the config a root half has yet to place — from
-        // under a step that cannot be stopped from here.
+        // under a step that cannot be stopped from here. On Windows the same
+        // holds while an elevated wizard writes this computer's configuration
+        // (`orchestrator_agent`).
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if wizard_app::unix_daemon::privileged_running() {
@@ -155,11 +173,7 @@ fn main() {
                     api.prevent_close();
                     window
                         .dialog()
-                        .message(
-                            "An install step is running as administrator and cannot be \
-                             interrupted. Cancel it from the wizard while the password prompt is \
-                             still open, or wait for it to finish; the wizard closes after that.",
-                        )
+                        .message(STILL_RUNNING)
                         .title("Roomler Setup")
                         .kind(MessageDialogKind::Warning)
                         .show(|_| {});
@@ -202,3 +216,17 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running roomler-setup");
 }
+
+/// What the wizard says when it is asked to close while a step it cannot
+/// interrupt runs: the privileged half, or the terminal step that stands in
+/// for it.
+#[cfg(not(target_os = "windows"))]
+const STILL_RUNNING: &str = "An install step is running as administrator and cannot be \
+     interrupted. Cancel it from the wizard while the password prompt is \
+     still open, or wait for it to finish; the wizard closes after that.";
+
+/// What the wizard says when it is asked to close while it writes this
+/// computer's configuration. It stays open, so it is closed again afterwards.
+#[cfg(target_os = "windows")]
+const STILL_RUNNING: &str = "An install step is writing this computer's configuration and \
+     cannot be interrupted. Wait for it to finish, then close the wizard again.";

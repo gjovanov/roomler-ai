@@ -44,7 +44,7 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 use tunnel_core::forward::{FlowCancel, FlowCanceller, FlowDemux};
-use tunnel_core::transport::webrtc_dc::{PeerError, TunnelPeer};
+use tunnel_core::transport::webrtc_dc::{Gather, PeerError, TunnelPeer};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -79,13 +79,17 @@ impl AgentTunnelPeer {
     /// `outbound_tx` is the agent's WS outbound channel — the peer
     /// uses it to trickle local ICE candidates back to the server.
     /// `reap_tx` is the org loop's [`super::reap`] channel — where the
-    /// peer reports that its client is gone (#1754).
+    /// peer reports that its client is gone (#1754). `gather` is where the
+    /// peer gathers its host candidates: the loop passes its `OrgCtx`'s
+    /// `rc_gather`, every interface in production, and a test in another
+    /// crate `Gather::LoopbackOnly` (#4631).
     pub async fn accept_offer(
         session_id: ObjectId,
         offer_sdp: &str,
         ice_servers: Vec<IceServer>,
         outbound_tx: mpsc::Sender<ClientMsg>,
         reap_tx: ReapSender,
+        gather: Gather,
     ) -> Result<(Self, String), PeerError> {
         let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
             .into_iter()
@@ -95,7 +99,10 @@ impl AgentTunnelPeer {
                 credential: s.credential.unwrap_or_default(),
             })
             .collect();
-        let peer = Arc::new(TunnelPeer::new(rtc_ice_servers).await?);
+        // #4500, #4631 — where the loop says, and loopback in this crate's
+        // tests whatever it says.
+        let peer =
+            Arc::new(TunnelPeer::new_with(rtc_ice_servers, crate::test_net::gather(gather)).await?);
 
         // Trickle local candidates → outbound channel as
         // `rc:tunnel.ice`. Drop is fine on a closed channel — means
@@ -273,20 +280,20 @@ impl AgentTunnelPeer {
 
     /// Wait until the DC pool is fully open + every demux is
     /// installed. Idempotent; resolves immediately if already ready.
+    ///
+    /// Otherwise ONE wait for the opener's wake-up, at most `timeout`,
+    /// then one more check of the pool: `false` when the wait runs out,
+    /// else that check's answer. On `false` the acceptor refuses the flow.
+    ///
+    /// The order is `wait_ready`'s (#4891): it registers for the wake-up
+    /// BEFORE the first check, so a pool that opens between that check
+    /// and the wait still wakes this waiter at once. Registered after the
+    /// check, that wake-up was lost and the flow refused at the timeout.
     pub async fn wait_pool_ready(&self, timeout: std::time::Duration) -> bool {
-        if !self.flow_demuxes.lock().await.is_empty() {
-            return true;
-        }
-        let notified = self.pool_ready.notified();
-        tokio::pin!(notified);
-        let waited = tokio::time::timeout(timeout, notified.as_mut()).await;
-        if waited.is_err() {
-            return false;
-        }
-        // Double-check — `notify_waiters` only wakes pending waiters,
-        // not new ones, so a slow consumer that registered between
-        // wake + check could see an empty Vec. Re-read to be sure.
-        !self.flow_demuxes.lock().await.is_empty()
+        wait_ready(&self.pool_ready, timeout, || async move {
+            !self.flow_demuxes.lock().await.is_empty()
+        })
+        .await
     }
 
     /// Number of DCs in the pool. Stable at [`tunnel_core::transport::
@@ -345,10 +352,192 @@ impl AgentTunnelPeer {
         // lives in one place. A peer that is KEPT (never closed) keeps its
         // flows: the cancel is tied to `close`, not to any loop exit.
         self.flow_canceller.cancel();
-        if let Err(e) = self.peer.peer_connection().close().await {
+        // #3716 — on a task of its own, as `AgentPeer::close`.
+        if let Err(e) = crate::peer_close::close(self.peer.peer_connection(), self.session_id).await
+        {
             debug!(session_id = %self.session_id, %e, "TunnelPeer close errored");
         }
         self.flow_demuxes.lock().await.clear();
+    }
+}
+
+/// #4891 — the wait behind [`AgentTunnelPeer::wait_pool_ready`], generic over
+/// the check of the pool (`is_open`) so a test can open the pool exactly
+/// between the check and the wait. `true` at once when `is_open` says so;
+/// else ONE wait for `ready`, at most `timeout` (`false` when it runs out),
+/// then `is_open` once more.
+async fn wait_ready<F, Fut>(
+    ready: &tokio::sync::Notify,
+    timeout: std::time::Duration,
+    mut is_open: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    // Created BEFORE the check, and that order is the fix. tokio delivers a
+    // `notify_waiters()` to every `Notified` created before it, polled or not,
+    // and to none created after it. The opener installs the demuxes, THEN
+    // notifies (the task `accept_offer` spawns), so either the check below
+    // sees them, or their notify comes after this line and wakes the wait.
+    // Created after the check, a pool that opened in between was never
+    // delivered: the wait ran its whole `timeout` and the flow was refused.
+    let notified = ready.notified();
+    tokio::pin!(notified);
+    if is_open().await {
+        return true;
+    }
+    let waited = tokio::time::timeout(timeout, notified.as_mut()).await;
+    if waited.is_err() {
+        return false;
+    }
+    // Woken, so the opener installed the demuxes before it notified. This
+    // check finds them gone only if the peer was closed since the wake-up:
+    // `close` clears them, and a closed pool is not ready.
+    is_open().await
+}
+
+/// #4891 — `wait_ready`'s order, in virtual time, where a wake-up the wait
+/// misses shows as its whole timeout passing at once. `Pool` stands in for the
+/// peer, and its first check can open it exactly as that check returns: the
+/// gap the opener task can land in on a live peer.
+#[cfg(test)]
+mod wait_ready_tests {
+    use super::wait_ready;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::Instant;
+
+    /// The acceptor's budget (`POOL_READY_WAIT`).
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// The pool as the wait sees it: whether the demuxes are installed, the
+    /// opener's `Notify`, and how many times it was checked.
+    struct Pool {
+        installed: AtomicBool,
+        ready: Notify,
+        checks: AtomicUsize,
+        /// The opener runs as the FIRST check returns: it installs the pool,
+        /// THEN notifies, as the task `accept_offer` spawns does.
+        opens_in_the_gap: bool,
+    }
+
+    impl Pool {
+        fn with(installed: bool, opens_in_the_gap: bool) -> Self {
+            Self {
+                installed: AtomicBool::new(installed),
+                ready: Notify::new(),
+                checks: AtomicUsize::new(0),
+                opens_in_the_gap,
+            }
+        }
+
+        /// Not open, and nothing opens it unless the test does.
+        fn not_open() -> Self {
+            Self::with(false, false)
+        }
+
+        fn already_open() -> Self {
+            Self::with(true, false)
+        }
+
+        /// Not open at the first check, and opened as that check returns.
+        fn opening_in_the_gap() -> Self {
+            Self::with(false, true)
+        }
+
+        /// One check, as `wait_pool_ready`'s read of `flow_demuxes`.
+        async fn is_open(&self) -> bool {
+            let installed = self.installed.load(Ordering::SeqCst);
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 0 && self.opens_in_the_gap {
+                self.installed.store(true, Ordering::SeqCst);
+                self.ready.notify_waiters();
+            }
+            installed
+        }
+
+        async fn wait(&self) -> bool {
+            wait_ready(&self.ready, WAIT, || self.is_open()).await
+        }
+
+        fn checks(&self) -> usize {
+            self.checks.load(Ordering::SeqCst)
+        }
+    }
+
+    /// #4891 — the pool opens between the check and the wait. Its wake-up
+    /// reaches the waiter at once. With the check before the `Notified` (the
+    /// order up to #4891) the wake-up was lost, and the wait gave up after
+    /// all of `WAIT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_opens_between_the_check_and_the_wait_wakes_the_waiter() {
+        let pool = Pool::opening_in_the_gap();
+        let started = Instant::now();
+        let ready = pool.wait().await;
+        let took = started.elapsed();
+        assert!(
+            ready,
+            "the pool opened between the check and the wait, and the waiter missed its \
+             wake-up: it gave up after {took:?}"
+        );
+        assert_eq!(took, Duration::ZERO, "woken at once, not at the timeout");
+        assert_eq!(
+            pool.checks(),
+            2,
+            "the check, then the one after the wake-up"
+        );
+    }
+
+    /// Pinned: an open pool is ready at once, on one check and no wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_pool_is_ready_at_once() {
+        let pool = Pool::already_open();
+        let started = Instant::now();
+        assert!(pool.wait().await, "an open pool is ready");
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait");
+        assert_eq!(pool.checks(), 1, "one check");
+    }
+
+    /// Pinned: a pool that never opens is given up after exactly the timeout,
+    /// with no check after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_never_opens_is_given_up_after_exactly_the_timeout() {
+        let pool = Pool::not_open();
+        let started = Instant::now();
+        assert!(!pool.wait().await, "a pool that never opens is not ready");
+        assert_eq!(started.elapsed(), WAIT, "the whole timeout, and no more");
+        assert_eq!(pool.checks(), 1, "no check after a timeout");
+    }
+
+    /// Pinned: after a wake-up the second check decides. The opener installs
+    /// the pool and notifies, then `close` clears it before the woken waiter
+    /// checks again: not ready, at the wake-up and not at the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_closed_after_its_wake_up_is_not_ready() {
+        const OPENS_AT: Duration = Duration::from_secs(1);
+        let pool = Pool::not_open();
+        let started = Instant::now();
+        let (ready, ()) = tokio::join!(pool.wait(), async {
+            tokio::time::sleep(OPENS_AT).await;
+            pool.installed.store(true, Ordering::SeqCst);
+            pool.ready.notify_waiters();
+            pool.installed.store(false, Ordering::SeqCst);
+        });
+        assert!(
+            !ready,
+            "woken, but the pool was closed before the second check"
+        );
+        assert_eq!(
+            started.elapsed(),
+            OPENS_AT,
+            "at the wake-up, not at the timeout"
+        );
+        assert_eq!(
+            pool.checks(),
+            2,
+            "the check, then the one after the wake-up"
+        );
     }
 }
 
@@ -381,7 +570,9 @@ mod tests {
         let session_id = ObjectId::new();
 
         // Build the offerer locally — same code path as the CLI.
-        let offerer = CoreTunnelPeer::new(vec![]).await.unwrap();
+        let offerer = CoreTunnelPeer::new_with(vec![], Gather::LoopbackOnly)
+            .await
+            .unwrap();
         let offer = offerer.create_offer().await.unwrap();
 
         // Outbound channel the answerer uses to trickle its local ICE
@@ -395,6 +586,7 @@ mod tests {
             vec![],
             outbound_tx.clone(),
             reap_tx,
+            Gather::LoopbackOnly,
         )
         .await
         .unwrap();
@@ -559,7 +751,9 @@ mod tests {
                     .build()
                     .expect("client runtime");
                 rt.block_on(async move {
-                    let offerer = CoreTunnelPeer::new(vec![]).await.expect("offerer");
+                    let offerer = CoreTunnelPeer::new_with(vec![], Gather::LoopbackOnly)
+                        .await
+                        .expect("offerer");
                     offerer.on_local_ice_candidate(move |c| {
                         let tx = to_agent.clone();
                         Box::pin(async move {
@@ -603,10 +797,16 @@ mod tests {
             let offer_sdp = offer_rx.await.expect("offer");
             let (outbound_tx, mut outbound_rx) = mpsc::channel::<ClientMsg>(64);
             let (reap_tx, mut reap_rx) = mpsc::channel::<TunnelReap>(reap::TUNNEL_REAP_CAP);
-            let (answerer, answer_sdp) =
-                AgentTunnelPeer::accept_offer(session_id, &offer_sdp, vec![], outbound_tx, reap_tx)
-                    .await
-                    .expect("accept_offer");
+            let (answerer, answer_sdp) = AgentTunnelPeer::accept_offer(
+                session_id,
+                &offer_sdp,
+                vec![],
+                outbound_tx,
+                reap_tx,
+                Gather::LoopbackOnly,
+            )
+            .await
+            .expect("accept_offer");
             answer_tx.send(answer_sdp).expect("answer to the client");
 
             // client → agent candidates, on the agent's runtime.
@@ -773,5 +973,873 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut flow).await;
         p.drain.abort();
         p.offerer.close().await;
+    }
+
+    /// FR-163 P2 — the exit's two webrtc-dc-v1 handlers end a flow at its own
+    /// end (what `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` fire through
+    /// `tunnel_core::live_flows`): the TCP flow's target socket closes, each
+    /// flow's in-band end marker closes its mailbox at the client's end, each
+    /// close reads `server_terminated` and each flow leaves the registry, while
+    /// a TCP flow of the same session goes on carrying bytes both ways.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on() {
+        use crate::tunnel::acceptor::{handle_forward_request, handle_udp_forward_request};
+        use crate::tunnel::acl::AgentForwardAcl;
+        use tokio::io::AsyncWriteExt;
+        use tunnel_core::forward::{FlowDemux, deframe_udp_datagram, send_udp_datagram_dc};
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let Pair {
+            session_id,
+            offerer,
+            answerer,
+            reap_rx: _reap_rx,
+            drain,
+        } = open_pair().await;
+        assert!(answerer.wait_pool_ready(POOL_READY).await, "pool ready");
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        let exit = Arc::new(answerer);
+        let mut client_demuxes = Vec::new();
+        for idx in 0..offerer.pool_size() {
+            client_demuxes.push(FlowDemux::install(offerer.dc(idx).unwrap(), None).await);
+        }
+        let wait = Duration::from_secs(5);
+        let tcp_dst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_dst.local_addr().unwrap().port();
+        let udp_dst = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_dst.local_addr().unwrap().port();
+
+        // TCP flows 1 (to be ended) and 2 (the session's other flow), as the
+        // arm registers and spawns them.
+        let mut tcp = Vec::new();
+        for flow_id in [1u32, 2] {
+            let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+            let live = live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Tcp,
+                "127.0.0.1",
+                tcp_port,
+            );
+            let handler = tokio::spawn({
+                let exit = Arc::clone(&exit);
+                async move {
+                    let acl = AgentForwardAcl {
+                        enabled: true,
+                        allowlist: vec![],
+                    };
+                    let timeout = Duration::from_secs(2);
+                    handle_forward_request(
+                        session_id,
+                        flow_id,
+                        "127.0.0.1",
+                        tcp_port,
+                        &acl,
+                        timeout,
+                        &exit,
+                        tx,
+                        live,
+                    )
+                    .await;
+                }
+            });
+            let (mut target, _) = tcp_dst.accept().await.unwrap();
+            let Some(ClientMsg::TcpForwardAccept { dc_index, .. }) = rx.recv().await else {
+                panic!("the exit accepts flow {flow_id}");
+            };
+            let (mut at_client, _) = client_demuxes[usize::from(dc_index)]
+                .register(flow_id)
+                .await;
+            // The control: the flow carries the target's bytes to the client.
+            target.write_all(b"x").await.unwrap();
+            let got = tokio::time::timeout(wait, at_client.recv())
+                .await
+                .expect("the target's byte reaches the client")
+                .expect("the client's mailbox is open");
+            assert_eq!(&got[..], b"x");
+            tcp.push((handler, rx, target, at_client, dc_index));
+        }
+
+        // UDP flow 3: a datagram each way.
+        let (tx, mut udp_rx) = mpsc::channel::<ClientMsg>(16);
+        let live = live_flows().register(
+            session_id,
+            3,
+            FlowSide::Exit,
+            ProtocolKind::Udp,
+            "127.0.0.1",
+            udp_port,
+        );
+        let udp_handler = tokio::spawn({
+            let exit = Arc::clone(&exit);
+            async move {
+                let acl = AgentForwardAcl {
+                    enabled: true,
+                    allowlist: vec![],
+                };
+                let timeout = Duration::from_secs(2);
+                handle_udp_forward_request(
+                    session_id,
+                    3,
+                    "127.0.0.1",
+                    udp_port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let Some(ClientMsg::UdpForwardAccept {
+            dc_index: udp_channel,
+            ..
+        }) = udp_rx.recv().await
+        else {
+            panic!("the exit accepts the UDP flow");
+        };
+        let (mut udp_at_client, _) = client_demuxes[usize::from(udp_channel)].register(3).await;
+        send_udp_datagram_dc(&offerer.dc(udp_channel).unwrap(), 3, b"q")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, from) = tokio::time::timeout(wait, udp_dst.recv_from(&mut buf))
+            .await
+            .expect("the client's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+        udp_dst.send_to(b"r", from).await.unwrap();
+        let framed = tokio::time::timeout(wait, udp_at_client.recv())
+            .await
+            .expect("the target's datagram reaches the client")
+            .expect("the client's mailbox is open");
+        assert_eq!(deframe_udp_datagram(&framed), Some(&b"r"[..]));
+
+        // The ends: TCP flow 1's and UDP flow 3's.
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        assert_eq!(live_flows().end(session_id, 3, ProtocolKind::Udp), 1);
+
+        let (ended, mut ended_rx, mut ended_target, mut ended_at_client, _) = tcp.remove(0);
+        let closed = tokio::time::timeout(wait, ended_rx.recv()).await.unwrap();
+        assert!(
+            matches!(
+                closed,
+                Some(ClientMsg::TcpClosed {
+                    flow_id: 1,
+                    reason: CloseReason::ServerTerminated,
+                    ..
+                })
+            ),
+            "{closed:?}"
+        );
+        let mut b = [0u8; 1];
+        let at_target = tokio::time::timeout(wait, ended_target.read(&mut b))
+            .await
+            .expect("the target hears the end");
+        assert!(matches!(at_target, Ok(0) | Err(_)), "{at_target:?}");
+        let at_client = tokio::time::timeout(wait, ended_at_client.recv())
+            .await
+            .expect("the end marker reaches the client");
+        assert!(
+            at_client.is_none(),
+            "the client's mailbox closes: {at_client:?}"
+        );
+        tokio::time::timeout(wait, ended).await.unwrap().unwrap();
+
+        let closed = tokio::time::timeout(wait, udp_rx.recv()).await.unwrap();
+        assert!(
+            matches!(
+                closed,
+                Some(ClientMsg::UdpClosed {
+                    flow_id: 3,
+                    reason: CloseReason::ServerTerminated,
+                    ..
+                })
+            ),
+            "{closed:?}"
+        );
+        let at_client = tokio::time::timeout(wait, udp_at_client.recv())
+            .await
+            .expect("the UDP flow's end marker reaches the client");
+        assert!(at_client.is_none(), "{at_client:?}");
+        tokio::time::timeout(wait, udp_handler)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(!live_flows().holds(session_id, 1), "flow 1 left");
+        assert!(!live_flows().holds(session_id, 3), "flow 3 left");
+        assert!(live_flows().holds(session_id, 2), "flow 2 is held");
+
+        // The session's other flow goes on, both ways.
+        let (other, _other_rx, mut target, mut at_client, channel) = tcp.remove(0);
+        assert!(!other.is_finished());
+        target.write_all(b"y").await.unwrap();
+        let got = tokio::time::timeout(wait, at_client.recv())
+            .await
+            .expect("the other flow carries the target's bytes")
+            .expect("its mailbox is open");
+        assert_eq!(&got[..], b"y");
+        offerer
+            .dc(channel)
+            .unwrap()
+            .send(&bytes::Bytes::from(tunnel_core::mux::encode(2, b"w")))
+            .await
+            .unwrap();
+        let mut got = [0u8; 1];
+        tokio::time::timeout(wait, target.read_exact(&mut got))
+            .await
+            .expect("the other flow carries the client's bytes")
+            .unwrap();
+        assert_eq!(&got, b"w");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, other).await;
+        drain.abort();
+        offerer.close().await;
+    }
+
+    /// A DC pair whose pools are open on both ends: the client (offerer), the
+    /// exit, the session and the ICE drain.
+    async fn open_pools() -> (
+        CoreTunnelPeer,
+        Arc<AgentTunnelPeer>,
+        ObjectId,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let Pair {
+            session_id,
+            offerer,
+            answerer,
+            reap_rx: _reap_rx,
+            drain,
+        } = open_pair().await;
+        assert!(answerer.wait_pool_ready(POOL_READY).await, "pool ready");
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        (offerer, Arc::new(answerer), session_id, drain)
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 TCP handler: a flow whose end came
+    /// before its request is refused at once and never dialed, while a flow of
+    /// the same session that is not ended is dialed once and carries bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed() {
+        use crate::tunnel::acceptor::handle_forward_request;
+        use crate::tunnel::acceptor::tests::{counting_target, is_ended_reject, open_acl};
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let (offerer, exit, session_id, drain) = open_pools().await;
+        let (port, mut connects) = counting_target().await;
+        let register = |flow_id| {
+            live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Tcp,
+                "127.0.0.1",
+                port,
+            )
+        };
+
+        let live = register(1);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+        let answered = handle_forward_request(
+            session_id,
+            1,
+            "127.0.0.1",
+            port,
+            &acl,
+            timeout,
+            &exit,
+            tx,
+            live,
+        );
+        tokio::time::timeout(wait, answered)
+            .await
+            .expect("the handler answers at once");
+        let answer = rx.recv().await;
+        assert!(is_ended_reject(&answer, 1), "{answer:?}");
+        assert!(rx.recv().await.is_none(), "and nothing else: no accept");
+
+        // The control: flow 2 is dialed and carries a byte to the target.
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let live = register(2);
+        let handler = tokio::spawn({
+            let exit = Arc::clone(&exit);
+            async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_forward_request(
+                    session_id,
+                    2,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let Some(ClientMsg::TcpForwardAccept { dc_index, .. }) =
+            tokio::time::timeout(wait, rx.recv()).await.unwrap()
+        else {
+            panic!("the exit accepts the control");
+        };
+        offerer
+            .dc(dc_index)
+            .unwrap()
+            .send(&bytes::Bytes::from(tunnel_core::mux::encode(2, b"c")))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(wait, connects.recv())
+            .await
+            .expect("the control's byte reaches the target");
+        assert_eq!(
+            first,
+            Some((1, b'c')),
+            "the control is the target's first connect: the ended flow was never dialed"
+        );
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, handler).await;
+        drain.abort();
+        offerer.close().await;
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 UDP handler: a flow whose end came
+    /// before its request is refused at once and never accepted, while a flow
+    /// of the same session that is not ended is accepted and carries a
+    /// datagram. A UDP dial sends nothing a target can count, so the refusal
+    /// and the control's datagram are what the cell reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted() {
+        use crate::tunnel::acceptor::handle_udp_forward_request;
+        use crate::tunnel::acceptor::tests::{is_ended_reject, open_acl};
+        use tunnel_core::forward::send_udp_datagram_dc;
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let (offerer, exit, session_id, drain) = open_pools().await;
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let register = |flow_id| {
+            live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Udp,
+                "127.0.0.1",
+                port,
+            )
+        };
+
+        let live = register(1);
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Udp), 1);
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+        let answered = handle_udp_forward_request(
+            session_id,
+            1,
+            "127.0.0.1",
+            port,
+            &acl,
+            timeout,
+            &exit,
+            tx,
+            live,
+        );
+        tokio::time::timeout(wait, answered)
+            .await
+            .expect("the handler answers at once");
+        let answer = rx.recv().await;
+        assert!(is_ended_reject(&answer, 1), "{answer:?}");
+        assert!(rx.recv().await.is_none(), "and nothing else: no accept");
+
+        // The control: flow 2 is accepted and its datagram reaches the target.
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(16);
+        let live = register(2);
+        let handler = tokio::spawn({
+            let exit = Arc::clone(&exit);
+            async move {
+                let (acl, timeout) = (open_acl(), Duration::from_secs(2));
+                handle_udp_forward_request(
+                    session_id,
+                    2,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    timeout,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            }
+        });
+        let Some(ClientMsg::UdpForwardAccept { dc_index, .. }) =
+            tokio::time::timeout(wait, rx.recv()).await.unwrap()
+        else {
+            panic!("the exit accepts the control");
+        };
+        send_udp_datagram_dc(&offerer.dc(dc_index).unwrap(), 2, b"q")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(wait, target.recv_from(&mut buf))
+            .await
+            .expect("the control's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, handler).await;
+        drain.abort();
+        offerer.close().await;
+    }
+
+    /// [`open_pair`] with the client's answer held: the exit has answered the
+    /// client's offer, so its pool task waits for its pool, and the pool
+    /// cannot open before [`open_held`] gives the client the answer and
+    /// bridges ICE both ways.
+    struct Held {
+        session_id: ObjectId,
+        offerer: CoreTunnelPeer,
+        exit: Arc<AgentTunnelPeer>,
+        answer_sdp: String,
+        outbound_rx: mpsc::Receiver<ClientMsg>,
+        _reap_rx: mpsc::Receiver<TunnelReap>,
+    }
+
+    async fn held_pair() -> Held {
+        let session_id = ObjectId::new();
+        let offerer = CoreTunnelPeer::new_with(vec![], Gather::LoopbackOnly)
+            .await
+            .unwrap();
+        let offer = offerer.create_offer().await.unwrap();
+        let (outbound_tx, outbound_rx) = mpsc::channel::<ClientMsg>(64);
+        let (reap_tx, reap_rx) = mpsc::channel::<TunnelReap>(reap::TUNNEL_REAP_CAP);
+        let (exit, answer_sdp) = AgentTunnelPeer::accept_offer(
+            session_id,
+            &offer.sdp,
+            vec![],
+            outbound_tx,
+            reap_tx,
+            Gather::LoopbackOnly,
+        )
+        .await
+        .unwrap();
+        Held {
+            session_id,
+            offerer,
+            exit: Arc::new(exit),
+            answer_sdp,
+            outbound_rx,
+            _reap_rx: reap_rx,
+        }
+    }
+
+    /// The client takes the held answer and ICE is bridged both ways, as in
+    /// [`open_pair`], so the pool opens. Returns the ICE drain.
+    async fn open_held(
+        offerer: &CoreTunnelPeer,
+        exit: &AgentTunnelPeer,
+        answer_sdp: &str,
+        mut outbound_rx: mpsc::Receiver<ClientMsg>,
+    ) -> tokio::task::JoinHandle<()> {
+        offerer.accept_answer(answer_sdp).await.unwrap();
+        let exit_pc = exit.peer.peer_connection();
+        offerer.on_local_ice_candidate(move |c| {
+            let pc = Arc::clone(&exit_pc);
+            Box::pin(async move {
+                if let Some(c) = c
+                    && let Ok(init) = c.to_json()
+                {
+                    let _ = pc.add_ice_candidate(init).await;
+                }
+            })
+        });
+        let offerer_pc = offerer.peer_connection();
+        tokio::spawn(async move {
+            while let Some(msg) = outbound_rx.recv().await {
+                if let ClientMsg::TunnelIce { candidate, .. } = msg
+                    && let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(candidate)
+                {
+                    let _ = offerer_pc.add_ice_candidate(init).await;
+                }
+            }
+        })
+    }
+
+    /// The dial timeout the two cells below give each handler. A dial that
+    /// fails or times out is answered within it.
+    const DIAL: Duration = Duration::from_secs(2);
+
+    /// What those cells wait past [`DIAL`] before they take a handler that has
+    /// not answered for one that has dialed: room for a slow runner to poll
+    /// the handler, not a bound of its own.
+    const DIAL_MARGIN: Duration = Duration::from_secs(1);
+
+    /// A handler a cell started: its flow, its task, and the channel it
+    /// answers on.
+    struct Started {
+        flow_id: u32,
+        task: tokio::task::JoinHandle<()>,
+        answers: mpsc::Receiver<ClientMsg>,
+    }
+
+    impl Started {
+        /// Fails the cell, with the answer when there is one, if the handler
+        /// has answered or returned; `when` names the step.
+        fn has_not_answered(&mut self, when: &str) {
+            match self.answers.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Ok(answer) => panic!("flow {} was answered {when}: {answer:?}", self.flow_id),
+                Err(TryRecvError::Disconnected) => panic!(
+                    "flow {}'s handler returned without an answer {when}",
+                    self.flow_id
+                ),
+            }
+            assert!(
+                !self.task.is_finished(),
+                "flow {}'s handler returned {when}",
+                self.flow_id
+            );
+        }
+    }
+
+    /// The exit's pool lock, taken by the test before it starts a handler.
+    /// While the pool is shut only `wait_pool_ready` takes this lock, so a
+    /// handler that has dialed queues on it, and cannot look at the pool
+    /// before the test lets go ([`waiting_for_the_pool`]).
+    async fn hold_the_pool(exit: &AgentTunnelPeer) -> tokio::sync::OwnedMutexGuard<Vec<FlowDemux>> {
+        Arc::clone(&exit.flow_demuxes).lock_owned().await
+    }
+
+    /// Returns once each of `flows`, started while the test held the exit's
+    /// pool lock (`held`), has dialed, looked at the pool, found it shut and
+    /// gone to wait for it to open. Returns the instant the test let go of
+    /// the lock: no handler's wait for the pool starts before it.
+    ///
+    /// First the test waits until [`DIAL`] and [`DIAL_MARGIN`] have passed
+    /// since the last handler started (`last_start`). A dial that fails or
+    /// times out is answered within [`DIAL`], so a handler that has neither
+    /// answered nor returned by then has dialed, and waits on the lock the
+    /// test holds. Then the test lets go and takes the lock again: tokio hands
+    /// it out in the order it was asked for, so the test has it back once each
+    /// handler queued on it has had it. The one time this leans on is
+    /// [`DIAL`], which the handler enforces, with [`DIAL_MARGIN`] of room; the
+    /// timeout on taking the lock back only bounds a hang.
+    async fn waiting_for_the_pool(
+        exit: &AgentTunnelPeer,
+        held: tokio::sync::OwnedMutexGuard<Vec<FlowDemux>>,
+        last_start: Instant,
+        mut flows: [&mut Started; 2],
+    ) -> Instant {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            last_start + DIAL + DIAL_MARGIN,
+        ))
+        .await;
+        for flow in flows.iter_mut() {
+            flow.has_not_answered("while the test held the pool's lock");
+        }
+        let let_go = Instant::now();
+        drop(held);
+        let again = tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&exit.flow_demuxes).lock_owned(),
+        )
+        .await
+        .expect("the test has the pool's lock back once each handler queued on it has had it");
+        assert!(again.is_empty(), "the pool is still shut");
+        drop(again);
+        for flow in flows.iter_mut() {
+            flow.has_not_answered("once it found the pool shut");
+        }
+        let_go
+    }
+
+    /// The target's next connection: the one `flow`'s dial makes. A dial that
+    /// does not reach the target fails the cell with what its handler
+    /// answered.
+    async fn dialed_by(
+        target: &tokio::net::TcpListener,
+        flow: &mut Started,
+    ) -> tokio::net::TcpStream {
+        match tokio::time::timeout(DIAL + DIAL_MARGIN, target.accept()).await {
+            Ok(Ok((conn, _))) => conn,
+            not => panic!(
+                "flow {}'s dial reaches the target: {not:?}; its handler's answer: {:?}",
+                flow.flow_id,
+                flow.answers.try_recv()
+            ),
+        }
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 TCP handler looks at the flow's end
+    /// again once its dial is done and its pool is open: a flow whose end
+    /// comes while the handler waits for the pool is refused when the pool
+    /// opens and never accepted, and the connection it dialed closes, while a
+    /// flow of the same session that is not ended is accepted when the pool
+    /// opens and carries a byte.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed() {
+        use crate::tunnel::acceptor::handle_forward_request;
+        use crate::tunnel::acceptor::tests::{is_ended_reject, open_acl};
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let Held {
+            session_id,
+            offerer,
+            exit,
+            answer_sdp,
+            outbound_rx,
+            _reap_rx,
+        } = held_pair().await;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let start = |flow_id: u32| {
+            let live = live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Tcp,
+                "127.0.0.1",
+                port,
+            );
+            let (tx, answers) = mpsc::channel::<ClientMsg>(16);
+            let exit = Arc::clone(&exit);
+            let task = tokio::spawn(async move {
+                let acl = open_acl();
+                handle_forward_request(
+                    session_id,
+                    flow_id,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    DIAL,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            });
+            Started {
+                flow_id,
+                task,
+                answers,
+            }
+        };
+
+        // The test holds the pool's lock from before either flow starts: each
+        // dials, then waits on that lock. Flow 1's connection is the target's
+        // first.
+        let held = hold_the_pool(&exit).await;
+        let mut ended = start(1);
+        let mut dialed = dialed_by(&target, &mut ended).await;
+        let mut control = start(2);
+        let last_start = Instant::now();
+        let mut control_conn = dialed_by(&target, &mut control).await;
+        let let_go =
+            waiting_for_the_pool(&exit, held, last_start, [&mut ended, &mut control]).await;
+
+        // Flow 1's end comes while both wait for the pool; then the pool opens.
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Tcp), 1);
+        ended.has_not_answered("before the pool opens");
+        let drain = open_held(&offerer, &exit, &answer_sdp, outbound_rx).await;
+
+        let answer = tokio::time::timeout(POOL_READY, ended.answers.recv())
+            .await
+            .expect("flow 1 is answered");
+        let spent = let_go.elapsed();
+        eprintln!(
+            "tcp cell: flow 1 was answered {} ms after the test let go of the pool's lock",
+            spent.as_millis()
+        );
+        assert!(
+            is_ended_reject(&answer, 1),
+            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}, {spent:?} after the test let go of the pool's lock"
+        );
+        let after = ended.answers.recv().await;
+        assert!(after.is_none(), "and nothing else, no accept: {after:?}");
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(wait, dialed.read(&mut byte))
+            .await
+            .expect("the target reads the end of flow 1's connection");
+        assert!(
+            matches!(closed, Ok(0) | Err(_)),
+            "flow 1's connection is closed: {closed:?}"
+        );
+        tokio::time::timeout(wait, ended.task)
+            .await
+            .expect("flow 1's handler returns")
+            .unwrap();
+
+        // The control: flow 2 is accepted once the pool opens and carries a
+        // byte to the target.
+        let dc_index = match tokio::time::timeout(POOL_READY, control.answers.recv())
+            .await
+            .expect("flow 2 is answered")
+        {
+            Some(ClientMsg::TcpForwardAccept { dc_index, .. }) => dc_index,
+            other => panic!("the exit accepts the control once the pool opens: {other:?}"),
+        };
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        offerer
+            .dc(dc_index)
+            .unwrap()
+            .send(&bytes::Bytes::from(tunnel_core::mux::encode(2, b"c")))
+            .await
+            .unwrap();
+        tokio::time::timeout(wait, control_conn.read_exact(&mut byte))
+            .await
+            .expect("the control carries the client's byte")
+            .unwrap();
+        assert_eq!(&byte, b"c");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, control.task).await;
+        drain.abort();
+        offerer.close().await;
+    }
+
+    /// FR-163 P2 — the exit's webrtc-dc-v1 UDP handler, as the TCP one: a flow
+    /// whose end comes while the handler waits for its pool is refused when
+    /// the pool opens and never accepted, while a flow of the same session
+    /// that is not ended is accepted when the pool opens and carries a
+    /// datagram. A UDP target reads no close, so the refusal and the absence
+    /// of an accept are what the cell reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted() {
+        use crate::tunnel::acceptor::handle_udp_forward_request;
+        use crate::tunnel::acceptor::tests::{is_ended_reject, open_acl};
+        use tunnel_core::forward::send_udp_datagram_dc;
+        use tunnel_core::live_flows::{FlowSide, live_flows};
+        use tunnel_core::policy::ProtocolKind;
+
+        let wait = Duration::from_secs(5);
+        let Held {
+            session_id,
+            offerer,
+            exit,
+            answer_sdp,
+            outbound_rx,
+            _reap_rx,
+        } = held_pair().await;
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let start = |flow_id: u32| {
+            let live = live_flows().register(
+                session_id,
+                flow_id,
+                FlowSide::Exit,
+                ProtocolKind::Udp,
+                "127.0.0.1",
+                port,
+            );
+            let (tx, answers) = mpsc::channel::<ClientMsg>(16);
+            let exit = Arc::clone(&exit);
+            let task = tokio::spawn(async move {
+                let acl = open_acl();
+                handle_udp_forward_request(
+                    session_id,
+                    flow_id,
+                    "127.0.0.1",
+                    port,
+                    &acl,
+                    DIAL,
+                    &exit,
+                    tx,
+                    live,
+                )
+                .await;
+            });
+            Started {
+                flow_id,
+                task,
+                answers,
+            }
+        };
+
+        // The test holds the pool's lock from before either flow starts: each
+        // dials, then waits on that lock.
+        let held = hold_the_pool(&exit).await;
+        let mut ended = start(1);
+        let mut control = start(2);
+        let last_start = Instant::now();
+        let let_go =
+            waiting_for_the_pool(&exit, held, last_start, [&mut ended, &mut control]).await;
+
+        // Flow 1's end comes while both wait for the pool; then the pool opens.
+        assert_eq!(live_flows().end(session_id, 1, ProtocolKind::Udp), 1);
+        ended.has_not_answered("before the pool opens");
+        let drain = open_held(&offerer, &exit, &answer_sdp, outbound_rx).await;
+
+        let answer = tokio::time::timeout(POOL_READY, ended.answers.recv())
+            .await
+            .expect("flow 1 is answered");
+        let spent = let_go.elapsed();
+        eprintln!(
+            "udp cell: flow 1 was answered {} ms after the test let go of the pool's lock",
+            spent.as_millis()
+        );
+        assert!(
+            is_ended_reject(&answer, 1),
+            "refused as ended once the pool is open, not as a pool that never opened: {answer:?}, {spent:?} after the test let go of the pool's lock"
+        );
+        let after = ended.answers.recv().await;
+        assert!(after.is_none(), "and nothing else, no accept: {after:?}");
+        tokio::time::timeout(wait, ended.task)
+            .await
+            .expect("flow 1's handler returns")
+            .unwrap();
+
+        // The control: flow 2 is accepted once the pool opens and its datagram
+        // reaches the target.
+        let dc_index = match tokio::time::timeout(POOL_READY, control.answers.recv())
+            .await
+            .expect("flow 2 is answered")
+        {
+            Some(ClientMsg::UdpForwardAccept { dc_index, .. }) => dc_index,
+            other => panic!("the exit accepts the control once the pool opens: {other:?}"),
+        };
+        tokio::time::timeout(POOL_READY, offerer.wait_pool_open())
+            .await
+            .expect("the client's pool opens")
+            .unwrap();
+        send_udp_datagram_dc(&offerer.dc(dc_index).unwrap(), 2, b"q")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(wait, target.recv_from(&mut buf))
+            .await
+            .expect("the control's datagram reaches the target")
+            .unwrap();
+        assert_eq!(&buf[..n], b"q");
+
+        exit.close().await;
+        let _ = tokio::time::timeout(wait, control.task).await;
+        drain.abort();
+        offerer.close().await;
     }
 }

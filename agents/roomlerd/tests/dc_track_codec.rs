@@ -23,8 +23,10 @@ use roomlerd::encode::EncoderPreference;
 use roomlerd::peer::{AgentPeer, rtp_track_codec, rtp_track_unanswerable};
 use roomlerd::rc_overlay::RcOverlay;
 use tokio::sync::mpsc;
+use tunnel_core::transport::webrtc_dc::{Gather, confine_to_loopback};
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::{MIME_TYPE_VP8, MediaEngine};
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::rtp_transceiver::rtp_codec::{
@@ -51,7 +53,14 @@ async fn vp8_only_offer() -> Result<String> {
         },
         RTPCodecType::Video,
     )?;
-    let api = APIBuilder::new().with_media_engine(engine).build();
+    // #4500, #4611 — the "browser" gathers on loopback only, with no mDNS
+    // socket.
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(engine)
+        .with_setting_engine(setting)
+        .build();
     let pc = api.new_peer_connection(RTCConfiguration::default()).await?;
     pc.add_transceiver_from_kind(
         RTPCodecType::Video,
@@ -94,6 +103,10 @@ async fn agent(track_codec: String) -> Result<(AgentPeer, mpsc::Receiver<ClientM
         // carrier observation never fires; a throwaway sender is the honest
         // value.
         mpsc::channel(1).0,
+        // FR-135 §7.1 — neither key set: every built-in default.
+        roomlerd::media_paths::MediaPaths::default(),
+        // #4611 — the session peer gathers on loopback, as the test's own does.
+        Gather::LoopbackOnly,
     )
     .await
     .context("AgentPeer::new")?;

@@ -516,13 +516,14 @@ fn write_script(key: &str, body: &str) -> Result<PathBuf> {
 /// deadline is launched. Either way the child is waited for, so a launch never
 /// leaves a zombie behind.
 fn run_launcher<S: AsRef<OsStr>>(program: &str, args: &[S]) -> Result<()> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {program}"))?;
+        .stderr(Stdio::piped());
+    // What it launches keeps its stdio and nothing else of the daemon's.
+    tunnel_core::child::inherit_only_stdio(&mut cmd);
+    let mut child = cmd.spawn().with_context(|| format!("starting {program}"))?;
     // Read stderr on its own thread: the first 4 KB go back over a channel, and
     // the rest is drained, so a chatty long-running program never blocks on a
     // full pipe. ⚠️ Never joined: a program that leaves a child of its own
@@ -593,7 +594,7 @@ impl WindowManager for MacWm {
         Coverage {
             sources: vec!["quartz"],
             unlisted: (!tcc::screen_recording_granted()).then(|| {
-                "window titles: this agent has no Screen Recording permission, so macOS names \
+                "window titles: roomlerd has no Screen Recording permission, so macOS names \
                  each window's app only (System Settings → Privacy & Security → Screen \
                  Recording)"
                     .to_string()
@@ -613,7 +614,7 @@ impl WindowManager for MacWm {
             super::parse_quartz_window_id(window_id).ok_or_else(|| anyhow!("invalid window id"))?;
         if !tcc::accessibility_trusted() {
             bail!(
-                "this agent has no Accessibility permission, and bringing another app's window \
+                "roomlerd has no Accessibility permission, and bringing another app's window \
                  forward needs it (System Settings → Privacy & Security → Accessibility)"
             );
         }

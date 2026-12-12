@@ -4,7 +4,7 @@ use bson::{Document, doc, oid::ObjectId};
 use mongodb::{Collection, Database};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::debug;
+use tracing::trace;
 
 #[derive(Debug, Error)]
 pub enum DaoError {
@@ -135,10 +135,28 @@ fn default_per_page() -> u64 {
 
 const MAX_PER_PAGE: u64 = 100;
 
+/// The page parameters a list is read with, kept within their range: `page`
+/// counts from 1, and `per_page` runs from 1 to [`MAX_PER_PAGE`].
+/// [`BaseDao::find_paginated`] reads them only through these, so every paged
+/// list gets the same range without a bound of its own in each route.
 impl PaginationParams {
-    /// Clamp per_page to MAX_PER_PAGE to prevent abuse
+    /// `page`, the first page at least.
+    pub fn clamped_page(&self) -> u64 {
+        self.page.max(1)
+    }
+
+    /// `per_page`, within `1..=MAX_PER_PAGE`.
     pub fn clamped_per_page(&self) -> u64 {
-        self.per_page.min(MAX_PER_PAGE)
+        self.per_page.clamp(1, MAX_PER_PAGE)
+    }
+
+    /// The rows before the page, `(page - 1) * per_page` over the kept
+    /// values, and at most the largest skip MongoDB takes: a page past the
+    /// last one reads empty.
+    fn skip(&self) -> u64 {
+        (self.clamped_page() - 1)
+            .saturating_mul(self.clamped_per_page())
+            .min(i64::MAX as u64)
     }
 }
 
@@ -176,25 +194,14 @@ where
             .ok_or(DaoError::NotFound)
     }
 
-    /// The row by id, in this tenant, **tombstone included**. For a collection
-    /// that soft-deletes (`deleted_at`) this is the ANY lookup: it answers for
-    /// a removed row exactly as for a live one, which is right for the readers
-    /// whose job is the tombstone (a revocation check that must say *why*, an
-    /// audit view of something since removed) and wrong for everything else —
-    /// a GET, a write, a session start want [`Self::find_live_by_id_in_tenant`].
-    /// Reaching for this one on a tombstoned collection is a decision; say why
-    /// at the call site.
-    pub async fn find_by_id_in_tenant(&self, tenant_id: ObjectId, id: ObjectId) -> DaoResult<T> {
-        self.collection
-            .find_one(doc! { "_id": id, "tenant_id": tenant_id })
-            .await?
-            .ok_or(DaoError::NotFound)
-    }
-
-    /// The row by id, in this tenant, and LIVE — `NotFound` for a tombstone,
-    /// the same answer a bogus or foreign id gets (#1821: the per-id view and
-    /// the listing disagreed, so a removed device was still readable and
-    /// writable by anyone holding its id).
+    /// The row by id, in this tenant, and LIVE: `NotFound` for a tombstone,
+    /// the same answer a bogus or foreign id gets. A removed thing answers
+    /// nothing by default (#3327). The per-id view used to be the ANY lookup,
+    /// so it disagreed with every listing, and each soft-deleting collection
+    /// was closed one DAO at a time: devices (#1821), tunnel clients, tunnel
+    /// policies and overlay ACL policies (#1829), chat files and messages
+    /// (#3327). A collection that never soft-deletes is unaffected: none of
+    /// its rows carries a date there.
     ///
     /// The predicate is `deleted_at: null`, which matches null OR absent: a
     /// row that never carried the field was never tombstoned, and this is the
@@ -205,13 +212,39 @@ where
     /// narrower and the only rows it drops are LIVE ones whose field is
     /// missing, i.e. it would 404 a live device on every per-device route. A
     /// tombstone always carries a `DateTime`, so neither spelling can match one.
-    pub async fn find_live_by_id_in_tenant(
+    ///
+    /// A reader whose job is the tombstone uses
+    /// [`Self::find_any_by_id_in_tenant`], from a named DAO method that says
+    /// why.
+    pub async fn find_by_id_in_tenant(&self, tenant_id: ObjectId, id: ObjectId) -> DaoResult<T> {
+        self.collection
+            .find_one(doc! { "_id": id, "tenant_id": tenant_id, "deleted_at": null })
+            .await?
+            .ok_or(DaoError::NotFound)
+    }
+
+    /// The row by id, in this tenant, **tombstone included**: the ANY lookup.
+    /// It answers for a removed row exactly as for a live one, which is right
+    /// for the readers whose job is the tombstone and wrong for everything
+    /// else: a refusal that must say *why* (a removed device is told it was
+    /// removed, so it stops instead of retrying), and an audit view of a
+    /// removed thing (removing it must not hide what it did). A GET, a write
+    /// and a session start want [`Self::find_by_id_in_tenant`].
+    ///
+    /// ⚠️ Listed under `disallowed-methods` in the root `clippy.toml`, so a
+    /// call fails the clippy gate. Call it only from a named DAO method (the
+    /// `find_any_in_tenant`s) that carries
+    /// `#[expect(clippy::disallowed_methods, reason = "…")]` and a doc comment
+    /// saying why it must see a tombstone. A route that reached through
+    /// `base` for this is how the External access routes reopened #1821
+    /// (#3322).
+    pub async fn find_any_by_id_in_tenant(
         &self,
         tenant_id: ObjectId,
         id: ObjectId,
     ) -> DaoResult<T> {
         self.collection
-            .find_one(doc! { "_id": id, "tenant_id": tenant_id, "deleted_at": null })
+            .find_one(doc! { "_id": id, "tenant_id": tenant_id })
             .await?
             .ok_or(DaoError::NotFound)
     }
@@ -246,17 +279,24 @@ where
         sort: Option<Document>,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<T>> {
+        let page = params.clamped_page();
         let per_page = params.clamped_per_page();
         let total = self.collection.count_documents(filter.clone()).await?;
-        let skip = (params.page - 1) * per_page;
 
-        let sort = sort.unwrap_or_else(|| doc! { "created_at": -1 });
+        // A paged list needs one stable order: rows that share every sort key
+        // but `_id` would otherwise come back in whatever order the server
+        // picks per page, so one row can land on two pages and another on
+        // none (#4215). A caller whose sort no index orders ends it with
+        // `_id` in its last key's direction; the default does the same. An
+        // index-ordered sort keeps its keys as they are, because `_id` past
+        // that index's keys turns the read into an in-memory sort.
+        let sort = sort.unwrap_or_else(|| doc! { "created_at": -1, "_id": -1 });
 
         let mut cursor = self
             .collection
             .find(filter)
             .sort(sort)
-            .skip(skip)
+            .skip(params.skip())
             .limit(per_page as i64)
             .await?;
 
@@ -266,18 +306,12 @@ where
             items.push(doc);
         }
 
-        let total_pages = if per_page > 0 {
-            total.div_ceil(per_page)
-        } else {
-            0
-        };
-
         Ok(PaginatedResult {
             items,
             total,
-            page: params.page,
+            page,
             per_page,
-            total_pages,
+            total_pages: total.div_ceil(per_page),
         })
     }
 
@@ -323,7 +357,9 @@ where
             .inserted_id
             .as_object_id()
             .expect("inserted_id should be ObjectId");
-        debug!(?id, "Inserted document");
+        // #4402 — TRACE: one line per insert, with no collection, was 13 % of
+        // the busier pod's log; the row itself is the record.
+        trace!(?id, "Inserted document");
         Ok(id)
     }
 
@@ -378,21 +414,29 @@ where
         Ok(result.modified_count)
     }
 
+    /// Tombstone a LIVE row: `false` when nothing live matched, a row already
+    /// removed included, whose first removal time then stays as it was.
     pub async fn soft_delete(&self, id: ObjectId) -> DaoResult<bool> {
         self.update_one(
-            doc! { "_id": id },
+            doc! { "_id": id, "deleted_at": null },
             doc! { "$set": { "deleted_at": bson::DateTime::now() } },
         )
         .await
     }
 
+    /// Tombstone a LIVE row of this tenant (#3327). `false` when nothing live
+    /// matched: a foreign or unknown id, or a row already removed, which keeps
+    /// its first removal time. A route resolves the row first and writes
+    /// second, so a second delete that passed its guard before the first one
+    /// landed matches nothing here. The chat routes answer 404 for `false`;
+    /// the recording route answers as it always has.
     pub async fn soft_delete_in_tenant(
         &self,
         tenant_id: ObjectId,
         id: ObjectId,
     ) -> DaoResult<bool> {
         self.update_one(
-            doc! { "_id": id, "tenant_id": tenant_id },
+            doc! { "_id": id, "tenant_id": tenant_id, "deleted_at": null },
             doc! { "$set": { "deleted_at": bson::DateTime::now() } },
         )
         .await
@@ -405,6 +449,23 @@ where
 
     pub async fn count(&self, filter: Document) -> DaoResult<u64> {
         Ok(self.collection.count_documents(filter).await?)
+    }
+
+    /// [`Self::new`], reading the primary whatever the connection string
+    /// prefers: a `readPreference` in it moves `db`'s default, and the
+    /// collection would inherit it. Its write and read concerns stay `db`'s.
+    /// For a reader that decides on what it reads and then writes on a
+    /// compare with it (`AgentDao::find_any_in_tenant_on_the_primary`).
+    pub fn on_the_primary(db: &Database, collection_name: &str) -> Self {
+        use mongodb::options::{CollectionOptions, ReadPreference, SelectionCriteria};
+        Self {
+            collection: db.collection_with_options(
+                collection_name,
+                CollectionOptions::builder()
+                    .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+                    .build(),
+            ),
+        }
     }
 }
 
@@ -507,5 +568,98 @@ index: email_verified_1 dup key: { email_verified: true }";
             "username"
         ));
         assert!(!duplicate_key_is_on("", "username"));
+    }
+}
+
+#[cfg(test)]
+mod page_range_tests {
+    use super::PaginationParams;
+
+    fn asked(page: u64, per_page: u64) -> PaginationParams {
+        PaginationParams {
+            page,
+            per_page,
+            before: None,
+        }
+    }
+
+    /// Each case is (page, per_page) as asked, then (page, per_page, skip)
+    /// as `find_paginated` reads them.
+    #[test]
+    fn page_parameters_are_kept_within_their_range() {
+        for ((page, per_page), kept) in [
+            ((1, 25), (1, 25, 0)),
+            ((3, 25), (3, 25, 50)),
+            ((4, 100), (4, 100, 300)),
+            ((0, 25), (1, 25, 0)),
+            ((1, 0), (1, 1, 0)),
+            ((0, 0), (1, 1, 0)),
+            ((2, 1000), (2, 100, 100)),
+            ((0, 1000), (1, 100, 0)),
+            // A page far past the last one reads empty.
+            ((u64::MAX, 100), (u64::MAX, 100, i64::MAX as u64)),
+        ] {
+            let p = asked(page, per_page);
+            assert_eq!(
+                (p.clamped_page(), p.clamped_per_page(), p.skip()),
+                kept,
+                "asked page={page} per_page={per_page}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_is_the_first_page_of_25() {
+        let p = PaginationParams::default();
+        assert_eq!(
+            (p.clamped_page(), p.clamped_per_page(), p.skip()),
+            (1, 25, 0)
+        );
+    }
+}
+
+/// FR-163 P2 — which preference a read chooses its server by, for the unit
+/// cells of the reads that go to the primary ([`BaseDao::on_the_primary`]).
+#[cfg(test)]
+pub(crate) mod read_probe {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use mongodb::{
+        Client, Database, ServerInfo,
+        options::{ClientOptions, SelectionCriteria, ServerAddress},
+    };
+
+    /// A database whose client prefers, as a connection string's
+    /// `readPreference` would, a predicate that counts every server it is
+    /// asked about: a read that keeps the database's preference asks it, and
+    /// a read on the primary never does. The driver connects lazily, and on a
+    /// direct connection it asks the predicate about its one server before it
+    /// has reached it, so no server is needed. Every read fails after 100 ms
+    /// of server selection, by when the count is taken.
+    pub(crate) fn database(name: &str) -> (Database, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let options = ClientOptions::builder()
+            .hosts(vec![ServerAddress::parse("127.0.0.1:9").unwrap()])
+            .direct_connection(true)
+            .server_selection_timeout(Duration::from_millis(100))
+            .selection_criteria(SelectionCriteria::Predicate(Arc::new(
+                move |_: &ServerInfo| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    false
+                },
+            )))
+            .build();
+        let client = Client::with_options(options).unwrap();
+        (client.database(name), asked)
+    }
+
+    /// How many times the database's preference was asked about a server.
+    pub(crate) fn asked(count: &AtomicUsize) -> usize {
+        count.load(Ordering::SeqCst)
     }
 }

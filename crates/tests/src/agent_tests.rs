@@ -10,6 +10,7 @@ use crate::fixtures::test_app::TestApp;
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// Spawn the agent signaling loop with test-friendly defaults for the
 /// LocalAPI / consent handles `signaling::run` gained in the Unification
@@ -17,7 +18,7 @@ use std::time::Duration;
 /// (`ConsentBroker`) work. Centralises the 6-arg call so the tests below
 /// don't each have to fabricate those handles. `AutoGrant` consent + a
 /// per-agent temp sentinel dir keep it side-effect-light.
-fn spawn_agent_signaling(
+pub(crate) fn spawn_agent_signaling(
     cfg: AgentConfig,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -33,7 +34,7 @@ fn spawn_agent_signaling(
 /// Multi-org P1 — like [`spawn_agent_signaling`] but with an explicit
 /// [`signaling::OrgCtx`], so a test can drive a SECONDARY enrollment's loop
 /// exactly the way `run_cmd`'s org supervisors do.
-fn spawn_agent_signaling_as(
+pub(crate) fn spawn_agent_signaling_as(
     ctx: signaling::OrgCtx,
     cfg: AgentConfig,
     stop_rx: tokio::sync::watch::Receiver<bool>,
@@ -74,20 +75,29 @@ async fn run_agent_signaling_on(
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Value type (OverlayView) is inferred from `run`'s Sender param, so
-    // the tests crate needs no direct tunnel-core dep. Keep `_view_rx`
-    // alive for the lifetime of `run` so its sends don't fail.
+    // Value type (OverlayView) is inferred from `run`'s Sender param. Keep
+    // `_view_rx` alive for the lifetime of `run` so its sends don't fail.
     let (view_tx, _view_rx) = tokio::sync::watch::channel(Default::default());
     let broker = roomlerd::consent::ConsentBroker::new(
         roomlerd::consent::Mode::AutoGrant,
         std::env::temp_dir().join(format!("roomler-test-consent-{}", cfg.agent_id)),
     )
     .expect("consent broker init");
-    // Read before `cfg` is moved into the call below.
-    let exec_enabled = cfg.exec_enabled;
-    let remote_config_enabled = cfg.remote_config_enabled;
+    // Remote config: built before `cfg` is moved into the call below. The live
+    // `exec_enabled` must be SEEDED from the config this agent was handed, and
+    // the keys it started on recorded (FR-132 P1c), which is exactly what
+    // `main.rs` does. See agent_exec_tests for the failure hardcoding `false`
+    // produced.
+    let remote_cfg = roomlerd::remote_config::RemoteConfigServices::new(
+        config_path.unwrap_or_else(|| std::path::PathBuf::from("unused-in-tests.toml")),
+        std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        cfg.exec_enabled,
+        cfg.remote_config_enabled,
+    )
+    .running_on(&cfg);
     signaling::run(
-        ctx,
+        // #4611 — every session peer this loop builds gathers on loopback.
+        ctx.with_rc_gather(Gather::LoopbackOnly),
         // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
         // stub but the real production value on every platform except a
         // macOS daemon supervising a worker, or the worker it supervises.
@@ -101,17 +111,11 @@ async fn run_agent_signaling_on(
         // an empty slot is the correct value, not a stub.
         Default::default(),
         broker,
-        roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
-        // Remote config: tests never PUSH one, but the live `exec_enabled`
-        // must still be SEEDED from the config this agent was handed —
-        // which is exactly what `main.rs` does. See agent_exec_tests for
-        // the failure hardcoding `false` produced.
-        roomlerd::remote_config::RemoteConfigServices::new(
-            config_path.unwrap_or_else(|| std::path::PathBuf::from("unused-in-tests.toml")),
-            std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            exec_enabled,
-            remote_config_enabled,
+        roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+            "test".into(),
+            Gather::LoopbackOnly,
         ),
+        remote_cfg,
         // FR-27 — the live remote-control session registry. Tests never
         // read it back, but the signalling loop registers into it, so a
         // fresh one per harness is the honest value (not a shared global
@@ -150,6 +154,10 @@ pub(crate) async fn enrol_via_agent_lib(
         machine_id,
         machine_name,
         install: None,
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
     .expect("agent enrollment")
@@ -226,7 +234,7 @@ async fn agent_library_connects_and_goes_online() {
 }
 
 /// Poll one tenant's agent row for `is_online`.
-async fn agent_is_online(
+pub(crate) async fn agent_is_online(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     agent_id: &str,
@@ -518,6 +526,10 @@ async fn agent_library_rejects_bogus_enrollment_token() {
         machine_id: "mach-bogus",
         machine_name: "bogus",
         install: None,
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
     .expect_err("bogus token must fail");
@@ -547,8 +559,10 @@ async fn agent_answers_sdp_offer_with_real_webrtc_peer() {
     // offer and produced an answer the browser side would apply).
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use tunnel_core::transport::webrtc_dc::confine_to_loopback;
     use webrtc::api::APIBuilder;
     use webrtc::api::media_engine::MediaEngine;
+    use webrtc::api::setting_engine::SettingEngine;
     use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -583,7 +597,13 @@ async fn agent_answers_sdp_offer_with_real_webrtc_peer() {
     // Build a browser-side PC and a data channel (so the offer has media).
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    let api = APIBuilder::new().with_media_engine(me).build();
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket.
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(me)
+        .with_setting_engine(setting)
+        .build();
     let browser_pc = api
         .new_peer_connection(RTCConfiguration::default())
         .await
@@ -955,6 +975,7 @@ async fn join_org_pushes_a_live_device_into_a_second_organization() {
     roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
         config_path: cfg_path.clone(),
         write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        gate: roomlerd::one_row::write::Gate::off(),
         spawn_org: Box::new(move |org| {
             let base = roomlerd::config::load(&spawn_path).expect("reload");
             spawn_agent_signaling_as(
@@ -1528,6 +1549,70 @@ impl ConnectedDevice {
     }
 }
 
+/// FR-132 P1c — a reconnect does not make a waiting device read as converged.
+/// The save reaches the connected device, which writes the key and waits on a
+/// restart. Then the socket drops, as in a pod roll, and the connect path
+/// delivers the same document to the same process. The file already matches,
+/// and that used to answer `noop`, so the row read `applied` while the daemon
+/// still ran the old value. Nothing here restarts the daemon, so the row must
+/// stay on `needs_restart`, until a save puts the file back on what it runs.
+#[tokio::test]
+async fn a_reconnect_leaves_a_waiting_device_on_needs_restart() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rcfgwait").await;
+    let device = ConnectedDevice::on(&app, &seeded, "rcfgwait", true).await;
+
+    let row = device
+        .save(&app, &seeded, json!({ "zero_copy_deny": "hevc_qsv:gpu" }))
+        .await;
+    assert_eq!(
+        row["remote_config"]["state"].as_str(),
+        Some("needs_restart"),
+        "{row}"
+    );
+    let delivered = row["remote_config"]["report"]["reported_at"].clone();
+    let written = std::fs::read(&device.path).unwrap();
+
+    app.state.fleet().rc_hub.cancel_all_agents();
+    let mut row = Value::Null;
+    for _ in 0..200 {
+        row = agent_row(&app, &seeded, &device.cfg.agent_id).await;
+        if row["remote_config"]["report"]["reported_at"] != delivered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let rc = &row["remote_config"];
+    assert_ne!(
+        rc["report"]["reported_at"], delivered,
+        "the device never reported again: did it reconnect? {rc}"
+    );
+    assert_eq!(rc["report"]["needs_restart"], json!(["zero_copy_deny"]));
+    assert_eq!(rc["state"].as_str(), Some("needs_restart"), "{rc}");
+    assert_eq!(
+        std::fs::read(&device.path).unwrap(),
+        written,
+        "and a reconnect writes nothing"
+    );
+
+    // A blank clears the key, which is the value this process started on, so
+    // the file changes and nothing is left to restart for.
+    let row = device
+        .save(&app, &seeded, json!({ "zero_copy_deny": "" }))
+        .await;
+    let rc = &row["remote_config"];
+    assert_eq!(rc["report"]["outcome"].as_str(), Some("applied"), "{rc}");
+    assert_eq!(rc["report"]["needs_restart"], json!([]), "{rc}");
+    assert_eq!(rc["state"].as_str(), Some("applied"), "{rc}");
+    assert_eq!(
+        roomlerd::config::load(&device.path).unwrap().zero_copy_deny,
+        None,
+        "the file is back on what the daemon runs"
+    );
+
+    device.stop().await;
+}
+
 /// FR-132 P1b — a saved config reaches a device that is already connected.
 /// On 2026-10-31 a deny pushed to an online laptop sat undelivered for 71
 /// minutes, because the connect path was the only one that sent it, and a kill
@@ -1641,4 +1726,151 @@ async fn a_connected_device_that_has_not_opted_in_refuses_a_save() {
     );
 
     device.stop().await;
+}
+
+/// A server whose per-address rate limit is out of the way: the #4254 tests
+/// below send more requests than the default burst, and a 429 would read as
+/// an answer.
+async fn spawn_unlimited() -> TestApp {
+    TestApp::spawn_with_settings(|s| {
+        s.app.rate_limit_per_sec = 1_000;
+        s.app.rate_limit_burst = 10_000;
+    })
+    .await
+}
+
+/// #4254 — the device writes decide `MANAGE_AGENTS` before they read their
+/// body at all: the update of a device, the update pushes to one device and
+/// to the org's devices, and the join of a device to a second org, whose
+/// first gate is the path's org. A member without the bit gets the one 403
+/// `forbidden` for a body that does not even parse, the answer a body the
+/// route reads gets, and someone outside the org the one `not_a_member`,
+/// whatever the device id is. While they took `Json<T>` as an extractor,
+/// axum answered such a body before the handler ran, with a 400, 415 or 422
+/// decided by the body alone, and an id that is not one was a 400 before the
+/// gate.
+#[tokio::test]
+async fn the_device_writes_decide_manage_agents_before_a_body_that_does_not_parse() {
+    use crate::tunnel_policy_permission_tests::{
+        Gate, GatedWrite, assert_no_problems, gate_problems,
+    };
+
+    let app = spawn_unlimited().await;
+    let seeded = app.seed_tenant("dev-unparsed").await;
+    let other = app.seed_tenant("dev-unparsed-b").await;
+    let org = format!("/api/tenant/{}/agent", seeded.tenant_id);
+    let fresh = bson::oid::ObjectId::new().to_hex();
+    let mut writes = Vec::new();
+    for device in [fresh.as_str(), "not-an-id"] {
+        writes.push(GatedWrite {
+            method: "PUT",
+            path: format!("{org}/{device}"),
+            reads: json!({ "name": "renamed" }),
+            refused_field: r#"{"name": 7}"#,
+        });
+        writes.push(GatedWrite {
+            method: "POST",
+            path: format!("{org}/{device}/update"),
+            reads: json!({}),
+            refused_field: r#"{"force": "x"}"#,
+        });
+        writes.push(GatedWrite {
+            method: "POST",
+            path: format!("{org}/{device}/join-org"),
+            reads: json!({ "target_tenant_id": other.tenant_id }),
+            refused_field: r#"{"target_tenant_id": 7}"#,
+        });
+    }
+    writes.push(GatedWrite {
+        method: "POST",
+        path: format!("{org}/update"),
+        reads: json!({}),
+        refused_field: r#"{"agent_ids": 7}"#,
+    });
+
+    let mut wrong = Vec::new();
+    for (who, token, gate) in [
+        (
+            "a member without the bit",
+            &seeded.member.access_token,
+            Gate::Bit("MANAGE_AGENTS"),
+        ),
+        (
+            "another org's owner",
+            &other.admin.access_token,
+            Gate::NotAMember,
+        ),
+    ] {
+        for write in &writes {
+            wrong.extend(gate_problems(&app, who, token, gate, write).await);
+        }
+    }
+    assert_no_problems("answered before the bit", &wrong);
+}
+
+/// #4254's control. The org's owner is answered a device write that does not
+/// parse exactly as axum's `Json` extractor answers it, the status and the
+/// plain-text words, whatever the device id is: the body is read before the
+/// id, as the extractor read it before the handler ran. On the join the
+/// path's org lets the owner through, and the body is read before the org it
+/// names is asked about.
+#[tokio::test]
+async fn a_holder_is_answered_a_device_write_that_does_not_parse_as_the_json_extractor_answers_it()
+{
+    use crate::tunnel_policy_permission_tests::{assert_no_problems, holder_problems};
+    use roomler_ai_mod_fleet::agent::{
+        BulkTriggerUpdateRequest, TriggerUpdateRequest, UpdateAgentRequest,
+    };
+    use roomler_ai_mod_fleet::agent_org::JoinOrgRequest;
+
+    let app = spawn_unlimited().await;
+    let seeded = app.seed_tenant("dev-unparsed-holder").await;
+    let owner = &seeded.admin.access_token;
+    let org = format!("/api/tenant/{}/agent", seeded.tenant_id);
+    let fresh = bson::oid::ObjectId::new().to_hex();
+
+    let mut wrong = Vec::new();
+    for device in [fresh.as_str(), "not-an-id"] {
+        wrong.extend(
+            holder_problems::<UpdateAgentRequest>(
+                &app,
+                owner,
+                "PUT",
+                &format!("{org}/{device}"),
+                r#"{"name": 7}"#,
+            )
+            .await,
+        );
+        wrong.extend(
+            holder_problems::<TriggerUpdateRequest>(
+                &app,
+                owner,
+                "POST",
+                &format!("{org}/{device}/update"),
+                r#"{"force": "x"}"#,
+            )
+            .await,
+        );
+        wrong.extend(
+            holder_problems::<JoinOrgRequest>(
+                &app,
+                owner,
+                "POST",
+                &format!("{org}/{device}/join-org"),
+                r#"{"target_tenant_id": 7}"#,
+            )
+            .await,
+        );
+    }
+    wrong.extend(
+        holder_problems::<BulkTriggerUpdateRequest>(
+            &app,
+            owner,
+            "POST",
+            &format!("{org}/update"),
+            r#"{"agent_ids": 7}"#,
+        )
+        .await,
+    );
+    assert_no_problems("the org's owner", &wrong);
 }

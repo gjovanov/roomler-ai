@@ -1,16 +1,36 @@
 # FR-22: Time-to-first-frame — connecting sometimes takes 10–15 s
 
-Status: **parts 1 + 3 + 3b + 4 shipped (part 4 live since `hosted-20260925-d5a7a3d`); ROOT CAUSE
+Status: **CLOSED 2026-12-07, every box ticked.** How it got there: **parts 1 + 3 + 3b + 4 shipped (part 4 live since `hosted-20260925-d5a7a3d`); ROOT CAUSE
 TRACED 2026-10-06 (prod `0.4.116`) — the 10–15 s connect is the agent's control WebSocket going
 half-open after a host network-path change, so the ladder's retry request sits undelivered until
 the far end resets the socket 11–16 s later (AC5 `[x]`, two instances traced browser ↔ server ↔
-agent). AC4's paint-inclusive number now exists (foreground first-attempt p50 1.45 s, n 232) but
-the criterion's "unchanged" has no pre-#821 baseline — the operator's call (AC4 `[~]`). Part 5
-(kill the half-open WS within seconds of a network change) is PROPOSED, not built. The FR does not
-close until AC4 is decided.** Tracking issue: `FR-22` (#819). Reader-facing doc:
-`docs/remote-control.md` §12.1.
+agent). AC4 is met as re-worded on 2026-11-28 by the operator's ruling, option (b): the foreground
+first-attempt paint-inclusive p50 sits inside the healthy band (1.45 s, n 232; AC4 `[x]`). Part 5
+(after a network change a replacement control socket takes over, so a half-open one is not waited
+for) is DECIDED the same day: it gets built, in phases, shadow first (§ Part 5). Its first phase,
+P5-0, is built, unit-locked and read on a host (a connection's end no longer waits for its
+tunnel peers' closes: the next dial comes 1.0 s after the end on 0.4.241, where 0.4.240 took
+6.0 s; lab, 2026-11-29). The hand-over, P5b, is built and unit-locked
+(2026-11-29), and by the operator's ruling of 2026-12-01 (option (a)) it is judged by a lab
+read with a released agent and by P5a's 7-day read. The lab read is green: on `0.4.242`
+(2026-12-02) red at `shadow` and green at `act` four times out of four, and again on `0.4.243`
+(2026-12-03) with FR-162's socket budget at `act`. P5a's 7-day read, taken on 2026-12-06, holds
+800 records, 12 hand-overs, 0 wrong and 0 holds, and every host class is still `THIN`. By the
+operator's ruling of 2026-12-07, option (a) (§ Open decisions), that meets P5a's box by its own
+rule, and with it P5b's last clause, so both are ticked. No class is offered the hand-over by
+default, so P5c is not taken, and the hand-over stays a device's own choice by its key. Part 6,
+the path wake (after a dial with no HTTP answer, the control socket's reconnect wait ends once
+another socket of the daemon has reached the server), is on master since 2026-12-01 (#4752,
+`9a253a47b`) and runs on the corporate laptops since agent `0.4.243` reached them on
+2026-12-02. Their first day held no return it could wake. The reads of 2026-12-04 found 5
+returns on 2 laptops (4 on `0.4.243`, 1 on `0.4.244`), each woken loop's hello 0.80 to 1.45 s
+after the relay socket's (16.6 to 31.0 s before Part 6), so Part 6's box is ticked. Every box is
+ticked, and the FR is done (2026-12-07).** Tracking issue: `FR-22` (#819). Reader-facing doc:
+`docs/remote-control.md` §12.1, the hand-over in §12.1.8, the path wake in `docs/real-time.md`.
 UX rather than picture quality — but it is the first thing every session is judged on,
 and the quality work is invisible to someone still looking at a blank stage.
+
+**Anchors:** master `b4b103eda` (closed 2026-12-07): this spec is the record of the work, and its line anchors read at that commit.
 
 ## Report
 
@@ -153,7 +173,14 @@ leaves a warning with no ending.
       Arithmetic locked by a unit test: 4 s bound + 250 ms ladder + ~3 s normal connect.
       ⚠️ Holds for a stall in `requesting`; a stall in `negotiating` still costs 15 s by
       design, because that bound is guarding ICE.
-- [~] The healthy path is not slowed: p50 TTFF unchanged within noise. **Signalling half
+- [x] The healthy path is not slowed: **the foreground, first-attempt, paint-inclusive p50 sits
+      inside the healthy band the agent-side measurement predicts (≤ ~5 s).** ⚠️ **Re-worded
+      2026-11-28 by the operator's ruling, option (b) of § Open decisions.** As first written
+      ("p50 TTFF unchanged within noise") the paint half had no possible baseline, because
+      browser timing did not exist before #821. Ticked from part 4's read of 2026-10-06 on prod
+      `0.4.116`: **n = 232, p50 1 453 ms, p90 2 505 ms** (§ Field-verification 2026-10-06). Part
+      5's reads take the number again on the build of their day, and a p50 outside the band
+      reopens this box. The record under the first wording follows. **Signalling half
       met; paint-inclusive half unproven.** Field-verified 2026-09-25 on prod `0.4.101`
       (§ Field-verification): the server-observed signalling band — consent EXCLUDED,
       `consent_prompted`→`session_started`, mined from `remote_audit` (90 d) — shows **no
@@ -180,7 +207,8 @@ leaves a warning with no ending.
       under Open decisions. **2026-10-06, the number exists** (§ Field-verification 2026-10-06):
       foreground (`hidden:false`), first-attempt, no-drop `first_frame` records in the 7 d window —
       **n = 232, p50 1 453 ms, p90 2 505 ms, max 12 820 ms** — deep inside option (b)'s "≤ ~5 s".
-      Still `[~]`: measuring it was agent work; which number the criterion means is not.
+      Still `[~]` on that day: measuring it was agent work; which number the criterion means was
+      not. **2026-11-28: the operator ruled (b), and the box is ticked as re-worded above.**
 - [x] The stall's ROOT CAUSE is identified from the new instrumentation and recorded here.
       **Identified from the part-4 records and traced end to end on two instances, 2026-10-06
       (§ Field-verification 2026-10-06):** the persisted browser marks named the phase
@@ -228,10 +256,87 @@ leaves a warning with no ending.
       carrying the docs has merged, not before. **Merged 2026-09-25 as `53dd3be24` (#1658)** and
       checked on master: §12.1 is at `docs/remote-control.md:748` with 2 mermaid diagrams, and
       the `docs/README.md` remote-control row names it.
+- [x] **Part 5, a connection's end is not held by a peer's close (P5-0).** A control connection
+      that ends does not wait for its tunnel peers' closes before the next one starts. The closes
+      run on tasks of their own: all at once, or one after the other before a sleep. A shutdown
+      and a goodbye still wait, for all of them together, because the process may end next. On a
+      host whose tunnel peer takes its whole close budget, the next
+      `connecting` line follows the end by the ladder's own wait and no more. Unit-locked
+      (2026-11-28, `docs/tunnels.md`), and read on 2026-11-29 on a lab guest with a webrtc-dc
+      tunnel up, on the released 0.4.241: the dial follows the end by 1.0 s in four runs of
+      four, where 0.4.240 took 6.0 s in three of three
+      ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7261490802)).
+- [x] **Part 5, shadow (P5a).** On a MAJOR network change an agent dials the replacement, closes
+      it unused, and records `T`, what the old socket then did, and whether the rule of § Part 5
+      would have handed over. A host class is judged once its records hold at least 20 changes
+      where it would have handed over and one full working day (with fewer, and none of them
+      wrong, the read says `THIN`, which is no verdict): of those changes, **at most 1 in 20**
+      had an old socket that answered later, and no control loop would have handed over more
+      than 3 times in any 10 minutes. The read is taken again at 7 days, which is as long as the
+      records are kept. A class that is still `THIN` then is named as not read, and the
+      hand-over is not offered to it by default (P5c). A device in several orgs runs one loop per org, and each
+      races on its own, so the count is a loop's (2026-11-28, before any record existed: one
+      change on a device in four orgs is four hand-overs). The read is
+      `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9), which also says
+      what it takes a host class to be and where a record's own limits leave the bar weak.
+      *(The 7-day read, 2026-12-06: 800 records over the 7 days from 2026-11-29 17:00Z, with 12
+      hand-overs, 0 wrong and 0 holds. 8 of the 12 are P5b's two lab guests. The fleet's 4 are 3
+      on Windows and 1 on macOS, and Linux has none outside the lab. Every class is still `THIN`,
+      so each is named as not read and the hand-over is offered to none of them by default.
+      Met 2026-12-07 by the operator's ruling, option (a): that is this box's own rule for a
+      class still `THIN` at 7 days (§ Open decisions).)*
+- [x] **Part 5, the hand-over (P5b).** On a lab guest whose default route moves to a second path
+      that carries a new socket while the old one is silent, with the released agent against
+      production's server at `act`: RED first with the device's key at `shadow` (the control
+      socket's next hello comes about 21 s after the daemon saw the change), then GREEN with the
+      key at `act` over two moves and two returns: the replacement's hello comes **under 3 s**
+      after the daemon saw the change, each change's record reads a hand-over that acted and was
+      not wrong, and no hold starts. And the box above (P5a) is met at its 7-day read. What a
+      corporate laptop gains is Part 6's box to show. *(Re-worded 2026-12-01 on the operator's
+      ruling, option (a) of the open decision below. As first written the box wanted, on a
+      corporate laptop whose default route moves: the after-drop reconnect's
+      `session_created → ready` from the part-4 records (`hidden:false`) at 11–16 s with the key
+      at `shadow` and under 3 s at `act`, a live session that kept its own connection through the
+      change still live after it, and over at least 20 MAJOR changes on that host, with a night's
+      idle and a resume after sleep among them, wrong hand-overs that never reach the hold.)*
+      *(The lab half is read: on `0.4.242` on 2026-12-02, red at `shadow` and green at `act` four
+      times out of four, and on `0.4.243` on 2026-12-03 with FR-162's socket budget at `act`, green
+      twice. The field log has both. P5a's 7-day read was taken on 2026-12-06 with every class
+      still `THIN`, and the operator ruled on 2026-12-07, option (a), that it meets P5a's box, so
+      the last clause holds and the box is met.)*
+- [x] **Part 5, docs.** `docs/remote-control.md` says how a control socket is replaced after a
+      network change: the race, its diagram, the config key, the shadow record's fields and the
+      hold, in house style with `file:line` anchors, and `docs/README.md`'s row names it.
+      *(Read on master on 2026-11-30: `docs/remote-control.md` §12.1.8, the record's full field
+      list in `docs/real-time.md` "The control socket at a network change", and the
+      `docs/README.md` row for `remote-control.md`, which names §12.1.8.)*
+- [x] **Part 6, the path wake (P6).** The read ahead of the change is the one of 2026-12-01 on
+      0.4.241 (§ Field log): on corporate laptops whose path to the server returned with no MAJOR
+      change, the control socket's hello followed the relay socket's by 16.6, 26.1 and 31.0 s.
+      With P6 on the same host class, over at least 5 such returns from at least 2 hosts, read
+      from each daemon's own log: the hello follows the relay socket's by **under 3 s** wherever
+      the loop's last dial began 10 s or more ahead of it, and by under 12 s otherwise; each such
+      return carries the `(FR-22 P6)` line; and while no socket of the daemon could connect, the
+      loop's dials are the ladder's own, with no P6 line among them.
+      *(Read on 2026-12-04 from the laptops' own logs: 5 returns from 2 corporate laptops, 4 on
+      `0.4.243` and 1 on `0.4.244`. Every loop Part 6 woke said hello 0.80 to 1.45 s after the
+      relay socket's connect, and the one loop that came back by its own ladder dial did so at
+      1.85 s. Every `(FR-22 P6)` line belongs to a return, with no failed dial between it and its
+      hello. § Field log, the two rows of 2026-12-04.)*
+- [x] **Part 6, docs.** `docs/real-time.md` ("The control socket at a network change") says what
+      the path wake is, when it fires and what it never does, with the key, the log line and
+      `file:line` anchors, and the key stands beside `ws_flat_redial` wherever that key is
+      listed. Ticked when the PR that carries them has merged.
+      *(Read on master on 2026-12-01, after #4752 merged as `9a253a47b`: `docs/real-time.md`
+      "The path wake (FR-22 Part 6)", the key beside `ws_flat_redial` in `docs/remote-config.md`
+      and in the daemon's config surface, and the `docs/README.md` row for `real-time.md`. The
+      flat-redial lever in `docs/overlay-communication.md` names the path wake since the PR that
+      ticks this box.)*
 
 ## Open decisions
 
-- **AC4's paint-inclusive half (operator).** "p50 TTFF unchanged within noise" needs a
+- **AC4's paint-inclusive half: DECIDED 2026-11-28 by the operator, option (b).** The box is
+  ticked as re-worded. The question as it stood: "p50 TTFF unchanged within noise" needs a
   pre-#821 TTFF distribution, and none can exist: the browser marks *are* #821, and until part 4
   nothing persisted them. Part 4 yields the current distribution only. Options: (a) accept the
   server-side signalling-band before/after (§ Field-verification) as AC4's evidence, on the
@@ -241,9 +346,52 @@ leaves a warning with no ending.
   4's data; (c) strike the paint half. Measuring the number is agent work; deciding which
   number the criterion means is not. **2026-10-06: the number for (b) exists** — foreground,
   first-attempt, no-drop p50 **1 453 ms**, p90 2 505 ms (n 232), § Field-verification 2026-10-06.
-- **Part 5 (operator).** Build the control-WS probe-with-deadline, or accept the 11–16 s after-drop
-  reconnect on hosts whose default route moves as the cost of not churning the control plane. The
-  trace says which seconds it would save; the risk paragraph says what it could break.
+- **Part 5: DECIDED 2026-11-28 by the operator, build it.** The question as it stood: build the
+  control-WS probe-with-deadline, or accept the 11–16 s after-drop reconnect on hosts whose
+  default route moves as the cost of not churning the control plane. § Part 5 now holds the design
+  the code of that day allows: not a shorter deadline but a replacement socket that takes over,
+  and what it could break.
+- **P5b and P5c, who turns the hand-over on (operator).** The hand-over moves a device's control
+  plane to a new socket on the agent's own decision. P5a's shadow records decide whether it is
+  offered at all. Turning it on for a device beyond the lab and the canary class is the
+  operator's word, and so is P5c's default.
+- **P5b's corporate-laptop criterion: DECIDED 2026-12-01 by the operator, option (a).** The box
+  is re-worded to it, and P5a's records are still read at 7 days. The question as it stood: as
+  written the box wanted an after-drop reconnect under 3 s at `act` on a corporate laptop whose
+  default route moves. The
+  six records of 2026-11-30 from that host class are all changes where no path to the server
+  existed for 34 s or more: a replacement socket had nothing to connect to, and no hand-over
+  helps there. The traces of 2026-10-06 that the criterion was written from are the other
+  kind, a route that moves while the server stays reachable, and no record of that kind exists
+  yet: in the fleet's first 30 records the rule would have handed over in none (§ Field log,
+  2026-12-01). Options: (a) judge P5b by the lab read (RED at `shadow`, GREEN at `act`, on a
+  path that carries a new socket while the old one is silent) and by P5a's 7-day read, and let
+  Part 6's criterion carry what a corporate laptop gains; (b) keep the criterion and wait for a
+  record of that kind on such a host; (c) reword it to the changes where the replacement's dial
+  was ready. Recommended: (a), with the records still read at 7 days.
+- **Part 6: DECIDED 2026-12-01 by the operator, both defaults stand.** The question as it stood:
+  Part 6 was built on the operator's standing word of 2026-11-29 to take on what this FR needs to
+  close, and two choices were taken by default for the operator to change. It is on by
+  default, with the key as the way back; the other choice is off until set on a device, as
+  P5b's key is. And a device with no overlay, which has no relay socket, keeps today's ladder;
+  the other choice needs a signal such a host does not have today, and is decided once a field
+  read says how long such a host waits.
+- **P5a at its 7-day read, with every class `THIN`: DECIDED 2026-12-07 by the operator, option
+  (a).** P5a's box and P5b's last clause are met, and both are ticked. No class is offered the
+  hand-over by default, and it stays a device's own choice by its key. The question as it stood:
+  the read of 2026-12-06 (§ Field log) holds 12 hand-overs in 800 records, none of them wrong and no hold.
+  8 are P5b's lab guests'. The fleet's 4 (3 on Windows, 1 on macOS) leave every class far under
+  the 20 a verdict needs. Options:
+  - **(a)** The box is met by its own rule for this case: a class still `THIN` at 7 days is named
+    as not read, and the hand-over is offered to none of them by default (P5c). P5a's box is
+    ticked, and with it P5b's last clause, and the hand-over stays a device's own choice by its key.
+  - **(b)** The box waits for a class with a verdict. Shadow runs on, and the read is taken again
+    every 7 days. At this week's rate the first class, Windows, would reach 20 in about seven weeks.
+  - **(c)** The bar is re-worded.
+
+  Recommended: (a). The bar is there so that a rule that hands over wrongly never becomes the
+  default. Under (a) it becomes the default for no class, and the read records that none of its
+  12 hand-overs was wrong.
 
 ## Out of scope
 
@@ -265,6 +413,20 @@ leaves a warning with no ending.
 | 2026-10-06 | prod `0.4.116` | **Part 4 census, fleet-wide, read-only** (`agent_logs`, the 7 d TTL window since 2026-09-29 22:29 Z; run by the operator over Fleet RPC): **1 654** browser batches. Foreground (`hidden:false`): `first_frame` **254**, `retried` 29, `closed` 9, `abandoned` 3. Hidden (automation noise): `retried` 1 329, `first_frame` 29, `abandoned` 1. Foreground stalls: 12 at `session_created` (mostly `agent_offline` — the designed fast-fail), 2 at `first_frame`, 1 at `dc_open`; the `requesting`-phase class that left no server row is now countable, and small. **The FR-22 symptom, in the record: 14 foreground `first_frame` attempts ≥ 5 s, 7 of them `attempt=2, after_drop=true`, 14–19.5 s, and in every one of the 7 the dominant wait is `session_created → ready` at +11.4…+16.3 s.** The other slow ones: 5 first attempts on 09-30 ~14:14 Z with every phase inflated (one bad path that day), one `ready` +8.3 s (a prompt), one `probes_ready` +8.1 s (the loopback relay probe). |
 | 2026-10-06 | prod `0.4.116` | **AC4 — the paint-inclusive number.** Foreground, first-attempt, no-drop `first_frame` records: **n = 232, p50 1 453 ms, p90 2 505 ms, max 12 820 ms.** Inside option (b)'s "≤ ~5 s" band with room to spare. No pre-#821 comparison exists or can; AC4 stays `[~]` for the operator's (a)/(b)/(c) call. |
 | 2026-10-06 | prod `0.4.116`; agent `0.4.116` | **AC5 — the stall traced end to end, twice** (§ Field-verification 2026-10-06). `…1d7a` (10-06 12:47:36 Z, TTFF 19.5 s) and `…0758` (10-05 20:43:34 Z, 14.1 s), both `attempt=2, after_drop=true`, both CORPLAP-2 (consent `auto`). Browser `session_created→ready` **15 570 / 11 399 ms** = `remote_audit` `consent_prompted→consent_granted` **15 571 / 11 400 ms**. Agent log: `MAJOR network change — probing the control WS now` at 12:47:27.9 / 20:43:24.5 → the live session's ICE path moves, the ladder hangs it up 8–9 s later and re-requests 0.3 s after that → the hub's `rc:request` goes into a **half-open control WS** → the agent notices only on `ws read … WSAECONNRESET (10054)` at 12:47:50.2 / 20:43:43.4 (**22.3 / 18.9 s after its own probe**) → redial, `rc:agent.hello` +1.6 s → the pending request delivered **54 / 70 ms after hello** → AutoGrant 0 ms → offer→answer ~60 ms. In `…1d7a` a `peer close overran its budget (5000 ms, why: ws_disconnect)` sat between detection and redial — the ~4 s between 15.5 and 11.4. Not the slot (no `agent_busy`), not consent, not the carrier. **AC5 → `[x]`.** Pod logs had rotated (oldest line 14:14 Z / 21:37 Z) and were not needed: `remote_audit` is the hub's own timestamped record. |
+| 2026-11-28 | master `272d54282` (a code read, no build) | **Both open decisions ruled by the operator: AC4 takes option (b) and is ticked as re-worded, and Part 5 gets built.** A read of the code before the design found what the 10-06 proposal could not know. (1) The probe with a deadline exists: one ping at the change and two windows of 10 s, and its comment records that 5 s and one strike cycled working sockets on an in-VPN host (2026-08-16). In both traces the read failed 17–19 s after the probe, before the rule's 20 s: the rule did not end those sockets, and the timing fits the Windows kernel's own retransmission limit. (2) A cycle after the probe no longer ends a session: FR-138 keeps it. (3) The second lever is half built: #3716 lets a peer's close finish in the background, but the loop still waits for each tunnel peer in turn before it redials. (4) The server registers a device at its hello and replaces an older socket then, and `/ws` is outside the request limiter, so a second connection can be opened up to its upgrade and take over with nothing new on the server. § Part 5 is rewritten on that. **No field read: this row is a ruling and a code read.** |
+| 2026-11-28 | a build of master `ba0baf34f` with P5-0; Linux lib tests, no host | **P5-0 is built and unit-locked. No host has run it.** Red first, on the code before: three tunnel peers whose close outlasts its budget held the caller for 15 s, and a shutdown waited 3 s for three closes of 1 s. With P5-0 an exit a dial follows waits 0 s, every close still ends, and a shutdown waits 1 s for all three together. Writing it found two things the design's row had not said. A shutdown and a goodbye must still wait: the process may end next, and a close left to a task would be cut with the runtime. And a remote-control session that cannot be kept still closes inside the loop, by FR-138's order, which P5-0 leaves alone. An independent review of the first cut then found two more, both fixed before the merge: before a sleep the closes must still take turns, since a close the suspend lands in is cut at its ceiling when the computer wakes (Windows' clock counts the sleep), and all at once made that every peer where it had been one. And the closes' tasks had lost the org's span, so their lines no longer named their org. It also found that the wait at a shutdown holds only on a stop the daemon decided itself: a stop from the operating system gives the loops 200 ms, with or without P5-0, and the doc now says so. Two things it found outside this change are issues of their own: a way out of the loop that skips the sweep (#4592), and a peer close cut at its ceiling by a suspend (#4593). Reader-facing: `docs/tunnels.md`. **Owed: the read on a host with a webrtc-dc tunnel up.** |
+| 2026-11-29 | PR #4682 on master `64c87b0c0`; Linux lib tests and the integration suite in CI, no host | **P5b is built and unit-locked. No host has run it.** 18 unit tests (16 in `handover::tests`, two on the last look in `signaling::last_look_tests`) and two integration tests hold it. Red first: with twelve of the hand-over's decision points turned the wrong way, 15 of the 16 in `handover::tests` fail. The unit tests, most of them on a paused clock, cover the rule, the take, the look after it, the hold, and every case that hands nothing over. Through the real server, with the real daemon in the same process behind a relay that cuts the way up of its control socket while the server's frames still arrive: at `act` the daemon takes the replacement no sooner than 2 s after the change, its next connection dials nothing of its own, and the race's record reads `acted=true wrong=false exit=handover`. Building it corrected the design in three places (§ Part 5): the server's goodbye to the replaced connection is recorded as `bye_ms` and not counted as an answer, because it is the hand-over's own echo and says nothing about the way up; a hand-over costs what every end of a control connection costs, not one registration alone; and the device's key is set on the device, since remote configuration cannot write it. An independent review of the first head found two faults in the loop's last look at the old socket, both fixed before the merge: a Close frame that was ready counted as the old socket's answer, and a look on a spent cooperative budget read a ready frame as silence. The rule's numbers are still first values, set before any P5a record existed. Reader-facing: `docs/remote-control.md` §12.1.8 and `docs/real-time.md` § The control socket at a network change. **Owed: RED at `shadow`, then GREEN at `act`, on the corporate-laptop class, and a working week under the hold.** |
+| 2026-11-29 | released `0.4.241` beside `0.4.240`; two lab guests with a webrtc-dc tunnel between them | **P5-0 read on a host: the next dial follows the end by the ladder's own wait.** A control connection was ended while its one tunnel peer's close was held for 20 s. On 0.4.241 the next `connecting to signaling server` line came 1.003 s, 1.003 s, 1.004 s and 1.003 s after the end, and the hello on the new connection 1.05 s after it. The close ran on to its 5 s budget beside the new connection and ended in the background at 20 s. On 0.4.240 the same cell gave 6.004 s, 6.004 s and 6.003 s, and 1.003 s when the close was not held. The reads: [0.4.240](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7249833674), [0.4.241](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7261490802). It is a made case: the fleet's logs of the week before held none. The P5-0 criterion is ticked on it. |
+| 2026-12-01 | released `0.4.241` on the fleet, at `shadow`; production's records | **P5a's first read: 30 records, and the rule would have handed over in none.** `scripts/handover-shadow-read.cjs` over the 31 hours from 2026-11-29 17:00Z: 7 records from 3 devices on Sunday, and 23 from 11 devices on Monday, a working day. Every record is at `shadow`. The replacement's dial was ready in 16, failed on an I/O error in 13 and timed out in 1; over the ready dials it took p50 309 ms and p90 875 ms on Sunday, and p50 388 ms and p90 7,896 ms on Monday. The old socket answered in 18, and its connection ended while the record watched it in 12. Hand-overs 0, wrong 0 and holds 0, so both bars read `NO VERDICT` for every class (on Monday: Windows 8 devices, macOS 2, Linux 1). The criterion wants 20 such changes in a class. The read is taken again on 2026-12-06, and a class still short then is named as not read ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7296563023)). |
+| 2026-12-01 | released `0.4.241` at `shadow`; three corporate laptops' own daemon logs, read through device exec (no database read) | **The single dial stays, and the wait that can go is the ladder's at the path's return.** Three events on 2026-11-30 left 6 shadow records: at midday a default route that moved to a VPN adapter on one laptop, in the evening a loss of the network on all three, and one more change on one of them an hour later. The replacement's dial failed in all 6: host unreachable in 3, a TLS handshake cut short in 1 (after 313 ms), a timeout at the full 10 s in 1, permission denied in 1. The old socket answered in 1 (420 ms) and ended on a read error in 5 (7.8 to 19.3 s after the change). From the change to the last dial that failed and to the first that connected, there was no path to the server for 61 to 67 s (the route move), for 98 to 110 s, 139 to 155 s and 250 to 266 s (the evening, one figure a laptop) and for 34 to 50 s (the late change). So a second dial inside the rule's 10 s connects in none, and the rule would have handed over in none. Three of the five returns can be timed against the daemon's relay socket to the same server. The control socket's hello came 16.6 s after it at the route move (no network change at the return, the loop on its 32 s step), 26.1 s and 31.0 s after it on a laptop with two control loops (the return was a Minor change and a demoted MAJOR, both loops on their 60 s step), and 1.5 s ahead of it where a MAJOR change 31 s earlier had restarted the ladder. § Part 6 is built from this ([the note](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7305805173)). |
+| 2026-12-01 | released `0.4.241` at `shadow`; production's records | **Monday's 23 records, by what both sockets did: in 11 of the 14 dials that did not connect, the path was gone for both sockets.** These are the same records as P5a's first read, grouped by the replacement's dial and the old socket's end at once. Of the 9 ready dials, 8 were beside an old socket that answered (in 0 to 444 ms). The ninth was ready at 7.9 s, later than the 5 s the rule can act on, and its old socket ended at the probe's 20 s limit. Of the 14 dials that did not connect (the network unreachable 4, the host unreachable 6, permission denied 1, a TLS handshake cut short 1, a timeout at the full 10 s 2), 3 were beside an old socket that answered (0.4 to 3.4 s). The other 11 were beside one whose connection ended: on a read error 1.3 to 19.3 s after the change in 8, at the probe's 20 s limit in 3. Five of those 11 are the laptops' of the row above, with no path for 34 s or more. Sunday's 7 records are all a ready dial (0.3 to 0.9 s) beside an old socket that answered. So no record is a change where the rule would have handed over, and both bars still read `NO VERDICT` ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7324907952)). |
+| 2026-12-02 | released `0.4.242`; one lab guest against production's server at `act` | **P5b's lab read: red at `shadow`, then green at `act` four times out of four.** One throwaway Linux guest in a lab org, installed by the served script, its daemon the system service (it never restarted). Its default route moved to a second path and back six times, 130 s or more apart, the way a full-tunnel VPN takes over: two `/1` routes over the default, and what a socket opened before a change sends after it is dropped with no reset. With the device's own key at `shadow`, both changes were red: the old socket ended by today's rule 20.0 s after the daemon saw the change, and the next hello came 20.05 s after it. With the key at `act`, two moves and two returns were green: the replacement's dial was ready about 50 ms after the daemon saw the change, its hello went out at 2.00 s, the server replaced the old connection at that moment (`by=replaced` 2.770 to 2.776 s after the move), each record reads a hand-over that acted and was not wrong, and no hold started. Production's pods logged 0 errors and 0 panics over the half hour. This is the lab half of P5b's box; the box also wants P5a's 7-day read, due 2026-12-06 ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7330503137)) |
+| 2026-12-02 | released `0.4.243` on three corporate laptops from the evening; their own daemon logs, read through device exec (no database read) | **Part 6's first day: no return it could wake.** The day's logs of all three hold no `(FR-22 P6)` line. One laptop's own update was followed by five minutes in which every control dial ended in a TLS close before any HTTP answer (19:16:55Z to 19:22:00Z). Both of its org loops dialed in lockstep on the same ladder, 1, 2, 4, 8, 16, 32 and then 60 s, every dial of both failed the same way, and both connected together at 19:22:01Z; its relay socket came back 21 s after them. While no socket of the daemon could connect, the loops' dials were the ladder's own with no P6 line among them, as the box wants. On a fresh start the loops dial together and fail together, so neither can wake the other: the wake needs another socket of the daemon (the relay's, or another org's) to reach the server while a loop waits. The box wants at least 5 such returns from 2 hosts, so its read goes on |
+| 2026-12-03 | released `0.4.243`; one lab guest against production with FR-162's socket budget at `act` | **The hand-over still passes under the socket budget (FR-162 AC5).** The same cell, with the device's key at `act`: one move and one return, 130 s apart, both green. The replacement's hello came 2.00 s after the daemon saw the change (2.76 s after the move), each record reads a hand-over that acted and was not wrong with no hold, and the server replaced the old connection at that hello. The budget ended no socket ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7376551317)) |
+| 2026-12-04 | released `0.4.243` on three corporate laptops (two on `0.4.244` since 2026-12-03 20:24Z and 2026-12-04 00:19Z); their own daemon logs over 2026-12-02 to 2026-12-04, read through device exec (no database read) | **Part 6's first returns: 4 from 2 laptops, every woken loop's hello 0.8 to 1.3 s after the relay socket's.** On the 2026-12-02 evening one laptop with two control loops had three returns (21:20Z, 22:17Z and 22:53Z), and a second laptop had one at 00:08Z on 2026-12-04, still on `0.4.243`. Each return carries the `(FR-22 P6)` line, and the relay socket's upgrade woke every loop in the same millisecond. Six loops came back. The five that Part 6 woke, whose last dial had begun 10.7 to 49.9 s ahead, said hello 0.80, 0.94, 1.0, 1.2 and 1.34 s after the relay's connect (the bound is 3 s; before Part 6 it was 16.6 to 31.0 s), and the wake moved their dials ahead of the ladder by 0.95 to 32.4 s. The sixth, whose last dial had begun 6.75 s ahead, came back by its own ladder dial at 1.85 s (the bound is 12 s). While no socket of the daemon could connect, for two minutes before the 22:17Z return and 26 s before the 22:53Z one, every dial ended in a TLS close on the ladder's own steps, with no P6 line among them. The third laptop logged no P6 line, and no return has come on `0.4.244` yet. The box wants 5 returns from 2 hosts, so one more is owed ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7397112905)) |
+| 2026-12-04 | released `0.4.244` on the same three corporate laptops; their own daemon logs for 2026-12-04, read through device exec (no database read) | **Part 6's fifth return, the first on `0.4.244`: the box is met with 5 returns from 2 laptops.** At 18:09Z, three minutes after the server's pods were replaced, the laptop with two control loops came back, and the relay socket's upgrade woke both loops in the same millisecond. Their last dials had begun 45.9 and 57.9 s ahead, on the ladder's 60 s step, and they said hello 0.94 and 1.45 s after the relay's connect (the bound is 3 s); the wake moved their dials ahead of the ladder's by 14.0 and 1.5 s. From the old pods' end (18:06:13Z and 18:06:25Z) to 18:09:08Z, every control dial and every relay dial of that laptop ended in a TLS close before any HTTP answer, with no P6 line among them. The relay's own dials came about 10.4 s apart in that outage, so the wake can come up to one such step after the path is back. With the four returns of the row above, every loop Part 6 woke said hello 0.80 to 1.45 s after the relay's connect, and every `(FR-22 P6)` line belongs to a return. Part 6's box is ticked on it ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7423555067)) |
+| 2026-12-06 | released `0.4.241` to `0.4.245` at `shadow`, two lab guests at `act`; production's records | **P5a's 7-day read: 800 records, 12 hand-overs, 0 wrong, 0 holds, and every class still `THIN`.** `scripts/handover-shadow-read.cjs` read the 7 days from 2026-11-29 17:00Z, one day a call. 2026-11-29 and 2026-11-30 keep their counts from the read of 2026-12-01, because a batch is kept only 7 days; the other days were read on 2026-12-06. Records a day: 7, 23, 27, 37, 95, 267, 211 and 133 (2026-12-06 to 17:00Z), from 3 devices on the first evening and 7 to 11 on each day after it. By class: Windows 688 races and 3 hand-overs, macOS 87 and 1, Linux 25 and 8. All 8 Linux hand-overs are P5b's two lab guests', the only records at `act`. Bar 2's one `FAILS`, 5 hand-overs of one loop from 00:00:28Z on 2026-12-02, is the first lab guest, whose route was moved six times 130 s apart on purpose. The fleet's 4 are on `0.4.244`: two Windows devices on 2026-12-04 (one of them in two orgs, so its one change raced two loops) and one Mac on 2026-12-05. In each the old socket ended inside the race, on a read error 19.2 s after the change or at the probe's 20 s limit, so none was wrong, and at `act` each would have moved the control plane about 16 to 18 s sooner. 736 of the 800 races were a ready replacement dial beside an old socket that answered. One Windows device made 602 of the 644 Windows races from 2026-12-03 on, about one every 6 to 9 minutes, and none of them was a hand-over. The record does not say what that device reports as a MAJOR change. Every class is named as not read. Whether that meets P5a's box is open (§ Open decisions) ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7465672840)) |
+| 2026-12-07 | the operator's ruling on the read of 2026-12-06 | **P5a and P5b are ticked, and with them every box of the FR.** The operator ruled option (a) on the open decision of 2026-12-06: a class still `THIN` at its 7-day read is named as not read, which is P5a's own rule for that case. So P5a's box is met, and with it the last clause of P5b's. No class is offered the hand-over by default, so P5c is not taken, and the hand-over stays a device's own choice by its key. The Windows device that made 602 of the 644 Windows races from 2026-12-03 is followed in #4755, a Major that moves nothing on the control path, the case its records fit: each of its races had a ready dial beside an old socket that answered, so no change of it broke the control socket |
 
 ## Field-verification — 2026-10-06 (prod `0.4.116`) — the stall traced end to end
 
@@ -383,12 +545,12 @@ flowchart LR
 
 Only three marks have a server record, via `remote_audit` (`event.kind`, 90 d TTL):
 `session_created` ≈ `consent_prompted`, `ready` ≈ `consent_granted`, `answer` ≈
-`session_started` (stamped when the hub forwards the SDP answer — `crates/modules/fleet/src/hub.rs:1654`,
-`crates/remote_control/src/audit.rs:152`). Everything blue is server-visible; everything grey
+`session_started` (stamped when the hub forwards the SDP answer — `crates/modules/fleet/src/hub.rs:2738`,
+`crates/remote_control/src/audit.rs:204`). Everything blue is server-visible; everything grey
 is **browser-only and unpersisted**:
 
 - ⚠️ **The `/api/log/browser` ingest route exists but is unwired** — no UI uploader ships to
-  it (`crates/modules/fleet/src/agent_log.rs:160` as of that read; part 4 rewrites the comment, and the route's own `// punted to rc.59`
+  it (`crates/modules/fleet/src/agent_log.rs:196` as of that read; part 4 rewrites the comment, and the route's own `// punted to rc.59`
   comment), and `agent_logs` holds **0** browser-source rows. So the TTFF number and the
   `stalled waiting for <mark>` verdict live only in the live browser (console + snackbar)
   and are gone the moment the tab closes.
@@ -542,35 +704,311 @@ and the `requesting`-phase class (a browser row with no `session_id`) becomes co
 gains a *current* paint-inclusive distribution, foreground and first-attempt filtered — but
 never the pre-#821 comparison the criterion's wording asks for (§ Open decisions).
 
-### Part 5 — PROPOSED (not built): a network change must kill the control WS in seconds, not when the far end resets it
+### Part 5 — DECIDED 2026-11-28 (build it): after a network change a replacement control socket takes over, and a half-open one is not waited for
 
-The traced mechanism (§ Field-verification 2026-10-06) is agent-side and bounded by exactly one
-latency: after `MAJOR network change — probing the control WS now`, the socket stayed
-believed-alive for **19–22 s** until a `ws read` returned `WSAECONNRESET`. Everything after
-detection took under 2 s, and the hub delivered the pending request 54–70 ms after `hello`. Two
-levers, both in `roomlerd`'s signalling loop; the server needs nothing.
+The operator ruled on 2026-11-28 that Part 5 gets built. This section is its design, written
+against master `272d54282`. It replaces the proposal of 2026-10-06, whose two levers the code of
+this day has partly overtaken, and it takes the direction that the triage note of 2026-11-08 on
+the tracking issue proposed. P5-0, P5a and P5b are built since (§ Phases). Where P5b built
+something other than this design said, the design now says what was built. The design's line
+numbers are that master's, a line added since carries the number of its own day, and a later
+change shifts neither. What P5b built is named here by its function, without a line number: its
+anchors are in `docs/remote-control.md` §12.1.8, which follows the code.
 
-1. **Probe with a deadline.** On a MAJOR network change (default route moved / NAT rebind — the
-   netstate watcher already classifies it and logs the probe), send a WS ping and require a pong
-   within a short deadline; no pong ⇒ close the socket and redial at once, through the existing
-   "network changed during reconnect backoff — retrying immediately" path. Expected effect: the
-   after-drop retry's `rc:request` lands ~2–3 s after the change instead of 11–16 s, so the
-   reconnect completes in ≈ 4 s (pc grace) + ~2 s rather than 14–19 s.
-2. **Redial before the slow peer close.** On `ws_disconnect`, start the redial concurrently with
-   the peers' teardown; `peer close overran its budget (5000 ms)` must not sit between detection
-   and `rc:agent.hello` (it cost `…1d7a` ~4 s).
+#### What the agent does today
 
-**Kill switch:** a per-device config value (`control_ws_probe_deadline_ms`, `0` = today's
-behaviour, deliverable by remote config) so a host where the probe misfires can be returned to
-the old behaviour without a release.
+| | Today | Where |
+|---|---|---|
+| On a MAJOR network change | one ping on the control WS, and the keepalive tick pulled forward to the probe's deadline | `agents/roomlerd/src/signaling.rs:2590`, `:2601` |
+| The verdict | answered (its pong, or any frame since the probe): nothing happens. Unanswered for one window of 10 s: a second ping. Unanswered for two: the socket is cycled | `agents/roomlerd/src/signaling.rs:2482`, `WS_NETCHANGE_PROBE_DEADLINE` (`:526`), `WS_NETCHANGE_PROBE_STRIKES` (`:529`) |
+| What a cycle costs | the control plane's gap. A remote-control session is kept across it, and closed only if its own connection leaves `Connected` (FR-138) | `agents/roomlerd/src/session_table.rs:182`, `:216` |
+| After the cycle | every webrtc-dc tunnel peer is closed in turn, each within 5 s, before the redial starts | `agents/roomlerd/src/signaling.rs:6633`, `PEER_CLOSE_BUDGET` (`:207`), `close_within_budget` (`:314`) |
 
-⚠️ **Risks to reason through before building** — the blast radius is the control plane of every
-enrolled machine: a false-positive probe failure on a slow-but-alive link would churn the WS on
-every path flap and, through `torn down peers … on ws disconnect`, END live sessions that would
-have survived; the deadline must sit above the measured ping RTT on the middlebox hosts (measure
-CORPLAP-1/2/3 first, the probe RTT is in the agent log); and a redial storm across a fleet whose
-default route moves at once (an office VPN cutover) must stay inside the existing reconnect
-backoff. Fail-first: on CORPLAP-2 with the flag at `0`, force a default-route move during a live
-session and read the after-drop reconnect's `session_created → ready` from the part-4 records
-(`hidden:false`) — expect 11–16 s; then the same with the deadline on — expect < 3 s. Both runs
-recorded, or the phase is not done.
+So the rule convicts a dead socket 20 s after the change. In the two traces of 2026-10-06 it never
+got that far. The read failed with os error 10054 some 17 to 19 s after the probe in both (the
+22.3 s of the first includes a peer close that overran its budget), which is before the second
+window ends. That timing fits the Windows kernel's own limit: five retransmissions of the probe's
+ping from a 300 ms floor end 18.9 s after it was written (0.3 s × 63), and the second trace reads
+18.9 s. The 2026-10-06 section reads the same error as the far end's reset. On either reading the
+rule did not end those sockets, and on Windows it buys almost nothing, because the kernel's limit
+sits a second below it. On Linux and macOS the kernel keeps retransmitting for many minutes, so
+there the rule's 20 s is the bound.
+
+⚠️ **A shorter deadline is not the fix, and it has been tried.** The comment above
+`WS_NETCHANGE_PROBE_DEADLINE` records it. The first cut was 5 s and one strike. On an in-VPN host
+it cycled working sockets, because under the VPN's throttle a healthy socket answers in 6–15 s, and
+every route flap fired the probe again (field 2026-08-16: reattach loops, starved netmaps and
+grants, every pair blocked). Two windows of 10 s is what that cost bought. The 2026-10-06 proposal
+("require a pong within a short deadline") would have walked back into it.
+
+Of that proposal's second lever, half is built. #3716 lets a peer's close finish in the background
+once its budget runs out. But the control loop still waits for each tunnel peer in turn, up to the
+budget each, before it redials (`close_all_tunnel_peers`). A remote-control peer is no longer in
+that wait at all, since FR-138 keeps it.
+
+#### Why a timer cannot tell the cases apart
+
+A pong that has not come says one of three things, and no deadline can tell which:
+
+| Case | The old socket | A connection dialled now | Right action |
+|---|---|---|---|
+| Half-open (the 2026-10-06 traces) | its packets go nowhere: nothing arrives, and nothing it sends is acknowledged | works at once | replace it now |
+| Throttled but alive (2026-08-16), the whole path slow | answers in 6–15 s | as slow as the old one, and it needs three round trips where a pong needs one | keep it |
+| Throttled but alive, this flow queued | its bytes drain through a queue | may be fast, because its queue is empty | keep it if that can be told, and lose little if it cannot |
+
+A verdict on the old socket has to be right, because acting on it tears the control plane down
+before anything replaces it. So the design stops asking for a verdict. It builds the replacement
+first, and the old socket only has to lose a race it starts with a head start.
+
+#### The design: dial the replacement at once, let the two race, hand over
+
+1. **Dial.** At the probe the agent also opens a second control connection through the real dial
+   path (`ws_connect::dial`, called at `agents/roomlerd/src/signaling.rs:1874`), up to the
+   WebSocket upgrade's answer, and sends no hello on it. The server registers a device at its hello
+   and not before (`crates/modules/fleet/src/socket.rs:63`, `:94`), so the device still has one
+   registered socket. `T` is the time from the probe to the upgrade's answer.
+2. **The old socket shows life first** (its pong, or any frame since the probe, as today): the
+   replacement is closed unused. The server saw an upgrade and a close.
+3. **The replacement is ready and the old socket is still silent** after at least 2 s and at least
+   twice `T`: the agent says hello on the replacement. The server's registration replaces the old
+   socket with the new one (`crates/modules/fleet/src/hub.rs:1103`), which is what it does at
+   every reconnect that follows a half-open socket today. The old connection ends through the exit
+   kind that keeps sessions (`ExitKind::NetChange`), and the next connection starts on the socket
+   that is already open: no backoff (`agents/roomlerd/src/signaling.rs:1605`) and no dial.
+4. **Neither inside the first window:** today's two windows of 10 s decide, unchanged.
+
+**Both sides have a say, and what happens is the lower of the two.** The device's say is its
+`control_ws_handover` key. The server's is its `rc.control_ws_handover` setting, which it tells
+after the hello to a device that says the `ws-handover` verb (`rc:agent.handover {level}`; the
+code is in `docs/real-time.md`, § How an agent socket ended). A device dials no replacement on a
+connection whose server told it nothing. Two things rest on that:
+
+- A server that has never heard of the hand-over never sees a socket that closes before its
+  hello: an older server, a self-hosted one not yet updated, a stand-in control plane.
+- The fleet has a switch that needs no agent release and no change on any device: the setting at
+  `off`, which each device reads at its next connection. Remote configuration cannot be that
+  switch, because a device takes a pushed key only with its own opt-in on, and that is off by
+  default.
+
+Twice `T` is what makes the race fair. The replacement needed about three round trips of this path
+to get its answer, and the old socket needs one for a pong. Waiting twice `T` gives the old socket
+about six round trips, measured on this path at this moment, whatever its speed. A path throttled
+as a whole makes `T` long, and then today's rule decides first.
+
+What changes against a verdict is the cost of being wrong:
+
+| | The device is unreachable for | A wrong decision costs |
+|---|---|---|
+| Today | 19–20 s after the change (the kernel's limit or the rule), then the ladder's wait and a dial | nothing: the rule is slow enough to be right |
+| A faster verdict, then a redial | the verdict, then the ladder's wait and a dial | the whole control plane until the redial lands (2026-08-16) |
+| **A replacement that takes over** | `max(2 s, 2T)` and one round trip | one registration on a socket that already works, and with it what every end of a control connection costs: the device's webrtc-dc tunnel peers close (its QUIC ones are parked where R3's switch is on), and what the server sent on the old socket after the take is read only by the look after it, and dropped. A hello on the replacement that fails falls into the ordinary redial ladder, from 1 s |
+
+**A wrong hand-over is counted, and the count stops it.** After a hand-over the agent reads the
+old socket until 15 s past the rule's moment (`look_after`, `agents/roomlerd/src/handover.rs`),
+acts on nothing it reads there, and takes one fact from it: whether the socket answered. A pong
+that answers the probe's ping or a later one, or any other frame, means the old socket worked
+after all, and the hand-over was wrong. It is the look a record at `shadow` takes too, so `wrong`
+has one definition at both levels (`Facts::record`). The
+server's goodbye to the replaced connection (`crates/modules/fleet/src/hub.rs:1119`) and the close
+after it are recorded apart, as `bye_ms`, and not counted (`After::Bye`). This design first
+counted that goodbye as an answer, and
+P5b was built otherwise. The goodbye and its
+close are the hand-over's own echo: they prove only that the path still delivers to the device,
+nothing about the way up, and after a route change a socket is often dead one way only. Counted,
+they would mark every right hand-over wrong on exactly the hosts Part 5 is for, and no shadow
+record could have predicted it, since a race at `shadow` never sees that goodbye. Three wrong
+hand-overs of one control loop inside ten minutes hold that loop's hand-overs for an hour
+(`State::wrong_at`), with one WARN line. The hold is in
+memory only, so a daemon that restarts starts without it. A held loop races as at `shadow`, and
+today's rule decides, as `slowness_treadmill_holds` (`agents/roomlerd/src/signaling.rs:508`)
+already does for a slow socket that cycling did not help. The numbers are still first values: no
+P5a record existed when P5b was built, so they are to be read against P5a's records before any
+device's key says `act`.
+
+#### Considered and not chosen
+
+- **A shorter deadline.** Tried on 2026-08-16, see above.
+- **A verdict from the kernel's transport counters** (acknowledged bytes and retransmissions on the
+  old socket, read beside a throwaway dial). It tells a dead flow from a queued one exactly, where
+  it can see. It needs a reader per operating system inside a daemon that runs as SYSTEM or root.
+  It sees nothing behind a middlebox that terminates TCP, which is the corporate class this part
+  exists for. And it still tears down before it rebuilds. The counters may come back as one field
+  of the shadow record, where they would settle what ended the socket in the 2026-10-06 traces.
+
+```mermaid
+flowchart TD
+    M[MAJOR network change] --> P["ping on the old socket,<br/>and dial a replacement up to its upgrade"]
+    P --> A{old socket shows life first?}
+    A -- yes --> K["keep it: the replacement is closed unused"]
+    A -- no --> F{"replacement ready<br/>inside the first window?"}
+    F -- no --> OLD["today's rule: two windows of 10 s"]
+    F -- "yes, after T" --> R{"old socket still silent<br/>after 2 s and twice T?"}
+    R -- no --> K
+    R -- yes --> H["hello on the replacement:<br/>the server replaces the old socket,<br/>sessions are kept"]
+    H --> C["count it if the old socket then speaks"]
+```
+
+#### Phases, each with its switch
+
+| Phase | What ships | Switch | Done when |
+|---|---|---|---|
+| P5-0 | a connection that ends no longer waits for its tunnel peers' closes: they start together and go on in the background, which #3716 made safe. A shutdown and a goodbye still wait, together, because the process may end next. Before a sleep the closes take turns, as before, but off the loop | none: it removes a wait, and every close still completes | **unit-locked 2026-11-28, and read on a host 2026-11-29**: the next dial 1.0 s after a connection's end on `0.4.241`, where `0.4.240` took 6.0 s |
+| P5a, **shadow** | Server first, in two steps: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`), a device that says `ws-handover` is told the level the server accepts, and a control socket that says no hello within 120 s is closed. Agent: it says the verb, and on a connection that was told `shadow` or more it dials the replacement on every MAJOR change that starts a probe, **always closed unused**: one race at a time for a loop, and none within 60 s of the last one's start. One log line per race, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over. The line's fields and what a record cannot see are in `docs/real-time.md`, § The control socket at a network change | the lower of two: `control_ws_handover` on the device (`off` or `shadow`, the default; `act` comes with P5b) and `rc.control_ws_handover` on the server (`off`, `shadow`, the default, or `act`) | 7 days of fleet records, read against the bar in the criteria above by `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9) |
+| P5b, the hand-over | the hello on the replacement, the kept sessions' resume on it, the count of wrong hand-overs and its hold | both of the same two at `act`: the device's own key, set on the device (remote configuration cannot write it), and the server's setting | **built and unit-locked 2026-11-29, and met 2026-12-07**: RED at `shadow`, then GREEN at `act`, in the lab with a released agent on `0.4.242` and `0.4.243` (the criterion as re-worded on 2026-12-01), and P5a's 7-day read, whose 12 hand-overs held none wrong and no hold |
+| P5c | `act` becomes the default | the key stays as the way back | a clean week on the fleet. **Not taken** (2026-12-07): no class has a verdict, so the default is `act` for none |
+
+P5a is the reason for the order. No test reaches this surface: the hosts that matter are the
+corporate laptop, the full-tunnel VPN and the middlebox. Shadow mode runs the race on all of them
+and counts what it would have done before it can move anything.
+
+#### What it could still break, and what bounds it
+
+- **A storm of dials.** It is one upgrade per MAJOR change per device, and netstate already damps
+  MAJORs to one per cooldown window. `/ws` is outside the per-address request limiter
+  (`crates/api/src/lib.rs:414`, `:427`), so an office whose route moves at once cannot spend the
+  budget its real reconnects need. Each upgrade costs the server one token check. And the
+  server's setting at `off` ends it at each device's next connection.
+- **An answer that is not the origin's.** Only the upgrade's own answer makes the replacement
+  ready. A front's 502 (`agents/roomlerd/src/ws_connect.rs:148`) or a proxy's page does not, and
+  then nothing is handed over.
+- **Churn under a throttle.** The race needs six round trips of silence, a path slow as a whole
+  lengthens `T` past the first window, and wrong hand-overs are counted and stop themselves.
+  Whether that is enough on the VPN hosts is what P5a's records show before anything acts. Nobody
+  has read the 2026-08-16 throttle at the packet level.
+- **The duplicate-install alarm.** A device told `ReplacedByNewerConnection` climbs a ladder
+  (`replaced_backoff_for`, `agents/roomlerd/src/signaling.rs:1675`) and, on the primary org's loop
+  at the third such goodbye in 30 minutes, writes a needs-attention note (`write_replaced_sentinel`), because
+  that goodbye normally means a second daemon. After a hand-over the loop no longer reads the old
+  socket. The look after it does, and records the goodbye as `bye_ms` (`After::Bye`,
+  `agents/roomlerd/src/handover.rs`): it climbs no ladder, writes no note, and is not counted
+  as a wrong hand-over.
+- **Sessions.** FR-138 keeps them across the hand-over, as across any network-change exit: the
+  exit `handover` is of the kind that keeps them and closes one once its own connection leaves
+  `Connected` (`ConnExit::Handover` and its kind, in `agents/roomlerd/src/session_table.rs`),
+  and the hello on the replacement claims them back. There is no hand-over on a connection that
+  keeps none: one whose server has no resume window open (`window_open()`, `agents/roomlerd/src/session_table.rs:1375`), read at the
+  probe and again at the offer. Where the rule
+  decided for one, its record says `why=no_window`.
+- **The server.** The hand-over itself asks nothing new of it, and P5b changed nothing there: a
+  hello on a second socket while the first is still registered is what every reconnect after a
+  half-open socket is today. The registration replaces the old connection: it sends it
+  `rc:goodbye ReplacedByNewerConnection` and cancels it as `replaced`
+  (`crates/modules/fleet/src/hub.rs:1103`), spares the sessions the hello
+  claims, and pushes again a request still waiting for consent. It is
+  asked for its say (above), and to read an unused probe's close as the expected end it is.
+  Since P5a it also ends a control socket that has said no hello for 120 s (`HELLO_WAIT`,
+  `crates/modules/fleet/src/socket.rs:1709`): a hand-over probe whose path went
+  away before its close frame was read is one, and it says nothing more.
+
+### Part 6 — built 2026-12-01: the control socket comes back when the path to the server does
+
+Part 5 asked what a replacement socket can take over at a network change. On the corporate
+laptops whose records came first, the answer for every change they met was nothing: for 34 s to
+266 s no path to the server existed (§ Field log, 2026-12-01, the laptops' own logs). The same
+logs show a wait that can be removed, and it is at the path's return and not at the change: the
+control loop sleeps on a step of its reconnect ladder while the daemon's relay socket to the
+same server is already back. This section is the design, written against master `dcbfe139e`.
+Its line numbers are that master's, and they are given only for code this part does not move.
+What it adds is named by its function: those anchors are in `docs/real-time.md` ("The control
+socket at a network change"), which follows the code.
+
+#### What the agent does today
+
+- A control loop whose attempt fails waits on a ladder, 1 s doubling to 60 s (the failure arm
+  of `run`, `agents/roomlerd/src/signaling.rs`). A connection that lived 30 s restarts the
+  ladder at 1 s (`LADDER_PROVEN_AFTER`, `ladder_after_drop`).
+- Two things end that wait early. A material MAJOR network change restarts the ladder at 1 s
+  and dials at once (`next_major_netchange`). And where `ws_flat_redial` is on, a front's 502
+  swaps the ladder for FR-28's flat redial of 0.5 to 1 s.
+- netstate publishes one MAJOR in 120 s at most and demotes a second one to Minor
+  (`MAJOR_PUBLISH_COOLDOWN`, `crates/tunnel-core/src/overlay/netstate.rs:96`). A loss and its
+  return are often closer together than that, so the return arrives as a Minor change, and a
+  route that a VPN client restores can return with no change at all.
+- The daemon's relay socket (`/derp`, same host and port as `/ws`) redials on a ladder of its
+  own that ends at 10 s (`DERP_BACKOFF_MAX`, `agents/roomlerd/src/derp.rs:50`). After a long
+  loss it is back first.
+
+#### What the logs show
+
+| The return | What told the loop | The control socket's hello, against the relay socket's |
+|---|---|---|
+| a route moved to a VPN adapter; 61 to 67 s with no path | nothing: no network change at the return, the loop on its 32 s step | 16.6 s after it |
+| the network back after 98 to 110 s; two control loops | nothing: a Minor change and a demoted MAJOR, both loops on their 60 s step | 26.1 s and 31.0 s after it |
+| the network back after 139 to 155 s | a MAJOR change 31 s ahead of the dial that connected had restarted the ladder | 1.5 s ahead of it |
+
+#### The design: a completed upgrade is the news
+
+1. **The signal.** A WebSocket upgrade that this daemon completes to a host and port proves the
+   path to that front. The one function every such dial goes through (`connect`,
+   `agents/roomlerd/src/ws_connect.rs`) marks the host and port of each upgrade it completes:
+   the control socket's, the relay's, the hand-over's replacement. An HTTP refusal and a
+   connect that fails mark nothing.
+2. **The note on a failed dial.** The control loop's dial notes when it ended with no HTTP
+   answer at all: an I/O or a TLS failure, an upgrade cut off ahead of any response, or the
+   dial's own 30 s timeout, whether it never connected or a front took the request and held
+   it. A read or a send that fails on a socket whose upgrade completed is not that, whatever
+   its error says, so the note is taken at the dial and nowhere else. Where a dial was refused
+   with no verdict on its credential and redialled once in the query form (#3656), the redial's
+   answer is the one that counts.
+3. **The wake.** A loop that waits after such a dial, and is not on FR-28's flat redial, also
+   listens for the signal of its own server. When it comes, the wait ends 0.5 to 1 s later
+   (FR-28's own draw), and never sooner than 10 s after the failed dial began. The wait can
+   only get shorter. Nothing else changes: the ladder's step still doubles, and the dial that
+   follows is the one that would have come.
+4. **The key.** `ws_path_wake`, a tribool, on by default. `roomler config set ws_path_wake off`
+   (or `ROOMLERD_WS_PATH_WAKE=0`) is today's ladder. It is read when the daemon starts. No value
+   of it keeps a loop from dialing: the wake can only bring a dial forward.
+
+#### What stays as it is
+
+- **An outage gets no added dial.** While the path is down no upgrade completes, so nothing is
+  marked and every dial is the ladder's.
+- **A 502 is an answer.** It keeps what it has today: FR-28's flat redial where that key is on,
+  the ladder where it is off. Any other HTTP refusal and a refused token keep their own waits.
+- **A server that accepts an upgrade and then drops it** fails after the upgrade. That end
+  carries no note and climbs the ladder, as #2221's reset and FR-162's count of sockets need.
+- **The MAJOR wake, the verdict on a live socket and the hand-over** are not touched. The
+  hand-over's replacement marks its upgrade like any other socket.
+- **The pace.** Through the wake a loop dials once in 10 s at most: a woken dial comes no
+  sooner than 10 s after the attempt before it began. The limit is the loop's own, because the
+  relay keeps no such spacing (it redials 1 s after a session it had opened ends). `/ws` is
+  outside the per-address request limiter (`crates/api/src/lib.rs:416`, `:429`). **#4802**
+  (2026-12-02): the relay redials 1 s only after a session that lived 10 s, and after a shorter
+  one it climbs its ladder, to 10 s. The loop's limit stays its own.
+
+#### Considered and not chosen
+
+- **A shorter ladder after a dial with no answer.** It adds dials to every outage, on every
+  device, for as long as the outage lasts, to gain what one signal gives at the moment it
+  matters.
+- **A wake on every network change, a Minor one too.** The route move had none at its return,
+  and Minor changes are what the 120 s damping keeps away from the heavy lanes.
+- **A second dial at the change, beside the hand-over's first.** Nothing could connect for 34 s
+  or more in any of the six records.
+- **Asking the relay client for its state.** It ties the control loop to the overlay and misses
+  the other sockets that prove the same path. The mark sits where every dial already goes.
+
+#### What it could still break, and what bounds it
+
+- **Every loop of a host dials within the same second.** A MAJOR change does that today, and
+  here each loop draws its own 0.5 to 1 s. A daemon runs one loop per org.
+- **A front that completes one socket's upgrade while control dials get no answer.** A wait is
+  cut short at most once, by the first such upgrade since its attempt began, and the dial that
+  follows comes no sooner than 10 s after that attempt began. The ladder goes on doubling
+  underneath, and a socket that stays up marks once. Where the dial that fails is the 30 s
+  timeout, the 10 s have passed already: beside another socket that keeps reconnecting, such a
+  loop can dial as often as every 31 s, where the ladder alone gives 30 s plus its step of up
+  to 60 s.
+- **A front that returns for a whole fleet at once.** Each daemon's control dial follows its own
+  relay socket's upgrade by 0.5 to 1 s, so the fleet's control sockets come back inside the
+  relays' 10 s, where the ladder spread them over 60 s. Each is one upgrade the server takes
+  within that minute today, and FR-162's budget counts them per device.
+- **A device with no overlay.** It has no relay socket, so the signal reaches it only from
+  another control loop of the same daemon or from a hand-over's own dial, and otherwise it
+  keeps today's ladder (§ Open decisions).
+
+#### Phase
+
+| Phase | What ships | Switch | Done when |
+|---|---|---|---|
+| P6 | the signal, the note at the dial, the wake and the key | `ws_path_wake`, on by default; `off` is today's ladder | **built and unit-locked 2026-12-01, on master the same day (#4752, `9a253a47b`); on the corporate laptops from agent `0.4.243` (2026-12-02); read on that class on 2026-12-04: 5 returns from 2 laptops, the criterion met** (§ Field log) |

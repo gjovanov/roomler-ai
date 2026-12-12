@@ -16,8 +16,11 @@
   let routesActive = null; // painted by tunnels.js via the shared event below
 
   function paintStatus(s) {
+    // #4020 — the device service holds an enrollment this app cannot read,
+    // and no service named it: not known, so no "Not enrolled" and no set-up.
+    const unknown = !s.enrolled && !!s.enrollment_unknown;
     // Banners.
-    if (s.enrolled) hide($('ov-not-enrolled'));
+    if (s.enrolled || unknown) hide($('ov-not-enrolled'));
     else show($('ov-not-enrolled'));
     if (s.attention) {
       show($('ov-attention'));
@@ -34,8 +37,18 @@
 
     const chip = $('ov-enrolled-chip');
     if (chip) {
-      chip.textContent = s.enrolled ? 'Enrolled' : 'Not enrolled';
-      chip.className = 'chip ' + (s.enrolled ? 'chip-ok' : 'chip-warn');
+      chip.textContent = unknown ? 'Offline' : s.enrolled ? 'Enrolled' : 'Not enrolled';
+      chip.className = 'chip ' + (unknown ? 'chip-muted' : s.enrolled ? 'chip-ok' : 'chip-warn');
+    }
+    // The encoders and files cards' words for a stopped service (#4020).
+    const note = $('ov-enrolled-note');
+    if (note) {
+      note.textContent = !unknown
+        ? ''
+        : s.service_running
+          ? 'The device service did not answer.'
+          : 'The device service is not running.';
+      note.hidden = !unknown;
     }
 
     setText('ov-server', s.server_url || '—');
@@ -87,14 +100,16 @@
         : ip,
     );
     paintExit(st.exit_node);
-    paintDns(st.dns);
+    paintDns(st.dns, dv.dns_health);
     paintCounts(dv);
   }
 
   // S2 — MagicDNS status: hidden unless the overlay publishes a magic
-  // domain; the two failure states (resolver down / OS steer failed) are
-  // spelled out so name-resolution complaints never need log spelunking.
-  function paintDns(dns) {
+  // domain; its states are spelled out so name-resolution complaints never
+  // need log spelunking. #1363: `health` is the app's own words for the
+  // state (`DnsStatus::health`, the same `roomler status` prints), and it
+  // says `active` only when the OS was measured to reach the resolver.
+  function paintDns(dns, health) {
     const label = $('ov-dns-label');
     const dd = $('ov-dns');
     if (!label || !dd) return;
@@ -105,22 +120,22 @@
     }
     label.hidden = false;
     dd.hidden = false;
-    // FR-97 P3h — a steer the host's own resolver never asks is not active.
-    const health = !dns.resolver_bound
-      ? 'resolver DOWN'
-      : !dns.os_steer_active
-        ? 'OS steer failed'
-        : dns.os_steer_bypassed
-          ? 'steered but bypassed: ' + dns.os_steer_bypassed
-          : 'active';
     dd.textContent =
-      dns.magic_domain + ' · ' + health + (dns.answer_aaaa ? '' : ' · AAAA off');
+      dns.magic_domain +
+      ' · ' +
+      (health || 'state unknown') +
+      (dns.answer_aaaa ? '' : ' · AAAA off');
   }
 
+  // #4367: while a control socket is down the daemon keeps listing the
+  // peers its mesh still holds, each marked `control_down`; their `online`
+  // is the server's word from before the outage, so the count says so.
   function paintCounts(dv) {
     const peers = (dv && dv.peers) || [];
     const online = peers.filter((p) => p.online).length;
+    const kept = peers.filter((p) => p.control_down).length;
     let text = online + ' of ' + peers.length + ' devices online';
+    if (kept) text += kept === peers.length ? ' (last known)' : ' (' + kept + ' last known)';
     if (routesActive !== null) text += ' · ' + routesActive + ' routes active';
     setText('ov-counts', peers.length ? text : '—');
   }
@@ -372,6 +387,12 @@
       if (view.reason === 'old_daemon') {
         encChip('Unavailable', 'chip-muted');
         encNote('The device service predates this view — update the service to see this.');
+      } else if (view.reason === 'root_only') {
+        // #3831 — a Linux system install whose service predates #3831 refuses
+        // this over the person socket the app reaches it by: an answer, not a
+        // failure.
+        encChip('Unavailable', 'chip-muted');
+        encNote("The encoders are shown to this device's administrator.");
       } else if (view.reason === 'daemon_unreachable') {
         encChip('Offline', 'chip-muted');
         encNote('The device service is not running.');

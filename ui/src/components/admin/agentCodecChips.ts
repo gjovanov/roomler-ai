@@ -10,65 +10,36 @@ export interface CodecChip {
 }
 
 /**
- * Render the agent's advertised codec capabilities as a list of chips
- * (e.g. "H.264 HW", "H.265 HW", "AV1 SW"). Combines `codecs` (the
- * codec names) with `hw_encoders` (the backend labels) so the chip
- * shows both what's supported and how. Pure function — exported as
- * a standalone module so vitest can cover it without mounting Vue.
+ * Render the agent's codec capabilities as a list of chips (e.g.
+ * "H.264 HW", "H.265 HW 4:4:4", "VP9 SW"). Pure function — exported as a
+ * standalone module so vitest can cover it without mounting Vue.
  */
 export function codecChips(a: Agent): CodecChip[] {
   const caps = a.capabilities
   if (!caps) return []
-  // FR-77 — an agent that sends `video_cells` is read through the ONE
-  // derivation the picker uses, so the chips and the picker cannot disagree:
-  // a codec is HW when any of its cells is a verified hardware backend, and a
-  // 4:4:4 cell is shown, since that is what the operator hunting for crisp
-  // text needs to know. Older agents fall through to the legacy labels below.
-  if (Array.isArray(caps.video_cells) && caps.video_cells.length > 0) {
-    const cells = cellsFromCaps(caps)
-    const order: CellCodec[] = ['h264', 'hevc', 'av1', 'vp9']
-    return order
-      .filter((codec) => cells.some((c) => c.codec === codec))
-      .map((codec) => {
-        const mine = cells.filter((c) => c.codec === codec)
-        const isHw = mine.some((c) => c.hw)
-        const has444 = mine.some((c) => c.chroma.includes('yuv444'))
-        const display = codec === 'hevc' ? 'H.265' : codec === 'h264' ? 'H.264' : codec.toUpperCase()
-        const backends = [...new Set(mine.map((c) => c.backend).filter(Boolean))].join(', ')
-        return {
-          label: `${display} ${isHw ? 'HW' : 'SW'}${has444 ? ' 4:4:4' : ''}`,
-          color: isHw ? 'primary' : 'default',
-          tooltip: `${isHw ? 'Hardware-accelerated' : 'Software'} ${display} encoder${backends ? ` (${backends})` : ''}${has444 ? ' — can emit 4:4:4 (full colour resolution)' : ''}`,
-        }
-      })
-  }
-  // Group hw_encoders by codec stem ("h264", "h265", "av1") so we can
-  // tell HW from SW. "openh264-sw" → h264 SW; "mf-h264-hw" → h264 HW;
-  // "mf-h265-hw" → h265 HW; etc.
-  const hwForCodec = new Map<string, boolean>()
-  for (const enc of caps.hw_encoders ?? []) {
-    const lower = enc.toLowerCase()
-    const isHw = lower.includes('-hw')
-    for (const codec of ['h264', 'h265', 'av1', 'vp9', 'vp8'] as const) {
-      if (lower.includes(codec)) {
-        hwForCodec.set(codec, hwForCodec.get(codec) || isHw)
+  // FR-77 — read through the ONE derivation the picker uses, so the chips and
+  // the picker cannot disagree: a codec is HW when any of its cells is a
+  // verified hardware backend, and a 4:4:4 cell is shown, since that is what
+  // the operator hunting for crisp text needs to know. FR-135 R13 — an agent
+  // without `video_cells` too, through the same intake (`legacyCells`): the
+  // name test the chips ran on `hw_encoders` read every FFmpeg hardware
+  // encoder as software, and chipped a codec the agent only negotiates.
+  const cells = cellsFromCaps(caps)
+  const order: CellCodec[] = ['h264', 'hevc', 'av1', 'vp9']
+  return order
+    .filter((codec) => cells.some((c) => c.codec === codec))
+    .map((codec) => {
+      const mine = cells.filter((c) => c.codec === codec)
+      const isHw = mine.some((c) => c.hw)
+      const has444 = mine.some((c) => c.chroma.includes('yuv444'))
+      const display = codec === 'hevc' ? 'H.265' : codec === 'h264' ? 'H.264' : codec.toUpperCase()
+      const backends = [...new Set(mine.map((c) => c.backend).filter(Boolean))].join(', ')
+      return {
+        label: `${display} ${isHw ? 'HW' : 'SW'}${has444 ? ' 4:4:4' : ''}`,
+        color: isHw ? 'primary' : 'default',
+        tooltip: `${isHw ? 'Hardware-accelerated' : 'Software'} ${display} encoder${backends ? ` (${backends})` : ''}${has444 ? ' — can emit 4:4:4 (full colour resolution)' : ''}`,
       }
-    }
-  }
-  return (caps.codecs ?? []).map((codec) => {
-    const lower = codec.toLowerCase()
-    const isHw = hwForCodec.get(lower) ?? false
-    const display = lower
-      .replace(/^h(\d{3})$/, (_m, n) => `H.${n}`)
-      .toUpperCase()
-    return {
-      label: `${display} ${isHw ? 'HW' : 'SW'}`,
-      color: isHw ? 'primary' : 'default',
-      tooltip: isHw
-        ? `Hardware-accelerated ${display} encoder available`
-        : `Software ${display} encoder available`,
-    }
-  })
+    })
 }
 
 export interface PermissionWarning {

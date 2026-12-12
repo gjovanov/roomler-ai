@@ -27,7 +27,7 @@
 //! device where it cannot.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
 use windows::Win32::Graphics::Direct3D11::{
@@ -45,18 +45,35 @@ use windows::core::Interface;
 /// in flight; a texture beyond it is released rather than kept.
 const POOL_KEEP: usize = 6;
 
-/// FR-118 P2 — the kill switch, `ROOMLERD_ZERO_COPY` (config `zero_copy`). It
-/// lives in `capture` since P5 gave macOS the same switch.
-pub use super::zero_copy_enabled;
+/// FR-118 P3 — the backends in the order every codec's cascade opens them
+/// (`encode::ffmpeg::encoder`'s `*_ENCODER_NAMES`): each encoder's suffix, and
+/// the PCI vendor of the adapters it takes frames on.
+const BACKEND_ORDER: [(&str, u32); 3] = [("_nvenc", 0x10de), ("_qsv", 0x8086), ("_amf", 0x1002)];
 
-/// FR-118 P3 — the encoders whose GPU-input form the capability probe proved,
-/// as the capture side sees them: the same list `encode::ffmpeg::gpu_input`
-/// gates its opens on, installed by `caps::detect` before any session, and again
-/// only when a later try's answer is adopted with no session live (#3280).
-static GPU_INPUT_CELLS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// FR-135 R17 PR 3 — the PCI vendor of the adapters `name`'s GPU input takes
+/// frames on, by its backend's suffix in [`BACKEND_ORDER`]. `None` for a cell
+/// with no GPU form there.
+#[cfg_attr(
+    not(all(
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn cell_vendor(name: &str) -> Option<u32> {
+    BACKEND_ORDER
+        .iter()
+        .find(|(suffix, _)| name.ends_with(suffix))
+        .map(|(_, vendor)| *vendor)
+}
 
-pub fn install_gpu_input_cells(names: Vec<String>) {
-    *GPU_INPUT_CELLS.write().unwrap_or_else(|e| e.into_inner()) = names;
+/// The first backend in [`BACKEND_ORDER`] that has a cell in `names`.
+fn preferred_backend(names: &[String]) -> Option<(&'static str, u32)> {
+    BACKEND_ORDER
+        .iter()
+        .find(|(suffix, _)| names.iter().any(|n| n.ends_with(suffix)))
+        .copied()
 }
 
 /// FR-118 P3 — the PCI vendor whose adapter a capture device belongs on: the
@@ -72,11 +89,32 @@ pub fn install_gpu_input_cells(names: Vec<String>) {
 /// NVENC lacks a codec that its QSV has opens that codec on QSV, on the other
 /// adapter, and those sessions read `adapter_mismatch` and stay on CPU frames.
 pub fn preferred_vendor(names: &[String]) -> Option<u32> {
-    const ORDER: [(&str, u32); 3] = [("_nvenc", 0x10de), ("_qsv", 0x8086), ("_amf", 0x1002)];
-    ORDER
-        .iter()
-        .find(|(suffix, _)| names.iter().any(|n| n.ends_with(suffix)))
-        .map(|&(_, vendor)| vendor)
+    preferred_backend(names).map(|(_, vendor)| vendor)
+}
+
+/// FR-132 P2 — the cells of [`preferred_vendor`]'s backend in `names`: the
+/// encoders that take frames on the adapter [`capture_adapter`] puts the
+/// capture's device on. With the switch unset a Windows capture delivers GPU
+/// frames when one of them is on the default list ([`gpu_frames_at_open`]).
+/// Any of them, not only the first: the capture opens before the session's
+/// codec is known.
+pub fn preferred_cells(names: &[String]) -> Vec<String> {
+    match preferred_backend(names) {
+        Some((suffix, _)) => names
+            .iter()
+            .filter(|n| n.ends_with(suffix))
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// FR-132 P2 — whether a Windows capture opening now delivers GPU frames
+/// (`capture::zero_copy_capture`): `zero_copy` on, or unset with one of the
+/// proven [`preferred_cells`] on the default list. WGC and the SystemContext
+/// DXGI arm both read it, once, when they open.
+pub fn gpu_frames_at_open() -> bool {
+    super::zero_copy_capture(&preferred_cells(&super::gpu_input_cells()))
 }
 
 /// FR-118 P3 — the adapter of [`preferred_vendor`], with its name: the first
@@ -84,7 +122,7 @@ pub fn preferred_vendor(names: &[String]) -> Option<u32> {
 /// probe installed its cells, when no cell is proven, or when no adapter of
 /// that vendor is present.
 pub fn capture_adapter() -> Option<(IDXGIAdapter1, String)> {
-    let vendor = preferred_vendor(&GPU_INPUT_CELLS.read().unwrap_or_else(|e| e.into_inner()))?;
+    let vendor = preferred_vendor(&super::gpu_input_cells())?;
     adapter_of_vendor(vendor)
 }
 
@@ -150,6 +188,64 @@ fn adapter_of_vendor(vendor: u32) -> Option<(IDXGIAdapter1, String)> {
         }
     }
     None
+}
+
+/// FR-135 R17 PR 3 — the landed mark's key in a D3D11 device's private data: a
+/// GUID of our own.
+const LANDED_MARK: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6c0f_5e1a_2b7d_4c39_9a84_e3d2_17b5_c860);
+
+/// Whether this process has marked a device ([`mark_landed`]). Until then
+/// [`landed_mark`] reads nothing, so a process whose sessions never landed a
+/// frame makes no call it did not make before.
+static LANDED_ANY: AtomicBool = AtomicBool::new(false);
+
+/// FR-135 R17 PR 3 — mark `device` as the one the cross-adapter route lands its
+/// frames on, with `digest`: the hex digest of the key its route was proven
+/// under (`encode::gpu_cross::key_digest`). The mark lives and dies with the
+/// device. An encoder opening its GPU input on a marked device also needs its
+/// cell's `cross_adapter` verdict under that key (`gpu_input::plan`).
+#[cfg_attr(
+    not(all(
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn mark_landed(device: &ID3D11Device, digest: &str) -> Result<()> {
+    LANDED_ANY.store(true, Ordering::Release);
+    let size = u32::try_from(digest.len()).map_err(|_| anyhow!("a digest too long"))?;
+    // SAFETY: `size` bytes at `digest`, which D3D11 copies before it returns.
+    unsafe { device.SetPrivateData(&LANDED_MARK, size, Some(digest.as_ptr().cast())) }
+        .map_err(|e| anyhow!("SetPrivateData: {e}"))
+}
+
+/// FR-135 R17 PR 3 — the digest a landed device carries ([`mark_landed`]), or
+/// `None`: an unmarked device, or a process that never marked one, which reads
+/// no private data at all.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn landed_mark(device: &ID3D11Device) -> Option<String> {
+    landed_mark_with(&LANDED_ANY, device)
+}
+
+fn landed_mark_with(any: &AtomicBool, device: &ID3D11Device) -> Option<String> {
+    if !any.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut size = 0u32;
+    // SAFETY: a size query: no buffer, a valid out-param. An unmarked device
+    // answers DXGI_ERROR_NOT_FOUND.
+    unsafe { device.GetPrivateData(&LANDED_MARK, &mut size, None) }.ok()?;
+    if size == 0 || size > 256 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size as usize];
+    // SAFETY: a buffer of `size` bytes, which the call fills at most.
+    unsafe { device.GetPrivateData(&LANDED_MARK, &mut size, Some(bytes.as_mut_ptr().cast())) }
+        .ok()?;
+    bytes.truncate(size as usize);
+    String::from_utf8(bytes).ok()
 }
 
 /// A BGRA frame on a D3D11 device. Cheap to clone: the clones share the
@@ -237,10 +333,19 @@ struct Shared {
     staging_dims: (u32, u32),
 }
 
+/// FR-135 R17 PR 3 — how a pool makes a texture, when it is not the plain
+/// render target of [`create_texture`]: the cross-adapter route's landing pool
+/// makes each texture shareable and opens it in D3D12 as it makes it
+/// (`system_context::d3d12::landing_maker`), so a take opens nothing.
+pub(crate) type Maker =
+    Arc<dyn Fn(&ID3D11Device, u32, u32) -> Result<ID3D11Texture2D> + Send + Sync>;
+
 /// The textures one capture backend copies its frames into, on its device.
 pub struct TexturePool {
     device: ID3D11Device,
     shared: Arc<Mutex<Shared>>,
+    /// `None`: [`create_texture`].
+    maker: Option<Maker>,
 }
 
 impl TexturePool {
@@ -271,6 +376,23 @@ impl TexturePool {
                 staging: None,
                 staging_dims: (0, 0),
             })),
+            maker: None,
+        })
+    }
+
+    /// FR-135 R17 PR 3 — [`Self::new`], whose new textures `maker` makes.
+    #[cfg_attr(
+        not(all(
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_maker(device: &ID3D11Device, maker: Maker) -> Result<Self> {
+        Ok(Self {
+            maker: Some(maker),
+            ..Self::new(device)?
         })
     }
 
@@ -291,7 +413,43 @@ impl TexturePool {
                 return Ok(texture);
             }
         }
-        create_texture(&self.device, width, height)
+        self.make(width, height)
+    }
+
+    /// FR-135 R17 PR 3 — make `count` free textures of `width × height` now,
+    /// so the first frames of those dims take them rather than make them. The
+    /// landing pool makes two when its route is built (one frame being encoded,
+    /// one landing); more come as a session needs them, up to `POOL_KEEP` kept.
+    #[cfg_attr(
+        not(all(
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn fill(&self, width: u32, height: u32, count: usize) -> Result<()> {
+        let made = (0..count)
+            .map(|_| self.make(width, height))
+            .collect::<Result<Vec<_>>>()?;
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.dims != (width, height) {
+            shared.dims = (width, height);
+            shared.free.clear();
+        }
+        for texture in made {
+            if shared.free.len() < POOL_KEEP {
+                shared.free.push(texture);
+            }
+        }
+        Ok(())
+    }
+
+    fn make(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        match &self.maker {
+            Some(maker) => maker(&self.device, width, height),
+            None => create_texture(&self.device, width, height),
+        }
     }
 
     /// `texture`, filled with a frame, as a [`GpuFrame`]. It comes back to this
@@ -338,6 +496,23 @@ fn create_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
         .map_err(|e| anyhow!("CreateTexture2D({width}x{height}): {e}"))?;
     texture.ok_or_else(|| anyhow!("CreateTexture2D returned no texture"))
+}
+
+/// FR-135 R17 — [`read_bgra`] with a staging texture of its own: the
+/// `gpu-cross` child's reference copy of a frame, D3D11's `CopyResource` and
+/// `Map`, which each D3D12 copy is compared against.
+#[cfg(all(
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn read_texture(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    read_bgra(device, texture, width, height, None)
 }
 
 /// Copy a BGRA texture into CPU memory, tightly packed: the staging copy, the
@@ -456,6 +631,48 @@ mod tests {
             preferred_vendor(&names(&["libvpx-vp9-444-sw", "openh264-sw"])),
             None
         );
+    }
+
+    /// FR-132 P2 — the cells whose listing gives a Windows capture GPU frames
+    /// with the switch unset: the proven cells of the backend whose vendor
+    /// `preferred_vendor` picks, the encoders that take frames on the adapter
+    /// `capture_adapter` puts the capture's device on. Any of them, not only
+    /// the first: a capture opens before the session's codec is known, and P3
+    /// may list `av1_qsv` while decision 9 keeps `hevc_qsv` off the list.
+    #[test]
+    fn unset_a_capture_reads_the_list_for_the_preferred_backend_s_cells() {
+        use tunnel_core::env::test_env::Saved;
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(preferred_cells(&names(&[])).is_empty());
+        assert_eq!(
+            preferred_cells(&names(&["hevc_qsv", "av1_qsv", "h264_qsv"])),
+            names(&["hevc_qsv", "av1_qsv", "h264_qsv"])
+        );
+        assert_eq!(
+            preferred_cells(&names(&["hevc_qsv", "hevc_nvenc", "av1_qsv", "h264_nvenc"])),
+            names(&["hevc_nvenc", "h264_nvenc"]),
+            "NVENC's adapter comes first"
+        );
+        assert!(preferred_cells(&names(&["libvpx-vp9-444-sw", "openh264-sw"])).is_empty());
+
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let reads =
+            |proven: &[&str]| crate::capture::zero_copy_capture(&preferred_cells(&names(proven)));
+        assert!(
+            !reads(&["hevc_qsv", "av1_qsv"]),
+            "the built-in list is empty"
+        );
+        crate::capture::with_default_cells(&["av1_qsv"], || {
+            assert!(reads(&["hevc_qsv", "av1_qsv", "h264_qsv"]));
+            assert!(
+                !reads(&["hevc_qsv", "av1_qsv", "hevc_nvenc"]),
+                "the device goes on NVIDIA's adapter, where av1_qsv takes no frame"
+            );
+            assert!(!reads(&["hevc_qsv", "h264_qsv"]));
+        });
     }
 
     /// WARP: the software rasterizer every Windows has, so the test needs no GPU.
@@ -602,5 +819,68 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(bytes, expected);
+    }
+
+    /// FR-135 R17 PR 3, T8's pool half, red first: a pool with a maker makes
+    /// each texture once, through its maker, and a take of a free one makes
+    /// nothing (the landing maker's D3D12 open is at the make, never at a take).
+    /// A change of dims, a mode change, lets the free ones go, and the next
+    /// take makes one of the new dims. `fill` makes ahead.
+    #[test]
+    fn a_maker_s_pool_makes_each_texture_once_and_a_mode_change_lets_the_free_ones_go() {
+        let device = warp();
+        let made = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        let seen = Arc::clone(&made);
+        let maker: Maker = Arc::new(move |device, w, h| {
+            seen.lock().unwrap().push((w, h));
+            create_texture(device, w, h)
+        });
+        let count = || made.lock().unwrap().len();
+        let pool = TexturePool::with_maker(&device, maker).expect("a pool on WARP");
+        pool.fill(8, 4, 2).expect("two made ahead");
+        assert_eq!(*made.lock().unwrap(), [(8, 4), (8, 4)]);
+        let a = pool.frame(pool.take(8, 4).unwrap(), 8, 4);
+        let b = pool.frame(pool.take(8, 4).unwrap(), 8, 4);
+        assert_eq!(count(), 2, "the two made ahead were taken: nothing made");
+        let c = pool.frame(pool.take(8, 4).unwrap(), 8, 4);
+        assert_eq!(count(), 3, "a third in flight: made, once");
+        drop((a, b, c));
+        assert_eq!(pool.free_count(), 3);
+        let again = pool.take(8, 4).unwrap();
+        assert_eq!(count(), 3, "a free one taken: nothing made");
+        drop(again);
+        let bigger = pool.take(16, 8).unwrap();
+        assert_eq!(made.lock().unwrap().last(), Some(&(16, 8)));
+        assert_eq!(pool.free_count(), 0, "the mode change let the free ones go");
+        drop(bigger);
+    }
+
+    /// FR-135 R17 PR 3, T10's mark half, red first: a process that never marked
+    /// a device reads no mark, not even off a device that carries one. Once it
+    /// has, a marked device reads its digest back, and any other reads none.
+    #[test]
+    fn the_landed_mark_is_read_only_once_this_process_marked_a_device() {
+        let device = warp();
+        let up = AtomicBool::new(true);
+        assert_eq!(landed_mark_with(&up, &device), None, "unmarked");
+        mark_landed(&device, "ab12").expect("SetPrivateData on WARP");
+        let down = AtomicBool::new(false);
+        assert_eq!(
+            landed_mark_with(&down, &device),
+            None,
+            "the flag down: nothing is read"
+        );
+        assert_eq!(landed_mark_with(&up, &device).as_deref(), Some("ab12"));
+        assert_eq!(landed_mark(&device).as_deref(), Some("ab12"));
+        assert_eq!(landed_mark(&warp()), None, "another device carries none");
+    }
+
+    /// FR-135 R17 PR 3 — a cell's vendor, by its backend.
+    #[test]
+    fn a_cell_s_vendor_is_its_backend_s() {
+        assert_eq!(cell_vendor("hevc_nvenc"), Some(0x10de));
+        assert_eq!(cell_vendor("av1_qsv"), Some(0x8086));
+        assert_eq!(cell_vendor("h264_amf"), Some(0x1002));
+        assert_eq!(cell_vendor("vp9_libvpx"), None);
     }
 }

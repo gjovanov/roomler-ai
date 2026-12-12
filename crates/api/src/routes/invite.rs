@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
 };
 use bson::oid::ObjectId;
@@ -154,6 +154,48 @@ pub async fn get_invite_info(
     }))
 }
 
+/// The roles an invite gives at redemption: those it names that are still
+/// roles of its org, in its order. An invite that names none gives the org's
+/// `member` role. Both redemption paths read it (this route and registration
+/// with an invite code, `auth::auto_accept_invite`).
+///
+/// An invite whose named roles are ALL gone is refused with 409 rather than
+/// turned into another grant: falling back to `member` would give the person a
+/// role the inviter did not choose, and joining with no role would leave a
+/// member nobody meant to make. Nothing is spent; the inviter sends a new one.
+pub(crate) async fn redeemed_role_ids(
+    state: &Core,
+    invite: &roomler_ai_db::models::Invite,
+) -> Result<Vec<ObjectId>, ApiError> {
+    if invite.assign_role_ids.is_empty() {
+        let member_role = state
+            .tenants
+            .get_role_by_name(invite.tenant_id, "member")
+            .await?;
+        return Ok(vec![member_role.id.ok_or_else(|| {
+            ApiError::Internal("the member role has no _id".to_string())
+        })?]);
+    }
+    let org = state
+        .tenants
+        .org_role_ids_among(invite.tenant_id, &invite.assign_role_ids)
+        .await?;
+    let kept: Vec<ObjectId> = invite
+        .assign_role_ids
+        .iter()
+        .copied()
+        .filter(|r| org.contains(r))
+        .collect();
+    if kept.is_empty() {
+        return Err(ApiError::Conflict(
+            "The role this invitation gives no longer exists in the organization: ask for a new \
+             invitation"
+                .to_string(),
+        ));
+    }
+    Ok(kept)
+}
+
 /// POST /api/invite/{code}/accept — accept invite (requires auth)
 pub async fn accept_invite(
     State(state): State<Core>,
@@ -202,16 +244,7 @@ pub async fn accept_invite(
         }
     }
 
-    // Determine roles to assign (default to "member" role if none specified)
-    let role_ids = if invite.assign_role_ids.is_empty() {
-        let member_role = state
-            .tenants
-            .get_role_by_name(invite.tenant_id, "member")
-            .await?;
-        vec![member_role.id.unwrap()]
-    } else {
-        invite.assign_role_ids.clone()
-    };
+    let role_ids = redeemed_role_ids(&state, &invite).await?;
 
     // Add the user to the tenant
     state
@@ -223,6 +256,7 @@ pub async fn accept_invite(
             Some(invite.inviter_id),
         )
         .await?;
+    state.hooks.org_roles_changed(invite.tenant_id).await;
 
     // Atomically increment the use count
     state
@@ -323,15 +357,19 @@ pub async fn list_invites(
     })))
 }
 
-/// POST /api/tenant/{tenant_id}/invite — create invite
+/// POST /api/tenant/{tenant_id}/invite — create invite. `INVITE_MEMBERS` is
+/// decided before the body is read (#4254): a caller without it gets the
+/// gate's answer whatever the body is, and a holder is answered one that does
+/// not parse as the `Json` extractor answered it (`ApiError::JsonBody`).
 pub async fn create_invite(
     State(state): State<Core>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<CreateInviteRequest>,
+    body: Result<Json<CreateInviteRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<InviteResponse>), ApiError> {
     let tid = parse_oid(&tenant_id)?;
     let held = require_invite_permission(&state, tid, auth.user_id).await?;
+    let Json(body) = body?;
 
     let assign_role_ids: Vec<ObjectId> = body
         .assign_role_ids
@@ -374,15 +412,18 @@ pub async fn create_invite(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-/// POST /api/tenant/{tenant_id}/invite/batch — create multiple invites
+/// POST /api/tenant/{tenant_id}/invite/batch — create multiple invites.
+/// `INVITE_MEMBERS` is decided before the body is read (#4254), as in
+/// [`create_invite`].
 pub async fn batch_create_invite(
     State(state): State<Core>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<BatchCreateInviteRequest>,
+    body: Result<Json<BatchCreateInviteRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<BatchCreateInviteResponse>), ApiError> {
     let tid = parse_oid(&tenant_id)?;
     let held = require_invite_permission(&state, tid, auth.user_id).await?;
+    let Json(body) = body?;
 
     if body.invites.is_empty() {
         return Err(ApiError::BadRequest("No invites provided".to_string()));
@@ -490,15 +531,18 @@ pub async fn revoke_invite(
     Ok(Json(serde_json::json!({ "revoked": true })))
 }
 
-/// POST /api/tenant/{tenant_id}/member — direct add member
+/// POST /api/tenant/{tenant_id}/member — direct add member.
+/// `INVITE_MEMBERS` is decided before the body is read (#4254), as in
+/// [`create_invite`].
 pub async fn add_member(
     State(state): State<Core>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<AddMemberRequest>,
+    body: Result<Json<AddMemberRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let tid = parse_oid(&tenant_id)?;
     let held = require_invite_permission(&state, tid, auth.user_id).await?;
+    let Json(body) = body?;
 
     let user_id = match (&body.user_id, &body.email) {
         (Some(uid), None) => parse_oid(uid)?,
@@ -561,6 +605,7 @@ pub async fn add_member(
         .tenants
         .add_member(tid, user_id, role_ids, Some(auth.user_id))
         .await?;
+    state.hooks.org_roles_changed(tid).await;
 
     Ok((
         StatusCode::CREATED,

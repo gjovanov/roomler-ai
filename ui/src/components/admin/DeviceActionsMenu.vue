@@ -20,7 +20,7 @@
       <v-list-subheader>Maintenance</v-list-subheader>
       <v-list-item
         prepend-icon="mdi-update"
-        title="Update now"
+        title="Update…"
         :subtitle="updateBlocked"
         :disabled="updateBusy || !!updateBlocked"
         @click="emit('action', 'update')"
@@ -33,14 +33,18 @@
         @click="emit('action', 'rotate-key')"
       />
       <v-list-subheader>Diagnostics</v-list-subheader>
+      <!-- MANAGE_AGENTS on the server: a menu item that opens onto a refusal
+           is worse than none. -->
       <v-list-item
+        v-if="mayReadDiagnostics"
         prepend-icon="mdi-alert-circle-outline"
         title="Crash reports"
         @click="emit('action', 'crashes')"
       />
       <v-list-item
+        v-if="mayReadDiagnostics"
         prepend-icon="mdi-text-box-search-outline"
-        title="Agent logs"
+        title="Daemon logs"
         @click="emit('action', 'logs')"
       />
       <v-list-item
@@ -198,9 +202,15 @@ const props = defineProps<{
   /** FR-69 P9 — the overlay-key rotation and the SSH policy are the network
    *  module's routes; a menu item that leads to a 404 is worse than none. */
   networkMounted?: boolean
+  /** May the caller read the device's crash reports and uploaded logs
+   *  (`canReadDeviceDiagnostics`: `MANAGE_AGENTS`, failing open while the
+   *  mask is unknown)? Absent hides both items. */
+  mayReadDiagnostics?: boolean
   updateBusy?: boolean
   rotateKeyBusy?: boolean
-  /** Why "Update now" will not take, when it will not (FR-67 P7). */
+  /** Why "Update…" will not take, when it will not (FR-67 P7). Since FR-156
+   *  P2a it opens the push's dialog, with its deadline, rather than pushing
+   *  on the click. */
   updateBlocked?: string
 }>()
 

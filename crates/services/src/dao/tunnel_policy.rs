@@ -10,12 +10,17 @@ use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
 
 pub struct TunnelPolicyDao {
     pub base: BaseDao<TunnelPolicy>,
+    /// The same collection, read on the primary whatever the connection
+    /// string prefers: an access pass's read of an org's live policies
+    /// ([`Self::list_active_for_tenant_on_the_primary`]).
+    on_the_primary: BaseDao<TunnelPolicy>,
 }
 
 impl TunnelPolicyDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, TunnelPolicy::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, TunnelPolicy::COLLECTION),
         }
     }
 
@@ -57,12 +62,29 @@ impl TunnelPolicyDao {
         &self,
         tenant_id: ObjectId,
     ) -> DaoResult<Vec<TunnelPolicy>> {
-        self.base
-            .find_many(
-                doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
-            )
-            .await
+        Self::active_for_tenant(&self.base, tenant_id).await
+    }
+
+    /// [`Self::list_active_for_tenant`], read on the primary whatever the
+    /// connection string prefers. FR-163: an access pass decides a live
+    /// forward's flows on it.
+    pub async fn list_active_for_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+    ) -> DaoResult<Vec<TunnelPolicy>> {
+        Self::active_for_tenant(&self.on_the_primary, tenant_id).await
+    }
+
+    /// An org's live policies, newest first, read through `rows`.
+    async fn active_for_tenant(
+        rows: &BaseDao<TunnelPolicy>,
+        tenant_id: ObjectId,
+    ) -> DaoResult<Vec<TunnelPolicy>> {
+        rows.find_many(
+            doc! { "tenant_id": tenant_id, "deleted_at": null },
+            Some(doc! { "created_at": -1 }),
+        )
+        .await
     }
 
     pub async fn list_for_tenant(
@@ -73,7 +95,7 @@ impl TunnelPolicyDao {
         self.base
             .find_paginated(
                 doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
+                Some(doc! { "created_at": -1, "_id": -1 }),
                 params,
             )
             .await
@@ -101,9 +123,7 @@ impl TunnelPolicyDao {
         tenant_id: ObjectId,
         policy_id: ObjectId,
     ) -> DaoResult<TunnelPolicy> {
-        self.base
-            .find_live_by_id_in_tenant(tenant_id, policy_id)
-            .await
+        self.base.find_by_id_in_tenant(tenant_id, policy_id).await
     }
 
     /// The per-policy lookup that also returns a TOMBSTONE. No caller today:
@@ -114,12 +134,18 @@ impl TunnelPolicyDao {
     /// [`Self::list_active_for_tenant`]. It exists so that a future reader
     /// that genuinely needs the tombstone chooses it BY NAME, with a reason at
     /// the call site, rather than reaching through `base`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an audit or decision log names a removed policy by id and must still show what it said"
+    )]
     pub async fn find_any_in_tenant(
         &self,
         tenant_id: ObjectId,
         policy_id: ObjectId,
     ) -> DaoResult<TunnelPolicy> {
-        self.base.find_by_id_in_tenant(tenant_id, policy_id).await
+        self.base
+            .find_any_by_id_in_tenant(tenant_id, policy_id)
+            .await
     }
 
     /// The filter every write below goes through: this row, in this tenant,
@@ -187,5 +213,65 @@ impl TunnelPolicyDao {
                 doc! { "$set": { "deleted_at": DateTime::now() } },
             )
             .await
+    }
+
+    /// Take one device out of every live policy of its org: the `agent_id`
+    /// entries naming it as a subject (what it may originate) and as a target
+    /// (who may tunnel through it). Called before a REMOVED device's row comes
+    /// back for a new enrollment of its machine id, which keeps the row's id: a
+    /// new device is named by no policy, so the revived one must not be either
+    /// (#3627). Answers how many policies changed.
+    ///
+    /// Every other subject and target stays. A policy that named only this
+    /// device is left with an empty list and grants nothing (`subject_matches`
+    /// and `target_matches` are `any` over the list); it stays in the admin's
+    /// list to edit or delete. Removed policies are history and are left as
+    /// they are.
+    pub async fn forget_agent(&self, tenant_id: ObjectId, agent_id: ObjectId) -> DaoResult<u64> {
+        // `{kind, id}` is the stored shape of both `PolicySubject::AgentId` and
+        // `PolicyTarget::AgentId`; `$elemMatch` and `$pull` match an element
+        // by these two fields, in either order.
+        let names_it = doc! { "kind": "agent_id", "id": agent_id };
+        self.base
+            .update_many(
+                doc! {
+                    "tenant_id": tenant_id,
+                    "deleted_at": null,
+                    "$or": [
+                        { "subjects": { "$elemMatch": names_it.clone() } },
+                        { "targets": { "$elemMatch": names_it.clone() } },
+                    ],
+                },
+                doc! { "$pull": { "subjects": names_it.clone(), "targets": names_it } },
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dao::base::read_probe;
+
+    /// FR-163 P2 — an access pass reads an org's live tunnel policies on the
+    /// primary, whatever the connection string prefers, while the forward
+    /// gate's read of them keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_an_orgs_policies_on_the_primary() {
+        let (db, count) = read_probe::database("tunnel_policy_reads");
+        let policies = TunnelPolicyDao::new(&db);
+        let tenant = ObjectId::new();
+
+        let read = policies.list_active_for_tenant_on_the_primary(tenant).await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: the gate's read goes by it.
+        assert!(policies.list_active_for_tenant(tenant).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
     }
 }

@@ -84,7 +84,7 @@ mid-2026 — re-quote at signup.
    Requires `ROOMLER__RELAY__REGIONS_ENABLED=true` and (for DERP)
    `ROOMLER__RELAY__DERP_TICKET_PRIVATE_KEY`
    (`openssl genpkey -algorithm ed25519 -outform DER | base64 -w0`).
-7. **Watch**: `relay_region_pick_total` in `/api/cluster/status`,
+7. **Watch**: `relay_region_pick_total` in `/api/cluster/status` (a platform admin's token),
    `GET /api/relay/regions`, `agents.relay_home` in Mongo / the Devices UI.
    Soak ≥1 week before the next procurement wave.
 
@@ -111,6 +111,13 @@ coturn publishes each allocation's totals to a loopback-only Redis on the PoP
 Every API pod pulls them on its `/stats` poll from `GET /stats/turn-usage`, under
 the prefix nginx already proxies, and books each leg once across pods as the
 paying org's `turn_bytes`.
+
+If that Redis stops answering, derp-relay's subscribe gives up after 3 s, at the
+connect or at a `PSUBSCRIBE`, logs
+`derp-relay: subscribing to coturn's statistics failed` with an error such as
+`no answer within 3000 ms (connect)`, and tries again 1, 2, 4 … 30 s apart. It
+does not probe a subscription that is up: with the Redis on the same host, a
+connection gone deaf is a frozen Redis, which coturn cannot publish to either.
 
 That endpoint is **not** public, unlike `/stats`, because the usernames name
 orgs and principals. The API signs each request with the DERP ticket key for
@@ -151,6 +158,150 @@ pass it as `${DERP_NETWORKS:-}`, the way it passes `TURN_STATS_REDIS`. Compose
 would then hand every regional PoP an empty value, and an empty value refuses to
 start. A node that serves some networks writes the list as a literal in its own
 `derp-relay` environment.
+
+## The admission ticket and the access log (#3656)
+
+`derp-relay` takes a node's ticket as `Authorization: Bearer <ticket>` and, for
+every daemon older than 0.4.210, from the query (`/derp?ticket=…`). When a dial
+carries both, the header decides. A refusal is a `401` whose
+`WWW-Authenticate: Bearer realm="roomler"` says whether a ticket arrived
+(`error="invalid_token"` when one did), so a newer daemon dials again with the
+query form only after a refusal that names no `error`: a relay older than the
+header (it answers a header-only dial `400`, no challenge), or a header lost on
+the way.
+
+The PoP's nginx logs `$uri`, never `$request`: the path without the query, and
+no request header (`log_format pop` in `nginx-pop.conf.tpl`). nginx's error log
+still names the whole request line when it cannot reach the relay, so a ticket
+in a URL can land there while `derp-relay` is down; a ticket lives 24 h.
+
+**Taking a new template or binary onto a PoP.** Copy the kit and the binary as in
+step 2 of the bring-up, then re-run `bash /opt/relay-pop/provision.sh`. It renders
+`nginx-pop.conf` again and, when the render changed, checks it with `nginx -t` and
+reloads nginx. A reload keeps the live DERP sockets and TURN-over-TLS splices on the
+old workers until they close. A new `derp-relay` binary takes effect with
+`docker compose -f docker-compose.pop.yml restart derp-relay`, which drops the
+PoP's DERP sockets; the nodes reconnect at once.
+
+## Generation floors (FR-155 P1e)
+
+Since FR-155 P1e a node's ticket carries the token generation of the control
+socket it was minted to (`gen`), and the API tells every PoP that takes them the
+generation floors of the devices whose token rotated
+([the spec](../../docs/fr/FR-155-one-row-new-credentials.md#every-regional-relay-holds-a-and-b-for-the-devices-generation-p1e)).
+While the token rotation is on (`rc.agent_token_rotation` and
+`rc.token_generation_check` on the API, by default since FR-155 P1f), a PoP:
+
+- admits a registration only at the device's current generation;
+- ends a registration below it before the rotation's route answers when the
+  commit's push reaches it, and otherwise at the API's next poll (every 30 s);
+- keeps, for each key, the registration of the higher generation, while the
+  API's last set is live.
+
+A floor is keyed by what the registry already keys by, the overlay network and
+the WG public key, so a PoP learns no new identifier and logs no agent id.
+
+| Part | Where | What it does |
+|---|---|---|
+| The push | `POST /stats/floors`, under the prefix nginx already proxies (`floors_push`, `crates/derp-relay/src/main.rs:1000`) | the API's live floors as one EdDSA JWT signed with the ticket key (audience `derp-floors`), with the set's `ttl`, three polls. `204` when merged, `401` when it does not verify, `400` when the body is not text. A refused set changes nothing |
+| The merge | `Floors::merge` (`crates/derp-relay/src/main.rs:367`) | entry by entry, by the higher generation and the later `until`, so an older, repeated or partial set lowers no floor and ends none sooner. A floor holds while `now <= until` on the PoP's clock; the API sets `until` past every ticket below the floor |
+| The refusal | the upgrade (`crates/derp-relay/src/main.rs:1247-1257`) and the registration (`admit`, `:509`) | a ticket below its key's floor, or one without `gen` for a key with a floor, is answered `401` at the upgrade, as a ticket that does not verify is, and refused at the registration, under the key's registry entry. A refusal writes nothing, and the registration in place stays and keeps relaying |
+| The end | `end_below` (`crates/derp-relay/src/main.rs:537`) | a set that raises a floor ends each live connection below it, through the socket's own close |
+| The higher generation | `admit` (`crates/derp-relay/src/main.rs:509`) | while a set is live (one arrived within its `ttl`), a registration below the generation of the one in place for its key is refused. An equal or a higher one replaces it. With no live set, a re-registration is last-writer-wins, as before P1e |
+| A restart | `DERP_FLOORS_FILE` (`crates/derp-relay/src/main.rs:959-969`): `/var/lib/derp-relay/floors.json` in the container, `/opt/relay-pop/state/floors.json` on the host | every change is written to `floors.json.tmp` and renamed over the file, which the start reads, so a PoP holds its floors before the API's first push |
+
+A PoP that hears no API keeps admitting every ticket at or above its key's floor,
+and every ticket for a key with none. With the switch off the API pushes no set,
+so a PoP holds no live set and refuses no ticket for its generation; a floor it
+already holds lasts to its `until`.
+
+`GET /stats` reports `floors`, counts and a time, never a key. Its presence is
+how the API knows the PoP takes floors: a PoP whose `/stats` has no `floors`
+runs a relay from before P1e, and the API pushes it nothing.
+
+| Field | What |
+|---|---|
+| `held` | the floors held whose `until` has not passed |
+| `newest_iat` | the `iat` of the newest set merged (unix seconds), `null` before the first |
+| `set_live` | whether a set arrived within its `ttl` |
+| `kept` | `file` with `DERP_FLOORS_FILE` set, `memory` without |
+| `refused_total` | tickets refused at the upgrade and registrations refused, since the process started |
+| `ended_total` | connections ended by a floor that arrived, since the process started |
+
+| Event | Level | Message | Fields |
+|---|---|---|---|
+| the start read the file | INFO | `derp-relay: holding the generation floors its file keeps` | `held`, `path` |
+| the file cannot be read, or does not parse | WARN | `derp-relay: the floors file is unreadable; holding none until the API's next push`, or `… does not parse; …` | `path`, `e` |
+| `DERP_FLOORS_FILE` is unset | WARN | `DERP_FLOORS_FILE is unset: the generation floors are kept in memory only, and a restart holds none until the API's next push` | |
+| a write failed | WARN | `derp-relay: the floors file could not be written` | `path`, `e` |
+| a set raised floors | INFO | `derp-relay: generation floors rose` | `raised` |
+| a set ended connections | INFO | `derp-relay: connections below a generation floor that arrived end` | `ended` |
+| each connection it ends | INFO | `derp-relay: a registration below its key's generation floor ends` | `network` |
+| a registration refused | INFO | `derp-relay: registration refused` | `network`, `reason` (`below its key's generation floor`, or `below the generation of the registration in place`) |
+| a ticket refused at the upgrade | DEBUG | `derp-relay: a ticket below its key's generation floor` | `network` |
+| a set that does not verify | DEBUG | `derp-relay: refused a floor set` | `e` |
+
+**The roll: every PoP first, then the API's pods.** On each PoP, stage the kit
+and the binary as in step 2 of the bring-up, then re-run
+`bash /opt/relay-pop/provision.sh`. It creates `/opt/relay-pop/state`, and its
+`docker compose up -d` re-creates `derp-relay` with the variable and the volume,
+which drops the PoP's DERP sockets once; the nodes reconnect at once. A
+`restart` alone keeps the container's old environment, without the file. Then
+read the PoP's `GET https://derp-{region}.roomler.ai/stats`: `floors` with
+`"kept": "file"`. A relay from before P1e verifies a ticket that carries `gen`,
+and a P1e relay admits a ticket without it for a key with no floor, so pods and
+PoPs of either release work together while the switch is off. Since FR-155 P1f
+the switch is on by default: a PoP back on an older binary still serves its
+nodes, but reports no `floors`, so it is pushed none and enforces no floor.
+
+## The drop lines (FR-148 D52)
+
+`derp-relay` drops a frame it cannot pass on, as the central relay does, and
+since FR-148 D52 it counts every drop past the frame-size check and logs it,
+paced, so a T3 on the mesh relay that no node's own count explains can be
+looked for here ([every drop on the relay path](../../docs/overlay-communication.md#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)).
+
+| Drop | Level | Message | Fields | Paced |
+|---|---|---|---|---|
+| a bulk frame of an org past its plan's monthly relay (FR-115) | INFO | `derp-relay: bulk frame dropped by the relay allowance (the org is past its plan's monthly relay)` | `network`, `rate_bytes_per_sec`, `derp_allowance_shaped_total` | once per network per 10 s |
+| a frame for a destination with no registration here: the peer is offline, or registered on another relay | INFO | `derp-relay: dropped a frame for an unregistered dst (peer offline, or registered on another relay)` | `network`, `src`, `dst`, `derp_miss_total` | once per network and destination per 30 s |
+| a frame the destination's send queue refused: full (a slow or half-open consumer), or closed by a socket on its way out | WARN | `derp-relay: dropped a frame on a full destination queue (slow or half-open consumer)` | `network`, `src`, `dst`, `derp_full_total` | once per network and destination per 30 s |
+
+`src` and `dst` are the first 8 hex characters of each key, never a whole key,
+so a line here matches the nodes' lines and the central relay's. A total counts
+every drop of its cause since the process started, logged or not; a line
+between two others says how many fell between. The two forward drops are
+counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1504`,
+pacing `drop_log_due`, `:1551`); each cause keeps the last line's time for at
+most 4,096 network and destination pairs, and a pair past that waits for a
+sweep, at most one a window. The central relay keeps the lines of its own drop
+causes by the same rule and constants, in a copy of its own (`drop_log_due`,
+`crates/modules/network/src/derp/drop_lines.rs:43`, #4805). A frame shorter
+than 32 bytes or longer than 2,048 is still dropped without a count.
+
+⚠️ **There is no census line.** `derp-relay` writes no periodic line, and
+`GET /stats` does not carry these totals, so the drop lines are the only place
+they show. Read them in the relay's log:
+`docker compose -f docker-compose.pop.yml logs derp-relay | grep 'dropped a frame'`.
+
+## A socket that goes silent (#4600)
+
+`derp-relay` pings each node's `/derp` socket every 30 s and ends one that has
+delivered no frame for 90 s as a lost link: a laptop that slept, a NAT that dropped
+its mapping. Its registration goes with it unless a newer one of the same key took
+its place, so `derp_registrations` in `GET /stats` stops counting it, and the PoP's
+nginx closes its side of the link too. A socket that sends no registration frame
+within 90 s of its upgrade is dropped as well. Each end writes one INFO line, with
+`network` and `silent_s`:
+`derp-relay: the node delivered no frame within its receive deadline; ending its socket as a lost link`
+or
+`derp-relay: no registration frame within the receive deadline; ending the socket as a lost link`.
+Every daemon that dials a PoP pings every 25 s on its own and answers each Ping, so a
+late or a lost frame never ends a healthy idle node
+([overlay-communication.md § 6](../../docs/overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
+A PoP does this from the roll that takes this binary onto it
+([above](#the-admission-ticket-and-the-access-log-3656)), and that roll drops the
+PoP's DERP sockets once, as every new binary does; the nodes reconnect at once.
 
 ## Rollback
 

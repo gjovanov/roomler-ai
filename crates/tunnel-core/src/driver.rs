@@ -37,7 +37,6 @@ use roomler_ai_remote_control::signaling::{
     ClientMsg, CloseReason, Direction, IceServer, REJECT_REASON_NO_SESSION,
     REJECT_REASON_SESSION_GONE, REJECT_REASON_SESSION_MISMATCH, RejectKind, ServerMsg, TunnelRole,
 };
-use roomler_ai_remote_control::vault::NET_GRANT_REFUSED;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, oneshot, watch};
 use tracing::{debug, error, info, warn};
@@ -46,12 +45,13 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 
 use crate::flow_listener::Carry;
 use crate::forward::{
-    FlowCancel, FlowCanceller, FlowDemux, HalfCloseSink, SessionThroughput, run_flow, run_flow_quic,
+    FlowCancel, FlowCanceller, FlowDemux, HalfCloseSink, SessionThroughput, run_flow,
+    run_flow_quic_stoppable,
 };
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
 use crate::transport::relay;
-use crate::transport::webrtc_dc::TunnelPeer;
+use crate::transport::webrtc_dc::{Gather, TunnelPeer};
 use crate::transport::{TRANSPORT_QUIC_DERP_V1, TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 /// A `JoinHandle` that aborts its task when dropped.
@@ -370,10 +370,6 @@ pub enum Target {
     /// This is the tunnel's userspace mode: no OS routing, so it works on strict
     /// full-tunnel corp VPNs that capture the L3 overlay's routes.
     Socks5,
-    /// FR-90 P3-7-3b — an agent session's SOCKS5 listener: RFC 1929 with this
-    /// credential alone, and CONNECT alone
-    /// ([`crate::socks5::accept_connect_authenticated`]).
-    SessionSocks5(crate::socks5::Socks5Credential),
 }
 
 /// #1685 — called by [`run_tunnel_session`] the moment the session's local
@@ -407,10 +403,13 @@ pub struct SessionParams {
     /// [`ListeningHook`]). `None` when the caller has no liveness state to
     /// publish, or owns the listener itself (the daemon, FR-86 P1).
     pub on_listening: Option<ListeningHook>,
-    /// FR-90 P3-7-3a — an agent session's grant ([`SessionGrantRef`]): the
-    /// tunnel carries the session's flows, or none. `None` for a person's or
-    /// a device's own tunnel.
-    pub net_grant: Option<SessionGrantRef>,
+    /// #4631 — where a `webrtc-dc-v1` session's peer gathers its host
+    /// candidates. Production passes [`Gather::AllInterfaces`]: the CLI writes
+    /// it, and the daemon's tunnel client passes its hub's, which is that
+    /// unless a test built the hub for loopback. In this crate's own tests the
+    /// peer gathers on loopback whatever is passed, as [`TunnelPeer::new`]'s
+    /// does. The QUIC flavors bind no peer of this kind and never read it.
+    pub gather: Gather,
 }
 
 /// Bind the session's loopback listener and, once it is bound, tell the owner
@@ -672,17 +671,6 @@ impl Carrier {
                                 return;
                             }
                         },
-                        // FR-90 P3-7-3b — a session's listener: its credential, CONNECT.
-                        Target::SessionSocks5(cred) => {
-                            match crate::socks5::accept_connect_authenticated(&mut tcp, cred).await
-                            {
-                                Ok((host, port)) => (host, port, true),
-                                Err(e) => {
-                                    warn!(%peer_addr, %e, "session socks5 handshake refused; dropping");
-                                    return;
-                                }
-                            }
-                        }
                     };
                     // Register the reply mailbox now that we're proceeding — before the
                     // request is sent, so the dispatcher can route the accept/reject.
@@ -746,17 +734,6 @@ impl Carrier {
                                 return;
                             }
                         },
-                        // FR-90 P3-7-3b — a session's listener: its credential, CONNECT.
-                        Target::SessionSocks5(cred) => {
-                            match crate::socks5::accept_connect_authenticated(&mut tcp, cred).await
-                            {
-                                Ok((host, port)) => (host, port, true),
-                                Err(e) => {
-                                    warn!(%peer_addr, %e, "session socks5 handshake refused; dropping");
-                                    return;
-                                }
-                            }
-                        }
                     };
                     let (reply_tx, reply_rx) = oneshot::channel::<ForwardReply>();
                     reply_registry.lock().await.insert(flow_id, reply_tx);
@@ -1019,9 +996,9 @@ pub async fn establish_tunnel_session(
         // R4 — our DERP identity, so the server can hand it to the agent
         // when the derp flavor is negotiated. Harmless on other flavors.
         derp_pubkey: params.derp.as_ref().map(|d| d.self_pubkey_hex.clone()),
-        // FR-90 P3-7-3a — a session's grant, when this tunnel is a session's;
-        // none for a person's or a device's own.
-        net_grant: params.net_grant.as_ref().map(|g| g.token.clone()),
+        // FR-137 S-B3 — FR-90's agent-session grant, parse-only on the wire
+        // and refused by the server: this build never sends one.
+        net_grant: None,
     })
     .await
     .context("send TunnelOpen")?;
@@ -1045,25 +1022,17 @@ pub async fn establish_tunnel_session(
                     // nonce to route this frame here; the single-session
                     // driver doesn't need it.
                     open_nonce: _,
-                    net_grant_id,
                 } => {
                     info!(
                         %session_id, %transport, dc_pool_size, sctp_rwnd_bytes,
                         ice_servers = ice_servers.len(),
                         quic = quic_auth_token.is_some(),
-                        grant = ?net_grant_id,
                         "rc:tunnel.opened"
                     );
-                    break anyhow::Ok((
-                        session_id,
-                        transport,
-                        ice_servers,
-                        quic_auth_token,
-                        net_grant_id,
-                    ));
+                    break anyhow::Ok((session_id, transport, ice_servers, quic_auth_token));
                 }
                 ServerMsg::TunnelRevoked { reason } => {
-                    bail!("tunnel revoked by server during open: {reason}");
+                    return Err(crate::refusal::OpenRefusal::Revoked { reason }.into());
                 }
                 ServerMsg::Error {
                     session_id: _,
@@ -1071,12 +1040,7 @@ pub async fn establish_tunnel_session(
                     message,
                     open_nonce: _,
                 } => {
-                    // FR-90 P3-7-3a — the session's grant does not hold: the
-                    // end of that grant, never a reason to open again.
-                    if params.net_grant.is_some() && code == NET_GRANT_REFUSED {
-                        return Err(GrantError::Refused(message).into());
-                    }
-                    bail!("server error during tunnel.open: {code}: {message}");
+                    return Err(crate::refusal::OpenRefusal::Error { code, message }.into());
                 }
                 other => debug!(?other, "ignoring pre-opened ServerMsg"),
             }
@@ -1084,7 +1048,7 @@ pub async fn establish_tunnel_session(
     })
     .await
     .context("waiting for rc:tunnel.opened")??;
-    let (session_id, negotiated_transport, ice_servers, quic_auth_token, net_grant_id) = opened;
+    let (session_id, negotiated_transport, ice_servers, quic_auth_token) = opened;
 
     // #1754 — from here we hold a server-side session id, and the exit agent
     // builds its per-session `AgentTunnelPeer` as soon as it sees our offer /
@@ -1098,20 +1062,6 @@ pub async fn establish_tunnel_session(
     // its `Drop` survives the abort by spawning the send. It moves INTO the
     // carrier on success (FR-86 P1), so the carrier's drop is the session's end.
     let terminate_guard = TerminateOnDrop::new(sink.clone(), session_id);
-
-    // FR-90 P3-7-3a — a session's tunnel carries its flows only where the
-    // server bound its grant: a server from before P3-7-2a ignores the grant
-    // and opens the tunnel as the device's own. Checked after the guard, so
-    // the exit is told as the session ends here.
-    if let Some(g) = &params.net_grant
-        && net_grant_id.as_deref() != Some(g.grant_id.as_str())
-    {
-        warn!(
-            %session_id, grant = %g.grant_id, echoed = ?net_grant_id,
-            "tunnel opened without the session's grant bound; ending it"
-        );
-        return Err(GrantError::NotBound.into());
-    }
 
     // ────────────── Dispatch on the negotiated transport ───────────
     if negotiated_transport == TRANSPORT_QUIC_DERP_V1 {
@@ -1158,6 +1108,7 @@ pub async fn establish_tunnel_session(
         params.target,
         session,
         terminate_guard,
+        params.gather,
     )
     .await?;
     Ok(Establishment::Established(Box::new(carrier)))
@@ -1166,7 +1117,9 @@ pub async fn establish_tunnel_session(
 /// The proven WebRTC SCTP DataChannel data plane (`webrtc-dc-v1`):
 /// build the peer, run the SDP/ICE handshake, open the DC pool and install
 /// its demuxes + keepalive, then hand back a [`Carrier`] that serves local
-/// TCP connections over round-robin flows.
+/// TCP connections over round-robin flows. The peer gathers where `gather`
+/// says ([`SessionParams::gather`]).
+#[allow(clippy::too_many_arguments)]
 async fn establish_webrtc(
     source: Box<dyn TunnelSignalingSource>,
     sink: Arc<dyn TunnelSignalingSink>,
@@ -1175,6 +1128,7 @@ async fn establish_webrtc(
     target: Target,
     session: Arc<SessionThroughput>,
     terminate: TerminateOnDrop,
+    gather: Gather,
 ) -> Result<Carrier> {
     // ────────────── Build TunnelPeer + SDP/ICE handshake ───────────
     let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
@@ -1186,7 +1140,14 @@ async fn establish_webrtc(
         })
         .collect();
 
-    let peer = TunnelPeer::new(rtc_ice_servers)
+    // #4631 — loopback in this crate's own tests whatever the caller passed, as
+    // `TunnelPeer::new` does; outside them, where the caller says.
+    let gather = if cfg!(test) {
+        Gather::LoopbackOnly
+    } else {
+        gather
+    };
+    let peer = TunnelPeer::new_with(rtc_ice_servers, gather)
         .await
         .context("constructing TunnelPeer")?;
 
@@ -1338,6 +1299,10 @@ async fn establish_webrtc(
 /// Send `TcpForwardRequest`, await accept/reject, and on accept drive
 /// [`run_flow`] until it returns.
 ///
+/// #4822 — the flow is registered on every channel of the pool before the
+/// request leaves ([`PendingFlow`]), so the target's first bytes are held
+/// even when they reach this side before the accept does.
+///
 /// The `_dc_index_hint` is the round-robin pick from the listen loop;
 /// the server is authoritative and may return a different DC index
 /// in its Accept message (e.g. fairness/load-balancing across the
@@ -1367,15 +1332,34 @@ async fn handle_local_connection(
     // while it is live.
     cancel: FlowCancel,
 ) -> Result<()> {
-    // Send the request.
-    sink.send(ClientMsg::TcpForwardRequest {
+    // #4822 — the exit pumps the target's bytes the moment it accepts, and
+    // they can reach a channel here before its accept does: the flow's
+    // mailboxes exist before the request leaves.
+    let pending = PendingFlow::register(&demuxes, flow_id).await;
+    // FR-163 P2 — the flow's own end, held before the request leaves so an end
+    // that follows the server's answer finds it.
+    let live = crate::live_flows::live_flows().register(
         session_id,
         flow_id,
-        dst_host: dst_host.to_string(),
+        crate::live_flows::FlowSide::Origin,
+        crate::policy::ProtocolKind::Tcp,
+        dst_host,
         dst_port,
-    })
-    .await
-    .context("send TcpForwardRequest")?;
+    );
+
+    // Send the request.
+    let sent = sink
+        .send(ClientMsg::TcpForwardRequest {
+            session_id,
+            flow_id,
+            dst_host: dst_host.to_string(),
+            dst_port,
+        })
+        .await;
+    if let Err(e) = sent {
+        pending.release().await;
+        return Err(e.context("send TcpForwardRequest"));
+    }
 
     // Wait for reply.
     let reply = match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
@@ -1385,10 +1369,12 @@ async fn handle_local_connection(
         }
         Ok(Err(_canceled)) => {
             reply_registry.lock().await.remove(&flow_id);
+            pending.release().await;
             bail!("reply oneshot dropped — dispatcher exited?");
         }
         Err(_) => {
             reply_registry.lock().await.remove(&flow_id);
+            pending.release().await;
             if record_flow_timeout(&flow_timeout_streak) {
                 warn!(
                     flow_id,
@@ -1412,6 +1398,7 @@ async fn handle_local_connection(
             dc_index
         }
         ForwardReply::Reject { kind, reason } => {
+            pending.release().await;
             warn!(flow_id, ?kind, %reason, "rc:tunnel.tcp.reject — dropping local conn");
             if socks {
                 crate::socks5::reply(&mut tcp, crate::socks5::REP_GENERAL_FAILURE).await;
@@ -1421,16 +1408,10 @@ async fn handle_local_connection(
         }
     };
 
-    // Choose the demux for the dc_index the server picked. (Round-
+    // Keep the demux for the dc_index the server picked, with whatever the
+    // target sent before the accept, and let every other channel go. (Round-
     // robin gave us a CHOICE; server is authoritative.)
-    let Some(demux) = demuxes.get(dc_index as usize) else {
-        warn!(flow_id, dc_index, "server returned out-of-range dc_index");
-        drop(tcp);
-        bail!("server returned out-of-range dc_index {dc_index}");
-    };
-    let demux = demux.clone();
-
-    let (from_dc, stats) = demux.register(flow_id).await;
+    let (demux, (from_dc, stats)) = pending.accept(dc_index).await?;
     active_flows.lock().await.insert(flow_id, dc_index);
 
     // Half-close audit callback. The in-band sentinel in the pump
@@ -1456,7 +1437,13 @@ async fn handle_local_connection(
     // endpoints ever see tunnel payload (it rides the data channel), so
     // if we don't send them the audit row records zero forever.
     let stats_for_audit = Arc::clone(&stats);
+    let cancel = cancel.with_end(live.end());
     let close_reason = run_flow(tcp, dc, flow_id, from_dc, on_local_eof, stats, cancel).await;
+    if live.end().is_ended() {
+        // FR-163 P2 — the flow ended alone: the exit hears it on the data path.
+        crate::forward::send_half_close(&demux.dc(), flow_id).await;
+    }
+    drop(live);
     info!(flow_id, ?close_reason, "flow ended");
 
     // Audit close. TCP-side counters, not `dc_send`/`dc_recv`: those carry
@@ -1476,6 +1463,130 @@ async fn handle_local_connection(
     active_flows.lock().await.remove(&flow_id);
     demux.unregister(flow_id).await;
     Ok(())
+}
+
+/// One channel's mailbox for a flow and the flow's counters, as
+/// [`FlowDemux::register`] hands them out.
+type FlowMailbox = (
+    tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    Arc<crate::forward::FlowStats>,
+);
+
+/// #4822 — a webrtc-dc-v1 flow while its `TcpForwardRequest` is out: the
+/// flow holds a mailbox on every channel of the carrier's pool.
+///
+/// The exit registers the flow, sends `TcpForwardAccept` over the control
+/// plane (exit → server → client, two WebSockets) and starts pumping the
+/// target's bytes over its data channel at once, so a target that speaks
+/// first can put its first bytes on a channel here before the accept
+/// arrives. A demux drops a frame for a flow it does not hold. Registered on
+/// every channel before the request leaves, the flow holds those bytes
+/// whatever channel the exit picks: no exit's channel rule matters.
+///
+/// What is held is bounded as any flow's mailbox is (`FLOW_INBOX_CAP`
+/// messages a channel, the demux awaiting a full one), and for at most
+/// [`FLOW_OPEN_TIMEOUT`]: every end of the request other than an accept
+/// releases it ([`PendingFlow::release`]), and so does a drop.
+struct PendingFlow {
+    flow_id: u32,
+    demuxes: Arc<Vec<FlowDemux>>,
+    /// One per channel, in pool order. Empty once accepted or released.
+    mailboxes: Vec<FlowMailbox>,
+}
+
+impl PendingFlow {
+    /// Register `flow_id` on every channel of the pool.
+    async fn register(demuxes: &Arc<Vec<FlowDemux>>, flow_id: u32) -> Self {
+        let mut mailboxes = Vec::with_capacity(demuxes.len());
+        for demux in demuxes.iter() {
+            mailboxes.push(demux.register(flow_id).await);
+        }
+        Self {
+            flow_id,
+            demuxes: Arc::clone(demuxes),
+            mailboxes,
+        }
+    }
+
+    /// The accept named `dc_index`: that channel keeps the flow, with what
+    /// the target sent before the accept in its mailbox, and every other
+    /// channel lets it go.
+    ///
+    /// A flow whose bytes reached a channel the accept does not name fails,
+    /// loudly: its stream cannot be put back in order, and a stream with a
+    /// hole in it is worse than none. Today's exit sends a flow's frames on
+    /// the channel it names, so only a broken exit gets here.
+    async fn accept(mut self, dc_index: u8) -> Result<(FlowDemux, FlowMailbox)> {
+        let flow_id = self.flow_id;
+        let mut mailboxes = std::mem::take(&mut self.mailboxes);
+        let named = usize::from(dc_index);
+        if named >= mailboxes.len() {
+            unregister_everywhere(&self.demuxes, flow_id).await;
+            warn!(flow_id, dc_index, "server returned out-of-range dc_index");
+            bail!("server returned out-of-range dc_index {dc_index}");
+        }
+        // (channel, bytes) that reached a channel the accept does not name.
+        let mut strays = Vec::new();
+        for (idx, (mailbox, _)) in mailboxes.iter_mut().enumerate() {
+            if idx == named {
+                continue;
+            }
+            self.demuxes[idx].unregister(flow_id).await;
+            // Nothing new reaches an unregistered mailbox, and the demux's
+            // last sender is gone once the frame it may be delivering is in:
+            // this reads all that arrived, then ends.
+            let mut held = 0usize;
+            while let Some(bytes) = mailbox.recv().await {
+                held += bytes.len();
+            }
+            if held > 0 {
+                strays.push((idx, held));
+            }
+        }
+        if !strays.is_empty() {
+            self.demuxes[named].unregister(flow_id).await;
+            warn!(
+                flow_id,
+                dc_index,
+                ?strays,
+                "the flow's bytes reached a channel its accept does not name — failing the flow"
+            );
+            bail!("flow {flow_id}: bytes reached a channel its accept does not name");
+        }
+        let mailbox = mailboxes.swap_remove(named);
+        Ok((self.demuxes[named].clone(), mailbox))
+    }
+
+    /// The request ended without an accept (a reject, a timeout, a dropped
+    /// reply, a failed send): no channel holds the flow any more, and what
+    /// its mailboxes held goes with them.
+    async fn release(mut self) {
+        let mailboxes = std::mem::take(&mut self.mailboxes);
+        unregister_everywhere(&self.demuxes, self.flow_id).await;
+        drop(mailboxes);
+    }
+}
+
+impl Drop for PendingFlow {
+    /// A pending flow dropped on any other path (a panic, the runtime's end)
+    /// is still forgotten by every channel.
+    fn drop(&mut self) {
+        if self.mailboxes.is_empty() {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let demuxes = Arc::clone(&self.demuxes);
+            let flow_id = self.flow_id;
+            runtime.spawn(async move { unregister_everywhere(&demuxes, flow_id).await });
+        }
+    }
+}
+
+/// Unregister `flow_id` from every channel of the pool.
+async fn unregister_everywhere(demuxes: &[FlowDemux], flow_id: u32) {
+    for demux in demuxes {
+        demux.unregister(flow_id).await;
+    }
 }
 
 /// WS read loop. Owns every inbound `ServerMsg` after the
@@ -1630,6 +1741,7 @@ async fn dispatch_loop(
             ServerMsg::TunnelTerminate {
                 session_id: sid,
                 reason,
+                ..
             } if sid == session_id => {
                 info!(?reason, "rc:tunnel.terminate — peer torn down by server");
                 // Ack with our own terminate (mirroring the Revoked arm) so
@@ -2157,6 +2269,7 @@ async fn quic_dispatch_loop(
             ServerMsg::TunnelTerminate {
                 session_id: sid,
                 reason,
+                ..
             } if sid == session_id => {
                 info!(?reason, "rc:tunnel.terminate — peer torn down by server");
                 // Ack with our own terminate (mirroring the Revoked arm) so
@@ -2185,10 +2298,64 @@ async fn quic_dispatch_loop(
     debug!("WS source ended; quic dispatch loop exiting");
 }
 
+/// Send a quic-v1 session's forward request for `flow_id` and wait for its
+/// answer, at most [`FLOW_OPEN_TIMEOUT`]. The P7 backstop reads the outcome:
+/// a reply of any kind resets the session's streak of timed-out requests, a
+/// timeout adds one, and the [`MAX_CONSECUTIVE_FLOW_TIMEOUTS`]th in a row
+/// fires `session_dead`.
+///
+/// FR-158 P3b — a timeout counts only when the request timed out on the
+/// control socket it went out on: the sink's [`TunnelSignalingSink::epoch`]
+/// did not move between the send and the timeout. A request whose socket was
+/// lost meanwhile lost its answer with it, which says nothing of the far side.
+async fn request_forward(
+    sink: &dyn TunnelSignalingSink,
+    request: ClientMsg,
+    flow_id: u32,
+    reply_rx: oneshot::Receiver<ForwardReply>,
+    reply_registry: &ReplyRegistry,
+    flow_timeout_streak: &std::sync::atomic::AtomicU32,
+    session_dead: &Notify,
+) -> Result<ForwardReply> {
+    let epoch = sink.epoch();
+    sink.send(request).await.context("send TcpForwardRequest")?;
+    match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
+        Ok(Ok(r)) => {
+            record_flow_progress(flow_timeout_streak);
+            Ok(r)
+        }
+        Ok(Err(_canceled)) => {
+            reply_registry.lock().await.remove(&flow_id);
+            bail!("reply oneshot dropped — dispatcher exited?");
+        }
+        Err(_) => {
+            reply_registry.lock().await.remove(&flow_id);
+            if sink.epoch() != epoch {
+                warn!(
+                    flow_id,
+                    "TcpForwardRequest timed out after the control socket it went out on was lost; \
+                     not counted toward the session's backstop (FR-158)"
+                );
+            } else if record_flow_timeout(flow_timeout_streak) {
+                warn!(
+                    flow_id,
+                    streak = MAX_CONSECUTIVE_FLOW_TIMEOUTS,
+                    "forward opens timed out repeatedly — signalling session death"
+                );
+                session_dead.notify_one();
+            } else {
+                warn!(flow_id, "TcpForwardRequest timed out");
+            }
+            bail!("forward request timed out after {FLOW_OPEN_TIMEOUT:?}");
+        }
+    }
+}
+
 /// QUIC analogue of [`handle_local_connection`]: request the forward,
 /// await accept/reject, then open a QUIC bidirectional stream for the
-/// flow and pump it with [`run_flow_quic`]. No DC pool / round-robin —
-/// each flow is its own stream.
+/// flow and pump it with [`run_flow_quic_stoppable`], which the flow's own
+/// end stops (FR-163 P2). No DC pool / round-robin — each flow is its own
+/// stream.
 #[allow(clippy::too_many_arguments)]
 async fn handle_local_connection_quic(
     mut tcp: tokio::net::TcpStream,
@@ -2209,41 +2376,32 @@ async fn handle_local_connection_quic(
     flow_timeout_streak: Arc<std::sync::atomic::AtomicU32>,
     session_dead: Arc<Notify>,
 ) -> Result<()> {
-    // Request the forward.
-    sink.send(ClientMsg::TcpForwardRequest {
+    // FR-163 P2 — the flow's own end, held before the request leaves so an end
+    // that follows the server's answer finds it.
+    let live = crate::live_flows::live_flows().register(
         session_id,
         flow_id,
-        dst_host: dst_host.to_string(),
+        crate::live_flows::FlowSide::Origin,
+        crate::policy::ProtocolKind::Tcp,
+        dst_host,
         dst_port,
-    })
-    .await
-    .context("send TcpForwardRequest")?;
-
-    // Await accept/reject.
-    let reply = match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
-        Ok(Ok(r)) => {
-            record_flow_progress(&flow_timeout_streak);
-            r
-        }
-        Ok(Err(_canceled)) => {
-            reply_registry.lock().await.remove(&flow_id);
-            bail!("reply oneshot dropped — dispatcher exited?");
-        }
-        Err(_) => {
-            reply_registry.lock().await.remove(&flow_id);
-            if record_flow_timeout(&flow_timeout_streak) {
-                warn!(
-                    flow_id,
-                    streak = MAX_CONSECUTIVE_FLOW_TIMEOUTS,
-                    "forward opens timed out repeatedly — signalling session death"
-                );
-                session_dead.notify_one();
-            } else {
-                warn!(flow_id, "TcpForwardRequest timed out");
-            }
-            bail!("forward request timed out after {FLOW_OPEN_TIMEOUT:?}");
-        }
-    };
+    );
+    // Request the forward, and await its accept/reject.
+    let reply = request_forward(
+        &*sink,
+        ClientMsg::TcpForwardRequest {
+            session_id,
+            flow_id,
+            dst_host: dst_host.to_string(),
+            dst_port,
+        },
+        flow_id,
+        reply_rx,
+        &reply_registry,
+        &flow_timeout_streak,
+        &session_dead,
+    )
+    .await?;
     match reply {
         ForwardReply::Accept { dc_index } => {
             // dc_index is meaningless for QUIC (the agent sends 0);
@@ -2277,7 +2435,7 @@ async fn handle_local_connection_quic(
     };
 
     // Stamp the per-forward throughput aggregate (P3b-3) onto the flow's
-    // stats so `run_flow_quic`'s pumps mirror bytes + hold the active-flows
+    // stats so `run_flow_quic_stoppable`'s pumps mirror bytes + hold the active-flows
     // gauge. (The `active_flows` map above is the QUIC path's own flow-id
     // bookkeeping — distinct from the SessionThroughput gauge.)
     let stats = Arc::new(crate::forward::FlowStats {
@@ -2286,7 +2444,9 @@ async fn handle_local_connection_quic(
     });
     debug!(flow_id, %peer_addr, "running quic flow");
     let stats_for_audit = Arc::clone(&stats);
-    let close_reason = run_flow_quic(tcp, send, recv, flow_id, stats).await;
+    let close_reason =
+        run_flow_quic_stoppable(tcp, send, recv, flow_id, stats, live.end().ended()).await;
+    drop(live);
     info!(flow_id, ?close_reason, "quic flow ended");
     // Same TCP-side counters as the WebRTC path, which is the point of
     // measuring there: the two transports stay directly comparable.
@@ -2304,46 +2464,12 @@ async fn handle_local_connection_quic(
     Ok(())
 }
 
-/// FR-90 P3-7-3a — an agent session's grant, as its device presents it at
-/// `rc:tunnel.open` ([`SessionParams::net_grant`]): the token the vault signed
-/// (P3-7-1b) and the grant's id. The server binds the tunnel to it and holds
-/// every flow of the tunnel to it, or refuses the open (P3-7-2a).
-///
-/// ⚠️ The token is a credential until its end, at most 900 s: `Debug` names the
-/// grant by its id alone, and nothing here logs the token.
-#[derive(Clone)]
-pub struct SessionGrantRef {
-    pub token: String,
-    pub grant_id: String,
-}
-
-impl std::fmt::Debug for SessionGrantRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionGrantRef")
-            .field("grant_id", &self.grant_id)
-            .finish_non_exhaustive()
-    }
-}
-
-/// FR-90 P3-7-3a — why a tunnel opened for a session's grant carries none of
-/// the session's flows. Each is the end of that grant, never a reason to open
-/// again: the session asks the vault for another.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum GrantError {
-    /// The server refused the open (`NET_GRANT_REFUSED`), in its words.
-    #[error("the server refused the session's grant: {0}")]
-    Refused(String),
-    /// `rc:tunnel.opened` did not echo the grant. A server from before
-    /// P3-7-2a ignores the field and opens the tunnel as the device's own,
-    /// which would carry the session's flows as the device's.
-    #[error("the server opened the tunnel without binding the session's grant")]
-    NotBound,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forward::run_flow_quic;
     use crate::signaling_link::TunnelSignalingSink;
+    use crate::transport::quic::QuicSocket;
     use async_trait::async_trait;
     use tokio::sync::mpsc;
 
@@ -2622,7 +2748,8 @@ mod tests {
 
         // "Agent": quinn server endpoint that authenticates the client,
         // accepts one flow, dials the echo dst, and pumps it.
-        let (agent, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (agent, fp) =
+            QuicPeer::server_with("127.0.0.1:0".parse().unwrap(), QuicSocket::Loopback).unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let token = "client-glue-token".to_string();
         let token_a = token.clone();
@@ -2649,7 +2776,9 @@ mod tests {
         });
 
         // Client: connect + authenticate (cert pinned to the agent's fp).
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = Arc::new(client.connect(agent_addr).await.unwrap());
         quic::client_authenticate(&conn, &token).await.unwrap();
 
@@ -2884,7 +3013,7 @@ mod tests {
         ));
         assert!(!is_session_gone_reject(
             RejectKind::AgentError,
-            "DC pool not ready on agent"
+            "roomlerd: DC pool not ready"
         ));
     }
 
@@ -2919,6 +3048,103 @@ mod tests {
         );
     }
 
+    /// FR-158 P3b — a sink whose epoch the cell moves, as a session's sink
+    /// moves it when the control socket its sends go out on is lost.
+    struct EpochSink {
+        tx: mpsc::UnboundedSender<ClientMsg>,
+        epoch: AtomicU64,
+    }
+
+    #[async_trait]
+    impl TunnelSignalingSink for EpochSink {
+        async fn send(&self, msg: ClientMsg) -> anyhow::Result<()> {
+            self.tx
+                .send(msg)
+                .map_err(|e| anyhow::anyhow!("epoch sink closed: {e}"))
+        }
+
+        fn epoch(&self) -> u64 {
+            self.epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The session's backstop after `MAX_CONSECUTIVE_FLOW_TIMEOUTS` forward
+    /// requests in a row, none answered, each through [`request_forward`] on
+    /// `sink`: its streak, and whether it fired `session_dead`. With `lost`,
+    /// each request's control socket is lost after it goes out and before its
+    /// timeout (the sink's epoch moves).
+    async fn backstop_after_unanswered_requests(lost: bool) -> (u32, bool) {
+        let (tx, mut sent) = mpsc::unbounded_channel::<ClientMsg>();
+        let sink = EpochSink {
+            tx,
+            epoch: AtomicU64::new(1),
+        };
+        let streak = AtomicU32::new(0);
+        let session_dead = Notify::new();
+        let registry: ReplyRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let session_id = ObjectId::new();
+        for flow_id in 1..=MAX_CONSECUTIVE_FLOW_TIMEOUTS {
+            // Kept, so the request is never answered: it times out.
+            let (_unanswered, reply_rx) = oneshot::channel::<ForwardReply>();
+            let request = request_forward(
+                &sink,
+                ClientMsg::TcpForwardRequest {
+                    session_id,
+                    flow_id,
+                    dst_host: "echo.intranet".into(),
+                    dst_port: 7,
+                },
+                flow_id,
+                reply_rx,
+                &registry,
+                &streak,
+                &session_dead,
+            );
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("request {flow_id} ended before it went out"),
+                msg = sent.recv() => assert!(
+                    matches!(msg, Some(ClientMsg::TcpForwardRequest { flow_id: f, .. }) if f == flow_id),
+                    "request {flow_id} goes out first"
+                ),
+            }
+            if lost {
+                sink.epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            let timed_out = request.await;
+            assert!(timed_out.is_err(), "request {flow_id} times out");
+        }
+        let fired = tokio::time::timeout(Duration::ZERO, session_dead.notified())
+            .await
+            .is_ok();
+        (streak.load(Ordering::SeqCst), fired)
+    }
+
+    /// FR-158 P3b (AC4) — a forward request whose control socket is lost
+    /// while it waits for its answer does not count toward the session's
+    /// backstop: three such timeouts in a row leave the streak at 0, and the
+    /// session is not ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_lost_with_its_socket_does_not_count_toward_the_backstop() {
+        let (streak, fired) = backstop_after_unanswered_requests(true).await;
+        assert_eq!(
+            streak, 0,
+            "a timeout after the request's socket was lost does not count"
+        );
+        assert!(!fired, "the backstop does not end the session");
+    }
+
+    /// FR-158 P3b (AC4) — a forward request that times out on the control
+    /// socket it went out on still counts: the
+    /// `MAX_CONSECUTIVE_FLOW_TIMEOUTS`th in a row ends the session, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_on_the_socket_it_went_out_on_still_counts() {
+        let (streak, fired) = backstop_after_unanswered_requests(false).await;
+        assert_eq!(streak, MAX_CONSECUTIVE_FLOW_TIMEOUTS);
+        assert!(fired, "the backstop ends the session");
+    }
+
     /// A loopback "exit": a QUIC server endpoint that authenticates one
     /// client, then serves every flow it opens by dialing the loopback echo
     /// `dst_port` and pumping — until `stop` fires or the connection ends.
@@ -2928,7 +3154,8 @@ mod tests {
         dst_port: u16,
         stop: oneshot::Receiver<()>,
     ) -> (String, std::net::SocketAddr) {
-        let (agent, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (agent, fp) =
+            QuicPeer::server_with("127.0.0.1:0".parse().unwrap(), QuicSocket::Loopback).unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let token = token.to_string();
         tokio::spawn(async move {
@@ -3052,7 +3279,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("carrier-token", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "carrier-token")
             .await
@@ -3161,7 +3390,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("carrier-token-2", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "carrier-token-2")
             .await
@@ -3210,7 +3441,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("drain-token", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "drain-token")
             .await
@@ -3278,7 +3511,9 @@ mod tests {
         // ── Carrier A + its exit ──────────────────────────────────────
         let (stop_a, stop_a_rx) = oneshot::channel::<()>();
         let (fp_a, addr_a) = spawn_quic_exit("mbb-a", dst_port, stop_a_rx);
-        let client_a = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp_a).unwrap();
+        let client_a =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp_a, QuicSocket::Loopback)
+                .unwrap();
         let conn_a = client_a.connect(addr_a).await.unwrap();
         quic::client_authenticate(&conn_a, "mbb-a").await.unwrap();
         let sid_a = ObjectId::new();
@@ -3330,7 +3565,9 @@ mod tests {
         // ── PROMOTE: build carrier B + its exit, install it ───────────
         let (stop_b, stop_b_rx) = oneshot::channel::<()>();
         let (fp_b, addr_b) = spawn_quic_exit("mbb-b", dst_port, stop_b_rx);
-        let client_b = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp_b).unwrap();
+        let client_b =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp_b, QuicSocket::Loopback)
+                .unwrap();
         let conn_b = client_b.connect(addr_b).await.unwrap();
         quic::client_authenticate(&conn_b, "mbb-b").await.unwrap();
         let sid_b = ObjectId::new();
@@ -3514,82 +3751,6 @@ mod tests {
         (carrier, TestControl { sink_rx, src_tx }, peer, answerer)
     }
 
-    /// FR-90 P3-7-3b — a session's carrier takes its listener's credential and
-    /// forwards only then: a connection with another password is dropped at
-    /// RFC 1929 and asks the exit for nothing; one with the credential asks
-    /// for the destination it CONNECTs to.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_carrier_forwards_its_credentials_connections_alone() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
-
-        /// RFC 1929 as a client: greet, authenticate as `user` with `pass`,
-        /// and CONNECT db.internal:5432 if it was taken.
-        async fn socks(
-            addr: std::net::SocketAddr,
-            user: Vec<u8>,
-            pass: Vec<u8>,
-        ) -> (TcpStream, u8) {
-            let mut c = TcpStream::connect(addr).await.unwrap();
-            c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
-            let mut sel = [0u8; 2];
-            c.read_exact(&mut sel).await.unwrap();
-            assert_eq!(sel, [0x05, 0x02], "RFC 1929 selected");
-            let mut auth = vec![0x01, user.len() as u8];
-            auth.extend_from_slice(&user);
-            auth.push(pass.len() as u8);
-            auth.extend_from_slice(&pass);
-            c.write_all(&auth).await.unwrap();
-            let mut status = [0u8; 2];
-            c.read_exact(&mut status).await.unwrap();
-            if status[1] == 0x00 {
-                let host = b"db.internal";
-                let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
-                req.extend_from_slice(host);
-                req.extend_from_slice(&5432u16.to_be_bytes());
-                c.write_all(&req).await.unwrap();
-            }
-            (c, status[1])
-        }
-
-        let session_id = ObjectId::new();
-        let (mut carrier, mut ctl, _client_peer, _exit_peer) =
-            dc_carrier_for_test(session_id).await;
-        let cred = crate::socks5::test_credential();
-        carrier.target = Target::SessionSocks5(cred.clone());
-        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = local.local_addr().unwrap();
-        let user = cred.username.clone().into_bytes();
-
-        // Another password: refused, and nothing asked of the exit.
-        let another = format!("{}x", cred.password).into_bytes();
-        let refused = tokio::spawn(socks(addr, user.clone(), another));
-        let (tcp, peer_addr) = local.accept().await.unwrap();
-        carrier.carry(tcp, peer_addr);
-        let (_refused, status) = refused.await.unwrap();
-        assert_eq!(status, 0x01, "RFC 1929 failure");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        while let Ok(msg) = ctl.sink_rx.try_recv() {
-            assert!(
-                !matches!(msg, ClientMsg::TcpForwardRequest { .. }),
-                "refused, yet forwarded: {msg:?}"
-            );
-        }
-
-        // Its credential: the exit is asked for the CONNECT's destination.
-        let admitted = tokio::spawn(socks(addr, user, cred.password.clone().into_bytes()));
-        let (tcp, peer_addr) = local.accept().await.unwrap();
-        carrier.carry(tcp, peer_addr);
-        let (_admitted, status) = admitted.await.unwrap();
-        assert_eq!(status, 0x00, "RFC 1929 success");
-        match next_client_msg(&mut ctl.sink_rx, "TcpForwardRequest").await {
-            ClientMsg::TcpForwardRequest {
-                dst_host, dst_port, ..
-            } => assert_eq!((dst_host.as_str(), dst_port), ("db.internal", 5432)),
-            other => panic!("expected TcpForwardRequest, got {other:?}"),
-        }
-    }
-
     /// #2129 — dropping a WebRTC-DC carrier with a LIVE connection ends that
     /// connection: the app sees EOF/RST and the flow stops, rather than the
     /// flow hanging on an idle app + an idle exit while the DC stays open. The
@@ -3662,169 +3823,654 @@ mod tests {
         drop(_client_peer);
     }
 
-    /// FR-90 P3-7-3a — drive one `establish_tunnel_session` under `grant`:
-    /// the frames it sends, the channel the test answers it on, and the task.
-    #[allow(clippy::type_complexity)]
-    fn open_under(
-        grant: Option<SessionGrantRef>,
-    ) -> (
-        mpsc::UnboundedReceiver<ClientMsg>,
-        mpsc::Sender<ServerMsg>,
-        tokio::task::JoinHandle<Result<Establishment>>,
-    ) {
-        let (sink_tx, sink_rx) = mpsc::unbounded_channel::<ClientMsg>();
-        let (src_tx, src_rx) = mpsc::channel::<ServerMsg>(8);
-        let sink: Arc<dyn TunnelSignalingSink> = Arc::new(MockSink { tx: sink_tx });
-        let source: Box<dyn TunnelSignalingSource> = Box::new(MockSource { rx: src_rx });
-        let params = SessionParams {
-            agent_id: ObjectId::new(),
-            target: Target::Socks5,
-            client_version: "test".into(),
-            derp: None,
-            on_listening: None,
-            net_grant: grant,
-        };
-        let task = tokio::spawn(establish_tunnel_session(
-            sink,
-            source,
-            params,
-            vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
-            TRANSPORT_WEBRTC_DC_V1,
-            Arc::new(SessionThroughput::default()),
-        ));
-        (sink_rx, src_tx, task)
-    }
-
-    fn opened_frame(session_id: ObjectId, net_grant_id: Option<&str>) -> ServerMsg {
-        ServerMsg::TunnelOpened {
-            session_id,
-            transport: TRANSPORT_WEBRTC_DC_V1.into(),
-            dc_pool_size: 1,
-            sctp_rwnd_bytes: 1 << 20,
-            ice_servers: vec![],
-            quic_auth_token: None,
+    /// #4639 — the open's two refusals leave the driver typed, so a client
+    /// sorts them by their code (`refusal::refused_for_good`) and never by
+    /// their text, and their text is the one the driver's error always had.
+    #[tokio::test]
+    async fn the_opens_refusals_leave_the_driver_typed() {
+        use crate::refusal::{Refused, refused_for_good};
+        let open_error = |code: &str, message: &str| ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message: message.into(),
             open_nonce: None,
-            net_grant_id: net_grant_id.map(str::to_string),
+        };
+        let cells = [
+            (
+                ServerMsg::TunnelRevoked {
+                    // What the upgrade tells a quarantined client: the server's
+                    // `Refusal::reason` (`crates/modules/network/src/tunnel_admission.rs`).
+                    reason: "tunnel client is quarantined".into(),
+                },
+                Some(Refused::Origin),
+                "tunnel revoked by server during open: tunnel client is quarantined",
+            ),
+            // What a server older than #4781 tells every client refused for its
+            // row: the same refusal, its text as sent.
+            (
+                ServerMsg::TunnelRevoked {
+                    reason: "tunnel-client row was deleted or quarantined; re-enrol to revive"
+                        .into(),
+                },
+                Some(Refused::Origin),
+                "tunnel revoked by server during open: tunnel-client row was deleted or \
+                 quarantined; re-enrol to revive",
+            ),
+            (
+                open_error("origin_revoked", "tunnel client has been deleted"),
+                Some(Refused::Origin),
+                "server error during tunnel.open: origin_revoked: tunnel client has been deleted",
+            ),
+            (
+                open_error("cross_tenant", "device belongs to a different tenant"),
+                Some(Refused::Target),
+                "server error during tunnel.open: cross_tenant: device belongs to a different \
+                 tenant",
+            ),
+            (
+                open_error("agent_unavailable", "device is quarantined or deleted"),
+                None,
+                "server error during tunnel.open: agent_unavailable: device is quarantined or \
+                 deleted",
+            ),
+        ];
+        for (answer, want, text) in cells {
+            let (tx, _sent) = mpsc::unbounded_channel::<ClientMsg>();
+            let sink: Arc<dyn TunnelSignalingSink> = Arc::new(MockSink { tx });
+            let (answers, rx) = mpsc::channel::<ServerMsg>(4);
+            answers.send(answer).await.unwrap();
+            let outcome = establish_tunnel_session(
+                sink,
+                Box::new(MockSource { rx }),
+                SessionParams {
+                    agent_id: ObjectId::new(),
+                    target: Target::Socks5,
+                    client_version: "test".into(),
+                    derp: None,
+                    on_listening: None,
+                    gather: Gather::LoopbackOnly,
+                },
+                vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
+                TRANSPORT_WEBRTC_DC_V1,
+                Arc::new(SessionThroughput::default()),
+            )
+            .await;
+            let Err(err) = outcome else {
+                panic!("the open was refused, the session must not establish: {text}");
+            };
+            assert_eq!(format!("{err:#}"), text);
+            assert_eq!(refused_for_good(&err), want, "{text}");
         }
     }
 
-    fn a_grant() -> SessionGrantRef {
-        SessionGrantRef {
-            token: "header.claims.signature".into(),
-            grant_id: "g1".into(),
+    // ── #4822: a flow's first bytes and its accept, in either order ──────────
+    //
+    // The exit sends `TcpForwardAccept` over the control plane (exit → server →
+    // client, two WebSockets) and starts pumping the target's bytes over the
+    // data channel at once, so a target that speaks first can put its first
+    // bytes on the client's channel before the accept reaches the client. The
+    // cells drive a real client carrier (`dc_carrier_for_test`) and play the
+    // exit by hand on the other end of its DC pool, which is what lets them put
+    // the two in either order.
+
+    /// A flow id no carrier hands out (they count up from 1): the witness that
+    /// [`through_the_clients_demux`] registers.
+    const WITNESS: u32 = u32::MAX;
+
+    /// The client carrier's demux on `channel`.
+    fn client_demux(carrier: &Carrier, channel: u8) -> FlowDemux {
+        match &carrier.plane {
+            Plane::Dc { demuxes, .. } => demuxes[usize::from(channel)].clone(),
+            Plane::Quic { .. } => panic!("a webrtc-dc-v1 carrier has a DC pool"),
         }
     }
 
-    /// FR-90 P3-7-3a — a grant prints by its id alone: its token is a
-    /// credential until its end.
-    #[test]
-    fn a_grant_ref_prints_its_id_not_its_token() {
-        let shown = format!("{:?}", a_grant());
-        assert!(shown.contains("g1"), "{shown}");
-        assert!(!shown.contains("header.claims.signature"), "{shown}");
+    /// Whether any channel of the client carrier's pool holds a mailbox for
+    /// `flow_id`.
+    async fn registered_anywhere(carrier: &Carrier, flow_id: u32) -> bool {
+        let Plane::Dc { demuxes, .. } = &carrier.plane else {
+            panic!("a webrtc-dc-v1 carrier has a DC pool");
+        };
+        for demux in demuxes.iter() {
+            if demux.is_registered(flow_id).await {
+                return true;
+            }
+        }
+        false
     }
 
-    /// The grant's token, as the open carried it.
-    async fn open_carried(sink: &mut mpsc::UnboundedReceiver<ClientMsg>) -> Option<String> {
+    /// The exit's demuxes, one per channel, as the exit installs them once its
+    /// pool is open.
+    async fn exit_demuxes(exit: &TunnelPeer) -> Vec<FlowDemux> {
+        let mut demuxes = Vec::with_capacity(usize::from(exit.pool_size()));
+        for idx in 0..exit.pool_size() {
+            demuxes.push(FlowDemux::install(exit.dc(idx).unwrap(), None).await);
+        }
+        demuxes
+    }
+
+    /// The channel today's exit pumps a flow on (`flow_id % pool_size`).
+    fn exits_channel(exit: &TunnelPeer, flow_id: u32) -> u8 {
+        (flow_id % u32::from(exit.pool_size())) as u8
+    }
+
+    /// The exit puts one frame of `flow_id` on `channel`.
+    async fn exit_sends(exit: &TunnelPeer, channel: u8, flow_id: u32, payload: &[u8]) {
+        exit.dc(channel)
+            .unwrap()
+            .send(&bytes::Bytes::from(crate::mux::encode(flow_id, payload)))
+            .await
+            .unwrap();
+    }
+
+    /// Returns once every frame the exit sent on `channel` before this call has
+    /// been through the client's demux on it: the witness's frame follows them
+    /// on the same ordered stream, and a demux takes its channel's frames one at
+    /// a time, in order.
+    async fn through_the_clients_demux(carrier: &Carrier, exit: &TunnelPeer, channel: u8) {
+        let demux = client_demux(carrier, channel);
+        let (mut witness, _) = demux.register(WITNESS).await;
+        exit_sends(exit, channel, WITNESS, b"sync").await;
+        let got = tokio::time::timeout(Duration::from_secs(5), witness.recv())
+            .await
+            .expect("the witness frame reaches the client's demux within 5 s");
+        assert_eq!(
+            got.as_deref(),
+            Some(&b"sync"[..]),
+            "the witness's own frame"
+        );
+        demux.unregister(WITNESS).await;
+    }
+
+    /// A local app's connection, carried by `carrier`.
+    async fn carried_app(carrier: &Carrier) -> tokio::net::TcpStream {
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer_addr) = local.accept().await.unwrap();
+        carrier.carry(tcp, peer_addr);
+        app
+    }
+
+    /// The flow id of the carrier's next `TcpForwardRequest`, past the audit
+    /// frames of flows that ended.
+    async fn forward_request(ctl: &mut TestControl) -> u32 {
         loop {
-            let msg = tokio::time::timeout(Duration::from_secs(2), sink.recv())
-                .await
-                .expect("the driver sends its hello and open")
-                .expect("sink open");
-            if let ClientMsg::TunnelOpen { net_grant, .. } = msg {
-                return net_grant;
+            match next_client_msg(&mut ctl.sink_rx, "TcpForwardRequest").await {
+                ClientMsg::TcpForwardRequest { flow_id, .. } => return flow_id,
+                ClientMsg::TcpHalfClose { .. } | ClientMsg::TcpClosed { .. } => {}
+                other => panic!("expected TcpForwardRequest, got {other:?}"),
             }
         }
     }
 
-    /// FR-90 P3-7-3a — a session's tunnel presents its grant at the open, and
-    /// carries none of its flows unless the server bound it: an `opened` with
-    /// no echo, or another grant's, ends the tunnel `NotBound`, and the exit is
-    /// told.
-    #[tokio::test]
-    async fn a_session_tunnel_whose_grant_is_not_bound_ends() {
-        for echo in [None, Some("another grant")] {
-            let (mut sink, src, task) = open_under(Some(a_grant()));
-            assert_eq!(
-                open_carried(&mut sink).await.as_deref(),
-                Some("header.claims.signature")
-            );
-            let sid = ObjectId::new();
-            src.send(opened_frame(sid, echo)).await.unwrap();
-            let err = match tokio::time::timeout(Duration::from_secs(2), task)
-                .await
-                .expect("the open ends")
-                .expect("no panic")
-            {
-                Ok(_) => panic!("{echo:?}: an unbound grant carried the session's flows"),
-                Err(e) => e,
-            };
-            assert_eq!(
-                err.downcast_ref::<GrantError>(),
-                Some(&GrantError::NotBound),
-                "{echo:?}: {err:#}"
-            );
-            let told = loop {
-                match tokio::time::timeout(Duration::from_secs(1), sink.recv()).await {
-                    Ok(Some(ClientMsg::TunnelTerminate { session_id, .. })) => break session_id,
-                    Ok(Some(_)) => continue,
-                    other => panic!("{echo:?}: the exit was never told: {other:?}"),
-                }
-            };
-            assert_eq!(told, sid);
-        }
-    }
-
-    /// FR-90 P3-7-3a — a refused grant ends the open as `Refused`, in the
-    /// server's words. The same code on a tunnel that presented no grant is an
-    /// ordinary failure, not a grant's.
-    #[tokio::test]
-    async fn a_refused_grant_ends_the_open() {
-        for grant in [Some(a_grant()), None] {
-            let presented = grant.is_some();
-            let (mut sink, src, task) = open_under(grant);
-            let _ = open_carried(&mut sink).await;
-            src.send(ServerMsg::Error {
-                session_id: None,
-                code: NET_GRANT_REFUSED.into(),
-                message: "a grant for another exit".into(),
-                open_nonce: None,
+    /// The server relays the exit's accept for `flow_id`, naming `channel`.
+    async fn accept_reaches_the_client(
+        ctl: &TestControl,
+        session_id: ObjectId,
+        flow_id: u32,
+        channel: u8,
+    ) {
+        ctl.src_tx
+            .send(ServerMsg::TcpForwardAccept {
+                session_id,
+                flow_id,
+                dc_index: channel,
             })
             .await
             .unwrap();
-            let err = match tokio::time::timeout(Duration::from_secs(2), task)
-                .await
-                .expect("the open ends")
-                .expect("no panic")
-            {
-                Ok(_) => panic!("a refused open established"),
-                Err(e) => e,
-            };
-            let want = presented.then(|| GrantError::Refused("a grant for another exit".into()));
-            assert_eq!(err.downcast_ref::<GrantError>(), want.as_ref(), "{err:#}");
+    }
+
+    /// The app writes one byte and the exit reads it: the client's flow runs.
+    async fn the_clients_flow_runs(
+        app: &mut tokio::net::TcpStream,
+        at_exit: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        app.write_all(b"!").await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), at_exit.recv())
+            .await
+            .expect("the app's byte reaches the exit within 5 s")
+            .expect("the exit's mailbox is open");
+        assert_eq!(&got[..], b"!", "the app's byte, at the exit");
+    }
+
+    /// What the app reads until the target's end, or until `wait` passes, and
+    /// whether the end came.
+    async fn app_reads(app: &mut tokio::net::TcpStream, wait: Duration) -> (String, bool) {
+        use tokio::io::AsyncReadExt;
+        let mut got = Vec::new();
+        let ended = tokio::time::timeout(wait, app.read_to_end(&mut got))
+            .await
+            .is_ok_and(|read| read.is_ok());
+        (String::from_utf8_lossy(&got).into_owned(), ended)
+    }
+
+    /// #4822, the issue's cell — the target speaks first: the exit's first
+    /// frame for the flow has been through the client's demux before the accept
+    /// reaches the client. The app must still read those bytes, in order,
+    /// before the later ones.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_first_bytes_reach_the_app_when_they_arrive_before_the_accept() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = exits_channel(&exit, flow_id);
+        // As the exit does: its demux holds the flow before it accepts.
+        let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+
+        // The first line is on the client's channel, and through its demux,
+        // before the accept reaches the client.
+        exit_sends(&exit, channel, flow_id, b"line 1\n").await;
+        through_the_clients_demux(&carrier, &exit, channel).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+
+        // The rest of the target's stream once the client's flow runs, then its
+        // end.
+        the_clients_flow_runs(&mut app, &mut at_exit).await;
+        exit_sends(&exit, channel, flow_id, b"line 2\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(
+            read, "line 1\nline 2\n",
+            "the app must read the target's first bytes, then the later ones"
+        );
+        assert!(ended, "the app reads the target's end");
+    }
+
+    /// #4822 — a target that speaks and closes at once (a refusal banner): its
+    /// line and its end have both been through the client's demux before the
+    /// accept reaches the client. The app must read the line, then the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_line_and_end_reach_the_app_when_both_arrive_before_the_accept() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = exits_channel(&exit, flow_id);
+        let (_at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+
+        exit_sends(&exit, channel, flow_id, b"554 no service here\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+        through_the_clients_demux(&carrier, &exit, channel).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(3)).await;
+        assert_eq!(
+            read, "554 no service here\n",
+            "the app must read the line the target sent before it closed"
+        );
+        assert!(ended, "the app reads the target's end after its line");
+    }
+
+    /// #4822's companion — the order a flow had before: the accept first, then
+    /// the target's bytes. The app reads the whole stream, then its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_bytes_after_the_accept_reach_the_app_as_before() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = exits_channel(&exit, flow_id);
+        let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+        the_clients_flow_runs(&mut app, &mut at_exit).await;
+
+        exit_sends(&exit, channel, flow_id, b"line 1\n").await;
+        exit_sends(&exit, channel, flow_id, b"line 2\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(read, "line 1\nline 2\n", "the whole stream, in order");
+        assert!(ended, "the app reads the target's end");
+    }
+
+    /// #4822's companion — a frame for a flow the client has already closed
+    /// and unregistered is still dropped (the peer raced a close): nothing
+    /// holds it, and the flow whose request is out when it arrives never reads
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_for_a_closed_flow_is_dropped_and_reaches_no_later_flow() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        // Flow A runs and ends: the target sends a line and closes, the app
+        // reads them and closes.
+        let mut app_a = carried_app(&carrier).await;
+        let flow_a = forward_request(&mut ctl).await;
+        let channel_a = exits_channel(&exit, flow_a);
+        let (mut at_exit_a, _) = exit_demuxes[usize::from(channel_a)].register(flow_a).await;
+        accept_reaches_the_client(&ctl, session_id, flow_a, channel_a).await;
+        the_clients_flow_runs(&mut app_a, &mut at_exit_a).await;
+        exit_sends(&exit, channel_a, flow_a, b"a\n").await;
+        exit_sends(&exit, channel_a, flow_a, crate::forward::HALF_CLOSE_MAGIC).await;
+        assert_eq!(
+            app_reads(&mut app_a, Duration::from_secs(5)).await,
+            ("a\n".to_string(), true)
+        );
+        drop(app_a);
+        tokio::time::timeout(Duration::from_secs(5), carrier.drained())
+            .await
+            .expect("flow A's connection ends once its app has closed");
+        assert!(
+            !registered_anywhere(&carrier, flow_a).await,
+            "a closed flow is unregistered"
+        );
+
+        // Flow B's request is out when a late frame for A arrives.
+        let mut app_b = carried_app(&carrier).await;
+        let flow_b = forward_request(&mut ctl).await;
+        exit_sends(&exit, channel_a, flow_a, b"late for a\n").await;
+        through_the_clients_demux(&carrier, &exit, channel_a).await;
+        assert!(
+            !registered_anywhere(&carrier, flow_a).await,
+            "a frame for a closed flow registers nothing"
+        );
+
+        // B runs, and reads only its own stream.
+        let channel_b = exits_channel(&exit, flow_b);
+        let (mut at_exit_b, _) = exit_demuxes[usize::from(channel_b)].register(flow_b).await;
+        accept_reaches_the_client(&ctl, session_id, flow_b, channel_b).await;
+        the_clients_flow_runs(&mut app_b, &mut at_exit_b).await;
+        exit_sends(&exit, channel_b, flow_b, b"b\n").await;
+        exit_sends(&exit, channel_b, flow_b, crate::forward::HALF_CLOSE_MAGIC).await;
+        assert_eq!(
+            app_reads(&mut app_b, Duration::from_secs(5)).await,
+            ("b\n".to_string(), true),
+            "the later flow reads its own stream and nothing of the closed one"
+        );
+    }
+
+    /// #4822 — an exit whose accept names another channel than today's rule
+    /// (`flow_id % pool_size`): the target's first bytes, on that channel
+    /// before the accept arrives, still reach the app, in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_first_bytes_reach_the_app_on_whatever_channel_the_accept_names() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = (exits_channel(&exit, flow_id) + 3) % exit.pool_size();
+        let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+
+        exit_sends(&exit, channel, flow_id, b"line 1\n").await;
+        through_the_clients_demux(&carrier, &exit, channel).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+
+        the_clients_flow_runs(&mut app, &mut at_exit).await;
+        exit_sends(&exit, channel, flow_id, b"line 2\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(
+            read, "line 1\nline 2\n",
+            "the app must read the target's first bytes on the channel the accept names"
+        );
+        assert!(ended, "the app reads the target's end");
+    }
+
+    /// #4822 — a flow's bytes on a channel its accept does not name (only a
+    /// broken exit sends them): the flow fails rather than hand the app a
+    /// stream with a hole in it. The app reads nothing, its connection ends,
+    /// and no channel holds the flow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_whose_bytes_reach_a_channel_its_accept_does_not_name_fails() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let named = exits_channel(&exit, flow_id);
+        let other = (named + 1) % exit.pool_size();
+
+        exit_sends(&exit, other, flow_id, b"line 1\n").await;
+        through_the_clients_demux(&carrier, &exit, other).await;
+        exit_sends(&exit, named, flow_id, b"line 2\n").await;
+        through_the_clients_demux(&carrier, &exit, named).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, named).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(
+            read, "",
+            "a flow with bytes on another channel delivers nothing"
+        );
+        assert!(ended, "its connection ends");
+        tokio::time::timeout(Duration::from_secs(5), carrier.drained())
+            .await
+            .expect("the failed flow's task ends");
+        assert!(
+            !registered_anywhere(&carrier, flow_id).await,
+            "a failed flow leaves no registration"
+        );
+    }
+
+    /// #4822 — a request that ends without its accept (refused, its reply
+    /// lost, never answered) leaves no channel holding the flow, and the
+    /// target's first bytes, held while the request was out, reach nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_ends_without_its_accept_leaves_no_registration_and_no_bytes() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+
+        // Three requests out, the target's first bytes for each already
+        // through the client's demux.
+        let mut apps = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..3 {
+            apps.push(carried_app(&carrier).await);
+            let flow_id = forward_request(&mut ctl).await;
+            let channel = exits_channel(&exit, flow_id);
+            exit_sends(&exit, channel, flow_id, b"first bytes\n").await;
+            through_the_clients_demux(&carrier, &exit, channel).await;
+            assert!(
+                registered_anywhere(&carrier, flow_id).await,
+                "a flow is held while its request is out"
+            );
+            flows.push(flow_id);
+        }
+        let [refused, lost, unanswered] = flows[..] else {
+            unreachable!("three requests are out");
+        };
+
+        // One is refused, one's reply is lost, one is never answered.
+        ctl.src_tx
+            .send(ServerMsg::TcpForwardReject {
+                session_id,
+                flow_id: refused,
+                kind: RejectKind::DialFailed,
+                reason: "connection refused".to_string(),
+            })
+            .await
+            .unwrap();
+        drop(carrier.reply_registry.lock().await.remove(&lost));
+
+        // Each app's connection ends with nothing read: the unanswered one's
+        // once the open times out.
+        for app in &mut apps {
+            let (read, ended) = app_reads(app, FLOW_OPEN_TIMEOUT + Duration::from_secs(5)).await;
+            assert_eq!(read, "", "a flow that was never accepted delivers nothing");
+            assert!(ended, "its connection ends");
+        }
+        tokio::time::timeout(Duration::from_secs(5), carrier.drained())
+            .await
+            .expect("every request has ended");
+        for flow_id in [refused, lost, unanswered] {
+            assert!(
+                !registered_anywhere(&carrier, flow_id).await,
+                "a request that ended without its accept leaves no registration"
+            );
         }
     }
 
-    /// FR-90 P3-7-3a — a grant the server bound (its id echoed) lets the
-    /// tunnel go on to its data plane, as a device's own tunnel does with no
-    /// grant and no echo.
-    #[tokio::test]
-    async fn a_bound_grant_goes_on_to_the_data_plane() {
-        for (grant, echo) in [(Some(a_grant()), Some("g1")), (None, None)] {
-            let (mut sink, src, task) = open_under(grant);
-            let _ = open_carried(&mut sink).await;
-            src.send(opened_frame(ObjectId::new(), echo)).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if task.is_finished() {
-                if let Err(e) = task.await.expect("no panic") {
-                    assert!(
-                        e.downcast_ref::<GrantError>().is_none(),
-                        "{echo:?}: a bound grant ended the tunnel: {e:#}"
-                    );
-                }
-            } else {
-                task.abort();
+    // ── FR-163 P2: one of a client's flows ended alone ───────────────────────
+    //
+    // The server's end for a flow reaches this process as
+    // `live_flows().end(session, flow, proto)`; the cells fire it directly.
+
+    /// Whether the app's connection ends (EOF or a reset) within `wait`.
+    async fn app_sees_its_end(app: &mut tokio::net::TcpStream, wait: Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut b = [0u8; 16];
+        matches!(
+            tokio::time::timeout(wait, app.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    /// The close the carrier sends next for a flow, past half-close audits.
+    async fn next_close(ctl: &mut TestControl) -> (u32, CloseReason) {
+        loop {
+            match next_client_msg(&mut ctl.sink_rx, "TcpClosed").await {
+                ClientMsg::TcpClosed {
+                    flow_id, reason, ..
+                } => return (flow_id, reason),
+                ClientMsg::TcpHalfClose { .. } => {}
+                other => panic!("expected TcpClosed, got {other:?}"),
             }
         }
+    }
+
+    /// FR-163 P2 — a webrtc-dc-v1 client's flow ended alone: its app's
+    /// connection ends, the exit's mailbox for the flow closes on the flow's
+    /// end marker, the flow's close reads `ServerTerminated` and the flow
+    /// leaves the registry, while the session's other flow carries bytes both
+    /// ways.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on() {
+        use crate::live_flows::live_flows;
+        use crate::policy::ProtocolKind;
+        use tokio::io::AsyncReadExt;
+
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut flows = Vec::new();
+        for _ in 0..2 {
+            let mut app = carried_app(&carrier).await;
+            let flow_id = forward_request(&mut ctl).await;
+            let channel = exits_channel(&exit, flow_id);
+            let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+            accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+            the_clients_flow_runs(&mut app, &mut at_exit).await;
+            flows.push((app, flow_id, channel, at_exit));
+        }
+        let (mut app_b, flow_b, channel_b, mut at_exit_b) = flows.pop().unwrap();
+        let (mut app_a, flow_a, _, mut at_exit_a) = flows.pop().unwrap();
+
+        assert_eq!(
+            live_flows().end(session_id, flow_a, ProtocolKind::Tcp),
+            1,
+            "the client's flow is held under its session and flow id"
+        );
+
+        assert!(
+            app_sees_its_end(&mut app_a, Duration::from_secs(5)).await,
+            "the ended flow's connection ends within 5 s"
+        );
+        let at_exit = tokio::time::timeout(Duration::from_secs(5), at_exit_a.recv())
+            .await
+            .expect("the flow's end marker reaches the exit within 5 s");
+        assert!(
+            at_exit.is_none(),
+            "the exit's mailbox for the flow closes: {at_exit:?}"
+        );
+        let (closed, reason) = next_close(&mut ctl).await;
+        assert_eq!(closed, flow_a);
+        assert_eq!(reason, CloseReason::ServerTerminated);
+        assert!(
+            !live_flows().holds(session_id, flow_a),
+            "an ended flow leaves the registry"
+        );
+
+        // The session's other flow goes on, both ways.
+        the_clients_flow_runs(&mut app_b, &mut at_exit_b).await;
+        exit_sends(&exit, channel_b, flow_b, b"back").await;
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), app_b.read_exact(&mut got))
+            .await
+            .expect("the other flow's bytes reach its app within 5 s")
+            .unwrap();
+        assert_eq!(&got, b"back");
+        assert!(live_flows().holds(session_id, flow_b));
+    }
+
+    /// FR-163 P2 — a quic-v1 client's flow ended alone: its app's connection
+    /// ends, its close reads `ServerTerminated` and it leaves the registry,
+    /// while the session's other flow still round-trips through the exit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on() {
+        use crate::live_flows::live_flows;
+        use crate::policy::ProtocolKind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dst_port = spawn_echo_dst().await;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (fp, agent_addr) = spawn_quic_exit("flow-end-token", dst_port, stop_rx);
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
+        let conn = client.connect(agent_addr).await.unwrap();
+        quic::client_authenticate(&conn, "flow-end-token")
+            .await
+            .unwrap();
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl) = quic_carrier_for_test(conn, client, session_id, dst_port);
+
+        let mut flows = Vec::new();
+        for word in [&b"a"[..], &b"b"[..]] {
+            let mut app = carried_app(&carrier).await;
+            let flow_id = forward_request(&mut ctl).await;
+            ctl.src_tx
+                .send(ServerMsg::TcpForwardAccept {
+                    session_id,
+                    flow_id,
+                    dc_index: 0,
+                })
+                .await
+                .unwrap();
+            app.write_all(word).await.unwrap();
+            let mut echoed = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut echoed))
+                .await
+                .expect("the flow round-trips within 5 s")
+                .unwrap();
+            assert_eq!(&echoed[..], word);
+            flows.push((app, flow_id));
+        }
+        let (mut app_b, flow_b) = flows.pop().unwrap();
+        let (mut app_a, flow_a) = flows.pop().unwrap();
+
+        assert_eq!(live_flows().end(session_id, flow_a, ProtocolKind::Tcp), 1);
+        assert!(
+            app_sees_its_end(&mut app_a, Duration::from_secs(5)).await,
+            "the ended flow's connection ends within 5 s"
+        );
+        let (closed, reason) = next_close(&mut ctl).await;
+        assert_eq!(closed, flow_a);
+        assert_eq!(reason, CloseReason::ServerTerminated);
+        assert!(!live_flows().holds(session_id, flow_a));
+
+        app_b.write_all(b"still").await.unwrap();
+        let mut echoed = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), app_b.read_exact(&mut echoed))
+            .await
+            .expect("the other flow still round-trips within 5 s")
+            .unwrap();
+        assert_eq!(&echoed, b"still");
+        assert!(live_flows().holds(session_id, flow_b));
+        let _ = stop_tx.send(());
     }
 }

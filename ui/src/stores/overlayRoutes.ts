@@ -4,8 +4,10 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
 import { useCapabilitiesStore } from '@/stores/capabilities'
+import { useTenantStore } from '@/stores/tenant'
+import { canEditMagicDns } from '@/utils/permissions'
 
-// Matches `crates/api/src/routes/overlay_route.rs::OverlayNodeResponse`.
+// Matches `crates/modules/network/src/routes/overlay_route.rs::OverlayNodeResponse`.
 export interface OverlayNode {
   id: string
   name: string
@@ -78,8 +80,18 @@ export const useOverlayRoutesStore = defineStore('overlayRoutes', () => {
   const nodes = ref<OverlayNode[]>([])
   const loading = ref(false)
   const error = ref<string | null>(null)
+  /** #4248 — which org `nodes` describes: the org of the latest fetch,
+   *  answered or not. A fetch for another org drops the rows first, so one
+   *  org's nodes never show (or fill a picker) under another org's page. */
+  const nodesTenantId = ref<string | null>(null)
+  // Only the latest fetch writes: the answer for an org asked before it (the
+  // page moved on to another org) is dropped.
+  let seq = 0
 
   async function fetchNodes(tenantId: string) {
+    const mySeq = ++seq
+    if (nodesTenantId.value !== null && nodesTenantId.value !== tenantId) nodes.value = []
+    nodesTenantId.value = tenantId
     // `/tenant/…/overlay-node` is a `network`-module route; a profile that
     // drops the module answers 404. Guarded in the STORE for the same reason
     // as `tunnelClients.fetchTunnelClients` — a per-caller gate leaks the
@@ -87,6 +99,7 @@ export const useOverlayRoutesStore = defineStore('overlayRoutes', () => {
     // server answers, so it is inert before first paint. (FR-75, #1447.)
     if (!useCapabilitiesStore().has('network')) {
       nodes.value = []
+      loading.value = false
       return
     }
     loading.value = true
@@ -95,12 +108,14 @@ export const useOverlayRoutesStore = defineStore('overlayRoutes', () => {
       const resp = await api.get<OverlayNodeListResponse>(
         `/tenant/${tenantId}/overlay-node`,
       )
+      if (mySeq !== seq) return
       nodes.value = resp.items
     } catch (e) {
+      if (mySeq !== seq) return
       error.value = (e as Error).message
       nodes.value = []
     } finally {
-      loading.value = false
+      if (mySeq === seq) loading.value = false
     }
   }
 
@@ -147,8 +162,20 @@ export const useOverlayRoutesStore = defineStore('overlayRoutes', () => {
     return res
   }
 
+  // Any member reads the org's MagicDNS settings: every overlay node receives
+  // them anyway. Changing them is `MANAGE_AGENTS` (see `mayEditMagicDns`).
   async function fetchMagicDns(tenantId: string): Promise<MagicDnsSettings> {
     return await api.get<MagicDnsSettings>(`/tenant/${tenantId}/magic-dns`)
+  }
+
+  /** May this caller change the org's MagicDNS (`MANAGE_AGENTS` on the
+   *  server)? Awaits the membership, since AppLayout's `/member/me` may still
+   *  be in flight while the page mounts; fails open when it could not be read
+   *  (`canEditMagicDns`), and then a save's 403 answers instead. */
+  async function mayEditMagicDns(tenantId: string): Promise<boolean> {
+    const tenants = useTenantStore()
+    await tenants.ensureMyMembership(tenantId)
+    return canEditMagicDns(tenants.myPermissions, tenants.isOwner)
   }
 
   async function saveMagicDns(
@@ -165,11 +192,13 @@ export const useOverlayRoutesStore = defineStore('overlayRoutes', () => {
     nodes,
     loading,
     error,
+    nodesTenantId,
     fetchNodes,
     setApprovedRoutes,
     setExitNode,
     evictNode,
     fetchMagicDns,
+    mayEditMagicDns,
     saveMagicDns,
   }
 })

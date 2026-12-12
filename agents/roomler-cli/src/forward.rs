@@ -3,7 +3,9 @@
 //! `roomler forward` — open one TCP forward through an enrolled
 //! agent. The TeamViewer-shaped flow:
 //!
-//! 1. WS-connect to `wss://<server>/ws?role=tunnel-client&token=<jwt>`.
+//! 1. WS-connect to `wss://<server>/ws?role=tunnel-client&tid=<tenant>`, the
+//!    JWT in `Authorization: Bearer` (#3656; [`dial`] has the one-time
+//!    query-form fallback for a server older than the header).
 //! 2. `rc:tunnel.hello { role: TunnelClient, version, supported_transports }`.
 //! 3. `rc:tunnel.open { agent_id, transport: "webrtc-dc-v1" }`.
 //!    Wait for `rc:tunnel.opened` → carries `session_id` + `ice_servers`.
@@ -30,10 +32,19 @@ use async_trait::async_trait;
 use bson::oid::ObjectId;
 use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::signaling::{ClientMsg, ServerMsg};
+use roomler_ai_remote_control::upgrade_auth::{self, Carrier};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tracing::{debug, info, warn};
+use tokio::time::error::Elapsed;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::{Request, Response};
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async, tungstenite, tungstenite::Message,
+};
+use tracing::{debug, error, info, warn};
 use tunnel_core::driver::{SessionOutcome, SessionParams, Target, run_tunnel_session};
 use tunnel_core::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use tunnel_core::transport::TRANSPORT_WEBRTC_DC_V1;
@@ -73,9 +84,7 @@ const RECONNECT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_sec
 
 /// Read half of the signaling WebSocket. Aliased so [`WsSource`] can name the
 /// concrete `SplitStream` it wraps.
-type WsReadHalf = futures::stream::SplitStream<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
->;
+type WsReadHalf = futures::stream::SplitStream<Ws>;
 
 /// The CLI's [`TunnelSignalingSink`]: every outbound `ClientMsg` the driver
 /// emits is pushed onto the single outbound mpsc a lone writer task drains
@@ -148,7 +157,8 @@ impl TunnelSignalingSource for WsSource {
     }
 }
 
-/// `roomler forward` — one static local→remote TCP forward.
+/// `roomler forward` — one static local→remote TCP forward. A refusal that
+/// cannot heal ends the process ([`end_on_refusal`], #4639).
 pub async fn run(
     cfg: TunnelConfig,
     agent_hex: &str,
@@ -157,20 +167,34 @@ pub async fn run(
     transport: TransportPref,
 ) -> Result<()> {
     let (host, port) = parse_remote(remote)?;
-    run_forward(
+    let ended = run_forward(
         cfg,
         agent_hex,
         local,
         Target::Static { host, port },
         transport,
     )
-    .await
+    .await;
+    end_on_refusal(ended)
 }
 
 /// `roomler socks5` — the userspace-mode SOCKS5 proxy. Same transport +
 /// server policy + agent allowlist as a static forward; the destination is taken
-/// from each connection's SOCKS5 CONNECT instead of a fixed `--remote`.
+/// from each connection's SOCKS5 CONNECT instead of a fixed `--remote`. A
+/// refusal that cannot heal ends the process ([`end_on_refusal`], #4639).
 pub async fn run_socks5(
+    cfg: TunnelConfig,
+    agent_hex: &str,
+    local: u16,
+    transport: TransportPref,
+) -> Result<()> {
+    end_on_refusal(run_agent_proxy(cfg, agent_hex, local, transport).await)
+}
+
+/// One device's SOCKS5 proxy: `roomler socks5 --agent`, and each of the mesh's
+/// per-device proxies (`mesh::get_or_spawn_proxy`). It hands a refusal that
+/// cannot heal back to its caller, which decides what that ends.
+pub(crate) async fn run_agent_proxy(
     cfg: TunnelConfig,
     agent_hex: &str,
     local: u16,
@@ -180,10 +204,8 @@ pub async fn run_socks5(
 }
 
 /// Shared driver for `forward` (static target) and `socks5` (per-connection
-/// target). Runs sessions in an **auto-reconnect loop**: each session serves
-/// local TCP connections until its WS control channel drops (idle-reap by a WS
-/// proxy / corp VPN, a network blip, a VPN reconnect), then re-establishes with
-/// backoff. Ctrl-C kills the process, which ends the loop.
+/// target): sessions in an **auto-reconnect loop** ([`reconnect`]). It returns
+/// a setup error, or a refusal that cannot heal (#4639), and nothing else.
 async fn run_forward(
     cfg: TunnelConfig,
     agent_hex: &str,
@@ -203,14 +225,35 @@ async fn run_forward(
         "roomler forward starting"
     );
 
+    Err(reconnect(|| run_one_session(&cfg, agent_id, local, &target, transport)).await)
+}
+
+/// The auto-reconnect loop, apart from what one attempt is (the seam its tests
+/// drive): each session serves local TCP connections until its WS control
+/// channel drops (idle-reap by a WS proxy / corp VPN, a network blip, a VPN
+/// reconnect), then re-establishes with backoff. Ctrl-C kills the process,
+/// which ends the loop. #4639: a refusal that cannot heal
+/// ([`tunnel_core::refusal::refused_for_good`]) ends it too, and is returned.
+async fn reconnect<F, Fut>(mut attempt: F) -> anyhow::Error
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let mut backoff = RECONNECT_BACKOFF_MIN;
     loop {
-        match run_one_session(&cfg, agent_id, local, &target, transport).await {
+        match attempt().await {
             // A session that established then dropped resets the backoff so the
             // reconnect is near-instant; a repeated setup failure grows it.
             Ok(()) => {
                 info!("tunnel session ended; reconnecting");
                 backoff = RECONNECT_BACKOFF_MIN;
+            }
+            // #4639 — the server said no for good: the next dial would hear
+            // the same answer, every backoff tick, forever.
+            Err(e) if tunnel_core::refusal::refused_for_good(&e).is_some() => {
+                let error = format!("{e:#}");
+                error!(%error, "tunnel session refused for good; not dialling again");
+                return e;
             }
             Err(e) => {
                 warn!(%e, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
@@ -221,10 +264,57 @@ async fn run_forward(
     }
 }
 
+/// #4639 — the exit status of `roomler forward` and `roomler socks5` when the
+/// server refused them for good. It is the daemon's own status for a row the
+/// server removed (`roomlerd`'s `AGENT_DELETED_EXIT_CODE`, which a test there
+/// pins it to), so a service unit that runs either names it as the daemon's
+/// units do, `RestartPreventExitStatus=7`, and is not restarted against a
+/// server that already said no. Every other failure exits 1, and a forward
+/// that runs never ends by itself.
+pub const REFUSED_EXIT_CODE: i32 = 7;
+
+/// `ended`, unless it is a refusal that cannot heal (#4639): then the process
+/// ends here, its last line on stderr saying what was refused and the way
+/// back, with [`REFUSED_EXIT_CODE`].
+fn end_on_refusal(ended: Result<()>) -> Result<()> {
+    if let Err(e) = &ended
+        && let Some(refused) = tunnel_core::refusal::refused_for_good(e)
+    {
+        exit_refused(e, refused);
+    }
+    ended
+}
+
+/// End the process on a refusal that cannot heal: [`refused_line`] on stderr,
+/// then [`REFUSED_EXIT_CODE`]. A stderr whose reader has gone loses the line,
+/// never the status: this process keeps SIGPIPE ignored (`cli`'s
+/// `OnBrokenPipe::ReturnError`), where `eprintln!` would panic.
+pub(crate) fn exit_refused(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> ! {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{}", refused_line(e, refused));
+    std::process::exit(REFUSED_EXIT_CODE)
+}
+
+/// The last line of a client the server refused for good: the refusal, and
+/// the way back.
+fn refused_line(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> String {
+    let way_back = match refused {
+        tunnel_core::refusal::Refused::Origin => {
+            "The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), then \
+             run this command again. Re-enrolling does not lift a quarantined or unenrolled status."
+        }
+        tunnel_core::refusal::Refused::Target => {
+            "The device belongs to another org than this tunnel client: name a device of its \
+             org, or enrol a tunnel client into the device's org (`roomler enroll`)."
+        }
+    };
+    format!("roomler: refused for good, not dialling again: {e:#}. {way_back}")
+}
+
 /// One session attempt: request the preferred transport (Auto → QUIC →
 /// WebRTC-DC fallback) and serve local TCP connections until the control
 /// channel drops. Returns `Ok(())` when a session ran and ended (→ reconnect),
-/// `Err` on a setup failure (→ backoff + retry).
+/// `Err` on a setup failure (→ backoff + retry) or a refusal that cannot heal (→ end, #4639).
 async fn run_one_session(
     cfg: &TunnelConfig,
     agent_id: ObjectId,
@@ -281,17 +371,19 @@ async fn run_session(
     // tunnel-hub is pod-local). Extracted from our own JWT; the server
     // re-validates against the verified claims, and pre-S6 servers
     // ignore the param.
+    // #3656 — the token is not in the URL: `dial` presents it in a header.
     let tid_param = tenant_id_from_jwt(&cfg.tunnel_client_token)
         .map(|t| format!("&tid={t}"))
         .unwrap_or_default();
-    let ws_url = format!(
-        "{ws_base}?role=tunnel-client&token={}{tid_param}",
-        urlencoding_lite(&cfg.tunnel_client_token)
-    );
+    let ws_url = format!("{ws_base}?role=tunnel-client{tid_param}");
     info!(%ws_base, "connecting websocket");
-    let (ws_stream, _resp) = connect_async(&ws_url)
-        .await
-        .with_context(|| format!("WS connect to {ws_base}"))?;
+    let (ws_stream, _resp) = match dial(&ws_url, &cfg.tunnel_client_token).await {
+        Ok(answer) => answer.with_context(|| format!("WS connect to {ws_base}"))?,
+        Err(_) => bail!(
+            "WS connect to {ws_base} timed out after {}s",
+            WS_DIAL_TIMEOUT.as_secs()
+        ),
+    };
     info!("websocket connected");
     let (mut ws_sink, ws_source) = ws_stream.split();
 
@@ -352,8 +444,9 @@ async fn run_session(
             // #1685: one forward per process and no liveness state to
             // publish — the daemon's route reconciler is the consumer.
             on_listening: None,
-            // FR-90 P3-7-3a: a person's own tunnel, never a session's grant.
-            net_grant: None,
+            // #4631: the CLI is production, and its peer gathers on every
+            // interface. Written out, so no default can change it.
+            gather: tunnel_core::transport::webrtc_dc::Gather::AllInterfaces,
         },
         supported_transports,
         request_transport,
@@ -391,6 +484,88 @@ pub(crate) fn parse_remote(s: &str) -> Result<(String, u16)> {
         .parse()
         .with_context(|| format!("invalid port {port_str}"))?;
     Ok((host.to_string(), port))
+}
+
+/// One upgrade attempt's limit, the daemon's (`WS_CONNECT_TIMEOUT`): a TLS
+/// handshake that hangs behind a middlebox must not hold the session forever.
+const WS_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+type Answer = Result<Result<(Ws, Response), tungstenite::Error>, Elapsed>;
+
+/// #3656 — the upgrade request for the tunnel-client socket at `url` with
+/// `token` in `carrier`: an `Authorization: Bearer` header whose value is
+/// marked sensitive, or the query form a server older than the header reads.
+/// Never both.
+fn ws_request(url: &str, token: &str, carrier: Carrier) -> Result<Request, tungstenite::Error> {
+    match carrier {
+        Carrier::Header => {
+            let mut request = url.into_client_request()?;
+            let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))?;
+            bearer.set_sensitive(true);
+            request.headers_mut().insert(header::AUTHORIZATION, bearer);
+            Ok(request)
+        }
+        Carrier::Query => {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}token={}", urlencoding_lite(token)).into_client_request()
+        }
+    }
+}
+
+/// #3656 — dial with the token in a header, each attempt bounded by
+/// `WS_DIAL_TIMEOUT`, and hand back the last answer. The daemon's rule
+/// (`roomlerd::ws_connect::dial`): ONE redial in the query form after a
+/// refusal with no verdict on the credential (a server older than the header,
+/// or a header dropped on the way), and an endpoint where that redial
+/// upgraded keeps the query form for [`upgrade_auth::QUERY_FORM_FOR`]. A
+/// refusal that names an error never puts the token into a URL.
+///
+/// Public so `crates/tests` can drive it against the real server.
+pub async fn dial(url: &str, token: &str) -> Answer {
+    let notes = upgrade_auth::query_form_notes();
+    let endpoint = upgrade_auth::endpoint_of(url);
+    let first = notes.carrier_for(endpoint);
+    let answer = dial_with(url, token, first).await;
+    if first == Carrier::Query || !asks_for_query_form(&answer) {
+        return answer;
+    }
+    debug!(
+        %endpoint,
+        "upgrade refused with no verdict on the credential (a server older than the header, \
+         or a header dropped on the way); dialling once more with it in the query"
+    );
+    let again = dial_with(url, token, Carrier::Query).await;
+    if matches!(again, Ok(Ok(_))) {
+        notes.note_query_form(endpoint);
+        info!(
+            %endpoint,
+            "this endpoint took the token only in the query: its dials carry it there \
+             for the next 6 h (#3656)"
+        );
+    }
+    again
+}
+
+async fn dial_with(url: &str, token: &str, carrier: Carrier) -> Answer {
+    match ws_request(url, token, carrier) {
+        Ok(request) => tokio::time::timeout(WS_DIAL_TIMEOUT, connect_async(request)).await,
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+/// Whether a dial's answer is a refusal [`upgrade_auth::asks_for_query_form`]
+/// reads as a request for the query form.
+fn asks_for_query_form(answer: &Answer) -> bool {
+    let Ok(Err(tungstenite::Error::Http(refused))) = answer else {
+        return false;
+    };
+    let challenges = refused.headers().get_all(header::WWW_AUTHENTICATE);
+    upgrade_auth::asks_for_query_form(
+        refused.status().as_u16(),
+        challenges.iter().filter_map(|v| v.to_str().ok()),
+    )
 }
 
 /// S6 — best-effort extraction of the `tenant_id` claim from OUR OWN
@@ -516,6 +691,163 @@ mod tests {
         );
     }
 
+    /// What one dial presented to [`front`]: the request target and the
+    /// `Authorization` header.
+    type Seen = (String, Option<String>);
+
+    /// #3656 — a loopback server that records what each upgrade presented and
+    /// answers it with `answer`: `None` upgrades, `Some((status, challenge))`
+    /// refuses.
+    async fn front(
+        answer: impl Fn(&Seen) -> Option<(u16, Option<&'static str>)> + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, answer) = (log.clone(), Arc::new(answer));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                tokio::spawn(async move {
+                    // tungstenite's handshake `Callback` fixes the closure's error type.
+                    #[allow(clippy::result_large_err)]
+                    let cb = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                        let this: Seen = (
+                            req.uri().to_string(),
+                            req.headers()
+                                .get(http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        );
+                        let verdict = answer(&this);
+                        seen.lock().unwrap().push(this);
+                        let Some((status, challenge)) = verdict else {
+                            return Ok(resp);
+                        };
+                        let mut refused = ErrorResponse::new(None);
+                        *refused.status_mut() = http::StatusCode::from_u16(status).unwrap();
+                        if let Some(c) = challenge {
+                            refused.headers_mut().insert(
+                                http::header::WWW_AUTHENTICATE,
+                                http::HeaderValue::from_static(c),
+                            );
+                        }
+                        Err(refused)
+                    };
+                    if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, cb).await {
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
+        (server, log)
+    }
+
+    fn tunnel_cfg(server_url: &str, token: &str) -> TunnelConfig {
+        TunnelConfig {
+            server_url: server_url.to_string(),
+            tunnel_client_token: token.to_string(),
+            machine_name: "box".to_string(),
+            allow_plaintext_server: true,
+        }
+    }
+
+    /// #3656 — the tunnel-client socket's dial, as a server sees it: the token
+    /// in `Authorization: Bearer`, and a URL that names the role and the tenant
+    /// only. The front refuses with a verdict, so nothing dials again.
+    #[tokio::test]
+    async fn the_tunnel_client_socket_presents_its_token_in_a_header() {
+        let (server, log) = front(|_| {
+            Some((
+                401,
+                Some(roomler_ai_remote_control::upgrade_auth::CHALLENGE_REFUSED),
+            ))
+        })
+        .await;
+        let token = fake_jwt(r#"{"sub":"x","tenant_id":"64b1f0aa12cd34ef56ab78cd"}"#);
+        let cfg = tunnel_cfg(&server, &token);
+        let target = Target::Static {
+            host: "127.0.0.1".into(),
+            port: 9,
+        };
+        let refused = run_session(
+            &cfg,
+            ObjectId::new(),
+            0,
+            &target,
+            vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
+            TRANSPORT_WEBRTC_DC_V1,
+        )
+        .await;
+        assert!(refused.is_err(), "a refused upgrade ends the session");
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "a verdict on the token is final: {seen:?}");
+        let (uri, authorization) = &seen[0];
+        assert!(uri.starts_with("/ws?"), "{uri}");
+        assert!(!uri.contains("token="), "{uri}");
+        assert!(!uri.contains(&token), "{uri}");
+        assert!(uri.contains("role=tunnel-client"), "{uri}");
+        assert!(uri.contains("tid=64b1f0aa12cd34ef56ab78cd"), "{uri}");
+        assert_eq!(
+            authorization.as_deref(),
+            Some(format!("Bearer {token}").as_str())
+        );
+    }
+
+    /// #3656 — each carrier puts the token in one place only: a sensitive
+    /// header with the URL unchanged, or the URL alone.
+    #[test]
+    fn each_carrier_puts_the_token_in_one_place_only() {
+        let url = "wss://roomler.ai/ws?role=tunnel-client&tid=t1";
+        let header_form = ws_request(url, "a.b c", Carrier::Header).unwrap();
+        assert_eq!(header_form.uri().to_string(), url);
+        let bearer = header_form.headers().get(header::AUTHORIZATION).unwrap();
+        assert_eq!(bearer, "Bearer a.b c");
+        assert!(bearer.is_sensitive());
+        assert!(
+            !format!("{header_form:?}").contains("a.b c"),
+            "{header_form:?}"
+        );
+        let query_form = ws_request(url, "a.b c", Carrier::Query).unwrap();
+        assert_eq!(query_form.uri().to_string(), format!("{url}&token=a.b%20c"));
+        assert!(query_form.headers().get(header::AUTHORIZATION).is_none());
+    }
+
+    /// #3656 — a server older than the header answers a bare 401: ONE redial
+    /// in the query form with no header, and the endpoint's next dial goes
+    /// straight to the query form. A redial refused too would note nothing.
+    #[tokio::test]
+    async fn a_server_older_than_the_header_hears_the_token_in_the_query() {
+        let (server, log) =
+            front(|(uri, _)| (!uri.contains("token=")).then_some((401, None))).await;
+        let url = format!(
+            "{}/ws?role=tunnel-client",
+            server.replace("http://", "ws://")
+        );
+        dial(&url, "tok")
+            .await
+            .unwrap()
+            .expect("the query form upgrades");
+        dial(&url, "tok")
+            .await
+            .unwrap()
+            .expect("the noted endpoint upgrades");
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "/ws?role=tunnel-client".to_string(),
+                    Some("Bearer tok".to_string())
+                ),
+                ("/ws?role=tunnel-client&token=tok".to_string(), None),
+                ("/ws?role=tunnel-client&token=tok".to_string(), None),
+            ]
+        );
+    }
+
     #[test]
     fn tenant_id_from_jwt_rejects_non_oid_and_garbage() {
         // Non-hex / wrong length values are dropped (would 403 server-side).
@@ -526,5 +858,146 @@ mod tests {
         assert_eq!(tenant_id_from_jwt(&jwt2), None);
         // Not a JWT at all.
         assert_eq!(tenant_id_from_jwt("hello"), None);
+    }
+
+    /// #4639 — a refusal that cannot heal ends the reconnect loop after the
+    /// one attempt that met it, and the loop hands that refusal back.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_cannot_heal_ends_the_reconnect_loop_after_one_attempt() {
+        use tunnel_core::refusal::{OpenRefusal, Refused, refused_for_good};
+        let cells = [
+            (
+                OpenRefusal::Revoked {
+                    // What the upgrade tells a quarantined client (`Refusal::reason`).
+                    reason: "tunnel client is quarantined".into(),
+                },
+                Refused::Origin,
+            ),
+            (
+                OpenRefusal::Error {
+                    code: "origin_revoked".into(),
+                    message: "tunnel client has been deleted".into(),
+                },
+                Refused::Origin,
+            ),
+            (
+                OpenRefusal::Error {
+                    code: "cross_tenant".into(),
+                    message: "device belongs to a different tenant".into(),
+                },
+                Refused::Target,
+            ),
+        ];
+        for (refusal, want) in cells {
+            let mut attempts = 0u32;
+            let ended = tokio::time::timeout(
+                Duration::from_secs(3600),
+                reconnect(|| {
+                    attempts += 1;
+                    let refusal = refusal.clone();
+                    async move { Err(refusal.into()) }
+                }),
+            )
+            .await
+            .expect("a refusal that cannot heal ends the loop; it never dials again");
+            assert_eq!(attempts, 1, "{refusal}");
+            assert_eq!(refused_for_good(&ended), Some(want), "{ended:#}");
+            assert_eq!(format!("{ended:#}"), refusal.to_string());
+        }
+    }
+
+    /// #4639 — every other error keeps the retry and its backoff: a lost link,
+    /// a code the classifier does not name, a pod that does not hold the
+    /// device, a TLS error that says `Revoked`, then a session that ran (which
+    /// resets the backoff), and only then the refusal that ends the loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_retryable_error_keeps_the_reconnect_loop_dialling() {
+        use tunnel_core::refusal::{OpenRefusal, Refused, refused_for_good};
+        let open_error = |code: &str, message: &str| -> anyhow::Error {
+            OpenRefusal::Error {
+                code: code.into(),
+                message: message.into(),
+            }
+            .into()
+        };
+        let mut script = vec![
+            Err(anyhow::anyhow!("WS closed before rc:tunnel.opened")),
+            Err(open_error(
+                "origin_unavailable",
+                "originating device is quarantined or deleted",
+            )),
+            Err(open_error(
+                "agent_on_other_pod",
+                "device is homed on another pod; re-dial and retry",
+            )),
+            Err(anyhow::anyhow!("invalid peer certificate: Revoked")
+                .context("WS connect to wss://roomler.invalid/ws")),
+            Ok(()),
+            Err(open_error(
+                "origin_revoked",
+                "tunnel client has been deleted",
+            )),
+        ]
+        .into_iter();
+        let mut attempts = 0u32;
+        let started = tokio::time::Instant::now();
+        let ended = reconnect(|| {
+            attempts += 1;
+            let next = script.next().expect("the loop dialled past its script");
+            async move { next }
+        })
+        .await;
+        assert_eq!(attempts, 6);
+        assert_eq!(refused_for_good(&ended), Some(Refused::Origin));
+        // The ladder slept 1, 2, 4 and 8 s after the four failures, then 1 s
+        // after the session that ran: today's backoff, step for step.
+        assert_eq!(started.elapsed(), Duration::from_secs(16));
+    }
+
+    /// #4639 — the last line names the refusal and the way back, for what
+    /// each refusal refused; the exit status is the one the docs name.
+    #[test]
+    fn the_last_line_of_a_refused_client_names_the_refusal_and_the_way_back() {
+        use tunnel_core::refusal::{OpenRefusal, Refused};
+        let revoked: anyhow::Error = OpenRefusal::Revoked {
+            // What the upgrade tells a deleted client: the server's
+            // `Refusal::reason` (`crates/modules/network/src/tunnel_admission.rs`).
+            reason: "tunnel client has been deleted".into(),
+        }
+        .into();
+        assert_eq!(
+            refused_line(&revoked, Refused::Origin),
+            "roomler: refused for good, not dialling again: tunnel revoked by server during \
+             open: tunnel client has been deleted. The server no longer admits this tunnel \
+             client: re-enrol it (`roomler enroll`), then run this command again. Re-enrolling \
+             does not lift a quarantined or unenrolled status."
+        );
+        let cross: anyhow::Error = OpenRefusal::Error {
+            code: "cross_tenant".into(),
+            message: "device belongs to a different tenant".into(),
+        }
+        .into();
+        assert_eq!(
+            refused_line(&cross, Refused::Target),
+            "roomler: refused for good, not dialling again: server error during tunnel.open: \
+             cross_tenant: device belongs to a different tenant. The device belongs to another \
+             org than this tunnel client: name a device of its org, or enrol a tunnel client \
+             into the device's org (`roomler enroll`)."
+        );
+        assert_eq!(REFUSED_EXIT_CODE, 7);
+    }
+
+    /// #4639 — any other end of the command is handed back as it was, to exit
+    /// as it always did.
+    #[test]
+    fn an_end_that_is_not_a_refusal_is_handed_back_unchanged() {
+        let ended = end_on_refusal(Err(anyhow::anyhow!(
+            "--agent must be a 24-hex ObjectId, got x"
+        )));
+        assert_eq!(
+            format!("{:#}", ended.expect_err("an error stays an error")),
+            "--agent must be a 24-hex ObjectId, got x"
+        );
+        assert!(end_on_refusal(Ok(())).is_ok());
     }
 }

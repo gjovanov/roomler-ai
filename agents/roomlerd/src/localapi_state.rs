@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio::sync::watch;
 use tunnel_core::localapi::{
-    ConnectionType, ConsentRequest, DaemonMode, ExternalPasswordState, FlowInfo, LocalApiState,
-    NodeStatus, OverlayView, PeerInfo, Response, Secret,
+    ConnectionType, ConsentRequest, ControlDown, DaemonMode, ExternalPasswordState, FlowInfo,
+    LocalApiState, NodeStatus, OverlayView, PeerInfo, Response, Secret,
 };
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
@@ -38,10 +38,10 @@ const RTT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// by the prober task, read by [`DaemonState::peers`].
 pub type RttCache = Arc<Mutex<HashMap<String, (u32, Instant)>>>;
 
-/// The netstack ICMP backend behind the `ping` verb, abstracted so
-/// [`DaemonState`] never names the feature-gated `NetstackHandle` type. The
-/// concrete impl lives in `crate::overlay` (feature `overlay-netstack`); `None`
-/// on any node not running the userspace stack.
+/// The ICMP backend behind the `ping` verb, abstracted so [`DaemonState`]
+/// never names the feature-gated `NetstackHandle` type: the netstack's
+/// (`crate::overlay`, feature `overlay-netstack`) where the userspace stack
+/// runs, and [`OsPinger`] on every other node.
 #[async_trait]
 pub trait NetstackPinger: Send + Sync {
     /// ICMP-ping `dst` (already resolved, either family) over the netstack;
@@ -150,15 +150,22 @@ pub struct DaemonState {
     /// node, not the account.
     privileged: bool,
     tenant_id: Option<String>,
-    /// Set while a signaling WS connection is live (updated by the signaling
-    /// loop's per-connection guard). `peers()` reports none when this is false,
-    /// since the overlay carriers are torn down on WS drop and the last view is
-    /// stale.
+    /// Set while the PRIMARY's signaling WS connection is live (updated by the
+    /// signaling loop's per-connection guard). While it is false, `peers()`
+    /// still lists what the primary's mesh holds, marked as last known (#4367):
+    /// the overlay runtime outlives the socket and its carriers keep running,
+    /// so only a runtime that ended (the `runtime_alive` probe) lists none.
     connected: Arc<AtomicBool>,
     /// The overlay runtime's latest view. An empty `Default` when overlay is
     /// disabled or this build lacks `overlay-l3` (nothing publishes) — so
     /// `peers()` is simply empty there.
     overlay: watch::Receiver<OverlayView>,
+    /// #4367 — does a tenant's overlay runtime still run? `peers()` asks it for
+    /// an org whose control socket is down, because a runtime's view keeps its
+    /// last list after the runtime ends. The daemon's composition passes
+    /// `overlay::runtime_alive` ([`Self::for_daemon`]); test states built with
+    /// the test-only `DaemonState::new` answer yes.
+    runtime_alive: RuntimeAlive,
     /// The SAME consent broker the signaling loop prompts on (injected from
     /// `run_cmd`) — so `consent_decide` gates on the LIVE pending set and reads
     /// the broker's own sentinel dir, rather than a throwaway broker over a
@@ -168,12 +175,39 @@ pub struct DaemonState {
     /// config). Surfaces in `status()` so `roomler status` can say the device
     /// removes itself.
     ephemeral: bool,
+    /// FR-43 P3a — this process is a one-row Mac's GUI worker: it holds no
+    /// enrollment, and its hub and its `self_view` have only the stand-in
+    /// control plane behind them ([`crate::unenrolled`]). The root half holds
+    /// the machine's server and its host roles.
+    no_enrollment: bool,
+    /// #3864 — where such a worker asks the root half for the consent
+    /// questions the root half asks, and sends their answers: the root
+    /// daemon's person socket, with #4011's kept list ([`crate::consent_relay::Relay`]).
+    root_half: crate::consent_relay::Relay,
+    /// #3967 — this process runs as a person on a Mac: a per-user half,
+    /// beside a root half when the Mac has two rows (or a one-row Mac's
+    /// worker, with [`Self::no_enrollment`]). It lists the root half's
+    /// questions to its person's app too, and, holding an enrollment, tells
+    /// the root half so ([`crate::consent_relay::keep_telling`]). Read from the
+    /// process, never in a test, which says it with
+    /// [`Self::with_macs_per_user_half`].
+    macs_per_user_half: bool,
+    /// #3967 — on a Mac's root half, the announcements its person socket
+    /// takes ([`crate::consent_relay::announcements`]), which its verdict
+    /// reads at every prompt. `None` on every other daemon, which refuses
+    /// one.
+    announcements: Option<Arc<crate::consent_relay::Announcements>>,
     /// FR-27 — live remote-control sessions, written by every signalling
     /// loop through its `ViewerIndicator`. `None` in tests and in any daemon
     /// shape that never runs signalling.
     rc_sessions: Option<crate::rc_sessions::RcSessionRegistry>,
-    /// The netstack ICMP backend for the `ping` verb. `None` on a node not
-    /// running the userspace stack (OS-TUN or non-overlay build).
+    /// FR-151 — the newest ask for an update this daemon recorded (an
+    /// operator's push, or its person's own ask), which `live_work` answers
+    /// as an age. The process's book ([`crate::updater::ask_book`]), which the
+    /// trigger forwarder writes.
+    asks: Arc<crate::updater::AskBook>,
+    /// The ICMP backend for the `ping` verb. The daemon always passes one: the
+    /// netstack's, else [`OsPinger`] (`app.rs:5090-5099`). `None` only in tests.
     pinger: Option<Arc<dyn NetstackPinger>>,
     /// The tunnel-client hub (P3b-2 PR-C) — the same instance the signaling loop
     /// publishes its egress into. Backs the `flows` / `create_forward` /
@@ -181,8 +215,8 @@ pub struct DaemonState {
     /// its own agent WS.
     tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
     /// Per-peer RTT cache filled by the ICMP prober task (P3b-3), read by
-    /// `peers()` to populate `rtt_ms`. Empty on a node without the netstack
-    /// pinger (no prober runs) → `rtt_ms` stays `None`.
+    /// `peers()` to populate `rtt_ms`. The daemon runs the prober on every
+    /// node, with its one pinger; until a peer answers, `rtt_ms` is `None`.
     rtt_cache: RttCache,
     /// P6: the declared-route reconciler backing the `Route*` verbs.
     /// `None` in unit tests / states built without one — the verbs then
@@ -192,6 +226,13 @@ pub struct DaemonState {
     /// the `SetDeviceName` verb. `None` in unit tests / states built without a
     /// persist target — the verb then reports unsupported.
     config_persist: Option<(std::path::PathBuf, crate::config::WriteLock)>,
+    /// FR-155 P3b (D2) — the one-row lock each local change to the config
+    /// takes before the write lock: waited for [`INTERACTIVE_WITHIN`], then the
+    /// change is refused with nothing changed. Off unless the run's gate is
+    /// attached ([`Self::with_write_gate`]).
+    ///
+    /// [`INTERACTIVE_WITHIN`]: crate::one_row::write::INTERACTIVE_WITHIN
+    write_gate: crate::one_row::write::Gate,
     /// Multi-org P1: live per-enrollment rows surfaced as `NodeStatus.orgs`.
     /// `None` in unit tests / states built without one → the field is empty
     /// (old-daemon shape).
@@ -228,6 +269,9 @@ pub struct DaemonState {
     /// root daemon, so the keep-busy verbs ask it over the delegation channel.
     /// `None` everywhere else, and in the worker itself: there this process's
     /// own engine is the one that runs.
+    ///
+    /// FR-43 P3c — and `Status` reports that worker from it
+    /// ([`NodeStatus::gui_worker`]).
     keep_busy_worker: Option<crate::delegate::DelegateHost>,
 }
 
@@ -309,8 +353,7 @@ impl RestartHandle {
         let _ = self.inner.shutdown.send(true);
     }
 
-    /// The daemon's shutdown signal, for work that must end with the daemon:
-    /// an update hold (FR-90 P1h-2) stops waiting when the daemon stops.
+    /// The daemon's shutdown signal, for work that must end with the daemon.
     pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
         self.inner.shutdown.subscribe()
     }
@@ -513,10 +556,26 @@ pub struct OrgRuntime {
     /// FR-103 — the enrollment's LIVE token slot (shared with its loop), so
     /// `OrgStatus.token_expires_at` moves the moment a renewal lands.
     pub token: crate::token_slot::TokenSlot,
+    /// #4367 — Unix ms when this org's control socket was last lost (0 =
+    /// never): the SAME clock its loop's connected guard stamps
+    /// (`signaling::OrgCtx::control_lost_at_ms`). `peers()` puts it on the
+    /// mark of each peer it lists for this org while `connected` is false.
+    pub control_lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// FR-155 P3-2 — where the enrollment's credentials stand against the
+    /// re-key root's daemon carries: its loop's cell
+    /// (`signaling::OrgCtx::rekey`), whose word `status()` takes from root's
+    /// record when it is asked (#4876). Reads "not reported" on every daemon
+    /// that carries none.
+    pub credentials: crate::credential_rotation::StatusCell,
 }
 
 /// Shared registry of [`OrgRuntime`] rows (primary first).
 pub type OrgStatusRegistry = Arc<Mutex<Vec<OrgRuntime>>>;
+
+/// #4367 — the daemon's answer to "does this tenant's overlay runtime still
+/// run?" (`overlay::runtime_alive` in an overlay build). See
+/// [`DaemonState::for_daemon`].
+pub type RuntimeAlive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Multi-org — one SECONDARY org's live overlay view, labelled.
 ///
@@ -533,7 +592,76 @@ impl DaemonState {
     /// [`DaemonMode::Service`]; the reach-only user-mode daemon arrives with the
     /// binary unification at P3). The account it runs as is read here, not
     /// passed in: see [`process_is_privileged`].
+    ///
+    /// #4367 — `runtime_alive` answers, for a tenant, whether its overlay
+    /// runtime still runs: `overlay::runtime_alive` in an overlay build, and
+    /// `|_| false` in one without the overlay, where nothing is held. `peers()`
+    /// asks it before it lists what an org's mesh holds while that org's
+    /// control socket is down. `DaemonState::new` is test-only, so a
+    /// production build that composes a state without this answer does not
+    /// compile.
     #[allow(clippy::too_many_arguments)] // a daemon-state constructor; grouping would obscure
+    pub fn for_daemon(
+        node_id: String,
+        name: String,
+        mode: DaemonMode,
+        tenant_id: Option<String>,
+        connected: Arc<AtomicBool>,
+        overlay: watch::Receiver<OverlayView>,
+        consent: crate::consent::ConsentBroker,
+        pinger: Option<Arc<dyn NetstackPinger>>,
+        tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
+        rtt_cache: RttCache,
+        runtime_alive: RuntimeAlive,
+    ) -> Self {
+        let privileged = process_is_privileged();
+        // #3967 — which half of a Mac this process is, from the process
+        // itself, so the daemon's own `run` needs no new switch. Never in a
+        // test: a test on a Mac must not reach that Mac's real root daemon.
+        let on_a_mac = cfg!(target_os = "macos") && !cfg!(test);
+        Self {
+            node_id,
+            name: Mutex::new(name),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            mode,
+            privileged,
+            tenant_id,
+            connected,
+            overlay,
+            runtime_alive,
+            consent,
+            rc_sessions: None,
+            asks: crate::updater::ask_book(),
+            pinger,
+            tunnel_hub,
+            rtt_cache,
+            routes: None,
+            config_persist: None,
+            write_gate: crate::one_row::write::Gate::off(),
+            orgs: None,
+            org_views: None,
+            remote_config: None,
+            self_view: None,
+            ephemeral: false,
+            no_enrollment: false,
+            root_half: crate::consent_relay::Relay::to_the_root_half(),
+            macs_per_user_half: on_a_mac && !privileged,
+            announcements: (on_a_mac && privileged).then(crate::consent_relay::announcements),
+            #[cfg(feature = "recording")]
+            recorder: None,
+            restart: None,
+            // Built once, in `run_cmd`, seconds into the process's life.
+            started_at_ms: unix_now_ms(),
+            keep_busy_worker: None,
+        }
+    }
+
+    /// The test states' constructor: [`Self::for_daemon`] with a probe that
+    /// says every tenant's overlay runtime runs. Test-only on purpose (#4367):
+    /// the daemon's composition has to say how to tell a live data plane from
+    /// a dead one.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)] // mirrors `for_daemon`
     pub fn new(
         node_id: String,
         name: String,
@@ -546,34 +674,19 @@ impl DaemonState {
         tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
         rtt_cache: RttCache,
     ) -> Self {
-        Self {
+        Self::for_daemon(
             node_id,
-            name: Mutex::new(name),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            name,
             mode,
-            privileged: process_is_privileged(),
             tenant_id,
             connected,
             overlay,
             consent,
-            rc_sessions: None,
             pinger,
             tunnel_hub,
             rtt_cache,
-            routes: None,
-            config_persist: None,
-            orgs: None,
-            org_views: None,
-            remote_config: None,
-            self_view: None,
-            ephemeral: false,
-            #[cfg(feature = "recording")]
-            recorder: None,
-            restart: None,
-            // Built once, in `run_cmd`, seconds into the process's life.
-            started_at_ms: unix_now_ms(),
-            keep_busy_worker: None,
-        }
+            Arc::new(|_: &str| true),
+        )
     }
 
     /// FR-92 — answer the keep-busy verbs from the attached GUI worker of a
@@ -636,12 +749,82 @@ impl DaemonState {
         self
     }
 
+    /// FR-43 P3a — this daemon is a GUI worker with no enrollment
+    /// ([`Self::no_enrollment`], the field).
+    pub fn with_no_enrollment(mut self, no_enrollment: bool) -> Self {
+        self.no_enrollment = no_enrollment;
+        self
+    }
+
+    /// #3864 — a test's root half in place of the root daemon's person
+    /// socket ([`Self::root_half`], the field).
+    #[cfg(test)]
+    pub(crate) fn with_root_half(mut self, root: Arc<dyn crate::consent_relay::RootHalf>) -> Self {
+        self.root_half = crate::consent_relay::Relay::new(root);
+        self
+    }
+
+    /// #3967 — a test's daemon, as a Mac's per-user half or not
+    /// ([`Self::macs_per_user_half`], the field).
+    #[cfg(test)]
+    pub(crate) fn with_macs_per_user_half(mut self, yes: bool) -> Self {
+        self.macs_per_user_half = yes;
+        self
+    }
+
+    /// #3967 — a test's daemon, as a Mac's root half taking announcements
+    /// into `book` ([`Self::announcements`], the field).
+    #[cfg(test)]
+    pub(crate) fn with_announcements(
+        mut self,
+        book: Arc<crate::consent_relay::Announcements>,
+    ) -> Self {
+        self.announcements = Some(book);
+        self
+    }
+
+    /// #3864, #3967 — whether this daemon lists the root half's consent
+    /// questions beside its own and sends it the answers to them: a one-row
+    /// Mac's worker, or any Mac daemon that runs as a person (a two-row
+    /// Mac's per-user half). A Mac with no root half answers nothing on its
+    /// person socket's path, so its own list stands, at once.
+    fn relays_the_root_half(&self) -> bool {
+        self.no_enrollment || self.macs_per_user_half
+    }
+
+    /// FR-43 P3a — the answer to a verb only the root half can serve, on a
+    /// worker with no enrollment. At once: a verb that needs a server would
+    /// otherwise reach the stand-in, which discards it, and hang until its
+    /// deadline.
+    fn root_half_only(&self, what: &str) -> Option<Response> {
+        self.no_enrollment.then(|| Response::Error {
+            message: format!(
+                "on this Mac the root daemon holds the device's connection to the server, so \
+                 {what} goes to it: run this with `sudo`"
+            ),
+        })
+    }
+
     /// FR-27 — attach the live remote-control session registry, so a thin
     /// client can render "Being viewed by …" and offer a Disconnect. Absent
     /// (tests, and any daemon shape that never runs signalling) ⇒ an empty
     /// list and a `false` disconnect, which is the honest answer there.
     pub fn with_rc_sessions(mut self, sessions: crate::rc_sessions::RcSessionRegistry) -> Self {
         self.rc_sessions = Some(sessions);
+        self
+    }
+
+    /// FR-151 — a book of asks of the test's own, in place of the process's.
+    #[cfg(test)]
+    pub(crate) fn with_ask_book(mut self, asks: Arc<crate::updater::AskBook>) -> Self {
+        self.asks = asks;
+        self
+    }
+
+    /// FR-151 — as if this daemon ran as root (or not), for a test.
+    #[cfg(test)]
+    pub(crate) fn with_privileged(mut self, privileged: bool) -> Self {
+        self.privileged = privileged;
         self
     }
 
@@ -681,6 +864,30 @@ impl DaemonState {
     ) -> Self {
         self.config_persist = Some((path, lock));
         self
+    }
+
+    /// FR-155 P3b (D2) — attach the run's one-row gate: each local change to
+    /// the config (the device's name, `ConfigSet`, the external password)
+    /// takes it before the write lock. The routes take it in the reconciler.
+    pub fn with_write_gate(mut self, gate: crate::one_row::write::Gate) -> Self {
+        self.write_gate = gate;
+        self
+    }
+
+    /// FR-155 P3b — a local change's take of the one-row lock, before its
+    /// write lock: waited for `INTERACTIVE_WITHIN`, then the change is refused
+    /// with a line that starts with `not_done` and says nothing has changed.
+    async fn take_for_change(
+        &self,
+        not_done: &str,
+    ) -> Result<crate::one_row::WritePermit, Response> {
+        use crate::one_row::write::{INTERACTIVE_EVERY, INTERACTIVE_WITHIN, refused_line};
+        self.write_gate
+            .take_within(INTERACTIVE_WITHIN, INTERACTIVE_EVERY, None)
+            .await
+            .map_err(|_| Response::Error {
+                message: refused_line(not_done),
+            })
     }
 
     /// Attach the daemon's live gate-4 flags so a `ConfigSet` through this
@@ -751,6 +958,22 @@ impl LocalApiState for DaemonState {
         let direct_socks = view.direct_socks.clone();
         let derp_inbound_drops = view.derp_inbound_drops;
         drop(view);
+        // #3781 — a Windows tray too old to connect to this daemon, read fresh:
+        // the service host may have just refreshed it. #3814: before the
+        // literal, so no field's lock is held across its file and registry reads.
+        #[cfg(target_os = "windows")]
+        let companion_too_old = crate::companion::too_old_here();
+        #[cfg(not(target_os = "windows"))]
+        let companion_too_old = None;
+        // #4876 — root's `rekey.json`, read once for every row whose loop
+        // carries the re-key, through the first such row's reader, with no
+        // lock held: each such row's `credentials` is what the record holds
+        // now. A daemon with no such row reads nothing.
+        let rekey_reader = self.orgs.as_ref().and_then(|reg| {
+            let rows = reg.lock().ok()?;
+            rows.iter().find_map(|o| o.credentials.reader())
+        });
+        let rekey = crate::credential_rotation::Snapshot::read(rekey_reader.as_ref());
         NodeStatus {
             node_id: self.node_id.clone(),
             name: self.name.lock().map(|n| n.clone()).unwrap_or_default(),
@@ -762,6 +985,7 @@ impl LocalApiState for DaemonState {
             // so it's kept even across a brief disconnect.
             overlay_ip,
             overlay_ip6,
+            overlay_v4_blocks: tunnel_core::overlay_footprint::v4_cidrs(), // #4591, never lent
             // #2892 — its own, until `person_socket::with_machine_network`
             // lends a Mac's per-user half the root half's and says so.
             network_from: None,
@@ -781,6 +1005,12 @@ impl LocalApiState for DaemonState {
                 .config_persist
                 .as_ref()
                 .map(|(p, _)| p.display().to_string()),
+            // #3387 — the person's own worker, which a machine-wide service
+            // runs while the machine has no enrollment SYSTEM can open.
+            #[cfg(target_os = "windows")]
+            waiting_for_machine_enrollment: crate::win_service::system_context_waiting(),
+            #[cfg(not(target_os = "windows"))]
+            waiting_for_machine_enrollment: false,
             // S2 — MagicDNS status the overlay runtime published.
             dns,
             // NAT-traversal — the srflx gather outcome. Empty candidates means
@@ -877,6 +1107,7 @@ impl LocalApiState for DaemonState {
                                     token_expires_at: crate::token_renewal::expires_at(
                                         &o.token.get(),
                                     ),
+                                    credentials: o.credentials.word(&o.label, &rekey),
                                 })
                                 .collect()
                         })
@@ -955,6 +1186,16 @@ impl LocalApiState for DaemonState {
             files_dir: crate::files::effective_files_dir(),
             // #3164 — this process's own grants, for the menu-bar app's card.
             macos_grants: macos_grants_now(),
+            // FR-67 P3 — what the last install came to, read from the record
+            // on every answer (a sync read of a 400-byte file). Never cached:
+            // on Windows the verdict lands after this process started.
+            last_install: Some(crate::post_install::last_install_status()),
+            // FR-43 P3c — the GUI worker this Mac's root daemon supervises.
+            gui_worker: self
+                .keep_busy_worker
+                .as_ref()
+                .map(crate::delegate::DelegateHost::worker_status),
+            companion_too_old,
         }
     }
 
@@ -966,38 +1207,111 @@ impl LocalApiState for DaemonState {
         Some(crate::encode::caps::summarize_cached())
     }
 
-    fn peers(&self) -> Vec<PeerInfo> {
-        // A peer list from a dropped connection is misleading — the carriers are
-        // gone. Report none until reconnected + re-synced.
-        if !self.connected.load(Ordering::Relaxed) {
-            return Vec::new();
+    fn live_work(&self) -> Option<tunnel_core::localapi::LiveWorkInfo> {
+        // FR-151 — what an install that restarts this daemon would cut, as
+        // its own update gate reads it (`busy::now`), and the newest ask it
+        // recorded. A shape without signalling has no session registry, and
+        // so no sessions: its other work is still counted.
+        let busy = match &self.rc_sessions {
+            Some(sessions) => crate::busy::now(sessions),
+            None => crate::busy::now(&crate::rc_sessions::RcSessionRegistry::new()),
+        };
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Some(tunnel_core::localapi::LiveWorkInfo {
+            rc_sessions: count(busy.rc_sessions),
+            ssh_connections: count(busy.ssh_connections),
+            exec_runs: count(busy.exec_runs),
+            work: count(busy.work),
+            tunnel_flows: count(busy.tunnel_flows),
+            net_transition: busy.net_transition,
+            ask_age_secs: self.asks.age_secs(std::time::SystemTime::now()),
+        })
+    }
+
+    fn ask_for_update(&self) -> Result<(), String> {
+        // FR-151 — only the person's own daemon records the person's ask: a
+        // root daemon's record lets an update install over everything, so a
+        // root daemon's record is only ever an operator's push.
+        if self.privileged {
+            return Err(
+                "this daemon runs as root and records no person's ask for an \
+                        update; ask the daemon of your own account"
+                    .into(),
+            );
         }
-        let mut peers = self.overlay.borrow().peers.clone();
+        self.asks.record(crate::updater::AskedBy::Person);
+        Ok(())
+    }
+
+    fn peers(&self) -> Vec<PeerInfo> {
+        // #4367 — each org's list is decided by ITS OWN control socket
+        // ([`Listing`]). The overlay runtime outlives the socket (rc.307): while
+        // a socket is down, its org's mesh keeps carrying sessions, so the list
+        // is what that mesh still holds, each peer marked as last known. Only
+        // an org that ended, or whose runtime is gone, lists none. This used to
+        // return nothing whenever the PRIMARY's socket was down, which hid
+        // every org's peers through the primary's outage and listed a
+        // secondary's as live through its own.
+        //
+        // The rows are copied out before any view is read, and the views are
+        // borrowed one at a time (#2551: never two `borrow()`s at once).
+        let gates: Option<Vec<OrgGate>> = self.orgs.as_ref().map(|o| {
+            o.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(OrgGate::of)
+                .collect()
+        });
+        let primary_gate = gates
+            .as_ref()
+            .and_then(|rows| rows.iter().find(|g| g.primary));
+        // The primary row shares this flag; a test state may have no rows.
+        let primary_connected = self.connected.load(Ordering::Acquire);
+        let primary = Listing::of(
+            primary_connected,
+            primary_gate.map_or(0, |g| g.lost_at_ms.load(Ordering::Relaxed)),
+            primary_gate.is_some_and(|g| g.ended),
+            || (self.runtime_alive)(self.tenant_id.as_deref().unwrap_or("")),
+        );
+        let primary_view = self.overlay.borrow().peers.clone();
+        let mut peers = primary.apply(primary_view);
         // Multi-org — append every SECONDARY org's mesh, labelled. Each org
         // runs its own overlay engine with a DISJOINT peer set and address
         // space, so without the label a merged list is ambiguous (the same
         // host can appear once per shared org under different overlay IPs).
         // Only stamp when there IS more than one org, so a single-org daemon's
         // output stays byte-identical.
-        if let Some(views) = &self.org_views
-            && let Ok(views) = views.lock()
-            && !views.is_empty()
-        {
-            let primary_label = self
-                .orgs
-                .as_ref()
-                .and_then(|o| o.lock().ok())
-                .and_then(|rows| rows.iter().find(|r| r.primary).map(|r| r.label.clone()))
-                .unwrap_or_else(|| "primary".to_string());
-            for p in &mut peers {
-                p.org = primary_label.clone();
-            }
-            for (label, rx) in views.iter() {
-                let mut org_peers = rx.borrow().peers.clone();
-                for p in &mut org_peers {
-                    p.org = label.clone();
+        if let Some(views) = &self.org_views {
+            let views = views.lock().unwrap_or_else(|e| e.into_inner());
+            if !views.is_empty() {
+                let primary_label =
+                    primary_gate.map_or_else(|| "primary".to_string(), |g| g.label.clone());
+                for p in &mut peers {
+                    p.org = primary_label.clone();
                 }
-                peers.extend(org_peers);
+                for (label, rx) in views.iter() {
+                    let listing = match &gates {
+                        // The org's own row decides. A view whose org has no
+                        // row any more belongs to an org that is gone.
+                        Some(gates) => gates
+                            .iter()
+                            .rev()
+                            .find(|g| !g.primary && g.label == *label)
+                            .map_or(Listing::Nothing, |g| g.listing(&self.runtime_alive)),
+                        // A test state with no rows: the primary's socket
+                        // decides for every org, as it did before #4367.
+                        None => primary,
+                    };
+                    if listing == Listing::Nothing {
+                        continue;
+                    }
+                    let org_view = rx.borrow().peers.clone();
+                    let mut org_peers = listing.apply(org_view);
+                    for p in &mut org_peers {
+                        p.org = label.clone();
+                    }
+                    peers.extend(org_peers);
+                }
             }
         }
         // P3b-3: overlay a peer as `Tunnel` when its WG carrier is down and the
@@ -1040,7 +1354,12 @@ impl LocalApiState for DaemonState {
         // a corrupted / adversarially stuffed directory must not turn the
         // LocalAPI thread into an I/O grinder.
         const MAX_PENDING_SCAN: usize = 64;
-        let Ok(entries) = std::fs::read_dir(self.consent.sentinel_dir()) else {
+        // #3939 — no folder: the file channel is off, and the broker holds
+        // each question's marker itself.
+        let Some(dir) = self.consent.sentinel_dir() else {
+            return self.consent.pending_in_memory();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new(); // dir not created yet ⇒ nothing pending
         };
         let mut out = Vec::new();
@@ -1091,6 +1410,15 @@ impl LocalApiState for DaemonState {
             .unwrap_or_default()
     }
 
+    /// #2531 — and noted as `uid`'s read: what shows the being-viewed notice
+    /// (`indicator::notify::viewing`) that their companion is listening.
+    fn rc_sessions_for_person(&self, uid: u32) -> Vec<tunnel_core::localapi::RcSessionInfo> {
+        self.rc_sessions
+            .as_ref()
+            .map(|r| r.list_for_person(uid))
+            .unwrap_or_default()
+    }
+
     fn rc_disconnect(&self, session_id: &str) -> bool {
         // Same guard as `consent_decide`, and for the same reason: the id
         // reaches a lookup keyed by `ObjectId`, and refusing a malformed one up
@@ -1107,24 +1435,24 @@ impl LocalApiState for DaemonState {
             return false;
         };
         match &self.rc_sessions {
-            Some(reg) => reg.disconnect(&oid),
+            Some(reg) => reg.disconnect(&oid, crate::rc_sessions::Via::LocalApi),
             None => false,
         }
     }
 
     async fn ping(&self, target: &str, timeout_ms: u64, prefer_v6: bool) -> Response {
         let Some(pinger) = self.pinger.clone() else {
-            // rc.204 — say what to do in BOTH non-netstack shapes: an OS-TUN
-            // node pings peers with the system `ping` (the old message sent
-            // operators chasing netstack when the overlay was simply off).
+            // No daemon reaches this. The daemon builds one pinger and always
+            // passes it (`app.rs:5090-5099`): the netstack's where the
+            // userspace stack runs, and the OS's ICMP (`OsPinger`) on every
+            // other node, OS-TUN or no overlay at all, so `roomler ping` pings
+            // on every node. Before that fallback (S1b) an OS-TUN node came
+            // here, and its words sent the operator to the system `ping` and
+            // to netstack mode; they stayed after the reason went.
+            // Only a test's state, built with `None`, has no pinger; its
+            // tests read only that `ping` answers an error.
             return Response::Error {
-                message: "roomler ping uses the userspace netstack, which this node isn't \
-                          running. On an OS-TUN node, use the system `ping <overlay-ip>` \
-                          instead (check `roomler status` / `roomler peers` for the IPs). If \
-                          the overlay isn't up at all, set `overlay_enabled = true` in the \
-                          node's config.toml and restart the daemon; for netstack mode, set \
-                          ROOMLERD_OVERLAY_NETSTACK_SOCKS=<port>."
-                    .into(),
+                message: "this daemon has no pinger".into(),
             };
         };
         let Some(ip) = self.resolve_overlay(target, prefer_v6) else {
@@ -1151,6 +1479,9 @@ impl LocalApiState for DaemonState {
         transport: &str,
         start_transport: &str,
     ) -> Response {
+        if let Some(refused) = self.root_half_only("a forward") {
+            return refused;
+        }
         match self
             .tunnel_hub
             .create_forward(node, local, remote, transport, start_transport)
@@ -1162,6 +1493,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn create_socks5(&self, node: &str, local: u16, transport: &str) -> Response {
+        if let Some(refused) = self.root_half_only("a SOCKS5 listener") {
+            return refused;
+        }
         match self.tunnel_hub.create_socks5(node, local, transport).await {
             Ok(id) => Response::FlowCreated { id },
             Err(message) => Response::Error { message },
@@ -1177,6 +1511,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn route_add(&self, route: tunnel_core::localapi::RouteDescriptor) -> Response {
+        if let Some(refused) = self.root_half_only("a declared route") {
+            return refused;
+        }
         let Some(routes) = self.routes.as_ref() else {
             return Response::Error {
                 message: "declared routes are not available on this daemon".into(),
@@ -1189,6 +1526,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn set_device_name(&self, name: &str) -> Response {
+        if let Some(refused) = self.root_half_only("the device's name") {
+            return refused;
+        }
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Response::Error {
@@ -1209,6 +1549,14 @@ impl LocalApiState for DaemonState {
         // lock across load→mutate→save so a concurrent config writer (route
         // add, graceful shutdown) can't have its field dropped by our
         // full-struct save. Load FRESH — the boot-time snapshot may be stale.
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change("the device's name was not changed")
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
+        };
         let _guard = lock.lock().await;
         let path = path.clone();
         let new_name = trimmed.to_string();
@@ -1261,6 +1609,9 @@ impl LocalApiState for DaemonState {
     /// FR-84 D1 — the atomic route edit; the reconciler's `replace` owns the
     /// validation and the one-write persistence.
     async fn route_update(&self, route: tunnel_core::localapi::RouteDescriptor) -> Response {
+        if let Some(refused) = self.root_half_only("a declared route") {
+            return refused;
+        }
         let Some(routes) = self.routes.as_ref() else {
             return Response::Error {
                 message: "declared routes are not available on this daemon".into(),
@@ -1283,8 +1634,9 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
         let loaded = tokio::task::spawn_blocking(move || {
-            crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))
+            crate::config::load_without_writing(&path).map_err(|e| format!("loading config: {e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
@@ -1296,7 +1648,7 @@ impl LocalApiState for DaemonState {
 
     /// S2 — set/clear one editable key. Same write discipline as
     /// [`set_device_name`](Self::set_device_name): daemon-wide write lock
-    /// across load→validate→save so a concurrent config writer can't have
+    /// across load→apply→save so a concurrent config writer can't have
     /// its field dropped by our full-struct save. Validation is
     /// per-key in [`crate::config_surface::apply`]; a validation error
     /// leaves the file untouched.
@@ -1306,41 +1658,64 @@ impl LocalApiState for DaemonState {
                 message: "config editing is not available on this daemon".into(),
             };
         };
+        // FR-84 D4 — `files_dir` names a folder this daemon will WRITE
+        // remote-supplied files into, as the identity it runs under. The
+        // surface's `apply` checks the shape; placement (a SYSTEM/root
+        // writer stays inside the active user's profile — the pipe admits
+        // interactive non-admins) and creatable-and-writable need THIS
+        // process's identity and its disk, so they run here, before
+        // anything is persisted: a refused value is never saved to be
+        // silently ignored at use time, and the reason goes back verbatim.
+        // #3769 — who that is (on a Linux system install, the person at
+        // seat0: logind, then the account database) is asked once, and the
+        // check runs, BEFORE the write lock: neither needs the file, and a
+        // slow lookup held under the lock held every other config read and
+        // write behind it.
+        let mut files = if key == "files_dir" {
+            match crate::files::FilesDirSet::check(value).await {
+                Ok(files) => Some(files),
+                Err(message) => return Response::Error { message },
+            }
+        } else {
+            None
+        };
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change(&format!("{key} was not changed"))
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
+        };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-164 — only a set OF `lock_from_session` (equality, never a
+        // prefix) re-seeds how the console's lock is read, as `files_dir`'s
+        // rule below (#2886): a hand edit of the file is picked up at the next
+        // start, as every other key's.
+        let reseed_lock = key == "lock_from_session";
+        // FR-164 P2a — and only a set OF `lock_one_flight` re-seeds how the
+        // lock readings wait, by the same rule.
+        let reseed_one_flight = key == "lock_one_flight";
         let key = key.to_string();
         let value = value.map(str::to_string);
+        let reseed_files = files.is_some();
         let saved = tokio::task::spawn_blocking(move || {
             let mut cfg =
                 crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            // FR-84 D4 — `files_dir` names a folder this daemon will WRITE
-            // remote-supplied files into, as the identity it runs under. The
-            // surface's `apply` checks the shape; placement (a SYSTEM/root
-            // writer stays inside the active user's profile — the pipe admits
-            // interactive non-admins) and creatable-and-writable need THIS
-            // process's identity and its disk, so they run here, before
-            // anything is persisted: a refused value is never saved to be
-            // silently ignored at use time, and the reason goes back verbatim.
-            if key == "files_dir"
-                && let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                crate::files::validate_files_dir_setting(v)?;
-            }
             crate::config_surface::apply(&mut cfg, &key, value.as_deref())?;
             crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
             // FR-84 D4 — `files_dir` is LIVE: every transfer reads the
             // process-global this re-seeds, so the next drop already uses
-            // the new folder. The status answer is recomputed HERE, on the
-            // blocking thread, so the read right after the set shows it.
-            // Only a set OF `files_dir` re-seeds it (#2886): `files.rs` says a
-            // hand edit of the file is picked up at the next start, exactly
-            // as every other key, so a set of some other key must not make
-            // one live — and in a binary of parallel tests, every other
-            // `config_set` was resetting the global under the test that
-            // had just set it (the "re-seeded for the next drop" flake).
-            if key == "files_dir" {
+            // the new folder. Only a set OF `files_dir` re-seeds it (#2886):
+            // `files.rs` says a hand edit of the file is picked up at the
+            // next start, exactly as every other key, so a set of some other
+            // key must not make one live — and in a binary of parallel
+            // tests, every other `config_set` was resetting the global under
+            // the test that had just set it (the "re-seeded for the next
+            // drop" flake).
+            if reseed_files {
                 crate::files::set_files_dir(cfg.files_dir.clone());
-                crate::files::refresh_effective_files_dir();
             }
             let entry = crate::config_surface::entry_for(&cfg, &key)
                 .ok_or_else(|| format!("unknown config key {key:?}"))?;
@@ -1350,6 +1725,12 @@ impl LocalApiState for DaemonState {
         .unwrap_or_else(|e| Err(format!("config set task join: {e}")));
         match saved {
             Ok((entry, cfg)) => {
+                // #3769 — what `files_dir` was saved as, and its generation,
+                // read under the lock: the status answer is published for it
+                // only while it is still the configured value.
+                if let Some(files) = files.as_mut() {
+                    files.saved();
+                }
                 // Re-seed the LIVE gate-4 flags from what was just written,
                 // still under the write lock. Everything else on this surface
                 // genuinely is restart-required; `exec_enabled` and
@@ -1377,12 +1758,30 @@ impl LocalApiState for DaemonState {
                 // FR-99 P3 — and the lock-on-end policy: the next session's
                 // start reads it. The console gate on the key has already run.
                 crate::lock_on_end::set_device_policy(cfg.lock_on_end);
+                // FR-164 — and how the console's lock is read, at a set of
+                // that key only (`reseed_lock`): every lock reading from here
+                // on. The console gate on the key has already run.
+                if reseed_lock {
+                    crate::lock_state::adopt_from_session(cfg.lock_from_session);
+                }
+                // FR-164 P2a — and how the lock readings wait, at a set of
+                // that key only (`reseed_one_flight`).
+                if reseed_one_flight {
+                    crate::lock_state::adopt_one_flight(cfg.lock_one_flight);
+                }
                 // FR-108 — and display match's: the next request reads it.
                 // The console gate on the key has already run.
                 crate::display_match::set_device_policy(cfg.display_match);
                 // FR-101 P2b — and the session-policy floor: the next session
                 // is masked by it, and the hub hears it on the next heartbeat.
                 crate::session_policy::set_device_policy(crate::session_policy::from_config(&cfg));
+                drop(_guard);
+                // #3769 — the status answer is recomputed for the same person
+                // after the lock, before the answer, so the read right after
+                // the set shows it.
+                if let Some(files) = files {
+                    files.refresh_status().await;
+                }
                 // The surface says per key whether that re-seed made the
                 // change live (FR-84 D2) — log the same truth the client
                 // shows, never a blanket "on restart".
@@ -1422,6 +1821,9 @@ impl LocalApiState for DaemonState {
     /// for this argument alone while the line buffer in `serve_connection`
     /// holds the same bytes would claim a property the code does not have.
     async fn external_password_set(&self, password: &Secret) -> Response {
+        if let Some(refused) = self.root_half_only("the device's external-access password") {
+            return refused;
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "config editing is not available on this daemon".into(),
@@ -1442,6 +1844,14 @@ impl LocalApiState for DaemonState {
         }
         #[cfg(feature = "external-access")]
         {
+            // FR-155 P3b — the one-row lock first.
+            let _permit = match self
+                .take_for_change("the external-access password was not set")
+                .await
+            {
+                Ok(permit) => permit,
+                Err(refused) => return refused,
+            };
             let _guard = lock.lock().await;
             let path = path.clone();
             let password = password.expose().to_string();
@@ -1489,10 +1899,21 @@ impl LocalApiState for DaemonState {
     /// setup that a later set would silently reuse — reviving the OPAQUE
     /// identity of a credential the operator believed they had destroyed.
     async fn external_password_clear(&self) -> Response {
+        if let Some(refused) = self.root_half_only("the device's external-access password") {
+            return refused;
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "config editing is not available on this daemon".into(),
             };
+        };
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change("the external-access password was not cleared")
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
         };
         let _guard = lock.lock().await;
         let path = path.clone();
@@ -1526,6 +1947,11 @@ impl LocalApiState for DaemonState {
     /// startup is exactly what the operator is checking for, and a snapshot
     /// would answer with the state they are trying to change.
     async fn external_password_status(&self) -> Response {
+        // FR-43 P3a — the person's file would answer "none set" for a device
+        // whose root half may hold one.
+        if let Some(refused) = self.root_half_only("the device's external-access password") {
+            return refused;
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             // No config path: report the build's capability truthfully and the
             // rest as unknown-but-closed. An `Error` here would make "is this
@@ -1538,8 +1964,9 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
         let loaded = tokio::task::spawn_blocking(move || {
-            crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))
+            crate::config::load_without_writing(&path).map_err(|e| format!("loading config: {e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
@@ -1562,7 +1989,7 @@ impl LocalApiState for DaemonState {
             let Some(path) = crate::logging::tail_source_path(&source) else {
                 return Response::Error {
                     message: format!(
-                        "no log file for source {source:?} (expected daemon | service | panic)"
+                        "no log file for source {source:?} (expected daemon | service | installer | panic)"
                     ),
                 };
             };
@@ -1703,7 +2130,10 @@ impl LocalApiState for DaemonState {
         let enabled = {
             let _guard = lock.lock().await;
             let path = config_path.clone();
-            match tokio::task::spawn_blocking(move || crate::config::load(&path)).await {
+            // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
+            match tokio::task::spawn_blocking(move || crate::config::load_without_writing(&path))
+                .await
+            {
                 Ok(Ok(cfg)) => cfg.local_restart_enabled,
                 Ok(Err(e)) => {
                     return refuse(format!(
@@ -1812,55 +2242,6 @@ impl LocalApiState for DaemonState {
         }
     }
 
-    /// FR-90 P1h-2 — the root update helper (macOS) holds this daemon before
-    /// `installer(8)` restarts it: the same wait the in-process updater runs
-    /// (P1d-1), ended early only by the daemon stopping.
-    async fn hive_update_hold(&self) -> Response {
-        // Without a restart handle (tests, a daemon built without one) the
-        // sender lives here, for as long as the wait does.
-        let (_keep, idle) = watch::channel(false);
-        let shutdown = self
-            .restart
-            .as_ref()
-            .map(RestartHandle::shutdown_rx)
-            .unwrap_or(idle);
-        crate::updater::hold_for_install(shutdown).await
-    }
-
-    fn hive_update_release(&self) {
-        crate::updater::release_install_hold();
-    }
-
-    /// FR-90 P3-9-2b — `roomler connect`: a person's endpoint, served to the
-    /// account the LocalAPI listener read, its leases asked for the device's
-    /// owner and renewed while the asking connection stays open.
-    #[cfg(all(hive_host, feature = "vault"))]
-    async fn connect(
-        &self,
-        asker: &tunnel_core::localapi::Asker,
-        args: &tunnel_core::localapi::ConnectArgs,
-    ) -> Response {
-        match crate::hive::person_connect::open(asker, args).await {
-            Ok((id, endpoint)) => Response::Connected { id, endpoint },
-            Err(message) => Response::Error { message },
-        }
-    }
-
-    #[cfg(all(hive_host, feature = "vault"))]
-    fn connect_status(&self, id: u64) -> Response {
-        match crate::hive::person_connect::state(id) {
-            Some(state) => Response::ConnectState(state),
-            None => Response::Error {
-                message: format!("no endpoint {id} is held"),
-            },
-        }
-    }
-
-    #[cfg(all(hive_host, feature = "vault"))]
-    fn connect_release(&self, id: u64) {
-        crate::hive::person_connect::release(id);
-    }
-
     /// Fleet RPC — relay an exec to another device over this daemon's own
     /// agent WS and wait for the answer.
     ///
@@ -1882,6 +2263,9 @@ impl LocalApiState for DaemonState {
         command: &str,
         timeout_ms: u64,
     ) -> Response {
+        if let Some(refused) = self.root_half_only("a remote command") {
+            return refused;
+        }
         let Some(sink) = self.tunnel_hub.sink_now() else {
             return Response::Error {
                 message: "not connected to the server — remote commands need the control \
@@ -1950,6 +2334,9 @@ impl LocalApiState for DaemonState {
     /// The public key is the CALLER's; the daemon never sees the private half,
     /// so a grant observed anywhere along this path is useless on its own.
     async fn ssh_session(&self, node: &str, public_key: &str, session_secs: u64) -> Response {
+        if let Some(refused) = self.root_half_only("an SSH grant") {
+            return refused;
+        }
         let Some(sink) = self.tunnel_hub.sink_now() else {
             return Response::Error {
                 message: "not connected to the server — SSH grants need the control \
@@ -1969,7 +2356,8 @@ impl LocalApiState for DaemonState {
                 target: node.to_string(),
                 public_key: public_key.to_string(),
                 session_secs,
-                // A person's request: no agent session's ticket (FR-90 P3-8).
+                // Never a ticket: the field stays parse-only (FR-137 S-B3),
+                // and the server refuses a request that carries one.
                 ssh_ticket: None,
             })
             .await
@@ -2020,14 +2408,6 @@ impl LocalApiState for DaemonState {
     /// the root half's, asked over its person socket
     /// ([`crate::person_socket::or_machine_view`]).
     async fn devices(&self, org: &str, query: &tunnel_core::localapi::DevicesQuery) -> Response {
-        let own = match &self.self_view {
-            Some(view) => view.devices(org, query).await,
-            None => Response::Upstream {
-                code: "unsupported".into(),
-                message: "this daemon was started without a server identity to ask".into(),
-                status: None,
-            },
-        };
         let req = tunnel_core::localapi::Request::Devices {
             org: org.to_string(),
             page: query.page,
@@ -2036,12 +2416,32 @@ impl LocalApiState for DaemonState {
             sort: query.sort.clone(),
             dir: query.dir.clone(),
         };
+        // FR-43 P3a — on a one-row Mac the worker has no server to ask, and its
+        // `self_view` holds the stand-in. The root half's answer is the only one.
+        if self.no_enrollment {
+            return crate::person_socket::machine_view(req).await;
+        }
+        let own = match &self.self_view {
+            Some(view) => view.devices(org, query).await,
+            None => Response::Upstream {
+                code: "unsupported".into(),
+                message: "this daemon was started without a server identity to ask".into(),
+                status: None,
+            },
+        };
         crate::person_socket::or_machine_view(own, req).await
     }
 
     /// FR-84 D5b — the mesh graph for the same set (and, FR-97 P2g, the
     /// machine's on a Mac's per-user half, as [`Self::devices`]).
     async fn mesh(&self, org: &str) -> Response {
+        let req = tunnel_core::localapi::Request::Mesh {
+            org: org.to_string(),
+        };
+        // FR-43 P3a — as [`Self::devices`].
+        if self.no_enrollment {
+            return crate::person_socket::machine_view(req).await;
+        }
         let own = match &self.self_view {
             Some(view) => view.mesh(org).await,
             None => Response::Upstream {
@@ -2050,9 +2450,6 @@ impl LocalApiState for DaemonState {
                 status: None,
             },
         };
-        let req = tunnel_core::localapi::Request::Mesh {
-            org: org.to_string(),
-        };
         crate::person_socket::or_machine_view(own, req).await
     }
 
@@ -2060,10 +2457,13 @@ impl LocalApiState for DaemonState {
     /// network fields of the status (overlay addresses, exit, MagicDNS) are the
     /// root half's ([`crate::person_socket::or_machine_status`]). Everywhere
     /// else, and on a half with a node of its own, the status is its own.
+    ///
+    /// FR-43 P3a — on a one-row Mac's worker, so are the identity and the link:
+    /// this process holds neither.
     async fn status_view(&self) -> NodeStatus {
         #[cfg(target_os = "macos")]
         {
-            crate::person_socket::or_machine_status(self.status()).await
+            crate::person_socket::or_machine_status(self.status(), self.no_enrollment).await
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2086,6 +2486,69 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    /// #3864 — on a one-row Mac's worker, the questions its person's app
+    /// lists are this process's own and the root half's: the root daemon asks
+    /// that Mac's questions on its own broker, and the app reaches this
+    /// worker's socket ([`crate::consent_relay::Relay::listed`], over the root
+    /// half's person socket). #3967 — on a two-row Mac's per-user half too,
+    /// whose root half asks its own row's questions
+    /// ([`Self::relays_the_root_half`]). Everywhere else, this daemon's own.
+    async fn consent_pending_view(&self) -> Vec<ConsentRequest> {
+        let own = self.consent_pending();
+        if !self.relays_the_root_half() {
+            return own;
+        }
+        self.root_half.listed(own).await
+    }
+
+    /// #3864 — and an answer to a question its own broker is not asking goes
+    /// to the root half, whose person socket asks the seat again before it
+    /// takes it ([`crate::consent_relay::decided`]). Its own questions, a
+    /// malformed id, and every other daemon decide here as before.
+    async fn consent_decide_view(&self, session_id: &str, allow: bool) -> Response {
+        if !self.relays_the_root_half()
+            || !is_hex_object_id(session_id)
+            || self.consent.is_asking(session_id)
+        {
+            return Response::ConsentDecided {
+                ok: self.consent_decide(session_id, allow),
+            };
+        }
+        self.root_half.decided(session_id, allow).await
+    }
+
+    /// #3967 — a two-row Mac's root half takes its console person's
+    /// `consent_relaying` here, for as long as that connection stays open
+    /// ([`crate::consent_relay::Announcements`]). Every other daemon refuses
+    /// it.
+    fn consent_relaying(&self, uid: u32) -> Option<tunnel_core::localapi::HeldForTheConnection> {
+        self.announcements.as_ref().map(|book| book.announce(uid))
+    }
+
+    /// #3967 — a Mac's per-user half that holds an enrollment, which is a
+    /// two-row Mac's, tells its root half it relays (`person_socket::run`). A
+    /// one-row Mac's worker does not: its channel says so (`relay-consent`).
+    fn announces_consent_relay(&self) -> bool {
+        self.macs_per_user_half && !self.no_enrollment
+    }
+
+    /// #2871 (review) — is `uid` the person at this device's seat right now
+    /// ([`crate::person_socket::at_the_seat_now`])? The person socket asks
+    /// before it applies a config change. Only Linux and macOS serve one.
+    /// #3796 — on Linux it is asked `files::SEAT_LOOKUP_WAIT` at most, and
+    /// may not be known yet.
+    async fn at_the_seat_now(&self, uid: u32) -> tunnel_core::localapi::AtTheSeat {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            crate::person_socket::at_the_seat_now(uid).await
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = uid;
+            tunnel_core::localapi::AtTheSeat::No
+        }
+    }
+
     /// S1b — archive the STALE config copy on a split-config host (the
     /// desktop's "Two configurations found" banner finally gets a button).
     /// The daemon is the only safe actor: it knows which copy it LOADED and
@@ -2095,7 +2558,7 @@ impl LocalApiState for DaemonState {
     ///   * both copies must parse and carry the SAME `agent_id` (a different
     ///     id = a second enrollment — refused, an operator must decide),
     ///   * the stale copy is renamed aside (`config.toml.stale-<ts>`), never
-    ///     deleted.
+    ///     deleted, its `.prev` with it ([`set_aside`], #4176).
     async fn config_cleanup_stale(&self) -> Response {
         let Some((live_path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
@@ -2127,7 +2590,8 @@ impl LocalApiState for DaemonState {
             };
         }
         let _guard = lock.lock().await;
-        let live = match crate::config::load(live_path) {
+        // FR-155 P3b — the live file is read, never written, here.
+        let live = match crate::config::load_without_writing(live_path) {
             Ok(c) => c,
             Err(e) => {
                 return Response::Error {
@@ -2159,9 +2623,8 @@ impl LocalApiState for DaemonState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let archived = stale_path.with_extension(format!("toml.stale-{ts}"));
-        match std::fs::rename(&stale_path, &archived) {
-            Ok(()) => {
+        match set_aside(&stale_path, ts) {
+            Ok(archived) => {
                 tracing::info!(
                     stale = %stale_path.display(),
                     archived = %archived.display(),
@@ -2180,6 +2643,114 @@ impl LocalApiState for DaemonState {
                 message: format!("archiving {} failed: {e}", stale_path.display()),
             },
         }
+    }
+}
+
+/// S1b — set the stale config at `stale` aside as `config.toml.stale-<ts>`.
+/// #4176 — its last good copy (`.prev`) first, as `config.toml.prev.stale-<ts>`:
+/// a start restores a missing config from that copy, so a copy left beside it
+/// would bring back the config this sets aside. A copy that cannot be moved
+/// moves nothing; with no copy, the config alone.
+fn set_aside(stale: &std::path::Path, ts: u64) -> std::io::Result<std::path::PathBuf> {
+    let copy = crate::config::prev_path(stale);
+    match std::fs::rename(&copy, copy.with_extension(format!("prev.stale-{ts}"))) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let archived = stale.with_extension(format!("toml.stale-{ts}"));
+    std::fs::rename(stale, &archived)?;
+    Ok(archived)
+}
+
+/// #4367 — how one org's peers are listed, decided from that org's own control
+/// socket: live while it is up; kept and marked while it is down and the org's
+/// overlay runtime still runs (the runtime outlives the socket, and its
+/// carriers keep running through the outage); none when the org ended
+/// (disabled, or its loop stopped for good) or its runtime is gone, since a
+/// runtime's view keeps its last list after the runtime ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Listing {
+    Live,
+    Kept(ControlDown),
+    Nothing,
+}
+
+impl Listing {
+    /// `lost_at_ms` is read AFTER `connected` (see `ConnectedGuard`'s drop);
+    /// `runtime_alive` is asked only for a socket that is down.
+    fn of(
+        connected: bool,
+        lost_at_ms: u64,
+        ended: bool,
+        runtime_alive: impl FnOnce() -> bool,
+    ) -> Self {
+        if connected {
+            Self::Live
+        } else if ended || !runtime_alive() {
+            Self::Nothing
+        } else {
+            Self::Kept(ControlDown {
+                since_ms: (lost_at_ms != 0).then_some(lost_at_ms),
+            })
+        }
+    }
+
+    /// One org's view, listed as this says.
+    fn apply(self, mut peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
+        match self {
+            Self::Live => {}
+            Self::Kept(mark) => {
+                for p in &mut peers {
+                    p.control_down = Some(mark);
+                }
+            }
+            Self::Nothing => peers.clear(),
+        }
+        peers
+    }
+}
+
+/// #4367 — what `peers()` needs from one [`OrgRuntime`] row, copied out so
+/// that no lock is held while the views are read.
+struct OrgGate {
+    label: String,
+    primary: bool,
+    tenant_id: String,
+    connected: Arc<AtomicBool>,
+    lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Disabled, or its loop stopped for good (`terminal_error`): the org's
+    /// server said a final goodbye (the device was removed there, or a policy
+    /// refused it), a duplicate-instance stop, or a config that failed to load.
+    ended: bool,
+}
+
+impl OrgGate {
+    fn of(row: &OrgRuntime) -> Self {
+        let ended = !row.enabled
+            || row
+                .terminal_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+        Self {
+            label: row.label.clone(),
+            primary: row.primary,
+            tenant_id: row.tenant_id.clone(),
+            connected: row.connected.clone(),
+            lost_at_ms: row.control_lost_at_ms.clone(),
+            ended,
+        }
+    }
+
+    fn listing(&self, runtime_alive: &RuntimeAlive) -> Listing {
+        let connected = self.connected.load(Ordering::Acquire);
+        Listing::of(
+            connected,
+            self.lost_at_ms.load(Ordering::Relaxed),
+            self.ended,
+            || runtime_alive(&self.tenant_id),
+        )
     }
 }
 
@@ -2205,10 +2776,10 @@ fn apply_tunnel_override(peers: &mut [PeerInfo], tunneled: &HashSet<String>) {
 }
 
 /// Spawn the RTT prober (P3b-3): every [`RTT_PROBE_INTERVAL`], ICMP-ping each
-/// carrier-reachable peer over the userspace netstack and cache the round-trip
-/// so `peers()` can surface `rtt_ms`. Only meaningful on a netstack node (the
-/// caller spawns it only when a `pinger` exists); the cache stays empty
-/// otherwise and every peer's `rtt_ms` is `None`.
+/// carrier-reachable peer with `pinger` and cache the round-trip so `peers()`
+/// can surface `rtt_ms`. The daemon spawns it on every node, with its one
+/// pinger (the netstack's, else [`OsPinger`], P8-cosmetics); a peer that has
+/// not answered yet has no `rtt_ms`.
 ///
 /// Probes **only** `Direct`/`Relay` peers — a `Blocked`/`Offline` peer has no
 /// working carrier, so a ping just burns the full timeout and would stretch the
@@ -2267,7 +2838,7 @@ pub fn spawn_rtt_prober(
 
 /// B1 — optional per-sample prober callback: `(node_id_hex, rtt_ms)` for
 /// every SUCCESSFUL probe. Feature-agnostic — the overlay-enabled caller
-/// (main.rs) bridges it into the runtime's `OverlayEvent` channel via a
+/// (app.rs) bridges it into the runtime's `OverlayEvent` channel via a
 /// weak sender, so this module never grows an overlay-feature dependency.
 pub type RttSampleHook = Arc<dyn Fn(&str, u32) + Send + Sync>;
 
@@ -2295,15 +2866,54 @@ fn external_password_state(cfg: &crate::config::AgentConfig) -> ExternalPassword
     }
 }
 
-fn is_hex_object_id(s: &str) -> bool {
+/// A 24-hex ObjectId: the only shape a consent question's id takes. FR-149 —
+/// the session panel's ask and the worker's gate check it too.
+pub(crate) fn is_hex_object_id(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tunnel_core::localapi::ConnectionType;
+
+    /// #4176 — the cleanup sets the stale config's last good copy (`.prev`)
+    /// aside with it, the copy first: a start restores a missing config from
+    /// its copy, and a copy left behind would bring back the config the
+    /// cleanup set aside. A copy that cannot be set aside moves nothing.
+    #[test]
+    fn the_cleanup_sets_the_last_good_copy_aside_with_the_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale = dir.path().join("config.toml");
+        let copy = dir.path().join("config.toml.prev");
+        std::fs::write(&stale, "config").expect("the config");
+        std::fs::write(&copy, "copy").expect("its copy");
+        let archived = set_aside(&stale, 7).expect("set aside");
+        assert_eq!(archived, dir.path().join("config.toml.stale-7"));
+        assert!(!stale.exists() && !copy.exists(), "both set aside");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml.prev.stale-7")).ok(),
+            Some("copy".to_string())
+        );
+
+        // No copy: the config alone.
+        std::fs::write(&stale, "config").expect("the config");
+        assert_eq!(
+            set_aside(&stale, 8).expect("set aside"),
+            dir.path().join("config.toml.stale-8")
+        );
+        assert!(!stale.exists());
+
+        // A copy that cannot take its new name: nothing moves.
+        std::fs::write(&stale, "config").expect("the config");
+        std::fs::write(&copy, "copy").expect("its copy");
+        let taken = dir.path().join("config.toml.prev.stale-9");
+        std::fs::create_dir(&taken).expect("a folder in the way");
+        std::fs::write(taken.join("x"), "x").expect("not empty");
+        assert!(set_aside(&stale, 9).is_err());
+        assert!(stale.exists() && copy.exists(), "nothing moved");
+    }
 
     /// P8-cosmetics — the locale-tolerant ping-output parse: English, German,
     /// sub-millisecond, and Linux fractional forms all yield the right integer;
@@ -2355,6 +2965,7 @@ mod tests {
                 why: None,
                 probes: Vec::new(),
                 debug: None,
+                control_down: None,
             }],
             exit_node: None,
             route_offer_withheld: None,
@@ -2479,7 +3090,7 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             rx,
             consent_broker("ping"),
-            None, // no netstack pinger
+            None, // no pinger: a state no daemon builds
             crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
             empty_rtt_cache(),
         );
@@ -2507,7 +3118,7 @@ mod tests {
             Some("fd72:6f6f:6d6c::6440:9".parse().unwrap())
         );
         assert_eq!(st.resolve_overlay("ghost", false), None);
-        // With no pinger (not a netstack node) `ping` is a clean Error, not a Pong.
+        // With no pinger (a test's state only) `ping` is a clean Error, not a Pong.
         assert!(matches!(
             st.ping("peer", 0, false).await,
             Response::Error { .. }
@@ -2518,7 +3129,7 @@ mod tests {
     fn consent_pending_scan_is_bounded() {
         let (_tx, rx) = watch::channel(view());
         let broker = consent_broker("cap");
-        let dir = broker.sentinel_dir().to_path_buf();
+        let dir = broker.sentinel_dir().unwrap().to_path_buf();
         // Stuff the dir well past the cap with well-formed pending sentinels
         // (only the daemon writes here in production — this simulates a
         // corrupted / adversarially stuffed directory).
@@ -2564,6 +3175,1268 @@ mod tests {
             pending.len()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3939 — with no data folder the daemon's broker has no folder of its
+    /// own, and its file channel is off: an approval left in a file where a
+    /// stand-in folder used to be is never taken. The LocalAPI, which the
+    /// tray and `roomlerd consent` reach the daemon through, still lists each
+    /// question and decides it, an approval and a denial alike.
+    #[tokio::test]
+    async fn with_the_file_channel_off_the_localapi_lists_and_decides() {
+        use crate::consent::{
+            ConsentBroker, Decision, Mode, PendingPrompt, PromptKind, PromptSurface,
+        };
+        let window = Duration::from_secs(30);
+        let mode = Mode::Prompt { timeout: window };
+        let broker =
+            ConsentBroker::on_own_folder(mode, Err(anyhow::anyhow!("no data folder in this test")));
+        let (_tx, rx) = watch::channel(view());
+        let st = DaemonState::new(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            broker.clone(),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        );
+        let temp = std::env::temp_dir();
+        for (session, allow, decided) in [
+            ("393900000000000000000b01", true, Decision::Granted),
+            ("393900000000000000000b02", false, Decision::Denied),
+        ] {
+            let asking = broker.request_with_mode(session, mode);
+            let question = PendingPrompt {
+                kind: PromptKind::RemoteControl,
+                asked_by: "tester",
+                permissions: "VIEW".into(),
+                detail: String::new(),
+                org: String::new(),
+                timeout: window,
+                surface: PromptSurface::Companion,
+            };
+            broker
+                .write_prompt(session, &question)
+                .expect("the question is marked");
+            let left = [temp.join("roomlerd-consent"), temp.clone()]
+                .map(|dir| dir.join(format!("{session}.approve")));
+            for file in &left {
+                let _ = std::fs::create_dir_all(file.parent().unwrap());
+                std::fs::write(file, "0\n").unwrap();
+            }
+            let listed = st.consent_pending().iter().any(|q| q.session_id == session);
+            let taken = st.consent_decide(session, allow);
+            let decision = tokio::time::timeout(Duration::from_secs(3), asking).await;
+            let still_listed = st.consent_pending().iter().any(|q| q.session_id == session);
+            for file in &left {
+                let _ = std::fs::remove_file(file);
+            }
+            assert!(listed, "{session}: the LocalAPI did not list the question");
+            assert!(taken, "{session}: the LocalAPI's answer was refused");
+            assert_eq!(
+                decision.expect("an answered question resolves promptly"),
+                decided,
+                "{session}"
+            );
+            assert!(
+                !still_listed,
+                "{session}: a decided question is still listed"
+            );
+        }
+    }
+
+    /// #3864 — a one-row Mac, stood in. The root half: the root daemon's
+    /// state behind its person socket, served for `person` as that socket
+    /// serves (`Scope::Person`), with `person` at the seat (a Mac's look at
+    /// `/dev/console`). Everything but the seat is the root daemon's own.
+    struct SeatedRoot {
+        root: DaemonState,
+        person: u32,
+    }
+
+    #[async_trait]
+    impl LocalApiState for SeatedRoot {
+        fn status(&self) -> NodeStatus {
+            self.root.status()
+        }
+        fn peers(&self) -> Vec<PeerInfo> {
+            self.root.peers()
+        }
+        fn flows(&self) -> Vec<FlowInfo> {
+            self.root.flows()
+        }
+        fn consent_pending(&self) -> Vec<ConsentRequest> {
+            self.root.consent_pending()
+        }
+        fn consent_decide(&self, session_id: &str, allow: bool) -> bool {
+            self.root.consent_decide(session_id, allow)
+        }
+        async fn consent_pending_view(&self) -> Vec<ConsentRequest> {
+            self.root.consent_pending_view().await
+        }
+        async fn consent_decide_view(&self, session_id: &str, allow: bool) -> Response {
+            self.root.consent_decide_view(session_id, allow).await
+        }
+        async fn at_the_seat_now(&self, uid: u32) -> tunnel_core::localapi::AtTheSeat {
+            if uid == self.person {
+                tunnel_core::localapi::AtTheSeat::Yes
+            } else {
+                tunnel_core::localapi::AtTheSeat::No
+            }
+        }
+    }
+
+    /// One request over a connection `state` serves for `peer` under `scope`,
+    /// as the LocalAPI listeners serve it, and its answer.
+    async fn round_trip(
+        state: Arc<dyn LocalApiState>,
+        peer: tunnel_core::localapi::ClientPeer,
+        scope: tunnel_core::localapi::Scope,
+        req: &tunnel_core::localapi::Request,
+    ) -> Option<Response> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(async move {
+            tunnel_core::localapi::serve_connection_scoped(server, &*state, peer, scope).await
+        });
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut line = serde_json::to_string(req).ok()?;
+        line.push('\n');
+        wr.write_all(line.as_bytes()).await.ok()?;
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        let answer = lines.next_line().await.ok()??;
+        drop(wr);
+        drop(lines);
+        let _ = served.await;
+        serde_json::from_str(&answer).ok()
+    }
+
+    /// The worker's road to the root half, stood in: the root daemon's
+    /// person socket for `person`, asked as the worker asks it, as `person`.
+    struct ServedRootHalf {
+        root: Arc<SeatedRoot>,
+    }
+
+    #[async_trait]
+    impl crate::consent_relay::RootHalf for ServedRootHalf {
+        async fn ask(
+            &self,
+            req: &tunnel_core::localapi::Request,
+        ) -> crate::consent_relay::RootReply {
+            let person = self.root.person;
+            let peer = tunnel_core::localapi::ClientPeer {
+                uid: Some(person),
+                gid: Some(20),
+                ..tunnel_core::localapi::ClientPeer::UNKNOWN
+            };
+            let scope = tunnel_core::localapi::Scope::Person { owner_uid: person };
+            match round_trip(self.root.clone(), peer, scope, req).await {
+                Some(answer) => crate::consent_relay::RootReply::Answer(Box::new(answer)),
+                None => crate::consent_relay::RootReply::NoAnswer(
+                    "the connection ended with no answer".into(),
+                ),
+            }
+        }
+    }
+
+    /// The person's app, as the worker's own endpoint admits it: on Unix its
+    /// own account (the socket is 0600 and theirs); on Windows, where a peer
+    /// has no uid, an elevated caller, which every OS admits there.
+    fn the_app() -> tunnel_core::localapi::ClientPeer {
+        #[cfg(unix)]
+        {
+            tunnel_core::localapi::ClientPeer {
+                // SAFETY: geteuid never fails.
+                uid: Some(unsafe { libc::geteuid() }),
+                ..tunnel_core::localapi::ClientPeer::UNKNOWN
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tunnel_core::localapi::ClientPeer {
+                elevated: Some(true),
+                ..tunnel_core::localapi::ClientPeer::UNKNOWN
+            }
+        }
+    }
+
+    /// What the app hears from the worker's own endpoint for `req`.
+    async fn the_app_asks(
+        worker: &Arc<DaemonState>,
+        req: tunnel_core::localapi::Request,
+    ) -> Response {
+        round_trip(
+            worker.clone(),
+            the_app(),
+            tunnel_core::localapi::Scope::Full,
+            &req,
+        )
+        .await
+        .expect("the worker answers")
+    }
+
+    /// The questions the app lists, by id.
+    async fn listed_to_the_app(worker: &Arc<DaemonState>) -> Vec<String> {
+        match the_app_asks(worker, tunnel_core::localapi::Request::ConsentPending).await {
+            Response::ConsentPending(list) => list.into_iter().map(|q| q.session_id).collect(),
+            other => panic!("a list, not {other:?}"),
+        }
+    }
+
+    /// A daemon's state over `broker`, as each half of a one-row Mac builds
+    /// it.
+    fn half(broker: crate::consent::ConsentBroker) -> DaemonState {
+        let (_tx, rx) = watch::channel(view());
+        DaemonState::new(
+            String::new(),
+            "mac".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            broker,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+    }
+
+    /// FR-151 D1 — `live_work` counts this daemon's own sessions and answers
+    /// the age of the newest ask it recorded: none recorded, no age; one that
+    /// reads as made later than now (the clock went back), no age either.
+    #[test]
+    fn live_work_counts_the_registry_and_the_ask() {
+        let sessions = crate::rc_sessions::RcSessionRegistry::new();
+        let (kill, _orders) = tokio::sync::mpsc::channel(1);
+        sessions.insert(
+            bson::oid::ObjectId::new(),
+            "viewer".into(),
+            "VIEW".into(),
+            String::new(),
+            kill,
+        );
+        let book = Arc::new(crate::updater::AskBook::default());
+        let st = half(consent_broker("fr151-d1"))
+            .with_rc_sessions(sessions)
+            .with_ask_book(book.clone());
+        let before = st.live_work().expect("the daemon reports live work");
+        assert_eq!(before.rc_sessions, 1);
+        assert_eq!(before.ask_age_secs, None);
+        let now = std::time::SystemTime::now();
+        book.record_at(
+            crate::updater::AskedBy::Operator { pin: None },
+            now - std::time::Duration::from_secs(30),
+        );
+        let after = st.live_work().expect("live work");
+        assert!(matches!(after.ask_age_secs, Some(30..=32)), "{after:?}");
+        book.record_at(
+            crate::updater::AskedBy::Person,
+            now + std::time::Duration::from_secs(600),
+        );
+        assert_eq!(st.live_work().expect("live work").ask_age_secs, None);
+    }
+
+    /// FR-151 D2 — a daemon that runs as root records no person's ask, so a
+    /// root daemon's record is only ever an operator's push; a person's own
+    /// daemon records it, and answers its age.
+    #[test]
+    fn a_root_daemon_records_no_persons_ask() {
+        let book = Arc::new(crate::updater::AskBook::default());
+        let root = half(consent_broker("fr151-d2r"))
+            .with_ask_book(book.clone())
+            .with_privileged(true);
+        assert!(root.ask_for_update().is_err());
+        assert_eq!(book.newest(), None, "nothing recorded");
+        let person = half(consent_broker("fr151-d2p"))
+            .with_ask_book(book.clone())
+            .with_privileged(false);
+        assert_eq!(person.ask_for_update(), Ok(()));
+        assert_eq!(
+            book.newest().map(|ask| ask.by),
+            Some(crate::updater::AskedBy::Person)
+        );
+        let age = person.live_work().expect("live work").ask_age_secs;
+        assert!(matches!(age, Some(0..=2)), "{age:?}");
+    }
+    /// A question the companion is to show, on `broker`.
+    pub(crate) fn ask_on(
+        broker: &crate::consent::ConsentBroker,
+        id: &str,
+        window: Duration,
+    ) -> impl std::future::Future<Output = crate::consent::Decision> + Send + use<> {
+        let asking = broker.request_with_mode(id, crate::consent::Mode::Prompt { timeout: window });
+        let question = crate::consent::PendingPrompt {
+            kind: crate::consent::PromptKind::RemoteControl,
+            asked_by: "viewer 2",
+            permissions: "VIEW|INPUT".into(),
+            detail: String::new(),
+            org: String::new(),
+            timeout: window,
+            surface: crate::consent::PromptSurface::Companion,
+        };
+        broker
+            .write_prompt(id, &question)
+            .expect("the question is marked");
+        asking
+    }
+
+    /// A one-row Mac's two halves, each with a broker over a folder of its
+    /// own, as the root daemon's is in root's home and the worker's in the
+    /// person's: the root half behind its person socket for `person`, and the
+    /// worker, with no enrollment unless `enrolled`, asking that socket.
+    pub(crate) fn one_row_mac(
+        dirs: &tempfile::TempDir,
+        window: Duration,
+        enrolled: bool,
+    ) -> (
+        crate::consent::ConsentBroker,
+        crate::consent::ConsentBroker,
+        Arc<DaemonState>,
+    ) {
+        let mode = crate::consent::Mode::Prompt { timeout: window };
+        let root_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("root")).unwrap();
+        let worker_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("person")).unwrap();
+        let root = Arc::new(SeatedRoot {
+            root: half(root_broker.clone()),
+            person: 501,
+        });
+        let worker = half(worker_broker.clone())
+            .with_no_enrollment(!enrolled)
+            .with_root_half(Arc::new(ServedRootHalf { root }));
+        (root_broker, worker_broker, Arc::new(worker))
+    }
+
+    /// #3864 — on a one-row Mac the app reaches the worker's socket, and a
+    /// question the ROOT half asks (the one its native panel could not show)
+    /// is listed there and answered from there: an approval and a denial each
+    /// reach the root half's broker, which decides, and the question is then
+    /// listed no more. Nothing is written anywhere but each half's own
+    /// folder.
+    ///
+    /// Red before #3864: the worker listed only its own broker's questions, so
+    /// the app had nothing to show, and its answer reached a broker that was
+    /// not asking.
+    #[tokio::test]
+    async fn a_one_row_workers_app_lists_and_decides_the_root_halfs_questions() {
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, _worker_broker, worker) = one_row_mac(&dirs, window, false);
+        for (id, allow, decided) in [
+            (
+                "386400000000000000000a01",
+                true,
+                crate::consent::Decision::Granted,
+            ),
+            (
+                "386400000000000000000a02",
+                false,
+                crate::consent::Decision::Denied,
+            ),
+        ] {
+            let asking = ask_on(&root_broker, id, window);
+            assert!(
+                listed_to_the_app(&worker).await.iter().any(|q| q == id),
+                "{id}: the root half's question is not listed to the app"
+            );
+            let answer = the_app_asks(
+                &worker,
+                tunnel_core::localapi::Request::ConsentDecide {
+                    session_id: id.into(),
+                    allow,
+                },
+            )
+            .await;
+            assert_eq!(answer, Response::ConsentDecided { ok: true }, "{id}");
+            let decision = tokio::time::timeout(Duration::from_secs(3), asking)
+                .await
+                .expect("an answered question ends promptly");
+            assert_eq!(decision, decided, "{id}");
+            assert!(
+                !listed_to_the_app(&worker).await.iter().any(|q| q == id),
+                "{id}: a decided question is still listed"
+            );
+        }
+    }
+
+    /// FR-149 AC2 (D3) — a click on the screen worker's panel takes the
+    /// app's road: on a root daemon's question it goes to the root half,
+    /// whose person socket asks the seat again before its broker takes it
+    /// (`consent_decide_view`'s rule); on the worker's own question it stays
+    /// with the worker's broker; and after a question's window it is
+    /// refused. The click goes as the worker's signalling loop sends it: by
+    /// the road `consent_relay::panel_road` chooses (the registered road, or
+    /// the worker's own broker when it asks the question), through
+    /// `panel_answered`.
+    ///
+    /// Review F1 — a click the root half did not take tells the root daemon,
+    /// unasked, that the panel no longer shows the question (`not_up`,
+    /// `CLICK_NOT_TAKEN`); a click that was taken, or that the worker's own
+    /// broker decided, tells it nothing.
+    ///
+    /// Red before FR-149: the panel's click went to the worker's own broker
+    /// alone, which refused the root daemon's question as one it was not
+    /// asking. Red before the review's F1: a refused click told nobody.
+    #[tokio::test]
+    async fn a_session_panel_click_on_the_roots_question_takes_the_apps_road() {
+        use crate::indicator::session_panel::{CLICK_NOT_TAKEN, PanelState};
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, worker_broker, worker) = one_row_mac(&dirs, window, false);
+        async fn decided(
+            asking: impl std::future::Future<Output = crate::consent::Decision>,
+        ) -> crate::consent::Decision {
+            tokio::time::timeout(Duration::from_secs(3), asking)
+                .await
+                .expect("a question ends promptly")
+        }
+        /// A click on the worker's panel, and what the root daemon was told.
+        async fn click(
+            own: &crate::consent::ConsentBroker,
+            id: &str,
+            allow: bool,
+        ) -> (bool, Vec<PanelState>) {
+            let road = crate::consent_relay::panel_road(own, id);
+            let mut said = Vec::new();
+            let taken =
+                crate::consent_relay::panel_answered(own, road.as_deref(), id, allow, |state| {
+                    said.push(state);
+                    true
+                })
+                .await;
+            (taken, said)
+        }
+
+        crate::consent_relay::road_for_tests::with_the_road(worker.clone(), async {
+            // The root daemon's question, shown on the worker's panel.
+            let roots = "414900000000000000000b01";
+            let asking = ask_on(&root_broker, roots, window);
+            let (taken, said) = click(&worker_broker, roots, true).await;
+            assert!(taken, "the click on the root daemon's question was refused");
+            assert_eq!(said, Vec::new(), "a click that was taken");
+            assert_eq!(decided(asking).await, crate::consent::Decision::Granted);
+
+            // The worker's own question stays with the worker's broker.
+            let own = "414900000000000000000b02";
+            let asking = ask_on(&worker_broker, own, window);
+            assert!(crate::consent_relay::panel_road(&worker_broker, own).is_none());
+            let (taken, said) = click(&worker_broker, own, false).await;
+            assert!(taken);
+            assert_eq!(said, Vec::new(), "the worker's own question");
+            assert_eq!(decided(asking).await, crate::consent::Decision::Denied);
+
+            // After the window, a click counts for nothing, and the root
+            // daemon hears that the panel no longer shows the question.
+            let late = "414900000000000000000b03";
+            let asking = ask_on(&root_broker, late, Duration::from_millis(300));
+            assert_eq!(decided(asking).await, crate::consent::Decision::Timeout);
+            let (taken, said) = click(&worker_broker, late, true).await;
+            assert!(!taken, "a click after the window was taken");
+            assert_eq!(
+                said,
+                vec![PanelState::NotUp {
+                    why: CLICK_NOT_TAKEN.into()
+                }],
+                "the root daemon was not told that the panel no longer shows its question"
+            );
+        })
+        .await;
+    }
+
+    /// #3967 — a question `broker` asks of the companion, of `kind`: the root
+    /// half's exec or SSH question, or the per-user half's own.
+    fn ask_kind_on(
+        broker: &crate::consent::ConsentBroker,
+        id: &str,
+        window: Duration,
+        kind: crate::consent::PromptKind,
+    ) -> impl std::future::Future<Output = crate::consent::Decision> + Send + use<> {
+        let asking = broker.request_with_mode(id, crate::consent::Mode::Prompt { timeout: window });
+        let question = crate::consent::PendingPrompt {
+            kind,
+            asked_by: "viewer 2",
+            permissions: String::new(),
+            detail: "uptime".into(),
+            org: String::new(),
+            timeout: window,
+            surface: crate::consent::PromptSurface::Companion,
+        };
+        broker
+            .write_prompt(id, &question)
+            .expect("the question is marked");
+        asking
+    }
+
+    /// #3967 — the root half's person sockets as a Mac serves them: one, for
+    /// the person at the console (`root.person`). Asked as `uid`, the way that
+    /// account's per-user half asks it (`machine_answer`): for any other
+    /// account there is no socket at its path, and the listener drops a
+    /// connection from anyone but its person (`localapi::person_peer_ok`).
+    struct PersonSocketFor {
+        root: Arc<SeatedRoot>,
+        uid: u32,
+    }
+
+    #[async_trait]
+    impl crate::consent_relay::RootHalf for PersonSocketFor {
+        async fn ask(
+            &self,
+            req: &tunnel_core::localapi::Request,
+        ) -> crate::consent_relay::RootReply {
+            if self.uid != self.root.person {
+                return crate::consent_relay::RootReply::Gone;
+            }
+            let served = ServedRootHalf {
+                root: self.root.clone(),
+            };
+            crate::consent_relay::RootHalf::ask(&served, req).await
+        }
+    }
+
+    /// #3967 — a two-row Mac's halves, each with a broker over a folder of
+    /// its own: the root half behind its person socket for the person at the
+    /// console (uid 501), asking its own row's questions, and that person's
+    /// per-user half, which holds an enrollment, asks its own row's, and
+    /// lists the root half's over that socket.
+    fn two_row_mac(
+        dirs: &tempfile::TempDir,
+        window: Duration,
+    ) -> (
+        crate::consent::ConsentBroker,
+        crate::consent::ConsentBroker,
+        Arc<SeatedRoot>,
+        Arc<DaemonState>,
+    ) {
+        let mode = crate::consent::Mode::Prompt { timeout: window };
+        let root_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("root")).unwrap();
+        let own_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("person")).unwrap();
+        let root = Arc::new(SeatedRoot {
+            root: half(root_broker.clone()),
+            person: 501,
+        });
+        let per_user = half(own_broker.clone())
+            .with_macs_per_user_half(true)
+            .with_root_half(Arc::new(PersonSocketFor {
+                root: root.clone(),
+                uid: 501,
+            }));
+        (root_broker, own_broker, root, Arc::new(per_user))
+    }
+
+    /// #3967 — on a two-row Mac the app reaches the per-user half's socket,
+    /// and a question the ROOT half asks for its own row (an exec or SSH
+    /// question, which its native panel could not show while it showed
+    /// another) is listed there and answered from there: an approval and a
+    /// denial each reach the root half's broker, which decides, and the
+    /// question is then listed no more.
+    ///
+    /// Red before #3967: the per-user half listed only its own broker's
+    /// questions, so the app had nothing to show, and its answer reached a
+    /// broker that was not asking.
+    #[tokio::test]
+    async fn a_two_row_per_user_halfs_app_lists_and_decides_the_root_halfs_questions() {
+        use crate::consent::{Decision, PromptKind};
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, _own_broker, _root, per_user) = two_row_mac(&dirs, window);
+        for (id, kind, allow, decided) in [
+            (
+                "396700000000000000000a01",
+                PromptKind::Exec,
+                true,
+                Decision::Granted,
+            ),
+            (
+                "396700000000000000000a02",
+                PromptKind::Ssh,
+                false,
+                Decision::Denied,
+            ),
+        ] {
+            let asking = ask_kind_on(&root_broker, id, window, kind);
+            assert!(
+                listed_to_the_app(&per_user).await.iter().any(|q| q == id),
+                "{id}: the root half's question is not listed to the app"
+            );
+            let answer = the_app_asks(
+                &per_user,
+                tunnel_core::localapi::Request::ConsentDecide {
+                    session_id: id.into(),
+                    allow,
+                },
+            )
+            .await;
+            assert_eq!(answer, Response::ConsentDecided { ok: true }, "{id}");
+            let decision = tokio::time::timeout(Duration::from_secs(3), asking)
+                .await
+                .expect("an answered question ends promptly");
+            assert_eq!(decision, decided, "{id}");
+            assert!(
+                !listed_to_the_app(&per_user).await.iter().any(|q| q == id),
+                "{id}: a decided question is still listed"
+            );
+        }
+    }
+
+    /// #3967, the control — the per-user half's OWN questions (its own row's
+    /// screen) are listed and decided by its own broker, as before #3967,
+    /// while the root half asks one of its own beside them: the answer to the
+    /// per-user half's question reaches the per-user half's broker, and the
+    /// root half's question still asks.
+    #[tokio::test]
+    async fn a_two_row_per_user_halfs_own_questions_stay_its_own_brokers() {
+        use crate::consent::{Decision, PromptKind};
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, own_broker, _root, per_user) = two_row_mac(&dirs, window);
+        let own = "396700000000000000000b01";
+        let theirs = "396700000000000000000b02";
+        let own_asking = ask_on(&own_broker, own, window);
+        let _root_asking = ask_kind_on(&root_broker, theirs, window, PromptKind::Exec);
+        assert!(
+            listed_to_the_app(&per_user).await.iter().any(|q| q == own),
+            "the per-user half's own question is listed"
+        );
+        let answer = the_app_asks(
+            &per_user,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: own.into(),
+                allow: true,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: true });
+        let decided = tokio::time::timeout(Duration::from_secs(3), own_asking)
+            .await
+            .expect("the per-user half's own question ends");
+        assert_eq!(decided, Decision::Granted);
+        assert!(
+            root_broker.is_asking(theirs),
+            "the root half's question still asks"
+        );
+        assert!(
+            !root_broker.is_asking(own),
+            "the root half's broker never held it"
+        );
+    }
+
+    /// #3967, the owner's note 2 — both halves ask at once: the per-user
+    /// half a remote-control question for its own row (under the server's
+    /// session id), the root half an SSH question for its row (under an id it
+    /// minted). The app lists both, once each; an answer to the per-user
+    /// half's reaches the per-user half's broker and leaves the root half's
+    /// asking; an answer to the root half's reaches the root half's broker.
+    /// An id neither asks is refused, by the root half, and decides nothing.
+    ///
+    /// Red before #3967: the root half's question was never listed.
+    #[tokio::test]
+    async fn a_two_row_macs_halves_each_take_the_answers_to_their_own() {
+        use crate::consent::{Decision, PromptKind};
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, own_broker, _root, per_user) = two_row_mac(&dirs, window);
+        let own = bson::oid::ObjectId::new().to_hex();
+        let theirs = bson::oid::ObjectId::new().to_hex();
+        let own_asking = ask_on(&own_broker, &own, window);
+        let root_asking = ask_kind_on(&root_broker, &theirs, window, PromptKind::Ssh);
+        let mut listed = listed_to_the_app(&per_user).await;
+        listed.sort();
+        let mut both = vec![own.clone(), theirs.clone()];
+        both.sort();
+        assert_eq!(listed, both, "both, once each");
+
+        let answer = the_app_asks(
+            &per_user,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: own.clone(),
+                allow: false,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: true });
+        let decided = tokio::time::timeout(Duration::from_secs(3), own_asking)
+            .await
+            .expect("the per-user half's own question ends");
+        assert_eq!(decided, Decision::Denied);
+        assert!(
+            root_broker.is_asking(&theirs),
+            "the root half's question still asks"
+        );
+        assert!(
+            !root_broker.is_asking(&own) && !own_broker.is_asking(&theirs),
+            "neither broker ever held the other's question"
+        );
+
+        let answer = the_app_asks(
+            &per_user,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: theirs.clone(),
+                allow: true,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: true });
+        let decided = tokio::time::timeout(Duration::from_secs(3), root_asking)
+            .await
+            .expect("the root half's question ends");
+        assert_eq!(decided, Decision::Granted);
+
+        let nobodys = bson::oid::ObjectId::new().to_hex();
+        let answer = the_app_asks(
+            &per_user,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: nobodys,
+                allow: true,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: false });
+        assert!(listed_to_the_app(&per_user).await.is_empty());
+    }
+
+    /// #3967 — the root half's questions reach the console person's per-user
+    /// half alone. Another account's per-user half (signed in, but not at the
+    /// screen) asks the root half's person socket for its own uid, which the
+    /// root half does not serve: its app lists only that half's own
+    /// questions, and an answer from it to the root half's question is
+    /// refused and decides nothing. The console person's app, beside it,
+    /// lists the root half's question.
+    #[tokio::test]
+    async fn another_accounts_per_user_half_gets_no_root_questions() {
+        use crate::consent::PromptKind;
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, _own_broker, root, console_half) = two_row_mac(&dirs, window);
+        let mode = crate::consent::Mode::Prompt { timeout: window };
+        let bobs_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("bob")).unwrap();
+        let bobs_half = Arc::new(
+            half(bobs_broker.clone())
+                .with_macs_per_user_half(true)
+                .with_root_half(Arc::new(PersonSocketFor { root, uid: 502 })),
+        );
+        let theirs = "396700000000000000000c01";
+        let bobs_own = "396700000000000000000c02";
+        let _root_asking = ask_kind_on(&root_broker, theirs, window, PromptKind::Exec);
+        let _bobs_asking = ask_on(&bobs_broker, bobs_own, window);
+
+        assert_eq!(
+            listed_to_the_app(&bobs_half).await,
+            [bobs_own],
+            "another account's app lists only its own half's questions"
+        );
+        let answer = the_app_asks(
+            &bobs_half,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: theirs.into(),
+                allow: true,
+            },
+        )
+        .await;
+        assert_eq!(
+            answer,
+            Response::Error {
+                message: crate::consent_relay::NO_ANSWER_FROM_THE_ROOT.into()
+            }
+        );
+        assert!(
+            root_broker.is_asking(theirs),
+            "the root half's question still asks"
+        );
+        assert!(
+            listed_to_the_app(&console_half)
+                .await
+                .iter()
+                .any(|q| q == theirs),
+            "the console person's app lists it"
+        );
+    }
+
+    /// #3864, the owner's question 4 — each half keeps its own questions. The
+    /// worker's broker asks one too (a recording's question, under an id it
+    /// mints), and the root half asks another: the app lists both, once
+    /// each; an answer to the worker's own reaches the worker's broker and
+    /// leaves the root half's question asking; an answer to the root half's
+    /// reaches the root half's broker. An id neither asks is refused, by the
+    /// root half, and decides nothing.
+    ///
+    /// Red before #3864: the root half's question was never listed.
+    #[tokio::test]
+    async fn the_worker_and_the_root_half_each_take_the_answers_to_their_own() {
+        use crate::consent::Decision;
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let (root_broker, worker_broker, worker) = one_row_mac(&dirs, window, false);
+        // Ids as each daemon makes them: an ObjectId the worker minted for its
+        // own question, and the server's session id for the root half's.
+        let own = bson::oid::ObjectId::new().to_hex();
+        let theirs = bson::oid::ObjectId::new().to_hex();
+        let own_asking = ask_on(&worker_broker, &own, window);
+        let root_asking = ask_on(&root_broker, &theirs, window);
+        let mut listed = listed_to_the_app(&worker).await;
+        listed.sort();
+        let mut both = vec![own.clone(), theirs.clone()];
+        both.sort();
+        assert_eq!(listed, both, "both, once each");
+
+        let answer = the_app_asks(
+            &worker,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: own.clone(),
+                allow: false,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: true });
+        let decided = tokio::time::timeout(Duration::from_secs(3), own_asking)
+            .await
+            .expect("the worker's own question ends");
+        assert_eq!(decided, Decision::Denied);
+        assert!(
+            root_broker.is_asking(&theirs),
+            "the root half's question still asks"
+        );
+        assert!(
+            !root_broker.is_asking(&own) && !worker_broker.is_asking(&theirs),
+            "neither broker ever held the other's question"
+        );
+
+        let answer = the_app_asks(
+            &worker,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: theirs.clone(),
+                allow: true,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: true });
+        let decided = tokio::time::timeout(Duration::from_secs(3), root_asking)
+            .await
+            .expect("the root half's question ends");
+        assert_eq!(decided, Decision::Granted);
+
+        let nobodys = bson::oid::ObjectId::new().to_hex();
+        let answer = the_app_asks(
+            &worker,
+            tunnel_core::localapi::Request::ConsentDecide {
+                session_id: nobodys,
+                allow: true,
+            },
+        )
+        .await;
+        assert_eq!(answer, Response::ConsentDecided { ok: false });
+        assert!(listed_to_the_app(&worker).await.is_empty());
+    }
+
+    /// The root half gone or stalled, stood in: it never answers, or has
+    /// nothing at all to say.
+    struct StalledRootHalf {
+        gone: bool,
+    }
+
+    #[async_trait]
+    impl crate::consent_relay::RootHalf for StalledRootHalf {
+        async fn ask(
+            &self,
+            _req: &tunnel_core::localapi::Request,
+        ) -> crate::consent_relay::RootReply {
+            if self.gone {
+                return crate::consent_relay::RootReply::Gone;
+            }
+            std::future::pending().await
+        }
+    }
+
+    /// #3864, the owner's question 5 — the relay is bounded. With the root
+    /// half's socket gone, or the root half stalled, the app still hears the
+    /// worker's own list, within [`crate::consent_relay::RELAY_WITHIN`].
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_or_stalled_root_half_leaves_the_workers_own_list_in_time() {
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let mode = crate::consent::Mode::Prompt { timeout: window };
+        let broker = crate::consent::ConsentBroker::new(mode, dirs.path().join("person")).unwrap();
+        let own = "386400000000000000000c01";
+        let _asking = ask_on(&broker, own, window);
+        for gone in [true, false] {
+            let worker = Arc::new(
+                half(broker.clone())
+                    .with_no_enrollment(true)
+                    .with_root_half(Arc::new(StalledRootHalf { gone })),
+            );
+            let asked = tokio::time::Instant::now();
+            assert_eq!(listed_to_the_app(&worker).await, [own], "gone: {gone}");
+            let waited = asked.elapsed();
+            assert!(
+                waited <= crate::consent_relay::RELAY_WITHIN + Duration::from_millis(50),
+                "gone: {gone}: the app waited {waited:?}"
+            );
+        }
+    }
+
+    /// #3967, the owner's question 5 — the relay is bounded on a two-row Mac
+    /// too. With the root half's socket gone, or the root half stalled, the
+    /// app still hears the per-user half's own list within
+    /// [`crate::consent_relay::RELAY_WITHIN`], and an answer to a question
+    /// that is not the per-user half's is refused within
+    /// [`crate::consent_relay::DECIDE_WITHIN`], in words that say to try
+    /// again.
+    ///
+    /// Red before #3967: the per-user half sent no answer to the root half,
+    /// and its own broker refused it at once as one it was not asking.
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_or_stalled_root_half_leaves_the_per_user_halfs_own_list_and_answer_in_time() {
+        use crate::consent_relay::{DECIDE_WITHIN, NO_ANSWER_FROM_THE_ROOT, RELAY_WITHIN};
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let mode = crate::consent::Mode::Prompt { timeout: window };
+        let broker = crate::consent::ConsentBroker::new(mode, dirs.path().join("person")).unwrap();
+        let own = "396700000000000000000d01";
+        let theirs = "396700000000000000000d02";
+        let _asking = ask_on(&broker, own, window);
+        for gone in [true, false] {
+            let per_user = Arc::new(
+                half(broker.clone())
+                    .with_macs_per_user_half(true)
+                    .with_root_half(Arc::new(StalledRootHalf { gone })),
+            );
+            let asked = tokio::time::Instant::now();
+            assert_eq!(listed_to_the_app(&per_user).await, [own], "gone: {gone}");
+            let waited = asked.elapsed();
+            assert!(
+                waited <= RELAY_WITHIN + Duration::from_millis(50),
+                "gone: {gone}: the list waited {waited:?}"
+            );
+            let asked = tokio::time::Instant::now();
+            let answer = the_app_asks(
+                &per_user,
+                tunnel_core::localapi::Request::ConsentDecide {
+                    session_id: theirs.into(),
+                    allow: true,
+                },
+            )
+            .await;
+            assert_eq!(
+                answer,
+                Response::Error {
+                    message: NO_ANSWER_FROM_THE_ROOT.into()
+                },
+                "gone: {gone}"
+            );
+            let waited = asked.elapsed();
+            assert!(
+                waited <= DECIDE_WITHIN + Duration::from_millis(50),
+                "gone: {gone}: the answer waited {waited:?}"
+            );
+        }
+    }
+
+    /// #4011 — the root half's road, stood in so that it can miss a list or
+    /// be gone: while `misses`, a list asked of it never answers (a root half
+    /// slow for that poll); while `gone`, no socket is at its path. Otherwise
+    /// it is the root half's person socket, as [`ServedRootHalf`] asks it.
+    struct Unsteady {
+        root: Arc<SeatedRoot>,
+        misses: AtomicBool,
+        gone: AtomicBool,
+    }
+
+    #[async_trait]
+    impl crate::consent_relay::RootHalf for Unsteady {
+        async fn ask(
+            &self,
+            req: &tunnel_core::localapi::Request,
+        ) -> crate::consent_relay::RootReply {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.gone.load(SeqCst) {
+                return crate::consent_relay::RootReply::Gone;
+            }
+            if self.misses.load(SeqCst)
+                && matches!(req, tunnel_core::localapi::Request::ConsentPending)
+            {
+                return std::future::pending().await;
+            }
+            let served = ServedRootHalf {
+                root: self.root.clone(),
+            };
+            crate::consent_relay::RootHalf::ask(&served, req).await
+        }
+    }
+
+    /// #4011 — on a one-row Mac's worker and on a two-row Mac's per-user
+    /// half, a root half that misses one list between two answers leaves its
+    /// question on the list the app reads, after the process's own, at every
+    /// step. So the companion's prompt for it neither comes down for that
+    /// poll nor comes back placed anew, with its click hold armed again. The
+    /// miss costs the relay's own bound, no more. A root half that is gone
+    /// takes its question off at once.
+    ///
+    /// Red before #4011: the missed list held the process's own question
+    /// alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_half_that_misses_one_list_leaves_its_question_on_the_apps_list() {
+        use crate::consent_relay::RELAY_WITHIN;
+        use std::sync::atomic::Ordering::SeqCst;
+        let window = Duration::from_secs(30);
+        let dirs = tempfile::tempdir().unwrap();
+        let mode = crate::consent::Mode::Prompt { timeout: window };
+        let root_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("root")).unwrap();
+        let own_broker =
+            crate::consent::ConsentBroker::new(mode, dirs.path().join("person")).unwrap();
+        let root = Arc::new(SeatedRoot {
+            root: half(root_broker.clone()),
+            person: 501,
+        });
+        let own = "401100000000000000000a01";
+        let theirs = "401100000000000000000a02";
+        let _own_asking = ask_on(&own_broker, own, window);
+        let _root_asking = ask_kind_on(
+            &root_broker,
+            theirs,
+            window,
+            crate::consent::PromptKind::Exec,
+        );
+        for one_row in [true, false] {
+            let road = Arc::new(Unsteady {
+                root: root.clone(),
+                misses: AtomicBool::new(false),
+                gone: AtomicBool::new(false),
+            });
+            let process = if one_row {
+                half(own_broker.clone()).with_no_enrollment(true)
+            } else {
+                half(own_broker.clone()).with_macs_per_user_half(true)
+            };
+            let process = Arc::new(process.with_root_half(road.clone()));
+            let shape = if one_row { "one row" } else { "two rows" };
+
+            assert_eq!(
+                listed_to_the_app(&process).await,
+                [own, theirs],
+                "{shape}: an answer"
+            );
+            road.misses.store(true, SeqCst);
+            let asked = tokio::time::Instant::now();
+            assert_eq!(
+                listed_to_the_app(&process).await,
+                [own, theirs],
+                "{shape}: a missed list"
+            );
+            let waited = asked.elapsed();
+            assert!(
+                waited <= RELAY_WITHIN + Duration::from_millis(50),
+                "{shape}: the missed list waited {waited:?}"
+            );
+            road.misses.store(false, SeqCst);
+            assert_eq!(
+                listed_to_the_app(&process).await,
+                [own, theirs],
+                "{shape}: an answer again"
+            );
+
+            road.gone.store(true, SeqCst);
+            let asked = tokio::time::Instant::now();
+            assert_eq!(
+                listed_to_the_app(&process).await,
+                [own],
+                "{shape}: the root half is gone"
+            );
+            assert_eq!(asked.elapsed(), Duration::ZERO, "{shape}: at once");
+        }
+    }
+
+    /// #3967 — which daemon tells a root half that it lists the root half's
+    /// questions: a Mac's per-user half that holds an enrollment, which is a
+    /// two-row Mac's (the LaunchAgent's, or the supervised worker's). Not a
+    /// one-row Mac's worker, whose channel says it (`relay-consent`), and not
+    /// a root half, nor any daemon on Linux or Windows.
+    ///
+    /// Red before #3967: no daemon said so.
+    #[test]
+    fn only_a_two_row_macs_per_user_half_tells_its_root_half() {
+        let broker = consent_broker("tells");
+        assert!(
+            half(broker.clone())
+                .with_macs_per_user_half(true)
+                .announces_consent_relay(),
+            "a two-row Mac's per-user half"
+        );
+        assert!(
+            !half(broker.clone())
+                .with_macs_per_user_half(true)
+                .with_no_enrollment(true)
+                .announces_consent_relay(),
+            "a one-row Mac's worker"
+        );
+        assert!(
+            !half(broker).announces_consent_relay(),
+            "a root half, a Linux or a Windows daemon"
+        );
+    }
+
+    /// #3967 — a two-row Mac's root half takes its console person's
+    /// announcement over the person socket, for as long as that connection
+    /// stays open, and reads it at every prompt: from that person only, not
+    /// from root. A daemon that is no Mac's root half refuses it.
+    ///
+    /// Red before #3967: the person socket refused it.
+    #[tokio::test]
+    async fn a_two_row_root_half_takes_its_persons_announcement_while_the_connection_is_open() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let book = Arc::new(crate::consent_relay::Announcements::default());
+        let root: Arc<dyn LocalApiState> =
+            Arc::new(half(consent_broker("takes")).with_announcements(book.clone()));
+        let person = tunnel_core::localapi::ClientPeer {
+            uid: Some(501),
+            gid: Some(20),
+            ..tunnel_core::localapi::ClientPeer::UNKNOWN
+        };
+        let scope = tunnel_core::localapi::Scope::Person { owner_uid: 501 };
+        let say = tunnel_core::localapi::Request::ConsentRelaying;
+
+        let (client, server) = tokio::io::duplex(4096);
+        let served = tokio::spawn({
+            let root = root.clone();
+            let person = person.clone();
+            async move {
+                tunnel_core::localapi::serve_connection_scoped(server, &*root, person, scope).await
+            }
+        });
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        let mut line = serde_json::to_string(&say).unwrap();
+        line.push('\n');
+        wr.write_all(line.as_bytes()).await.unwrap();
+        let answer: Response =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(answer, Response::ConsentRelayingTaken);
+        assert_eq!(book.current(), Some(501), "taken while it is open");
+        drop(wr);
+        drop(lines);
+        served.await.unwrap().unwrap();
+        assert_eq!(book.current(), None, "gone with its connection");
+
+        let root_peer = tunnel_core::localapi::ClientPeer {
+            uid: Some(0),
+            ..person.clone()
+        };
+        let answer = round_trip(root.clone(), root_peer, scope, &say).await;
+        assert!(matches!(answer, Some(Response::Error { .. })), "{answer:?}");
+        assert_eq!(book.current(), None, "root is no per-user half");
+
+        let elsewhere: Arc<dyn LocalApiState> = Arc::new(half(consent_broker("refuses")));
+        let answer = round_trip(elsewhere, person, scope, &say).await;
+        assert!(matches!(answer, Some(Response::Error { .. })), "{answer:?}");
+    }
+
+    /// FR-155 P3b, M66 (the LocalAPI writers) — the device's name,
+    /// `ConfigSet`, the external password's set and clear, with the one-row
+    /// lock held by another run past their 10 s: each is refused with a line
+    /// that names the lock and says what did not happen; root's file and the
+    /// daemon's name are as before. Free, each lands. The routes' part is the
+    /// reconciler's cell of the same name.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_change_with_the_lock_held_is_refused_and_changes_nothing() {
+        use crate::one_row::write::INTERACTIVE_WITHIN;
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.machine_name = "old-name".into();
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let (_tx, rx) = watch::channel(view());
+        let st = DaemonState::new(
+            "aid".into(),
+            "old-name".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("p3b-m66"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_write_gate(gate(&lock));
+        let bytes = std::fs::read(&path).unwrap();
+        lock.hold_elsewhere(true);
+
+        let start = tokio::time::Instant::now();
+        #[cfg_attr(not(feature = "external-access"), allow(unused_mut))]
+        let mut answers = vec![
+            (
+                "the device's name was not changed",
+                st.set_device_name("new-name").await,
+            ),
+            (
+                "local_restart_enabled was not changed",
+                st.config_set("local_restart_enabled", Some("true")).await,
+            ),
+            (
+                "the external-access password was not cleared",
+                st.external_password_clear().await,
+            ),
+        ];
+        #[cfg(feature = "external-access")]
+        answers.push((
+            "the external-access password was not set",
+            st.external_password_set(&Secret("a long enough passphrase".into()))
+                .await,
+        ));
+        let verbs = answers.len() as u32;
+        for (said, answer) in answers {
+            match answer {
+                Response::Error { message } => {
+                    assert!(message.starts_with(said), "{message}");
+                    assert!(
+                        message.contains(crate::one_row::ONE_ROW_LOCK)
+                            && message.contains("Nothing has changed"),
+                        "{message}"
+                    );
+                }
+                other => panic!("{said}: went through with the lock held: {other:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() >= INTERACTIVE_WITHIN * verbs,
+            "each waited its 10 s"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "root's file as before"
+        );
+        assert_eq!(st.status().name, "old-name", "the daemon's name as before");
+
+        lock.hold_elsewhere(false);
+        assert!(matches!(
+            st.set_device_name("new-name").await,
+            Response::DeviceNameSet { .. }
+        ));
+        assert!(matches!(
+            st.config_set("local_restart_enabled", Some("true")).await,
+            Response::ConfigUpdated { .. }
+        ));
+        assert!(matches!(
+            st.external_password_clear().await,
+            Response::ExternalPassword(_)
+        ));
+        assert_eq!(crate::config::load(&path).unwrap().machine_name, "new-name");
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go after each change"
+        );
     }
 
     #[tokio::test]
@@ -2625,6 +4498,116 @@ mod tests {
         assert!(matches!(
             bare.set_device_name("x").await,
             Response::Error { .. }
+        ));
+    }
+
+    /// FR-43 P3a — a worker with no enrollment answers every verb that needs a
+    /// server at once, with the way to reach the root half. The control is the
+    /// same verbs on an enrolled daemon: its rename lands in the file.
+    #[tokio::test]
+    async fn a_worker_with_no_enrollment_sends_a_server_verb_to_the_root_half() {
+        fn state(tag: &str, path: &std::path::Path) -> DaemonState {
+            let (_tx, rx) = watch::channel(view());
+            DaemonState::new(
+                String::new(),
+                "mac".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                rx,
+                consent_broker(tag),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_config_persist(path.to_path_buf(), Arc::new(tokio::sync::Mutex::new(())))
+        }
+        fn is_refusal(r: &Response) -> bool {
+            matches!(r, Response::Error { message } if message.contains("`sudo`"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.machine_name = "from-the-file".into();
+        crate::config::save(&path, &cfg).unwrap();
+
+        let worker = state("p3a-worker", &path).with_no_enrollment(true);
+        assert!(is_refusal(
+            &worker.create_forward("n", 1, "r:1", "auto", "").await
+        ));
+        assert!(is_refusal(&worker.create_socks5("n", 1, "auto").await));
+        assert!(is_refusal(&worker.set_device_name("renamed").await));
+        assert!(is_refusal(&worker.exec_remote("n", "sh", "id", 1000).await));
+        assert!(is_refusal(&worker.ssh_session("n", "key", 60).await));
+        assert!(is_refusal(&worker.external_password_status().await));
+        assert!(is_refusal(&worker.external_password_clear().await));
+        assert_eq!(
+            crate::config::load(&path).unwrap().machine_name,
+            "from-the-file",
+            "a refused verb writes nothing"
+        );
+
+        let enrolled = state("p3a-enrolled", &path);
+        assert!(matches!(
+            enrolled.set_device_name("renamed").await,
+            Response::DeviceNameSet { .. }
+        ));
+        assert_eq!(crate::config::load(&path).unwrap().machine_name, "renamed");
+        assert!(matches!(
+            enrolled.external_password_status().await,
+            Response::ExternalPassword(_)
+        ));
+    }
+
+    /// FR-43 P3a — Devices and Mesh never reach the worker's own `self_view`,
+    /// whose row points at the stand-in. Off a Mac there is no root half to ask,
+    /// so the answer says the server is out of reach; the same label on the
+    /// same registry with the flag off is resolved against the worker's own row.
+    #[tokio::test]
+    #[cfg(not(target_os = "macos"))]
+    async fn a_worker_with_no_enrollment_never_asks_its_own_server() {
+        fn state(tag: &str, no_enrollment: bool) -> DaemonState {
+            let (_tx, rx) = watch::channel(view());
+            let registry: crate::self_view::OrgHttpRegistry =
+                Arc::new(Mutex::new(vec![crate::self_view::OrgHttp {
+                    label: "primary".into(),
+                    server_url: "http://127.0.0.1:9".into(),
+                    token: crate::token_slot::TokenSlot::new("stand-in-secret"),
+                    primary: true,
+                    enabled: true,
+                }]));
+            DaemonState::new(
+                String::new(),
+                "mac".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                rx,
+                consent_broker(tag),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_org_http(registry)
+            .with_no_enrollment(no_enrollment)
+        }
+        let q = tunnel_core::localapi::DevicesQuery::default();
+
+        let worker = state("p3a-views", true);
+        for answer in [
+            worker.devices("ghost", &q).await,
+            worker.mesh("ghost").await,
+        ] {
+            assert!(
+                matches!(answer, Response::Upstream { ref code, .. } if code == "server_unreachable"),
+                "{answer:?}"
+            );
+        }
+
+        let enrolled = state("p3a-views-control", false);
+        assert!(matches!(
+            enrolled.devices("ghost", &q).await,
+            Response::Upstream { ref code, .. } if code == "unknown_org"
         ));
     }
 
@@ -2769,6 +4752,170 @@ mod tests {
         assert_ne!(after.as_deref(), Some(spelled.as_str()));
     }
 
+    /// FR-164 — `lock_from_session` is live, and only a set OF it moves the
+    /// switch (as `files_dir`'s, #2886). A local `ConfigSet` of the key
+    /// changes how every part reads the console's lock from the next reading
+    /// on, with no restart, and a cleared key reads the session's own state
+    /// first again. A set of another key leaves the switch where it is, even
+    /// on a daemon whose file leaves the key unset. With
+    /// `ROOMLERD_LOCK_FROM_SESSION` unset (CI) each set of the key moves the
+    /// reading; a process that carries the variable reads the variable's
+    /// value through every set, because it wins.
+    #[tokio::test]
+    async fn config_set_lock_from_session_is_live_and_no_other_set_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = |path: std::path::PathBuf, rx, tag: &str| {
+            crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+            DaemonState::new(
+                "aid".into(),
+                "host".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                rx,
+                consent_broker(tag),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_config_persist(path, Arc::new(tokio::sync::Mutex::new(())))
+        };
+        let path = dir.path().join("config.toml");
+        let (_tx, rx) = watch::channel(view());
+        let st = daemon(path.clone(), rx, "lock-from-session");
+        let (_other_tx, other_rx) = watch::channel(view());
+        let other = daemon(
+            dir.path().join("other.toml"),
+            other_rx,
+            "lock-from-session-other",
+        );
+        let env = tunnel_core::env::node_env("LOCK_FROM_SESSION");
+        let reads = |device: Option<bool>| match env.as_deref() {
+            None => device.unwrap_or(true),
+            Some(v) => tunnel_core::env::flag_value(Some(v), true),
+        };
+        for (value, device) in [
+            (Some("false"), Some(false)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+        ] {
+            match st.config_set("lock_from_session", value).await {
+                Response::ConfigUpdated { entry } => {
+                    assert!(!entry.restart_required, "lock_from_session is live");
+                }
+                other => panic!("expected ConfigUpdated, got {other:?}"),
+            }
+            assert_eq!(
+                crate::config::load(&path).unwrap().lock_from_session,
+                device
+            );
+            assert_eq!(
+                crate::lock_state::from_session(),
+                reads(device),
+                "set {value:?}"
+            );
+        }
+        // A set of another key, on a daemon whose file leaves the key unset,
+        // does not move the switch.
+        match other
+            .config_set("local_restart_enabled", Some("true"))
+            .await
+        {
+            Response::ConfigUpdated { .. } => {}
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(
+            crate::lock_state::from_session(),
+            reads(Some(false)),
+            "a set of another key moved the switch"
+        );
+        // Cleared: the session's own state first again.
+        match st.config_set("lock_from_session", None).await {
+            Response::ConfigUpdated { entry } => assert_eq!(entry.value, None),
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(crate::config::load(&path).unwrap().lock_from_session, None);
+        assert_eq!(crate::lock_state::from_session(), reads(None));
+    }
+
+    /// FR-164 P2a — `lock_one_flight` is live as `lock_from_session` is, and
+    /// only a set OF it moves its switch. With `ROOMLERD_LOCK_ONE_FLIGHT`
+    /// unset (CI) each set of the key moves it; a process that carries the
+    /// variable reads the variable's value through every set.
+    #[tokio::test]
+    async fn config_set_lock_one_flight_is_live_and_no_other_set_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = |path: std::path::PathBuf, rx, tag: &str| {
+            crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+            DaemonState::new(
+                "aid".into(),
+                "host".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                rx,
+                consent_broker(tag),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_config_persist(path, Arc::new(tokio::sync::Mutex::new(())))
+        };
+        let path = dir.path().join("config.toml");
+        let (_tx, rx) = watch::channel(view());
+        let st = daemon(path.clone(), rx, "lock-one-flight");
+        let (_other_tx, other_rx) = watch::channel(view());
+        let other = daemon(
+            dir.path().join("other.toml"),
+            other_rx,
+            "lock-one-flight-other",
+        );
+        let env = tunnel_core::env::node_env("LOCK_ONE_FLIGHT");
+        let reads = |device: Option<bool>| match env.as_deref() {
+            None => device.unwrap_or(true),
+            Some(v) => tunnel_core::env::flag_value(Some(v), true),
+        };
+        for (value, device) in [
+            (Some("false"), Some(false)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+        ] {
+            match st.config_set("lock_one_flight", value).await {
+                Response::ConfigUpdated { entry } => {
+                    assert!(!entry.restart_required, "lock_one_flight is live");
+                }
+                other => panic!("expected ConfigUpdated, got {other:?}"),
+            }
+            assert_eq!(crate::config::load(&path).unwrap().lock_one_flight, device);
+            assert_eq!(
+                crate::lock_state::one_flight(),
+                reads(device),
+                "set {value:?}"
+            );
+        }
+        // A set of another key, on a daemon whose file leaves the key unset,
+        // does not move the switch.
+        match other
+            .config_set("local_restart_enabled", Some("true"))
+            .await
+        {
+            Response::ConfigUpdated { .. } => {}
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(
+            crate::lock_state::one_flight(),
+            reads(Some(false)),
+            "a set of another key moved the switch"
+        );
+        // Cleared: each kind shares one reading in flight again.
+        match st.config_set("lock_one_flight", None).await {
+            Response::ConfigUpdated { entry } => assert_eq!(entry.value, None),
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+        assert_eq!(crate::config::load(&path).unwrap().lock_one_flight, None);
+        assert_eq!(crate::lock_state::one_flight(), reads(None));
+    }
+
     #[test]
     fn consent_decide_hex_guard_rejects_unsafe_session_ids() {
         // The guard fires BEFORE any filesystem write, so a bad id is a pure
@@ -2819,15 +4966,19 @@ mod tests {
         assert_eq!(s.overlay_ip.as_deref(), Some("100.64.0.2"));
         assert!(!s.connected);
 
-        // Peers hidden while disconnected…
-        assert!(st.peers().is_empty(), "no peers reported while WS is down");
+        // #4367 — the peer the mesh still holds is listed while the WS is
+        // down, marked as last known (no org rows here, so no loss time)…
+        let kept = st.peers();
+        assert_eq!(kept.len(), 1, "the mesh outlives the WS: {kept:?}");
+        assert_eq!(kept[0].control_down, Some(ControlDown { since_ms: None }));
 
-        // …shown once connected.
+        // …and live, unmarked, once connected.
         connected.store(true, Ordering::Relaxed);
         assert!(st.status().connected);
         let peers = st.peers();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].connection, ConnectionType::Relay);
+        assert_eq!(peers[0].control_down, None);
 
         // Flows are empty on the agent side in P1.
         assert!(st.flows().is_empty());
@@ -2873,6 +5024,309 @@ mod tests {
         assert_eq!(st.peers()[0].rtt_ms, None);
     }
 
+    /// #4367 — the control socket is down, and the mesh still holds this
+    /// device's peers: `peers` lists them. In the field read behind the issue,
+    /// two devices lost only their control socket for an hour, an SSH session
+    /// to each ran over the direct WireGuard path the whole time, and
+    /// `roomler peers` on each said `(no peers)`.
+    #[test]
+    fn peers_the_data_plane_holds_are_listed_while_the_control_socket_is_down() {
+        let mut held = view();
+        let mut direct = held.peers[0].clone();
+        direct.node_id = "n3".into();
+        direct.name = "peer-b".into();
+        direct.overlay_ip = Some("100.64.0.3".into());
+        direct.overlay_ip6 = Some("fd72:6f6f:6d6c::6440:3".into());
+        direct.connection = ConnectionType::Direct;
+        held.peers.push(direct);
+        let (_tx, rx) = watch::channel(held);
+        let st = DaemonState::new(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            Some("tid".into()),
+            // The control socket is down.
+            Arc::new(AtomicBool::new(false)),
+            rx,
+            consent_broker("kept"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        );
+
+        let peers = st.peers();
+        assert_eq!(peers.len(), 2, "the mesh still holds both peers: {peers:?}");
+        assert_eq!(peers[0].connection, ConnectionType::Relay);
+        assert_eq!(peers[1].connection, ConnectionType::Direct);
+    }
+
+    /// #4367 — one org row, as `run_cmd` seeds it: its own connected flag and
+    /// the clock its loop's connected guard stamps.
+    fn org_row(
+        label: &str,
+        tenant: &str,
+        primary: bool,
+        connected: &Arc<AtomicBool>,
+        lost_at_ms: u64,
+    ) -> OrgRuntime {
+        OrgRuntime {
+            label: label.into(),
+            server_url: "https://example.invalid".into(),
+            tenant_id: tenant.into(),
+            agent_id: format!("agent-{label}"),
+            primary,
+            enabled: true,
+            connected: connected.clone(),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            overlay_mode: "tun",
+            token: crate::token_slot::TokenSlot::new("token"),
+            control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(lost_at_ms)),
+            credentials: Default::default(),
+        }
+    }
+
+    /// A view holding one peer, told apart by `node`.
+    fn view_of(node: &str, ip: &str) -> OverlayView {
+        let mut v = view();
+        v.peers[0].node_id = node.into();
+        v.peers[0].name = format!("peer-{node}");
+        v.peers[0].overlay_ip = Some(ip.into());
+        v.peers[0].overlay_ip6 = None;
+        v
+    }
+
+    /// A daemon state for tenant `t0`, with the runtime probe the test gives.
+    fn probed_state(
+        tag: &str,
+        connected: &Arc<AtomicBool>,
+        primary_view: OverlayView,
+        runtime_alive: RuntimeAlive,
+    ) -> DaemonState {
+        let (_tx, rx) = watch::channel(primary_view);
+        DaemonState::for_daemon(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            Some("t0".into()),
+            connected.clone(),
+            rx,
+            consent_broker(tag),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+            runtime_alive,
+        )
+    }
+
+    /// Each listed peer's org and mark, in list order.
+    fn marks_of(st: &DaemonState) -> Vec<(String, Option<ControlDown>)> {
+        st.peers()
+            .into_iter()
+            .map(|p| (p.org, p.control_down))
+            .collect()
+    }
+
+    fn lost_at(ms: u64) -> Option<ControlDown> {
+        Some(ControlDown { since_ms: Some(ms) })
+    }
+
+    /// #4367 — a kept peer carries the time this device lost its control
+    /// socket (the primary row's clock), and is live and unmarked again once
+    /// the socket is back.
+    #[test]
+    fn a_kept_peer_carries_when_the_socket_was_lost_and_is_live_once_it_is_back() {
+        const LOST_AT: u64 = 1_764_000_000_000;
+        let connected = Arc::new(AtomicBool::new(false));
+        let st = probed_state("since", &connected, view(), Arc::new(|_: &str| true)).with_orgs(
+            Arc::new(Mutex::new(vec![org_row(
+                "primary", "t0", true, &connected, LOST_AT,
+            )])),
+        );
+
+        assert_eq!(
+            marks_of(&st),
+            vec![(String::new(), lost_at(LOST_AT))],
+            "kept, marked with the loss time; a single-org device's rows stay unlabelled"
+        );
+
+        connected.store(true, Ordering::Release);
+        assert_eq!(
+            marks_of(&st),
+            vec![(String::new(), None)],
+            "live again, no mark"
+        );
+    }
+
+    /// #4367 — what still lists none while the socket is down: an org whose
+    /// runtime is gone (it ended, or the overlay was turned off; its view
+    /// keeps the last list either way), and a daemon that has not joined since
+    /// its start (the view is empty). The probe is asked for this tenant.
+    #[test]
+    fn a_data_plane_that_is_gone_lists_none_while_the_socket_is_down() {
+        let connected = Arc::new(AtomicBool::new(false));
+
+        let gone = probed_state("gone", &connected, view(), Arc::new(|_: &str| false));
+        assert!(
+            gone.peers().is_empty(),
+            "the runtime is gone: its last list is not what the mesh holds"
+        );
+
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let ours = probed_state(
+            "ours",
+            &connected,
+            view(),
+            Arc::new(move |t: &str| {
+                seen.lock().unwrap().push(t.to_string());
+                t == "t0"
+            }),
+        );
+        assert_eq!(ours.peers().len(), 1);
+        assert_eq!(*asked.lock().unwrap(), vec!["t0".to_string()]);
+
+        let unjoined = probed_state(
+            "unjoined",
+            &connected,
+            OverlayView::default(),
+            Arc::new(|_: &str| true),
+        );
+        assert!(
+            unjoined.peers().is_empty(),
+            "nothing joined since the start"
+        );
+
+        // Up: the live list, unmarked.
+        connected.store(true, Ordering::Release);
+        assert_eq!(marks_of(&ours), vec![(String::new(), None)]);
+    }
+
+    /// #4367 — an org that ended lists none while its socket is down: one
+    /// whose loop stopped for good (a final goodbye from that org's server)
+    /// and one that is disabled. A secondary whose socket is down and whose
+    /// runtime runs is kept and marked; the primary, up, is live.
+    #[test]
+    fn an_org_that_ended_lists_none_while_its_socket_is_down() {
+        let up = Arc::new(AtomicBool::new(true));
+        let down = Arc::new(AtomicBool::new(false));
+        let removed = org_row("removed", "t1", false, &down, 1);
+        *removed.terminal_error.lock().unwrap() = Some("removed from the org".into());
+        let mut disabled = org_row("disabled", "t2", false, &down, 2);
+        disabled.enabled = false;
+        let kept = org_row("kept", "t3", false, &down, 3);
+        let rows = vec![
+            org_row("primary", "t0", true, &up, 0),
+            removed,
+            disabled,
+            kept,
+        ];
+        let views: Vec<(String, watch::Receiver<OverlayView>)> = ["removed", "disabled", "kept"]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let (_tx, rx) = watch::channel(view_of(label, &format!("100.64.1.{i}")));
+                (label.to_string(), rx)
+            })
+            .collect();
+        let st = probed_state("ended", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(Arc::new(Mutex::new(rows)))
+            .with_org_views(Arc::new(Mutex::new(views)));
+
+        assert_eq!(
+            marks_of(&st),
+            vec![
+                ("primary".to_string(), None),
+                ("kept".to_string(), lost_at(3))
+            ]
+        );
+    }
+
+    /// #4367 — a view whose org has no row any more (the org is gone) lists
+    /// none, whatever the primary's socket says.
+    #[test]
+    fn a_view_whose_org_has_no_row_lists_none() {
+        let up = Arc::new(AtomicBool::new(true));
+        let (_tx, rx) = watch::channel(view_of("ghost", "100.64.1.9"));
+        let st = probed_state("ghost", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(Arc::new(Mutex::new(vec![org_row(
+                "primary", "t0", true, &up, 0,
+            )])))
+            .with_org_views(Arc::new(Mutex::new(vec![("ghost".to_string(), rx)])));
+
+        assert_eq!(marks_of(&st), vec![("primary".to_string(), None)]);
+    }
+
+    /// #4367 — each org is listed by its OWN control socket. Three orgs, each
+    /// socket down in turn: only that org's peers are marked, with that org's
+    /// own loss time. An org whose runtime is gone lists none. Before, the
+    /// primary's socket alone decided: down, it hid every org; up, it listed
+    /// a secondary whose own socket was down as live.
+    #[test]
+    fn each_org_is_listed_and_marked_by_its_own_control_socket() {
+        let labels = ["primary", "acme", "beta"];
+        let flags: Vec<Arc<AtomicBool>> = labels
+            .iter()
+            .map(|_| Arc::new(AtomicBool::new(true)))
+            .collect();
+        let rows: Vec<OrgRuntime> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| org_row(label, &format!("t{i}"), i == 0, &flags[i], 1_000 + i as u64))
+            .collect();
+        let views: Vec<(String, watch::Receiver<OverlayView>)> = labels[1..]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let (_tx, rx) = watch::channel(view_of(label, &format!("100.64.{}.1", i + 1)));
+                (label.to_string(), rx)
+            })
+            .collect();
+        let dead: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let probe_dead = dead.clone();
+        let st = probed_state(
+            "three",
+            &flags[0],
+            view_of("primary", "100.64.0.1"),
+            Arc::new(move |t: &str| probe_dead.lock().unwrap().as_deref() != Some(t)),
+        )
+        .with_orgs(Arc::new(Mutex::new(rows)))
+        .with_org_views(Arc::new(Mutex::new(views)));
+        let live = |label: &str| -> (String, Option<ControlDown>) { (label.to_string(), None) };
+
+        assert_eq!(
+            marks_of(&st),
+            vec![live("primary"), live("acme"), live("beta")],
+            "every socket up"
+        );
+
+        for (i, label) in labels.iter().enumerate() {
+            flags[i].store(false, Ordering::Release);
+            let want: Vec<_> = labels
+                .iter()
+                .enumerate()
+                .map(|(j, l)| {
+                    if j == i {
+                        (l.to_string(), lost_at(1_000 + j as u64))
+                    } else {
+                        live(l)
+                    }
+                })
+                .collect();
+            assert_eq!(marks_of(&st), want, "{label}'s socket down");
+            flags[i].store(true, Ordering::Release);
+        }
+
+        // A socket down and its runtime gone: that org lists none.
+        flags[1].store(false, Ordering::Release);
+        *dead.lock().unwrap() = Some("t1".into());
+        assert_eq!(marks_of(&st), vec![live("primary"), live("beta")]);
+        flags[1].store(true, Ordering::Release);
+        flags[0].store(false, Ordering::Release);
+        *dead.lock().unwrap() = Some("t0".into());
+        assert_eq!(marks_of(&st), vec![live("acme"), live("beta")]);
+    }
+
     #[test]
     fn tunnel_override_only_fills_carrier_gaps_and_respects_precedence() {
         fn peer(agent: Option<&str>, conn: ConnectionType) -> PeerInfo {
@@ -2897,6 +5351,7 @@ mod tests {
                 why: None,
                 probes: Vec::new(),
                 debug: None,
+                control_down: None,
             }
         }
         let tunneled: HashSet<String> = ["aid-1".to_string()].into_iter().collect();
@@ -3552,5 +6007,96 @@ mod tests {
             !state.enabled,
             "gate 4 must not report gate 3 — a stored password opens nothing on its own"
         );
+    }
+
+    /// #4876 — `Status` takes each `[[orgs]]` row's `credentials` from root's
+    /// `rekey.json` as it is when `Status` is asked. Two rows whose loops
+    /// carry the re-key, each loop's last look `current`: an entry recorded
+    /// for `acme` reads `rekey_pending` at the next `Status`, and `beta`
+    /// stays `current`. One read of the record a call, for both rows, made
+    /// with the rows' lock let go; the primary's row carries no re-key and is
+    /// not reported, as before.
+    #[test]
+    fn status_reads_a_recorded_rekey_at_once_with_one_read_a_call() {
+        use crate::credential_rotation::{RecordReader, StatusCell};
+        use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState};
+        use tunnel_core::localapi::Credentials;
+
+        let registry: OrgStatusRegistry = Arc::new(Mutex::new(Vec::new()));
+        let file: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        // Each read: whether the rows' lock was free as it was made.
+        let reads: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let (registry, file, reads) = (registry.clone(), file.clone(), reads.clone());
+            RecordReader::new(move || {
+                reads.lock().unwrap().push(registry.try_lock().is_ok());
+                Ok(file.lock().unwrap().clone())
+            })
+        };
+        let up = Arc::new(AtomicBool::new(true));
+        let carried = |label: &str, tenant: &str| {
+            let mut row = org_row(label, tenant, false, &up, 0);
+            row.credentials = StatusCell::reading(reader.clone());
+            // The loop's last look: nothing recorded.
+            row.credentials.set(Some(Credentials::Current));
+            row
+        };
+        registry.lock().unwrap().extend([
+            org_row("primary", "t0", true, &up, 0),
+            carried("acme", "t1"),
+            carried("beta", "t2"),
+        ]);
+        let st = probed_state("rekey", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(registry.clone());
+        let words = || -> Vec<(String, Option<Credentials>)> {
+            st.status()
+                .orgs
+                .into_iter()
+                .map(|o| (o.label, o.credentials))
+                .collect()
+        };
+        let word = |label: &str, word: Option<Credentials>| (label.to_string(), word);
+
+        assert_eq!(
+            words(),
+            [
+                word("primary", None),
+                word("acme", Some(Credentials::Current)),
+                word("beta", Some(Credentials::Current)),
+            ]
+        );
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [true],
+            "one read, with the lock let go"
+        );
+
+        *file.lock().unwrap() = Some(
+            serde_json::to_vec_pretty(&RekeyRecord {
+                v: RECORD_FORMAT,
+                entries: vec![RekeyEntry {
+                    label: "acme".into(),
+                    server_url: "https://example.invalid".into(),
+                    tenant_id: "t1".into(),
+                    agent_id: "agent-acme".into(),
+                    from_gen: 0,
+                    state: RekeyState::Pending,
+                    rotation_key: None,
+                    release: "test".into(),
+                    at: "2026-12-05T00:00:00Z".into(),
+                }],
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            words(),
+            [
+                word("primary", None),
+                word("acme", Some(Credentials::RekeyPending)),
+                word("beta", Some(Credentials::Current)),
+            ],
+            "recorded while acme's loop is connected: at once"
+        );
+        assert_eq!(*reads.lock().unwrap(), [true, true], "one read a call");
     }
 }

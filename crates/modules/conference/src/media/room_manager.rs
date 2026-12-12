@@ -255,24 +255,24 @@ impl RoomManager {
         Ok(serde_json::to_value(caps)?)
     }
 
-    /// Removes a room and all its media state.
-    pub fn remove_room(&self, room_id: &ObjectId) -> bool {
-        if let Some((_, room)) = self.rooms.remove(room_id) {
-            // Clean up connection_rooms mappings
-            let conn_ids: Vec<String> = room
-                .participants
-                .iter()
-                .map(|entry| entry.key().clone())
-                .collect();
-            for cid in conn_ids {
-                self.connection_rooms.remove(&cid);
-            }
-            // Dropping the room closes the router and all transports/producers/consumers
-            info!(?room_id, "mediasoup room removed");
-            true
-        } else {
-            false
+    /// Removes a room and all its media state. Returns the connections that
+    /// were seated in it, none when there was no such room.
+    pub fn remove_room(&self, room_id: &ObjectId) -> Vec<String> {
+        let Some((_, room)) = self.rooms.remove(room_id) else {
+            return Vec::new();
+        };
+        // Clean up connection_rooms mappings
+        let conn_ids: Vec<String> = room
+            .participants
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for cid in &conn_ids {
+            self.connection_rooms.remove(cid);
         }
+        // Dropping the room closes the router and all transports/producers/consumers
+        info!(?room_id, "mediasoup room removed");
+        conn_ids
     }
 
     pub fn has_room(&self, room_id: &ObjectId) -> bool {
@@ -924,18 +924,18 @@ impl RoomManager {
         connection_id: &str,
         user_id: &ObjectId,
     ) -> bool {
-        let mut removed = false;
-        if let Some(room) = self.rooms.get(room_id) {
-            let owned = room
-                .participants
-                .get(connection_id)
-                .map(|p| &p.user_id == user_id)
-                .unwrap_or(false);
-            if owned {
-                room.participants.remove(connection_id);
-                removed = true;
-            }
-        }
+        // One `remove_if` checks the owner and removes the entry under one
+        // shard lock. A read, then a removal, let a hang-up between the two
+        // pass for a close made here: the seat check then ended, told and
+        // settled a seat the person had left themselves (found by reading: no
+        // test can place a hang-up between two lines). Now only an entry this
+        // call removed counts, and a connection that is gone or someone else's
+        // reports false and changes nothing.
+        let removed = self.rooms.get(room_id).is_some_and(|room| {
+            room.participants
+                .remove_if(connection_id, |_, p| &p.user_id == user_id)
+                .is_some()
+        });
         if removed {
             self.connection_rooms.remove(connection_id);
             debug!(?room_id, %connection_id, "participant media closed (ownership-checked)");
@@ -943,9 +943,12 @@ impl RoomManager {
         removed
     }
 
-    /// Removes ALL participant entries for a given user_id from a room.
-    /// Used by HTTP leave endpoint which doesn't have a connection_id.
-    pub fn close_participant_by_user(&self, room_id: &ObjectId, user_id: &ObjectId) {
+    /// Removes ALL participant entries for a given user_id from a room, and
+    /// returns the connections it closed. Used by the HTTP leave endpoint,
+    /// which doesn't have a connection_id, and by a membership's end
+    /// (`revoke`), which closes every connection of the person.
+    pub fn close_participant_by_user(&self, room_id: &ObjectId, user_id: &ObjectId) -> Vec<String> {
+        let mut closed = Vec::new();
         if let Some(room) = self.rooms.get(room_id) {
             let conn_ids: Vec<String> = room
                 .participants
@@ -954,11 +957,36 @@ impl RoomManager {
                 .map(|e| e.key().clone())
                 .collect();
             for cid in conn_ids {
-                room.participants.remove(&cid);
-                self.connection_rooms.remove(&cid);
+                if room.participants.remove(&cid).is_some() {
+                    self.connection_rooms.remove(&cid);
+                    closed.push(cid);
+                }
             }
         }
-        debug!(?room_id, ?user_id, "participant media closed (by user_id)");
+        debug!(
+            ?room_id,
+            ?user_id,
+            closed = closed.len(),
+            "participant media closed (by user_id)"
+        );
+        closed
+    }
+
+    /// Every connection in a room's media.
+    pub fn connection_ids(&self, room_id: &ObjectId) -> Vec<String> {
+        self.rooms
+            .get(room_id)
+            .map(|room| room.participants.iter().map(|e| e.key().clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The rooms on this pod in whose media `user_id` holds a connection.
+    pub fn rooms_with_user(&self, user_id: &ObjectId) -> Vec<ObjectId> {
+        self.rooms
+            .iter()
+            .filter(|room| room.participants.iter().any(|p| &p.user_id == user_id))
+            .map(|room| *room.key())
+            .collect()
     }
 
     /// Returns all producer IDs in a room except those belonging to the given connection.
@@ -1050,6 +1078,14 @@ impl RoomManager {
     /// Returns the room ID that a connection is currently in, if any.
     pub fn get_connection_room(&self, connection_id: &str) -> Option<ObjectId> {
         self.connection_rooms.get(connection_id).map(|v| *v)
+    }
+
+    /// Does `connection_id` hold a participant entry in this room's media, as
+    /// `user_id`? The seat every `media:*` command but the join requires
+    /// (`media_gate::seat`); only a join the gate admitted creates one.
+    pub fn holds_seat(&self, room_id: &ObjectId, connection_id: &str, user_id: &ObjectId) -> bool {
+        self.participant(room_id, connection_id, |p| p.user_id == *user_id)
+            .unwrap_or(false)
     }
 
     /// Creates a DirectTransport consumer that taps into a producer's RTP stream.
@@ -1231,6 +1267,36 @@ pub fn media_codecs() -> Vec<RtpCodecCapability> {
             ],
         },
     ]
+}
+
+impl RoomManager {
+    /// Removes ONE connection's media state while it still holds the seat a
+    /// reader saw: the same person on it, and the same send transport, which
+    /// every join makes anew (`create_transports`). One `remove_if` decides
+    /// and removes under one shard lock, so a seat taken on the connection
+    /// since, a rejoin, stays. The seat check ends the seats it read this way
+    /// (`seat_check`, through `revoke::withdraw_these_seats_here`). Returns
+    /// whether an entry was removed.
+    pub fn close_participant_seat(
+        &self,
+        room_id: &ObjectId,
+        connection_id: &str,
+        user_id: &ObjectId,
+        seat: &TransportId,
+    ) -> bool {
+        let removed = self.rooms.get(room_id).is_some_and(|room| {
+            room.participants
+                .remove_if(connection_id, |_, p| {
+                    &p.user_id == user_id && p.send_transport.id() == *seat
+                })
+                .is_some()
+        });
+        if removed {
+            self.connection_rooms.remove(connection_id);
+            debug!(?room_id, %connection_id, "participant media closed (seat-checked)");
+        }
+        removed
+    }
 }
 
 #[cfg(test)]
@@ -1661,6 +1727,111 @@ mod tests {
                         "round {round}: {present} participants, expected the first joiner's 1"
                     ));
                 }
+            }
+            Ok(())
+        });
+    }
+
+    /// `close_participant_of_user` reports a close only when it made one. A
+    /// connection that is gone, one in a room that is not there and one that
+    /// is someone else's report false and leave every seat as it was; the
+    /// person's own connection reports true, once.
+    #[test]
+    fn a_close_of_a_gone_or_a_foreign_connection_reports_false_and_changes_nothing() {
+        on_two_threads(|| async {
+            let rm = manager().await?;
+            let rid = ObjectId::new();
+            rm.create_room(rid).await.map_err(|e| e.to_string())?;
+            let (owner, other) = (ObjectId::new(), ObjectId::new());
+            for (i, user) in [(0, owner), (1, other)] {
+                rm.create_transports(rid, user, conn(i), true)
+                    .await
+                    .map_err(|e| format!("join: {e}"))?;
+            }
+            // Whether each of the two still holds its seat, in the room's
+            // participants and in the connections' rooms.
+            let seated = || {
+                [(0, owner), (1, other)]
+                    .iter()
+                    .map(|(i, user)| {
+                        rm.holds_seat(&rid, &conn(*i), user)
+                            && rm.get_connection_room(&conn(*i)) == Some(rid)
+                    })
+                    .collect::<Vec<bool>>()
+            };
+            for (what, room, connection) in [
+                ("a gone connection", rid, conn(2)),
+                (
+                    "a connection in a room that is not there",
+                    ObjectId::new(),
+                    conn(0),
+                ),
+                ("someone else's connection", rid, conn(1)),
+            ] {
+                if rm.close_participant_of_user(&room, &connection, &owner) {
+                    return Err(format!("{what} reported a close"));
+                }
+                if seated() != [true, true] {
+                    return Err(format!("{what} changed the seats: {:?}", seated()));
+                }
+            }
+            if !rm.close_participant_of_user(&rid, &conn(0), &owner) {
+                return Err("the person's own connection reported no close".into());
+            }
+            if rm.close_participant_of_user(&rid, &conn(0), &owner) {
+                return Err("a second close of the same connection reported a close".into());
+            }
+            match seated().as_slice() {
+                [false, true] => Ok(()),
+                seats => Err(format!(
+                    "the person's own close left the seats {seats:?}, expected the other's alone"
+                )),
+            }
+        });
+    }
+
+    /// `close_participant_seat` closes a connection's seat only while it is
+    /// the one a reader saw. After a rejoin on the same connection (a new send
+    /// transport), the old seat's close reports false and keeps the new seat,
+    /// as does a close of it as someone else; the new seat's own close
+    /// reports true.
+    #[test]
+    fn a_close_of_a_seat_taken_again_on_its_connection_reports_false_and_keeps_it() {
+        on_two_threads(|| async {
+            let rm = manager().await?;
+            let rid = ObjectId::new();
+            rm.create_room(rid).await.map_err(|e| e.to_string())?;
+            let person = ObjectId::new();
+            let seat_now = || rm.participant(&rid, &conn(0), |p| p.send_transport.id());
+            let held = || {
+                rm.holds_seat(&rid, &conn(0), &person)
+                    && rm.get_connection_room(&conn(0)) == Some(rid)
+            };
+            rm.create_transports(rid, person, conn(0), true)
+                .await
+                .map_err(|e| format!("join: {e}"))?;
+            let read = seat_now().ok_or("the seat a reader saw")?;
+            rm.create_transports(rid, person, conn(0), true)
+                .await
+                .map_err(|e| format!("re-join: {e}"))?;
+            let new = seat_now().ok_or("the new seat")?;
+            if new == read {
+                return Err("a rejoin kept its send transport".into());
+            }
+            if rm.close_participant_seat(&rid, &conn(0), &person, &read) {
+                return Err("the seat a reader saw closed the seat taken since".into());
+            }
+            if rm.close_participant_seat(&rid, &conn(0), &ObjectId::new(), &new) {
+                return Err("a close of the new seat as someone else reported a close".into());
+            }
+            if !held() {
+                return Err("a close that reported false changed the new seat".into());
+            }
+            if !rm.close_participant_seat(&rid, &conn(0), &person, &new) {
+                return Err("the new seat's own close reported none".into());
+            }
+            if held() || rm.get_connection_room(&conn(0)).is_some() {
+                return Err("the closed seat is still held".into());
             }
             Ok(())
         });

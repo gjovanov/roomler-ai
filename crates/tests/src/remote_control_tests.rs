@@ -57,7 +57,7 @@ async fn enroll_agent_full_round_trip() {
         .json(&json!({
             "enrollment_token": enrollment_token,
             "machine_id": "mach-rcflow1-A",
-            "machine_name": "Goran's Laptop",
+            "machine_name": "Casey's Laptop",
             "os": "linux",
             "agent_version": "0.1.0",
         }))
@@ -88,7 +88,7 @@ async fn enroll_agent_full_round_trip() {
         .json(&json!({
             "enrollment_token": et2["enrollment_token"].as_str().unwrap(),
             "machine_id": "mach-rcflow1-A",
-            "machine_name": "Goran's Laptop (reinstall)",
+            "machine_name": "Casey's Laptop (reinstall)",
             "os": "linux",
             "agent_version": "0.1.1",
         }))
@@ -153,7 +153,9 @@ async fn enroll_revives_soft_deleted_agent() {
     let revived: Value = resp.json().await.unwrap();
     assert_eq!(revived["agent_id"].as_str().unwrap(), first_agent_id);
 
-    // Admin list now shows the revived row with the new name + version.
+    // Admin list now shows the revived row with the new name, and the
+    // program that enrolled it. #3565: the row's version is its daemon's own,
+    // and this device's daemon has not connected, so it has none yet.
     let list: Value = app
         .auth_get(
             &format!("/api/tenant/{}/agent", seeded.tenant_id),
@@ -169,7 +171,12 @@ async fn enroll_revives_soft_deleted_agent() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"].as_str().unwrap(), first_agent_id);
     assert_eq!(items[0]["name"].as_str().unwrap(), "corp3_laptop");
-    assert_eq!(items[0]["agent_version"].as_str().unwrap(), "0.2.7");
+    assert_eq!(items[0]["agent_version"].as_str().unwrap(), "");
+    assert_eq!(
+        items[0]["enrolling_program"],
+        json!({ "name": "unknown", "version": "0.2.7" }),
+        "a request without the field names only its own version"
+    );
 }
 
 #[tokio::test]
@@ -319,6 +326,7 @@ async fn delete_agent_removes_from_list() {
 async fn a_removed_device_is_a_404_on_every_per_device_route() {
     use bson::{Bson, doc, oid::ObjectId};
     use reqwest::Method;
+    use roomler_ai_remote_control::models::{DesiredConfig, ExecAnchor};
 
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("rcgone").await;
@@ -329,11 +337,30 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
     let aid = ObjectId::parse_str(&agent_id).unwrap();
     let agents = app.db.collection::<bson::Document>("agents");
 
+    // A second org this admin runs: join-org gates on both orgs before it
+    // looks at the device, so with no such org it could never reach the lookup.
+    let other_org: Value = app
+        .auth_post("/api/tenant", &admin)
+        .json(&json!({ "name": "Join target", "slug": "rcgone-join-target" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let other_org = other_org["id"]
+        .as_str()
+        .expect("the second org")
+        .to_string();
+
     // Every per-device route this locks, with a body each accepts: the
-    // writes (settings, the three policies, the config intent, the update
-    // order), a session start (exec) and a read that is about the device's
-    // future (join-targets). The listing-style audit reads are NOT here —
-    // `recording-activity/{aid}` deliberately still resolves a removed device.
+    // writes (settings, the policies, the config intent, the update order, the
+    // connect code), a session start (exec, ssh), the orders that would have
+    // nothing to reach (cancel, key rotation, join-org, un-anchor) and the
+    // reads about the device's future (join-targets, connect-code). The audit
+    // reads are NOT here: they are asserted below to still answer. The
+    // per-person External access route needs a row to answer at all, and has
+    // its own lock (`tombstone_tests`).
     let routes: Vec<(&str, Method, String, Value)> = vec![
         (
             "PUT settings",
@@ -381,6 +408,54 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
             "GET join-targets",
             Method::GET,
             format!("{base}/join-targets"),
+            Value::Null,
+        ),
+        (
+            "POST join-org",
+            Method::POST,
+            format!("{base}/join-org"),
+            json!({ "target_tenant_id": other_org }),
+        ),
+        (
+            "POST exec cancel",
+            Method::POST,
+            format!("{base}/exec/not-a-request/cancel"),
+            json!({}),
+        ),
+        (
+            "DELETE exec-anchor",
+            Method::DELETE,
+            format!("{base}/exec-anchor"),
+            Value::Null,
+        ),
+        (
+            "POST ssh",
+            Method::POST,
+            format!("{base}/ssh"),
+            json!({ "public_key": "ssh-ed25519 AAAA test" }),
+        ),
+        (
+            "POST overlay-key rotate",
+            Method::POST,
+            format!("{base}/overlay-key/rotate"),
+            json!({}),
+        ),
+        (
+            "PUT external-access-policy",
+            Method::PUT,
+            format!("{base}/external-access-policy"),
+            json!({ "approved": false }),
+        ),
+        (
+            "POST connect-code",
+            Method::POST,
+            format!("{base}/connect-code"),
+            json!({}),
+        ),
+        (
+            "GET connect-code",
+            Method::GET,
+            format!("{base}/connect-code"),
             Value::Null,
         ),
     ];
@@ -454,6 +529,42 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
         assert_eq!(status, 404, "{name} on a removed device");
     }
 
+    // A removal is not a way to hide what the device did: its history still
+    // reads, and these are the readers that stay ANY on purpose. Each answers
+    // for the tombstone, and a bogus id still 404s the ones that look at all.
+    for reader in [
+        format!("{base}/logs"),
+        format!("{base}/crash"),
+        format!(
+            "/api/tenant/{}/recording-activity/{agent_id}",
+            seeded.tenant_id
+        ),
+        format!(
+            "/api/tenant/{}/transfer-activity/{agent_id}",
+            seeded.tenant_id
+        ),
+        format!(
+            "/api/tenant/{}/privacy-activity/{agent_id}",
+            seeded.tenant_id
+        ),
+    ] {
+        let resp = app.auth_get(&reader, &admin).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{reader} on a removed device");
+    }
+    let resp = app
+        .auth_get(
+            &format!(
+                "/api/tenant/{}/recording-activity/{}",
+                seeded.tenant_id,
+                ObjectId::new().to_hex()
+            ),
+            &admin,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404, "an audit read of a bogus id");
+
     // …and none of those writes reached the tombstone.
     let row = agents.find_one(doc! { "_id": aid }).await.unwrap().unwrap();
     assert_eq!(
@@ -474,6 +585,33 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
             .unwrap(),
         "a setter must not land on a tombstone"
     );
+    // A tombstone revives whole, so these two would come back with the machine's
+    // next enrollment: SYSTEM exec, and a config nobody is still asking for.
+    let late_anchor = ExecAnchor {
+        anchored_at: bson::DateTime::now(),
+        anchored_by: ObjectId::new(),
+        anchor_id: "late".into(),
+    };
+    assert!(
+        !fleet
+            .agents
+            .set_exec_anchor(tid, aid, &late_anchor)
+            .await
+            .unwrap(),
+        "an anchor must not land on a tombstone"
+    );
+    let late_config = DesiredConfig {
+        revision: 99,
+        ..Default::default()
+    };
+    assert!(
+        !fleet
+            .agents
+            .set_desired_config(tid, aid, &late_config)
+            .await
+            .unwrap(),
+        "a desired config must not land on a tombstone"
+    );
     // The removal time is written once: a repeat tombstoning is a no-op.
     assert!(!fleet.agents.soft_delete(tid, aid).await.unwrap());
     let row = agents.find_one(doc! { "_id": aid }).await.unwrap().unwrap();
@@ -481,6 +619,21 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
     assert_eq!(
         row.get_array("tags").unwrap(),
         &vec![Bson::String("before".into())]
+    );
+    assert!(
+        !row.contains_key("exec_anchor"),
+        "the removal ended the anchor and nothing wrote one back"
+    );
+    assert_ne!(
+        fleet
+            .agents
+            .find_any_in_tenant(tid, aid)
+            .await
+            .unwrap()
+            .desired_config
+            .revision,
+        99,
+        "the late config did not land"
     );
 
     // A repeat DELETE is a 404 — the same answer the listing gives, and the
@@ -1037,6 +1190,121 @@ async fn an_unconfigured_device_reports_no_policy_rather_than_a_root_default() {
     );
 }
 
+/// #4218 — the two SSH writes decide their bit before they read their body
+/// at all: a device's SSH policy (`MANAGE_AGENTS`, before the device is looked
+/// up) and the org's SSH switch (`MANAGE_TENANT`, which an org admin does not
+/// hold). A member without the bit gets the one 403 `forbidden` for a body
+/// that does not even parse, the answer a body the route reads gets, and
+/// someone outside the org the one `not_a_member`. While both took `Json<T>`
+/// as an extractor, axum answered such a body before the handler ran, with a
+/// 400, 415 or 422 decided by the body alone.
+#[tokio::test]
+async fn the_ssh_writes_decide_the_bit_before_a_body_that_does_not_parse() {
+    use crate::tunnel_policy_permission_tests::{
+        Gate, GatedWrite, assert_no_problems, gate_problems, person_with_role,
+    };
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("sshgate-unparsed").await;
+    let other = app.seed_tenant("sshgate-unparsed-b").await;
+    let org_admin = person_with_role(&app, &seeded, "orgadmin", "admin").await;
+    let device = bson::oid::ObjectId::new().to_hex();
+    let policy = GatedWrite {
+        method: "PUT",
+        path: format!("/api/tenant/{}/agent/{device}/ssh-policy", seeded.tenant_id),
+        reads: json!({}),
+        refused_field: r#"{"can_originate": 7}"#,
+    };
+    let switch = GatedWrite {
+        method: "PUT",
+        path: format!("/api/tenant/{}/ssh-settings", seeded.tenant_id),
+        reads: json!({ "remote_ssh_enabled": false }),
+        refused_field: r#"{"remote_ssh_enabled": 7}"#,
+    };
+    let member = &seeded.member.access_token;
+    let outsider = &other.admin.access_token;
+
+    let mut wrong = Vec::new();
+    for (who, token, gate, write) in [
+        (
+            "a member without the bit",
+            member,
+            Gate::Bit("MANAGE_AGENTS"),
+            &policy,
+        ),
+        ("another org's owner", outsider, Gate::NotAMember, &policy),
+        (
+            "a member without the bit",
+            member,
+            Gate::Bit("MANAGE_TENANT"),
+            &switch,
+        ),
+        (
+            "an org admin",
+            &org_admin.access_token,
+            Gate::Bit("MANAGE_TENANT"),
+            &switch,
+        ),
+        ("another org's owner", outsider, Gate::NotAMember, &switch),
+    ] {
+        wrong.extend(gate_problems(&app, who, token, gate, write).await);
+    }
+    assert_no_problems("answered before the bit", &wrong);
+}
+
+/// #4218's control. The owner is answered a body that does not parse exactly
+/// as axum's `Json` extractor answers it on both SSH writes, the status and
+/// the plain-text words, whether or not the device exists, and the org's SSH
+/// switch stays off.
+#[tokio::test]
+async fn the_ssh_writes_answer_a_holder_a_body_that_does_not_parse_as_the_json_extractor_answers_it()
+ {
+    use crate::tunnel_policy_permission_tests::{assert_no_problems, holder_problems};
+    use roomler_ai_mod_network::routes::agent_ssh::{OrgSshSettings, SshPolicyBody};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("sshgate-unparsed-holder").await;
+    let owner = &seeded.admin.access_token;
+    let (enrolled, _token) = enroll_helper(&app, &seeded, "mach-sshgate-holder", "Gate Box").await;
+    let switch = format!("/api/tenant/{}/ssh-settings", seeded.tenant_id);
+
+    let mut wrong = Vec::new();
+    for device in [enrolled, bson::oid::ObjectId::new().to_hex()] {
+        let policy = format!("/api/tenant/{}/agent/{device}/ssh-policy", seeded.tenant_id);
+        wrong.extend(
+            holder_problems::<SshPolicyBody>(
+                &app,
+                owner,
+                "PUT",
+                &policy,
+                r#"{"can_originate": 7}"#,
+            )
+            .await,
+        );
+    }
+    wrong.extend(
+        holder_problems::<OrgSshSettings>(
+            &app,
+            owner,
+            "PUT",
+            &switch,
+            r#"{"remote_ssh_enabled": 7}"#,
+        )
+        .await,
+    );
+    assert_no_problems("a holder of the bit", &wrong);
+
+    let settings: Value = app
+        .auth_get(&switch, owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["remote_ssh_enabled"], false, "{settings}");
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────────────────
@@ -1134,6 +1402,7 @@ async fn session_audit_reads_back_rows_the_audit_sink_wrote() {
             idle_enforced: None,
             lock_on_end: None,
             lock_enforced: None,
+            external: false,
         },
     );
     sink.record(
@@ -1151,6 +1420,9 @@ async fn session_audit_reads_back_rows_the_audit_sink_wrote() {
         AuditKind::SessionEnded {
             reason: EndReason::ControllerHangup,
             limit: None,
+            attach_seq: None,
+            ended_at: None,
+            end_source: None,
         },
     );
     // Closing the channel makes the flusher drain and exit: every write

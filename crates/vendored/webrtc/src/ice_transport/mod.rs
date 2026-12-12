@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+use ice::agent::agent_config::RouteRead;
 use ice::candidate::Candidate;
 use ice::state::ConnectionState;
 use ice_candidate::RTCIceCandidate;
@@ -89,10 +90,58 @@ impl RTCIceTransport {
             if let Some(ice_pair) = agent.get_selected_candidate_pair() {
                 let local = RTCIceCandidate::from(&ice_pair.local);
                 let remote = RTCIceCandidate::from(&ice_pair.remote);
-                return Some(RTCIceCandidatePair::new(local, remote));
+                // Roomler patch (FR-148 P0): and what carries the local relay.
+                let relay = ice_pair.local.relay_transport();
+                return Some(RTCIceCandidatePair::new(local, remote).with_local_relay(relay));
             }
         }
         None
+    }
+
+    /// Roomler patch (FR-148 P4 step 2): `pair` as the ICE agent's route rank
+    /// reads it (`Agent::route_read`, a patch of the vendored webrtc-ice):
+    /// whether it rides the mesh, and how the agent's hold went so far. `None`
+    /// when the agent is gone or runs no route rank. Like
+    /// [`Self::local_candidates`], it never creates an agent.
+    pub async fn route_read(&self, pair: &RTCIceCandidatePair) -> Option<RouteRead> {
+        let agent = self.gatherer.get_agent().await?;
+        let (local, remote) = (pair.local(), pair.remote());
+        agent.route_read(
+            local.priority,
+            local.component,
+            &local.address,
+            &remote.address,
+        )
+    }
+
+    /// Roomler patch (FR-148 P4): the local candidates gathered so far, empty
+    /// when the agent is gone. Unlike the gatherer's own accessor it never
+    /// creates an agent, so a read after close binds nothing.
+    pub async fn local_candidates(&self) -> Vec<RTCIceCandidate> {
+        match self.gatherer.get_agent().await {
+            Some(agent) => agent
+                .get_local_candidates()
+                .await
+                .map(|c| ice_candidate::rtc_ice_candidates_from_ice_candidates(&c))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Roomler patch (#3259): every remote candidate the ICE agent holds, as
+    /// its stats name it, and `None` when there is no agent: before one is
+    /// made, or after close. A prflx the agent learnt from a check and a
+    /// candidate the far end signalled at the same address are both here.
+    /// Like [`Self::local_candidates`], it never creates an agent, so a read
+    /// after close binds nothing. Unlike the peer's `get_stats`, it waits only
+    /// on the gatherer's hold of its agent, taken while one is made or taken
+    /// away, and on the agent's remote candidates, which no task holds across
+    /// I/O.
+    pub async fn remote_candidates_stats(
+        &self,
+    ) -> Option<Vec<ice::agent::agent_stats::CandidateStats>> {
+        let agent = self.gatherer.get_agent().await?;
+        Some(agent.get_remote_candidates_stats().await)
     }
 
     /// Start incoming connectivity checks based on its configured role.
@@ -128,6 +177,8 @@ impl RTCIceTransport {
                       remote: &Arc<dyn Candidate + Send + Sync>| {
                     let on_selected_candidate_pair_change_handler_clone =
                         Arc::clone(&on_selected_candidate_pair_change_handler);
+                    // Roomler patch (FR-148 P0): as get_selected_candidate_pair.
+                    let relay = local.relay_transport();
                     let local = RTCIceCandidate::from(local);
                     let remote = RTCIceCandidate::from(remote);
                     Box::pin(async move {
@@ -135,7 +186,8 @@ impl RTCIceTransport {
                             &*on_selected_candidate_pair_change_handler_clone.load()
                         {
                             let mut f = handler.lock().await;
-                            f(RTCIceCandidatePair::new(local, remote)).await;
+                            f(RTCIceCandidatePair::new(local, remote).with_local_relay(relay))
+                                .await;
                         }
                     })
                 },

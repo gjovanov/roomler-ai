@@ -19,6 +19,9 @@ use roomler_core::hooks::{
 
 use crate::NetworkState;
 
+/// The reason a revive's release of a leftover lease is logged with.
+const REVIVE_RELEASE_REASON: &str = "agent_revived";
+
 /// The overlay lease + MagicDNS label holder, over the host's overlay code.
 pub struct NetworkHooks {
     pub state: NetworkState,
@@ -26,9 +29,21 @@ pub struct NetworkHooks {
 
 #[async_trait]
 impl FleetLifecycle for NetworkHooks {
-    /// Release the overlay lease BEFORE the row delete and BEFORE the kick
-    /// (the kick's WS teardown runs `handle_overlay_leave`, which must find an
-    /// already-tombstoned node rather than race the release CAS).
+    /// Release the overlay lease BEFORE the row delete and BEFORE the kick:
+    /// the machine's live node that belongs to this agent goes through the
+    /// one release (tombstone, then the pool, then the peers' `removes`), and
+    /// its address is the removal's answer.
+    ///
+    /// FR-158 P2 (O7 a) — then end the device's kept tunnel sessions at once,
+    /// connected or not, rather than at their `resume_by`; bounded, so a slow
+    /// read never holds the removal: what it misses ends at the kick or at its
+    /// `resume_by`. At window 0 this step is skipped: it reads nothing and
+    /// waits on nothing.
+    ///
+    /// [`Self::agent_row_removed`] releases again after the row. The kick
+    /// takes the hub entry out, so the socket's teardown after it runs no
+    /// `handle_overlay_leave` (`closed`, `removal_was_ours = false`, in
+    /// `crate::agent_socket`).
     async fn agent_removed(
         &self,
         tenant_id: ObjectId,
@@ -44,9 +59,105 @@ impl FleetLifecycle for NetworkHooks {
             reason,
         )
         .await;
+        if crate::tunnel_resume::removal_reads(self.state.settings.rc.tunnel_resume_secs)
+            && tokio::time::timeout(
+                crate::tunnel_resume::REMOVAL_BUDGET,
+                crate::tunnel_resume::end_removed(&self.state, tenant_id, agent_id),
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!(agent = %agent_id, "a removed device's kept tunnel sessions: ending them took too long; the rest end at the kick or at resume_by");
+        }
         Ok(released.map(|r| ReleasedLease {
             overlay_ip: r.overlay_ip,
         }))
+    }
+
+    /// #4674 — the removal's release after the row, and before the kick: the
+    /// same release as [`Self::agent_removed`], of the machine's live node
+    /// that belongs to this agent. Normally the first release took it and this
+    /// finds none, which says nothing above `debug`. With the join's check of
+    /// its owner after its write (`crate::overlay::settle_join_against_owner`),
+    /// a removal and an overlay join agree in any order. A failed read or
+    /// tombstone is logged at `warn` by the release itself, and the removal
+    /// goes on: its row is already gone.
+    async fn agent_row_removed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        machine_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        crate::overlay::release_overlay_node_for(
+            &self.state,
+            tenant_id,
+            machine_id,
+            &NodeRef::Agent { agent_id },
+            reason,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// A removed device's machine is enrolling again, and its row is about to
+    /// come back as a new device. Two things here name the removed device and
+    /// would apply to the revived one, and a new enrollment has neither:
+    ///
+    /// 1. An overlay lease its removal did not release. Normally there is none:
+    ///    the removal released it ([`Self::agent_removed`]). But that release
+    ///    reads the node with a lookup whose failure it logs and passes over,
+    ///    and the device's first join would then REHYDRATE the leftover node,
+    ///    approved routes and exit authority included. So a live node of this
+    ///    machine that belongs to this agent goes through the one release
+    ///    (tombstone, then the pool, then the peers' `removes`), and the
+    ///    device takes a fresh lease at its join, as any device does.
+    /// 2. Its id in the org's live tunnel policies, as a subject and as a
+    ///    target ([`TunnelPolicyDao::forget_agent`]).
+    ///
+    /// Fail closed: an error here stops the enrollment, so the row is never
+    /// revived beside either.
+    ///
+    /// [`TunnelPolicyDao::forget_agent`]: roomler_ai_services::dao::tunnel_policy::TunnelPolicyDao::forget_agent
+    async fn agent_revived(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        machine_id: &str,
+    ) -> anyhow::Result<()> {
+        let state = &self.state;
+        let mine = NodeRef::Agent { agent_id };
+        let leftover = state
+            .overlay_nodes
+            .find_live_by_tenant_and_machine(tenant_id, machine_id)
+            .await?
+            .filter(|n| n.node_ref == mine);
+        if let Some(node) = leftover {
+            tracing::warn!(
+                %tenant_id, %agent_id, overlay_ip = %node.overlay_ip,
+                "revive: the removed device still held an overlay lease; releasing it"
+            );
+            crate::overlay::release_overlay_node(state, &node, REVIVE_RELEASE_REASON).await;
+            if state
+                .overlay_nodes
+                .find_live_by_tenant_and_machine(tenant_id, machine_id)
+                .await?
+                .is_some_and(|n| n.node_ref == mine)
+            {
+                anyhow::bail!("the removed device's overlay lease could not be released");
+            }
+        }
+        let policies = state
+            .tunnel_policies
+            .forget_agent(tenant_id, agent_id)
+            .await?;
+        if policies > 0 {
+            tracing::info!(
+                %tenant_id, %agent_id, policies,
+                "revive: the removed device was taken out of the org's tunnel policies"
+            );
+        }
+        Ok(())
     }
 
     /// Best-effort propagation onto the live overlay node: peers see the new
@@ -117,6 +228,33 @@ impl FleetLifecycle for NetworkHooks {
         }
         far_turn_verdict(target_reach, browser_reach(viewer_reach))
     }
+
+    /// FR-155 P1d — the rotation committed on this pod: the overlay node goes
+    /// offline, the agent's DERP registrations below `generation` end here,
+    /// and the device is ordered to rotate its overlay key
+    /// ([`crate::credential_rotation`]).
+    async fn agent_credentials_rotated(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> anyhow::Result<()> {
+        crate::credential_rotation::run(&self.state, tenant_id, agent_id, generation).await
+    }
+
+    /// FR-155 P1d — a rotation applied from another pod's control event: the
+    /// agent's DERP registrations below `generation` end on this pod, and
+    /// the floor refuses one below it ([`crate::derp_rotation`]).
+    fn end_below_generation(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> usize {
+        self.state
+            .derp_generations
+            .end_below_generation(agent_id, tenant_id, generation)
+    }
 }
 
 impl NetworkHooks {
@@ -174,10 +312,10 @@ fn far_turn_verdict(target: Option<bool>, browser: Option<bool>) -> Option<bool>
 }
 
 /// Network's side of the tenant cascade (P7b, from the host's archive
-/// route): release every overlay node — which pools its address and tells
-/// the peers — then quarantine the tenant's block, never re-issue it (a
-/// device that never saw the archive still thinks it owns an address in that
-/// range).
+/// route): revoke every tunnel client, release every overlay node — which pools
+/// its address and tells the peers — then quarantine the tenant's block, never
+/// re-issue it (a device that never saw the archive still thinks it owns an
+/// address in that range).
 pub struct NetworkTenantHooks {
     pub state: NetworkState,
 }
@@ -190,9 +328,38 @@ impl TenantLifecycle for NetworkTenantHooks {
         reason: &str,
     ) -> anyhow::Result<TenantArchived> {
         let state = &self.state;
+
+        // #3042 — every enrollment is revoked, a tunnel client's too: its long-lived
+        // token stays valid for its year, so the row is what withdraws it, and its
+        // socket ends at the next revocation poll. Before the nodes, so nothing can
+        // lease again behind the release. A failed read or write logs and goes on,
+        // like every other step of this cascade: the org is already archived.
+        let mut devices_revoked = 0u64;
+        match state
+            .tunnel_clients
+            .list_all_active_for_tenant(tenant_id)
+            .await
+        {
+            Ok(clients) => {
+                for id in clients.iter().filter_map(|c| c.id) {
+                    match state.tunnel_clients.soft_delete(tenant_id, id).await {
+                        Ok(true) => devices_revoked += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(%tenant_id, client = %id, %e, "archive: could not revoke a tunnel client");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%tenant_id, %e, "archive: could not list the tunnel clients");
+            }
+        }
+
+        // #4674 — both reads go to the primary, as a join's check of its org does.
         let network = state
             .overlay_networks
-            .find_for_tenant(tenant_id)
+            .find_for_tenant_on_the_primary(tenant_id)
             .await
             .ok()
             .flatten();
@@ -202,7 +369,7 @@ impl TenantLifecycle for NetworkTenantHooks {
         {
             let nodes = state
                 .overlay_nodes
-                .list_active_in_network(tenant_id, net_id)
+                .list_active_in_network_on_the_primary(tenant_id, net_id)
                 .await
                 .unwrap_or_default();
             for n in &nodes {
@@ -234,7 +401,7 @@ impl TenantLifecycle for NetworkTenantHooks {
         }
 
         Ok(TenantArchived {
-            devices_revoked: 0,
+            devices_revoked,
             nodes_released,
             block_quarantined,
         })

@@ -123,18 +123,18 @@ fn is_nvenc(name: &str) -> bool {
 }
 
 /// FR-118 P2-2 — the pool a `name` encoder opens on, or why it opens on CPU
-/// frames. Every gate is read here, at the open: the switch, the device the
-/// pump named (a GPU frame's), the cell, the denylist, the probe's proof
-/// (P2-3); then the pool itself, which fails on an adapter that is not the
-/// cell's (`adapter_mismatch`).
+/// frames. Every gate is read here, at the open: the switch (unset, the default
+/// list: FR-132 P2), the device the pump named (a GPU frame's), the cell, the
+/// denylist, the probe's proof (P2-3); then the pool itself, which fails on an
+/// adapter that is not the cell's (`adapter_mismatch`).
 pub(crate) fn plan(
     name: &str,
     chroma444: bool,
     width: u32,
     height: u32,
 ) -> Result<GpuInput, Refused> {
-    if !crate::capture::gpu_frame::zero_copy_enabled() {
-        return Err(Refused::because("switch_off"));
+    if let Err(reason) = crate::capture::zero_copy_admits(name) {
+        return Err(Refused::because(reason));
     }
     let Some(device) = super::gpu_hint::current() else {
         return Err(Refused::because("cpu_frames"));
@@ -148,11 +148,37 @@ pub(crate) fn plan(
     if !proven(name) {
         return Err(Refused::because("unproven"));
     }
+    // FR-135 R17 PR 3 — a device the cross-adapter route lands its frames on
+    // carries the key that route was proven under: there, the cell's own
+    // `cross_adapter` verdict under that key is a proof too. The mark is read
+    // only once this process has made such a device.
+    if let Some(digest) = crate::capture::gpu_frame::landed_mark(&device) {
+        landed_proven(&digest, name)?;
+    }
     if is_nvenc(name) {
         NvencGpuInput::open(&device, width, height).map(GpuInput::Nvenc)
     } else {
         QsvGpuInput::open(&device, width, height).map(GpuInput::Qsv)
     }
+}
+
+/// FR-135 R17 PR 3 — a landed device's gate: `name`'s `cross_adapter` verdict,
+/// proven under the key `digest` names (`encode::gpu_cross::
+/// cross_adapter_cell_proven`), or this process is the probe child, whose job
+/// is proving it. A cell without it takes CPU frames (`unproven`), and the
+/// encoder reads that device's frames back for the rest of its life
+/// (`encoder::follow_capture_device`).
+fn landed_proven(digest: &str, name: &str) -> Result<(), Refused> {
+    if crate::encode::caps::in_probe_child() {
+        return Ok(());
+    }
+    let file = crate::encode::gpu_cross::load_current();
+    crate::encode::gpu_cross::cross_adapter_cell_proven(file.as_ref(), digest, name).map_err(
+        |why| Refused {
+            reason: "unproven",
+            detail: Some(format!("cross_adapter:{why}")),
+        },
+    )
 }
 
 /// FR-118 — an encoder's GPU input: QSV's derived pool (P2-2), or NVENC's
@@ -440,6 +466,20 @@ static PROVEN: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new(
 
 pub(crate) fn install_proven(names: Vec<String>) {
     *PROVEN.write().unwrap_or_else(|e| e.into_inner()) = names;
+}
+
+/// FR-135 R17 — the NVENC cells whose GPU-input form a probe child proved: the
+/// cells the `gpu-cross` child carries a frame to, since the route it proves
+/// hands an encoder GPU frames.
+#[cfg_attr(not(feature = "system-context"), allow(dead_code))]
+pub(crate) fn proven_nvenc() -> Vec<String> {
+    PROVEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|name| is_nvenc(name))
+        .cloned()
+        .collect()
 }
 
 /// Whether `name`'s GPU-input form may open in this process: the probe child
@@ -1275,8 +1315,12 @@ mod tests {
             Ok(_) => "gpu",
             Err(refused) => refused.reason,
         };
-        assert_eq!(reason(Some(&warp), "hevc_qsv", false), "switch_off");
+        // FR-132 P2 — unset, the built-in list (empty) answers first.
+        assert_eq!(reason(Some(&warp), "hevc_qsv", false), "default_off");
         // SAFETY: serialised by LOCK; the guards restore both on drop.
+        unsafe { set("ZERO_COPY", "0") };
+        assert_eq!(reason(Some(&warp), "hevc_qsv", false), "switch_off");
+        // SAFETY: as above.
         unsafe { set("ZERO_COPY", "1") };
         assert_eq!(reason(None, "hevc_qsv", false), "cpu_frames");
         assert_eq!(reason(Some(&warp), "hevc_amf", false), "no_gpu_cell");
@@ -1297,6 +1341,241 @@ mod tests {
         unsafe { set("ZERO_COPY_DENY", "av1_nvenc:gpu") };
         assert_eq!(reason(Some(&warp), "av1_nvenc", false), "denied");
         // The pools themselves, the gate after the proof, have their own tests.
+    }
+
+    /// FR-135 R17 PR 3, T3, red first: a device the route lands frames on
+    /// carries the key its route was proven under, and there a cell the `gpu`
+    /// phase proved still takes CPU frames (`unproven`) without its own
+    /// `cross_adapter` verdict under that key. With it, the open goes on to the
+    /// pool, which refuses WARP as no NVIDIA adapter (`adapter_mismatch`). An
+    /// unmarked device reads no verdict at all.
+    #[test]
+    fn a_landed_frame_without_its_cell_s_verdict_reads_unproven() {
+        use crate::encode::gpu_cross::{self as verdict, Verdict};
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe {
+            set("ZERO_COPY", "1");
+            set("ZERO_COPY_DENY", "none");
+        }
+        /// The probe's list as it was, put back when the test ends.
+        struct Restore(Vec<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                install_proven(std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(PROVEN.read().unwrap_or_else(|e| e.into_inner()).clone());
+        install_proven(vec!["hevc_nvenc".into()]);
+        let landed = gates_device();
+        let digest = verdict::key_digest(&verdict::tests::key());
+        crate::capture::gpu_frame::mark_landed(&landed, &digest).expect("SetPrivateData on WARP");
+        let other_cell = verdict::tests::route_file(&[("h264_nvenc", Verdict::Proven)]);
+        let its_cell = verdict::tests::route_file(&[("hevc_nvenc", Verdict::Proven)]);
+        let on = |file: Option<verdict::CrossFile>, device: &ID3D11Device| {
+            verdict::with_file(file, || gate(Some(device), "hevc_nvenc", false))
+        };
+        assert_eq!(on(Some(other_cell), &landed), "unproven");
+        assert_eq!(on(None, &landed), "unproven", "no verdict on disk");
+        assert_eq!(on(Some(its_cell.clone()), &landed), "adapter_mismatch");
+        assert_eq!(
+            on(None, &gates_device()),
+            "adapter_mismatch",
+            "an unmarked device: the gpu phase's proof alone, as before"
+        );
+    }
+
+    /// A WARP device for the gates: WARP needs no adapter, and it refuses
+    /// VIDEO_SUPPORT, which no gate before the pool asks for.
+    fn gates_device() -> ID3D11Device {
+        let mut warp: Option<ID3D11Device> = None;
+        // SAFETY: valid out-params; WARP needs no adapter.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut warp),
+                None,
+                None,
+            )
+        }
+        .expect("a WARP device");
+        warp.expect("a WARP device")
+    }
+
+    /// The reason `plan` gives for `name` opened while the pump names
+    /// `named`, or `gpu`.
+    fn gate(named: Option<&ID3D11Device>, name: &str, chroma444: bool) -> &'static str {
+        match super::super::gpu_hint::opening_on(named.cloned(), || plan(name, chroma444, 64, 32)) {
+            Ok(_) => "gpu",
+            Err(refused) => refused.reason,
+        }
+    }
+
+    /// FR-132 P2, AC4's session half, the red-first pin. The default list ships
+    /// EMPTY, and with it and `zero_copy` unset every open goes as it goes with
+    /// the switch `off`, whatever device, cell, chroma or deny it meets: CPU
+    /// frames, refused at the first gate. Only the reason differs: `default_off`
+    /// ("not on by default yet"), never `switch_off` ("someone turned it off"),
+    /// which stays `off`'s alone.
+    #[test]
+    fn with_the_list_empty_an_unset_switch_opens_as_off_and_reads_default_off() {
+        use tunnel_core::env::test_env::{Saved, clear, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let warp = gates_device();
+        let names = [
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_qsv",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_nvenc",
+            "vp9_qsv",
+            "hevc_amf",
+            "libvpx-vp9-444-sw",
+        ];
+        for deny in [None, Some("hevc_qsv:gpu,av1_nvenc:gpu")] {
+            // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+            match deny {
+                Some(list) => unsafe { set("ZERO_COPY_DENY", list) },
+                None => unsafe { clear("ZERO_COPY_DENY") },
+            }
+            for named in [None, Some(&warp)] {
+                for name in names {
+                    for chroma444 in [false, true] {
+                        let case = format!(
+                            "{name} chroma444={chroma444} device={} deny={deny:?}",
+                            named.is_some()
+                        );
+                        // SAFETY: as above.
+                        unsafe { set("ZERO_COPY", "0") };
+                        assert_eq!(gate(named, name, chroma444), "switch_off", "off: {case}");
+                        // SAFETY: as above.
+                        unsafe { clear("ZERO_COPY") };
+                        assert_eq!(
+                            gate(named, name, chroma444),
+                            "default_off",
+                            "unset: CPU frames at off's gate, with a reason of their own: {case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-132 P2, AC4's session half with cells on the list: with the switch
+    /// unset, a listed cell meets every gate after the switch's exactly as it
+    /// does with the switch `on` (the device the pump named, the cell,
+    /// `zero_copy_deny`, the probe's proof), an unlisted one reads
+    /// `default_off`, and `off` refuses a listed cell too. Where an NVIDIA
+    /// adapter is, a listed cell the probe proved opens on GPU frames.
+    #[test]
+    fn with_a_list_an_unset_switch_opens_a_listed_cell_as_on_does() {
+        use tunnel_core::env::test_env::{Saved, clear, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let _child = Saved::cleared("CAPS_CHILD");
+        let warp = gates_device();
+        let listed = ["av1_qsv", "hevc_nvenc"];
+        let names = [
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_qsv",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_nvenc",
+            "vp9_qsv",
+            "hevc_amf",
+        ];
+        crate::capture::with_default_cells(&listed, || {
+            for deny in [
+                None,
+                Some("av1_qsv:gpu"),
+                Some("av1_qsv:gpu,hevc_nvenc:gpu"),
+            ] {
+                // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three.
+                match deny {
+                    Some(list) => unsafe { set("ZERO_COPY_DENY", list) },
+                    None => unsafe { clear("ZERO_COPY_DENY") },
+                }
+                for named in [None, Some(&warp)] {
+                    for name in names {
+                        for chroma444 in [false, true] {
+                            let case = format!(
+                                "{name} chroma444={chroma444} device={} deny={deny:?}",
+                                named.is_some()
+                            );
+                            // SAFETY: as above.
+                            unsafe { set("ZERO_COPY", "1") };
+                            let on = gate(named, name, chroma444);
+                            // SAFETY: as above.
+                            unsafe { set("ZERO_COPY", "0") };
+                            assert_eq!(gate(named, name, chroma444), "switch_off", "off: {case}");
+                            // SAFETY: as above.
+                            unsafe { clear("ZERO_COPY") };
+                            let unset = gate(named, name, chroma444);
+                            if listed.contains(&name) {
+                                assert_eq!(unset, on, "unset, listed, as on: {case}");
+                            } else {
+                                assert_eq!(unset, "default_off", "unset, unlisted: {case}");
+                            }
+                        }
+                    }
+                }
+            }
+            // The cells AC4 names, read out once each.
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY_DENY", "av1_qsv:gpu") };
+            assert_eq!(
+                gate(Some(&warp), "av1_qsv", false),
+                "denied",
+                "zero_copy_deny wins over the list"
+            );
+            // SAFETY: as above.
+            unsafe { clear("ZERO_COPY_DENY") };
+            assert_eq!(
+                gate(Some(&warp), "av1_qsv", false),
+                "unproven",
+                "the probe's proof binds a listed cell"
+            );
+            assert_eq!(gate(None, "av1_qsv", false), "cpu_frames");
+            assert_eq!(gate(Some(&warp), "hevc_qsv", false), "default_off");
+
+            // A listed, proven cell opens on GPU frames, on the device NVENC's
+            // forms are proven on. The test stands in for the probe child,
+            // whose open is the proof.
+            let Some(nvidia) = crate::capture::gpu_frame::device_on_vendor(0x10de) else {
+                eprintln!("no NVIDIA adapter here: the open itself is not tried");
+                return;
+            };
+            // SAFETY: as above.
+            unsafe { set("CAPS_CHILD", "1") };
+            assert_eq!(gate(Some(&nvidia), "hevc_nvenc", false), "gpu", "listed");
+            assert_eq!(
+                gate(Some(&nvidia), "h264_nvenc", false),
+                "default_off",
+                "unlisted"
+            );
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY", "1") };
+            assert_eq!(gate(Some(&nvidia), "h264_nvenc", false), "gpu", "on");
+        });
     }
 
     /// FR-118 P3 — the NVENC pool opens only on an NVIDIA device; elsewhere it

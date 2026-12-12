@@ -21,6 +21,9 @@
 //!   latest frame (or repeats the last one on a still screen — constant frame
 //!   rate), forces a keyframe every GOP when the encoder does not keep one
 //!   itself, and hands access units to the [`FragmentedWriter`].
+//! - **free space** (FR-85 P7) — asked every `disk_check_every` on a blocking
+//!   thread, never inside the loop, which reads the last answer: a check slower
+//!   than a tick, asked inside it, was a late tick.
 //!
 //! Stop is a `watch` of [`StopReason`]; every guard (disk, duration, encoder,
 //! capture) stops through the same path, so the finalize is the same code no
@@ -28,6 +31,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -69,6 +73,10 @@ pub struct RecordOptions {
     pub encoder_keeps_gop: bool,
     /// How long to wait for the first captured frame.
     pub first_frame_timeout: Duration,
+    /// FR-85 P7 — how often free space is checked while recording.
+    pub disk_check_every: Duration,
+    /// FR-85 P7 — what says how much room is left ([`FreeSpace`]).
+    pub free_space: FreeSpace,
 }
 
 impl RecordOptions {
@@ -85,6 +93,8 @@ impl RecordOptions {
             initiator,
             encoder_keeps_gop: false,
             first_frame_timeout: Duration::from_secs(10),
+            disk_check_every: Duration::from_secs(5),
+            free_space: FreeSpace::default(),
         }
     }
 
@@ -92,6 +102,66 @@ impl RecordOptions {
         self.staging_dir
             .clone()
             .unwrap_or_else(|| self.dest_dir.join(PARTIAL_DIR))
+    }
+}
+
+/// FR-85 P7 — what answers "how much room is left in this folder?". The real
+/// one is [`folder::available_space`]; a test hands in a slow one, to prove the
+/// paced loop never waits for it, or one that records what it was asked.
+/// #3355 — three readers ask it: the start gate and the continue gate about
+/// the staging folder, and the stop path's remux about the folder its copy goes
+/// to.
+#[derive(Clone)]
+pub struct FreeSpace(Arc<FreeSpaceFn>);
+
+type FreeSpaceFn = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
+impl FreeSpace {
+    pub fn new(f: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn of(&self, dir: &Path) -> Option<u64> {
+        (self.0)(dir)
+    }
+}
+
+impl Default for FreeSpace {
+    fn default() -> Self {
+        Self::new(folder::available_space)
+    }
+}
+
+impl std::fmt::Debug for FreeSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeSpace")
+    }
+}
+
+/// FR-85 P7 — asks `free_space` about `dir` every `every`, each time on a
+/// blocking thread, and raises `low` once the answer falls below `floor`. An
+/// answer of "can't tell" stops nothing, as the check inside the loop never did.
+async fn watch_free_space(
+    free_space: FreeSpace,
+    dir: PathBuf,
+    every: Duration,
+    floor: u64,
+    low: Arc<AtomicBool>,
+) {
+    let every = every.max(Duration::from_millis(10));
+    let mut due = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        due.tick().await;
+        let (free_space, dir) = (free_space.clone(), dir.clone());
+        let free = tokio::task::spawn_blocking(move || free_space.of(&dir))
+            .await
+            .ok()
+            .flatten();
+        if free.is_some_and(|free| free < floor) {
+            low.store(true, Ordering::Release);
+            return;
+        }
     }
 }
 
@@ -344,7 +414,7 @@ pub async fn run_with_audio(
             format!("{}: {e}", opts.dest_dir.display()),
         )
     })?;
-    if let Some(free) = folder::available_space(&staging)
+    if let Some(free) = opts.free_space.of(&staging)
         && free < opts.min_free_to_start
     {
         return Err(refuse(
@@ -557,7 +627,6 @@ pub async fn run_with_audio(
     let mut frames = 0u64;
     let mut encode_errors = 0u32;
     let mut last_progress = Instant::now();
-    let mut last_disk_check = Instant::now();
     let mut events_log: Vec<Event> = Vec::new();
     // FR-85 P1c — mixed audio waits here until the first video frame is
     // written: that frame's time is audio time zero (`audio_origin`, in
@@ -569,6 +638,17 @@ pub async fn run_with_audio(
         std::collections::VecDeque::new();
     #[cfg(feature = "audio")]
     let mut audio_origin: Option<u64> = None;
+    // FR-85 P7 — free space is asked off the loop, which only reads the last
+    // answer. Asked inside it, a full disk refresh on a Mac took longer than a
+    // tick and cost the recording one every 5 s.
+    let disk_low = Arc::new(AtomicBool::new(false));
+    let disk_watch = tokio::spawn(watch_free_space(
+        opts.free_space.clone(),
+        staging.clone(),
+        opts.disk_check_every,
+        opts.min_free_to_continue,
+        disk_low.clone(),
+    ));
 
     let reason = loop {
         tokio::select! {
@@ -704,15 +784,11 @@ pub async fn run_with_audio(
                 late_ticks,
             });
         }
-        if last_disk_check.elapsed() >= Duration::from_secs(5) {
-            last_disk_check = Instant::now();
-            if folder::available_space(&staging)
-                .is_some_and(|free| free < opts.min_free_to_continue)
-            {
-                break StopReason::DiskLow;
-            }
+        if disk_low.load(Ordering::Acquire) {
+            break StopReason::DiskLow;
         }
     };
+    disk_watch.abort();
 
     // ── finalize ────────────────────────────────────────────────────────────
     let _ = cap_stop_tx.send(true);
@@ -776,12 +852,21 @@ pub async fn run_with_audio(
         fragments = stats.fragments,
         "recording: stopped — finalizing"
     );
-    let finalized = tokio::task::block_in_place(|| finalize_into_place(&partial, &dest));
+    // #3355 — the copy's room is the recorder's own probe's answer, about the
+    // folder the copy goes to.
+    let finalized = tokio::task::block_in_place(|| {
+        finalize_into_place(&partial, &dest, |d| opts.free_space.of(d))
+    });
     let (path, fragmented, bytes, duration_ms) = match finalized {
         Ok(s) => (Some(dest.clone()), false, s.bytes, s.duration_ms),
         Err(e) => {
             // Keep what exists: a fragmented MP4 still plays nearly everywhere.
-            tracing::warn!(%e, "recording: the remux failed — keeping the fragmented file");
+            // The whole chain (#3355): `%e` printed only the outermost context,
+            // "remux failed", and never the cause under it.
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "recording: the remux failed — keeping the fragmented file"
+            );
             match std::fs::rename(&partial, &dest) {
                 Ok(()) => (
                     Some(dest.clone()),
@@ -959,12 +1044,18 @@ impl Drop for PartialLock {
     }
 }
 
-/// Remux `partial` to `dest` and remove the partial on success.
-fn finalize_into_place(partial: &Path, dest: &Path) -> Result<mp4::FinalizeSummary> {
+/// Remux `partial` to `dest` and remove the partial on success. `room` answers
+/// how many bytes the copy may take in `dest`'s folder
+/// ([`mp4::finalize_with_room`]).
+fn finalize_into_place(
+    partial: &Path,
+    dest: &Path,
+    room: impl Fn(&Path) -> Option<u64>,
+) -> Result<mp4::FinalizeSummary> {
     if dest.exists() {
         return Err(anyhow!("{} already exists", dest.display()));
     }
-    let s = mp4::finalize(partial, dest)?;
+    let s = mp4::finalize_with_room(partial, dest, room)?;
     let _ = std::fs::remove_file(partial);
     Ok(s)
 }
@@ -974,8 +1065,9 @@ fn finalize_into_place(partial: &Path, dest: &Path) -> Result<mp4::FinalizeSumma
 /// finished paths. Only a partial the file itself shows to be empty is removed
 /// ([`mp4::NothingRecoverable`]). One whose remux failed goes under its final
 /// name as it is, the stop path's rule, and stays for the next start only if
-/// that fails too. One whose [`PartialLock`] is held belongs to a live recorder
-/// and is left alone.
+/// that fails too. One whose final name is already taken is not touched: it
+/// stays in staging at this start and at every later one. One whose
+/// [`PartialLock`] is held belongs to a live recorder and is left alone.
 pub fn reconcile_partials(staging: &Path, dest_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(staging) else {
         return Vec::new();
@@ -1008,7 +1100,7 @@ pub fn reconcile_partials(staging: &Path, dest_dir: &Path) -> Vec<PathBuf> {
         if dest.exists() {
             continue;
         }
-        let s = match finalize_into_place(&p, &dest) {
+        let s = match finalize_into_place(&p, &dest, folder::available_space) {
             Ok(s) => s,
             Err(e) if e.is::<mp4::NothingRecoverable>() => {
                 tracing::warn!(%e, partial = %p.display(), "recording: an interrupted partial holds nothing recoverable — removing it");
@@ -1083,6 +1175,7 @@ mod tests {
             is_keyframe: key,
             duration_us: 0,
             qp: None,
+            discardable: false,
         }
     }
 

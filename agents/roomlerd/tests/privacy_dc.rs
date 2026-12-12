@@ -23,12 +23,16 @@ use roomlerd::host_mute::{HostMute, Speakers};
 use roomlerd::privacy::{self, CurtainHost, PrivacyCtx};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+
+mod dc_stage;
 
 /// One owner gate per process: one test at a time.
 static SERIAL: Mutex<()> = Mutex::const_new(());
@@ -153,6 +157,7 @@ async fn rig(attach: Attach, up_ok: bool) -> Result<Rig> {
 /// [`rig`] over a host endpoint that starts as `speakers` (P4; `None` = none).
 async fn rig_with(attach: Attach, up_ok: bool, speakers: Option<bool>) -> Result<Rig> {
     let (browser_pc, agent_pc) = mk_pc_pair().await?;
+    let stages = dc_stage::Stages::watch(&browser_pc, &agent_pc);
     let endpoint = Arc::new(Endpoint(StdMutex::new(speakers)));
     let session_id = ObjectId::new();
     let overlay = Arc::new(Overlay {
@@ -185,10 +190,9 @@ async fn rig_with(attach: Attach, up_ok: bool, speakers: Option<bool>) -> Result
             }
         })
     }));
-    exchange(&browser_pc, &agent_pc).await?;
-    let agent_dc = tokio::time::timeout(Duration::from_secs(30), agent_dc_rx)
-        .await
-        .map_err(|_| anyhow!("agent on_data_channel timed out"))??;
+    exchange(&browser_pc, &agent_pc, &stages).await?;
+    let agent_dc =
+        dc_stage::agent_channel(agent_dc_rx, &stages, &browser_dc, Duration::from_secs(30)).await?;
     let dir = tempfile::tempdir()?;
     let (outbound, reports) = mpsc::channel::<ClientMsg>(32);
     match attach {
@@ -223,9 +227,14 @@ async fn rig_with(attach: Attach, up_ok: bool, speakers: Option<bool>) -> Result
     if browser_dc.ready_state()
         != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
     {
-        tokio::time::timeout(Duration::from_secs(30), open_rx)
-            .await
-            .map_err(|_| anyhow!("privacy DC open timed out"))??;
+        match tokio::time::timeout(Duration::from_secs(30), open_rx).await {
+            Ok(opened) => opened?,
+            Err(_) => {
+                return Err(stages
+                    .timed_out("privacy DC open timed out", &browser_dc)
+                    .await);
+            }
+        }
     }
     Ok(Rig {
         dc: browser_dc,
@@ -412,8 +421,13 @@ async fn the_channel_going_away_takes_the_curtain_down() -> Result<()> {
 /// `set_remote_description`: `add_ice_candidate` refuses a candidate before
 /// it (`ErrNoRemoteDescription`), the refusal was ignored, and a run that
 /// lost every candidate both ways never connected — "agent on_data_channel
-/// timed out" after 30 s (Recorder tests, 2026-10-30).
-async fn exchange(browser_pc: &RTCPeerConnection, agent_pc: &RTCPeerConnection) -> Result<()> {
+/// timed out" after 30 s (Recorder tests, 2026-10-30). Each step goes on
+/// `stages`' timeline (#3078).
+async fn exchange(
+    browser_pc: &RTCPeerConnection,
+    agent_pc: &RTCPeerConnection,
+    stages: &dc_stage::Stages,
+) -> Result<()> {
     let offer = browser_pc.create_offer(None).await?;
     let mut gathered = browser_pc.gathering_complete_promise().await;
     browser_pc.set_local_description(offer).await?;
@@ -422,7 +436,9 @@ async fn exchange(browser_pc: &RTCPeerConnection, agent_pc: &RTCPeerConnection) 
         .local_description()
         .await
         .ok_or_else(|| anyhow!("no local offer"))?;
+    stages.gathered("offer", &offer);
     agent_pc.set_remote_description(offer).await?;
+    stages.mark("the agent has the offer");
     let answer = agent_pc.create_answer(None).await?;
     let mut gathered = agent_pc.gathering_complete_promise().await;
     agent_pc.set_local_description(answer).await?;
@@ -431,7 +447,9 @@ async fn exchange(browser_pc: &RTCPeerConnection, agent_pc: &RTCPeerConnection) 
         .local_description()
         .await
         .ok_or_else(|| anyhow!("no local answer"))?;
+    stages.gathered("answer", &answer);
     browser_pc.set_remote_description(answer).await?;
+    stages.mark("the browser has the answer");
     Ok(())
 }
 
@@ -439,7 +457,15 @@ async fn mk_pc_pair() -> Result<(Arc<RTCPeerConnection>, Arc<RTCPeerConnection>)
     let api = || -> Result<_> {
         let mut me = MediaEngine::default();
         me.register_default_codecs()?;
-        Ok(APIBuilder::new().with_media_engine(me).build())
+        // #4500: host candidates on loopback only, and no mDNS socket. Left
+        // at its defaults, a peer gathers on every address the host has
+        // (#4598).
+        let mut setting = SettingEngine::default();
+        confine_to_loopback(&mut setting);
+        Ok(APIBuilder::new()
+            .with_media_engine(me)
+            .with_setting_engine(setting)
+            .build())
     };
     let cfg = RTCConfiguration {
         ice_servers: vec![],

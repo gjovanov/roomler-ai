@@ -119,6 +119,11 @@ pub struct DerpConn {
     peer_pubkey: DerpPubKey,
     /// The node's shared WS write queue (cloned from the [`DerpMux`]).
     ws_out: mpsc::Sender<OutboundFrame>,
+    /// FR-148 D52 — the mux's count of frames `send_to` dropped on a full
+    /// shared queue. Every conn of the mux adds to the ONE counter (cloned
+    /// from the [`DerpMux`], as `ws_out` is): the queue is the WS's, so the
+    /// count is too, whichever peer's frame it refused.
+    dropped_full: Arc<std::sync::atomic::AtomicU64>,
     /// This peer's demuxed inbound payloads (the mux routes frames whose
     /// `src_pubkey == peer_pubkey` here).
     inbound: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
@@ -140,33 +145,30 @@ pub struct DerpConn {
     self_tx: mpsc::Sender<Vec<u8>>,
 }
 
-/// #32 — which of a peer's inbound routes a [`DerpConn`] owns.
+/// #32 — which of a peer's two inbound routes a [`DerpConn`] owns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RouteKind {
     /// The WG/carrier consumer ([`DerpMux::conn_for`]).
     Wg,
     /// R4's tunnel consumer ([`DerpMux::tunnel_conn_for`]).
     Tunnel,
-    /// FR-90 P2d-2c — one Hive replica stream, by its tag
-    /// ([`DerpMux::hive_conn_for`]).
-    Hive(HiveStreamTag),
 }
 
-/// FR-90 P2d-2c — the prefix of a Hive replica stream's payload on the DERP
-/// leg, ahead of its [`HiveStreamTag`] and the QUIC packet. Eight bytes, like
-/// the disco magic: WireGuard's header never opens on it, disco's magic is
-/// another, and a QUIC packet that does is a 2^-64 event.
+/// FR-137 S-B1 — the prefix FR-90's Hive replica streams put on a DERP
+/// payload: `[src || RMHIVE01 || 12-byte tag || QUIC packet]`. Eight bytes,
+/// like the disco magic: WireGuard's header never opens on it, disco's magic
+/// is another, and a QUIC packet that does is a 2^-64 event.
+///
+/// Hive is parked and no build sends one now, but a 0.4.199 peer still does,
+/// whatever carrier its WireGuard pair rides. [`DerpMux::deliver`] drops and
+/// counts such a frame FIRST: left to the tunnel/WG split below it, it would
+/// reach a tunnel's QUIC endpoint, boringtun, or `MuxEvent::Unrouted`, and
+/// `Unrouted` makes the overlay follow a healthy DIRECT pair onto the relay
+/// (`demote_follow`), with a hold-down that grows to 15 minutes.
+///
+/// ⚠️ Removable only once no deployed agent can send it: past the rollback
+/// reach of the last release that compiled Hive.
 pub const HIVE_MAGIC: &[u8; 8] = b"RMHIVE01";
-
-/// FR-90 P2d-2c — which Hive stream a payload belongs to: its grant's id, 12
-/// bytes. A peer pair carries any number of streams at once (two sessions,
-/// a renewal beside the grant it replaces), where the tunnel's route is one
-/// per peer.
-pub type HiveStreamTag = [u8; 12];
-
-/// The bytes a Hive frame carries ahead of its packet.
-const HIVE_HEADER_LEN: usize = HIVE_MAGIC.len() + std::mem::size_of::<HiveStreamTag>();
-
 /// #32 — a route must not outlive the conn that consumes it.
 ///
 /// The table was written and never cleaned: the vend methods insert, "last one
@@ -191,31 +193,17 @@ impl Drop for DerpConn {
         // silent drop into a guaranteed one. And the two slots are independent
         // consumers: a WG carrier going away must not take R4's tunnel route
         // with it.
-        match self.route {
-            RouteKind::Hive(tag) => {
-                if routes
-                    .hive
-                    .get(&tag)
-                    .is_some_and(|tx| tx.same_channel(&self.self_tx))
-                {
-                    routes.hive.remove(&tag);
-                }
-            }
-            RouteKind::Wg | RouteKind::Tunnel => {
-                let slot = if self.route == RouteKind::Wg {
-                    &mut routes.wg
-                } else {
-                    &mut routes.tunnel
-                };
-                if slot
-                    .as_ref()
-                    .is_some_and(|tx| tx.same_channel(&self.self_tx))
-                {
-                    *slot = None;
-                }
-            }
+        let slot = match self.route {
+            RouteKind::Wg => &mut routes.wg,
+            RouteKind::Tunnel => &mut routes.tunnel,
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|tx| tx.same_channel(&self.self_tx))
+        {
+            *slot = None;
         }
-        if routes.wg.is_none() && routes.tunnel.is_none() && routes.hive.is_empty() {
+        if routes.wg.is_none() && routes.tunnel.is_none() {
             peers.remove(&self.peer_pubkey);
         }
     }
@@ -235,9 +223,6 @@ type PeerTable = Arc<Mutex<HashMap<DerpPubKey, PeerRoutes>>>;
 struct PeerRoutes {
     wg: Option<mpsc::Sender<Vec<u8>>>,
     tunnel: Option<mpsc::Sender<Vec<u8>>>,
-    /// FR-90 P2d-2c — Hive replica streams to this peer, by tag; split from
-    /// the rest by [`HIVE_MAGIC`] before anything else is read.
-    hive: HashMap<HiveStreamTag, mpsc::Sender<Vec<u8>>>,
 }
 
 /// Which consumer an inbound DERP payload belongs to: WireGuard and disco to
@@ -309,18 +294,20 @@ impl RelayConn for DerpConn {
                 "derp ws down",
             ));
         }
-        let mut frame = Vec::with_capacity(32 + HIVE_HEADER_LEN + buf.len());
+        let mut frame = Vec::with_capacity(32 + buf.len());
         frame.extend_from_slice(&self.peer_pubkey);
-        if let RouteKind::Hive(tag) = &self.route {
-            frame.extend_from_slice(HIVE_MAGIC);
-            frame.extend_from_slice(tag);
-        }
         frame.extend_from_slice(buf);
         match self.ws_out.try_send((Instant::now(), frame)) {
             Ok(()) => Ok(buf.len()),
             // Backpressure: drop this datagram (loss-tolerant carrier). NOT an
             // error — a full transient queue must not latch the carrier dead.
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(buf.len()),
+            // FR-148 D52 — but counted: answering `Ok` kept this drop out of
+            // every count and line, so a read could not tell it from a loss
+            // below the overlay. The keepalive tick's drop line reports it.
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped_full.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
             // The WS write task is gone → the carrier IS dead. Return `Err` so
             // the `dead` latch fires and the sweep rebuilds.
             Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
@@ -350,6 +337,23 @@ impl RelayConn for DerpConn {
     }
 }
 
+/// FR-148 D52 — the carrier frames a [`DerpMux`] dropped, by where it dropped
+/// them, each a lifetime count that is never reset ([`DerpMux::drops`]). The
+/// `/derp` WS owner reports them on its keepalive tick, one line per socket
+/// when any moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DerpDrops {
+    /// FR-18 — outbound, shed by the WS writer for waiting past
+    /// [`queue_max_age`].
+    pub stale: u64,
+    /// Outbound, refused at enqueue: the shared queue was full.
+    pub full: u64,
+    /// Inbound, for a routed peer whose consumer's queue was full or closed.
+    pub backpressure: u64,
+    /// Inbound, for a peer this mux holds no route for.
+    pub unrouted: u64,
+}
+
 /// The per-node DERP demux + fan-out. Owns the shared outbound queue and the
 /// `src_pubkey → inbound` registry; vends a [`DerpConn`] per peer. ONE per node.
 ///
@@ -367,6 +371,10 @@ pub struct DerpMux {
     /// path distinguish a reconnect blip from a sustained WSS outage — the
     /// U1 healer must not clear force-DERP pins on a flap (Phase A1).
     down_since: Mutex<Option<Instant>>,
+    /// #2992 — the WS has registered at least once (`mark_up` ran). Read only
+    /// under the `down_since` lock, so [`Self::begin_connecting`] can never
+    /// mark a mux down that has already registered.
+    registered: AtomicBool,
     peers: PeerTable,
     /// #27/#28 — where this mux reports [`MuxEvent`]s to the runtime. `None`
     /// until the runtime arms it (tests, and the tunnel-only paths that never
@@ -383,10 +391,16 @@ pub struct DerpMux {
     /// the carrier shedding load correctly, which reads nothing like a drop
     /// caused by a full queue or a missing route.
     dropped_stale: Arc<std::sync::atomic::AtomicU64>,
-    /// FR-90 P2d-2c — Hive frames dropped: no stream by that tag (it ended
-    /// here first), a full queue, or a frame cut short. A counter of its own,
-    /// since none of these says anything about the carrier the overlay reads
-    /// `dropped_unrouted` for.
+    /// FR-148 D52 — OUTBOUND frames refused at enqueue because the shared
+    /// queue already held [`OUTBOUND_QUEUE`] frames. `send_to` answers `Ok`
+    /// for them (a full queue is backpressure and must not latch the carrier
+    /// dead), so before this count the drop left no trace. Handed to every
+    /// [`DerpConn`], which is where it is counted.
+    dropped_full: Arc<std::sync::atomic::AtomicU64>,
+    /// FR-137 S-B1 — frames that opened on [`HIVE_MAGIC`] (a 0.4.199 peer's
+    /// Hive replica stream), dropped before anything else read them. A
+    /// counter of its own, since none says anything about the carrier the
+    /// overlay reads `dropped_unrouted` for.
     dropped_hive: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -402,11 +416,13 @@ impl DerpMux {
             ws_out,
             alive: Arc::new(AtomicBool::new(true)),
             down_since: Mutex::new(None),
+            registered: AtomicBool::new(false),
             peers: Arc::new(Mutex::new(HashMap::new())),
             events_tx: Mutex::new(None),
             dropped_unrouted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dropped_backpressure: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dropped_stale: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dropped_full: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dropped_hive: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         (mux, ws_out_rx)
@@ -444,6 +460,18 @@ impl DerpMux {
     /// FR-18 — lifetime count of outbound frames shed for staleness.
     pub fn stale_drops(&self) -> u64 {
         self.dropped_stale.load(Ordering::Relaxed)
+    }
+
+    /// FR-148 D52 — every carrier frame this mux dropped, by cause, each
+    /// cumulative for its lifetime: what the `/derp` WS owner's keepalive
+    /// tick reports.
+    pub fn drops(&self) -> DerpDrops {
+        DerpDrops {
+            stale: self.dropped_stale.load(Ordering::Relaxed),
+            full: self.dropped_full.load(Ordering::Relaxed),
+            backpressure: self.dropped_backpressure.load(Ordering::Relaxed),
+            unrouted: self.dropped_unrouted.load(Ordering::Relaxed),
+        }
     }
 
     /// The first frame to send on a fresh `/derp` WS: this node's own pubkey
@@ -484,27 +512,7 @@ impl DerpMux {
         self.build_conn(peer_pubkey, in_rx, RouteKind::Tunnel, in_tx)
     }
 
-    /// FR-90 P2d-2c — vend a [`DerpConn`] for one Hive replica stream toward
-    /// `peer_pubkey`, tagged `tag` (its grant's id), on this mux's established
-    /// `/derp` WS. Its payloads travel as `[HIVE_MAGIC || tag || packet]`, and
-    /// [`Self::deliver`] routes them by `(src, tag)` before anything else, so
-    /// any number of streams share a pair, and none of them touches the
-    /// peer's WG or tunnel route. ⚠️ Not [`Self::tunnel_conn_for`]: that
-    /// route is one per peer, last one wins, so a stream on it would take a
-    /// `quic-derp-v1` tunnel's route between the same two devices.
-    pub fn hive_conn_for(&self, peer_pubkey: DerpPubKey, tag: HiveStreamTag) -> DerpConn {
-        let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
-        self.peers
-            .lock()
-            .unwrap()
-            .entry(peer_pubkey)
-            .or_default()
-            .hive
-            .insert(tag, in_tx.clone());
-        self.build_conn(peer_pubkey, in_rx, RouteKind::Hive(tag), in_tx)
-    }
-
-    /// FR-90 P2d-2c — Hive frames this mux dropped, cumulative.
+    /// FR-137 S-B1 — [`HIVE_MAGIC`] frames this mux dropped, cumulative.
     pub fn hive_drops(&self) -> u64 {
         self.dropped_hive.load(Ordering::Relaxed)
     }
@@ -519,6 +527,7 @@ impl DerpMux {
         DerpConn {
             peer_pubkey,
             ws_out: self.ws_out.clone(),
+            dropped_full: Arc::clone(&self.dropped_full),
             inbound: AsyncMutex::new(in_rx),
             alive: Arc::clone(&self.alive),
             synth_local: synth_addr(&self.self_pubkey),
@@ -563,25 +572,13 @@ impl DerpMux {
         let mut src = [0u8; 32];
         src.copy_from_slice(&frame[..32]);
         let payload = &frame[32..];
-        // FR-90 P2d-2c — a Hive stream's frame goes to the route its tag
-        // names, and nowhere else. A miss is counted, never `Unrouted`: that
-        // event means a WG peer to follow onto DERP, and a Hive stream that
-        // ended here first is nothing of the kind.
-        if let Some(rest) = payload.strip_prefix(HIVE_MAGIC.as_slice()) {
-            let tag: Option<HiveStreamTag> = rest
-                .get(..std::mem::size_of::<HiveStreamTag>())
-                .and_then(|t| t.try_into().ok());
-            let tx = tag.and_then(|tag| {
-                let peers = self.peers.lock().unwrap();
-                peers.get(&src).and_then(|r| r.hive.get(&tag).cloned())
-            });
-            let delivered = tx.is_some_and(|tx| {
-                tx.try_send(rest[std::mem::size_of::<HiveStreamTag>()..].to_vec())
-                    .is_ok()
-            });
-            if !delivered {
-                self.dropped_hive.fetch_add(1, Ordering::Relaxed);
-            }
+        // FR-137 S-B1 — a 0.4.199 peer's Hive replica frame, FIRST and before
+        // the tunnel/WG split: dropped and counted, never handed to a tunnel
+        // consumer or boringtun, and never `Unrouted` — that event means a WG
+        // peer to follow onto DERP, and would pin a healthy direct pair to the
+        // relay ([`HIVE_MAGIC`]).
+        if payload.starts_with(HIVE_MAGIC.as_slice()) {
+            self.dropped_hive.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // R4 split: a non-WG/non-disco payload goes to the peer's TUNNEL
@@ -659,10 +656,52 @@ impl DerpMux {
     /// a level-triggered emit would fire a spurious walk at startup; `swap`
     /// makes the edge the condition rather than a comment.
     pub fn mark_up(&self) {
-        let was_down = !self.alive.swap(true, Ordering::Relaxed);
-        *self.down_since.lock().unwrap() = None;
+        // #2992 — under the `down_since` lock, which `begin_connecting` takes
+        // too: either it ran first and this is the down→up edge it set up, or
+        // this ran first and `registered` makes it a no-op.
+        let was_down = {
+            let mut since = self.down_since.lock().unwrap();
+            self.registered.store(true, Ordering::Relaxed);
+            *since = None;
+            !self.alive.swap(true, Ordering::Relaxed)
+        };
         if was_down {
             self.emit(MuxEvent::Recovered);
+        }
+    }
+
+    /// #2992 — a mux opened ON DEMAND, for a DERP verdict, is not up until its
+    /// WS registers: read it as down from the open.
+    ///
+    /// [`Self::new`] starts a mux alive, and the WS owner marks it down only
+    /// once a socket it had closes, never when a connect fails. That suits the
+    /// startup mux, whose floors are built at birth and queue until the WS
+    /// comes up, and it leaves a mux whose WS never connects reading alive
+    /// forever. A verdict must instead wait for the WS (`is_alive` gates every
+    /// DERP build), wake when it registers (the first `mark_up` is then a
+    /// down→up edge and emits [`MuxEvent::Recovered`]), and report a WS that
+    /// never comes (`down_for` counts from the open, which is what the
+    /// `derp_mux_failed` evidence reads).
+    ///
+    /// A no-op once the WS has registered, so it can never mark down a mux
+    /// that is already up, whichever of the two calls runs first.
+    pub fn begin_connecting(&self) {
+        let mut since = self.down_since.lock().unwrap();
+        if self.registered.load(Ordering::Relaxed) {
+            return;
+        }
+        self.alive.store(false, Ordering::Relaxed);
+        if since.is_none() {
+            *since = Some(Instant::now());
+        }
+    }
+
+    /// Test seam: move the current outage's start `by` into the past, so a
+    /// bound on `down_for` can be crossed without waiting it out.
+    #[cfg(test)]
+    pub(crate) fn backdate_down_since(&self, by: Duration) {
+        if let Some(t) = self.down_since.lock().unwrap().as_mut() {
+            *t -= by;
         }
     }
 
@@ -706,7 +745,7 @@ mod tests {
         let carrier: Arc<DerpConn> = Arc::new(mux.conn_for(pk(0x02)));
         let survivor = Arc::clone(&carrier);
 
-        // A WG frame (first byte 1..=4 ⇒ the WG/disco consumer).
+        // A WG frame (its whole header [1, 0, 0, 0] ⇒ the WG/disco consumer).
         let mut frame = pk(0x02).to_vec();
         frame.extend_from_slice(&[1, 0, 0, 0]);
         mux.deliver(&frame);
@@ -787,9 +826,9 @@ mod tests {
         assert_eq!(DISCO_MAGIC, crate::overlay::disco::MAGIC);
     }
 
-    /// R4 — per-frame demux: WG (first byte 1..=4) and disco (8-byte magic)
-    /// reach the WG consumer; QUIC-shaped payloads (short header 0x40+, long
-    /// header 0xC0+) reach the TUNNEL consumer when registered. A QUIC short
+    /// R4 — per-frame demux: WG (its whole 4-byte header, `[1..=4, 0, 0, 0]`,
+    /// #2002) and disco (8-byte magic) reach the WG consumer; every other
+    /// payload, QUIC, reaches the TUNNEL consumer when registered. A QUIC short
     /// header may start with 0x52 ('R'), so the disco test is the full magic.
     #[tokio::test]
     async fn deliver_splits_wg_disco_and_tunnel_per_frame() {
@@ -863,25 +902,6 @@ mod tests {
         assert!(payload_is_wg_or_disco(&disco), "disco");
     }
 
-    /// FR-90 P2d-2c — a Hive stream's payload, as it travels: the magic, its
-    /// tag, then the packet.
-    fn hive(tag: &HiveStreamTag, packet: &[u8]) -> Vec<u8> {
-        let mut v = HIVE_MAGIC.to_vec();
-        v.extend_from_slice(tag);
-        v.extend_from_slice(packet);
-        v
-    }
-
-    /// The next payload `conn` receives, within 2 s.
-    async fn next(conn: &DerpConn) -> Vec<u8> {
-        let mut buf = [0u8; 256];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), conn.recv_from(&mut buf))
-            .await
-            .expect("a payload within 2 s")
-            .unwrap();
-        buf[..n].to_vec()
-    }
-
     /// Whether `conn` receives anything within 100 ms.
     async fn hears_anything(conn: &DerpConn) -> bool {
         let mut buf = [0u8; 256];
@@ -890,103 +910,45 @@ mod tests {
             .is_ok()
     }
 
-    /// FR-90 P2d-2c — a Hive conn frames each payload as
-    /// `[peer || HIVE_MAGIC || tag || packet]`.
+    /// FR-137 S-B1 — a 0.4.199 peer's Hive replica frame
+    /// (`[RMHIVE01 || tag || QUIC]`), with Hive parked: dropped and counted
+    /// first, whatever routes the peer holds. It reaches neither the WG nor
+    /// the tunnel consumer, and it reports no `Unrouted`, which would send
+    /// the overlay after a healthy DIRECT pair (a peer on a direct carrier
+    /// holds no DERP route at all). The plain frame after it, from that same
+    /// route-less peer, is the positive control: it does report `Unrouted`.
     #[tokio::test]
-    async fn a_hive_conn_frames_its_magic_and_its_tag() {
-        let (mux, mut out_rx) = DerpMux::new(pk(0x01));
-        let h = mux.hive_conn_for(pk(0x02), [9; 12]);
-        h.send_to(&[0x41, 1, 2], h.synth_peer()).await.unwrap();
-        let (_, f) = out_rx.recv().await.unwrap();
-        let mut want = pk(0x02).to_vec();
-        want.extend_from_slice(&hive(&[9; 12], &[0x41, 1, 2]));
-        assert_eq!(f, want);
-    }
-
-    /// FR-90 P2d-2c — Hive streams to one peer carry by their tags, each its
-    /// own packets with the header stripped; neither the WG nor the tunnel
-    /// consumer sees a Hive frame, nor a Hive route the tunnel's; a frame for a
-    /// tag nobody holds, or cut short, is dropped and counted, and reports no
-    /// `Unrouted` (that event sends the overlay after a WG peer).
-    #[tokio::test]
-    async fn hive_streams_to_one_peer_carry_by_tag_and_apart() {
+    async fn a_parked_hive_frame_is_dropped_and_never_unrouted() {
         let (mux, _out_rx) = DerpMux::new(pk(0x01));
         let (ev_tx, mut ev_rx) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
         mux.set_event_sink(ev_tx);
-        let peer = pk(0x02);
-        let wg_conn = mux.conn_for(peer);
-        let tun_conn = mux.tunnel_conn_for(peer);
-        let (t1, t2) = ([1u8; 12], [2u8; 12]);
-        let h1 = mux.hive_conn_for(peer, t1);
-        let h2 = mux.hive_conn_for(peer, t2);
         let quic = [0xC3u8, 0, 0, 0, 1];
+        let mut hive = HIVE_MAGIC.to_vec();
+        hive.extend_from_slice(&[9; 12]);
+        hive.extend_from_slice(&quic);
 
-        mux.deliver(&frame(peer, &hive(&t2, &quic)));
-        mux.deliver(&frame(peer, &hive(&t1, &[0x41, 7, 7])));
-        mux.deliver(&frame(peer, &quic));
-        mux.deliver(&frame(peer, &hive(&[3; 12], &quic)));
-        mux.deliver(&frame(peer, HIVE_MAGIC));
-
-        assert_eq!(
-            next(&h1).await,
-            [0x41, 7, 7],
-            "t1's packet, header stripped"
-        );
-        assert_eq!(next(&h2).await, quic, "t2's");
-        assert_eq!(next(&tun_conn).await, quic, "the tunnel's own packet");
-        assert!(!hears_anything(&tun_conn).await, "and no Hive frame");
+        // A peer holding both of its routes.
+        let routed = pk(0x02);
+        let wg_conn = mux.conn_for(routed);
+        let tun_conn = mux.tunnel_conn_for(routed);
+        mux.deliver(&frame(routed, &hive));
+        mux.deliver(&frame(routed, HIVE_MAGIC));
         assert!(!hears_anything(&wg_conn).await, "the WG consumer sees none");
-        assert!(!hears_anything(&h1).await && !hears_anything(&h2).await);
-        assert_eq!(
-            mux.hive_drops(),
-            2,
-            "a tag nobody holds, and a frame cut short"
-        );
-        assert!(ev_rx.try_recv().is_err(), "no Unrouted for a Hive miss");
-    }
+        assert!(!hears_anything(&tun_conn).await, "nor the tunnel's");
 
-    /// FR-90 P2d-2c — a dropped Hive conn retires its own tag's route only: a
-    /// newer conn for the same tag, the peer's other streams and its tunnel
-    /// route stay, and the peer's entry goes with its last route.
-    #[tokio::test]
-    async fn a_hive_route_retires_alone() {
-        let (mux, _out_rx) = DerpMux::new(pk(0x01));
-        let peer = pk(0x02);
-        let tun_conn = mux.tunnel_conn_for(peer);
-        let old = mux.hive_conn_for(peer, [1; 12]);
-        let renewed = mux.hive_conn_for(peer, [1; 12]);
-        let other = mux.hive_conn_for(peer, [2; 12]);
-        drop(old);
-        mux.deliver(&frame(peer, &hive(&[1; 12], &[0x41])));
-        assert_eq!(next(&renewed).await, [0x41], "the newer conn for the tag");
-        drop(renewed);
-        mux.deliver(&frame(peer, &hive(&[1; 12], &[0x42])));
-        mux.deliver(&frame(peer, &hive(&[2; 12], &[0x43])));
-        mux.deliver(&frame(peer, &[0xC3, 1]));
-        assert_eq!(mux.hive_drops(), 1, "the retired tag");
-        assert_eq!(next(&other).await, [0x43], "the other stream");
-        assert_eq!(next(&tun_conn).await, [0xC3, 1], "the tunnel route");
-        drop(other);
-        assert!(
-            mux.peers.lock().unwrap().contains_key(&peer),
-            "the tunnel's still"
-        );
-        drop(tun_conn);
-        assert!(
-            !mux.peers.lock().unwrap().contains_key(&peer),
-            "the peer's entry goes with its last route"
-        );
+        // A peer on a direct carrier: no DERP route of any kind.
+        let direct = pk(0x03);
+        mux.deliver(&frame(direct, &hive));
+        assert_eq!(mux.hive_drops(), 3, "every Hive frame counted, once");
+        assert!(ev_rx.try_recv().is_err(), "no Unrouted for a Hive frame");
 
-        // A peer with Hive routes only: one going leaves the other's.
-        let first = mux.hive_conn_for(peer, [4; 12]);
-        let last = mux.hive_conn_for(peer, [5; 12]);
-        drop(first);
-        mux.deliver(&frame(peer, &hive(&[5; 12], &[0x44])));
-        assert_eq!(
-            next(&last).await,
-            [0x44],
-            "a peer's last Hive route outlives the other"
+        // The positive control: that peer's plain frame IS reported.
+        mux.deliver(&frame(direct, &quic));
+        assert!(
+            matches!(ev_rx.try_recv(), Ok(MuxEvent::Unrouted(src)) if src == direct),
+            "a route-less peer's own frame reports Unrouted"
         );
+        assert_eq!(mux.hive_drops(), 3, "and is no Hive frame");
     }
 
     /// R4 — with NO tunnel consumer registered the mux behaves exactly as
@@ -1107,6 +1069,47 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// #2992 — a mux opened on demand reads DOWN until its WS registers: no
+    /// DERP build rides it, the outage clock runs from the open (which the
+    /// `derp_mux_failed` evidence reads), and the first registration is a
+    /// down→up edge, so it wakes the runtime's walk. Once the WS has
+    /// registered, `begin_connecting` changes nothing, so a mux whose WS beat
+    /// it can never be left reading down.
+    #[tokio::test]
+    async fn an_on_demand_mux_is_down_until_its_first_registration() {
+        let (mux, _out_rx) = DerpMux::new(pk(0x02));
+        let (tx, mut rx) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
+        mux.set_event_sink(tx);
+
+        mux.begin_connecting();
+        assert!(!mux.is_alive(), "no DERP build may ride an unregistered WS");
+        assert!(
+            mux.down_for().is_some(),
+            "the outage clock runs from the open"
+        );
+        mux.backdate_down_since(Duration::from_secs(61));
+        assert!(mux.down_for().is_some_and(|d| d >= Duration::from_secs(60)));
+
+        mux.mark_up();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(MuxEvent::Recovered),
+            "the first registration wakes the walk"
+        );
+        assert!(mux.is_alive());
+        assert_eq!(mux.down_for(), None);
+
+        // The WS registered first: a late `begin_connecting` is a no-op.
+        let (up, _out_rx2) = DerpMux::new(pk(0x03));
+        up.mark_up();
+        up.begin_connecting();
+        assert!(
+            up.is_alive(),
+            "a registered mux must never be marked down by the opener"
+        );
+        assert_eq!(up.down_for(), None);
+    }
+
     /// #27/#32 — a peer whose DERP carrier was replaced by a better tier must
     /// report, or exactly the peers that once used DERP stay silently dark.
     ///
@@ -1196,6 +1199,94 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    /// FR-148 D52 — a full outbound queue drops the frame and still answers
+    /// `Ok` (backpressure must not latch the carrier dead), and the drop is
+    /// COUNTED: `full` moves by exactly the frames refused, whichever conn of
+    /// the mux sent them, and no other count moves.
+    #[tokio::test]
+    async fn a_full_outbound_queue_counts_each_refused_frame_and_still_answers_ok() {
+        let (mux, _out_rx) = DerpMux::new(pk(0x01));
+        let a = mux.conn_for(pk(0x02));
+        let b = mux.conn_for(pk(0x03));
+        let dst: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for _ in 0..OUTBOUND_QUEUE {
+            a.send_to(&[1, 2, 3], dst).await.unwrap();
+        }
+        assert_eq!(
+            mux.drops(),
+            DerpDrops::default(),
+            "a queue filled to its bound has refused nothing"
+        );
+        for k in 0..5 {
+            let conn = if k % 2 == 0 { &a } else { &b };
+            let sent = conn.send_to(&[1, 2, 3], dst).await;
+            assert_eq!(
+                sent.ok(),
+                Some(3),
+                "a full queue is backpressure, not a dead carrier"
+            );
+        }
+        assert_eq!(
+            mux.drops(),
+            DerpDrops {
+                full: 5,
+                ..DerpDrops::default()
+            },
+            "dropped_full moves by exactly the frames refused, from every conn of the mux"
+        );
+    }
+
+    /// FR-148 D52 — a CLOSED outbound queue (the WS writer is gone) is a dead
+    /// carrier: `send_to` answers `Err` so the `dead` latch fires, and the
+    /// frame is not counted as a full-queue drop, even though the queue was
+    /// full when it closed.
+    #[tokio::test]
+    async fn a_closed_outbound_queue_is_an_error_and_not_counted_as_full() {
+        let (mux, out_rx) = DerpMux::new(pk(0x01));
+        let conn = mux.conn_for(pk(0x02));
+        let dst: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for _ in 0..OUTBOUND_QUEUE {
+            conn.send_to(&[1], dst).await.unwrap();
+        }
+        drop(out_rx);
+        let err = conn.send_to(&[1], dst).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(mux.drops().full, 0, "a closed queue is not a full one");
+    }
+
+    /// FR-148 D52 — `drops` reads each cause from its own counter: the
+    /// writer's stale shed, and `deliver`'s unrouted and backpressure drops.
+    /// The #27 and FR-18 accessors still read what they did.
+    #[tokio::test]
+    async fn drops_reads_each_cause_from_its_own_counter() {
+        let (mux, _out_rx) = DerpMux::new(pk(0x01));
+        mux.note_stale_drop();
+        let wg = |src: u8| {
+            let mut frame = pk(src).to_vec();
+            frame.extend_from_slice(&[1, 0, 0, 0]);
+            frame
+        };
+        // Two WG frames from a peer this mux holds no route for.
+        mux.deliver(&wg(0x03));
+        mux.deliver(&wg(0x03));
+        // A routed peer whose consumer never drains: three past its bound.
+        let _conn = mux.conn_for(pk(0x02));
+        for _ in 0..INBOUND_QUEUE + 3 {
+            mux.deliver(&wg(0x02));
+        }
+        assert_eq!(
+            mux.drops(),
+            DerpDrops {
+                stale: 1,
+                full: 0,
+                backpressure: 3,
+                unrouted: 2,
+            }
+        );
+        assert_eq!(mux.drop_counts(), (2, 3), "#27's (unrouted, backpressure)");
+        assert_eq!(mux.stale_drops(), 1, "FR-18's shed count");
     }
 
     #[tokio::test]

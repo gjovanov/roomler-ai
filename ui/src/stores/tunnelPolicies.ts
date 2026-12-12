@@ -3,10 +3,31 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
+import { useTenantStore } from '@/stores/tenant'
+import { fetchAllPages } from '@/utils/allPages'
+import { canManageTunnelPolicies } from '@/utils/permissions'
 
-// Snake-case + adjacently-tagged enums match the Rust wire shape —
-// see `crates/api/src/routes/tunnel.rs::TunnelPolicyResponse` and
-// `crates/remote_control/src/models.rs`.
+/**
+ * Every tunnel-policy route is `MANAGE_AGENTS` on the server, the reads too.
+ * Gated here, in the store, so no caller can forget it (permissions.md §5).
+ * It awaits the membership: AppLayout's `/member/me` may still be in flight
+ * while the page mounts, and a synchronous read of the mask would be a
+ * coin-flip.
+ */
+async function mayManageTunnelPolicies(tenantId: string): Promise<boolean> {
+  const tenants = useTenantStore()
+  await tenants.ensureMyMembership(tenantId)
+  return canManageTunnelPolicies(tenants.myPermissions, tenants.isOwner)
+}
+
+/** FR-82 — a 403 is an answer, "you may not", never a failed session. */
+function isRefusal(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { status?: unknown }).status === 403
+}
+
+// The answer's shape (`TunnelPolicyResponse` and `PolicySubjectView` in
+// `crates/modules/network/src/routes/tunnel.rs`): snake_case `kind` tags, every
+// id its 24-hex string (#3636), which a save sends back as it is.
 
 export interface ExactHost {
   kind: 'exact'
@@ -124,22 +145,63 @@ export const useTunnelPolicyStore = defineStore('tunnelPolicies', () => {
   const total = ref(0)
   const loading = ref(false)
   const error = ref<string | null>(null)
+  /** The caller may not manage this org's tunnel policies: the mask lacks
+   *  `MANAGE_AGENTS` (and nothing was sent), or the server answered 403. The
+   *  page explains that instead of drawing an editor whose every save fails. */
+  const refused = ref(false)
+  /** The list stopped at the page cap (`MAX_PAGES` in utils/allPages.ts)
+   *  while the server holds more policies: the tab says how many it shows. */
+  const truncated = ref(false)
+  /** #4248 — which org `policies` describes: the org of the latest fetch,
+   *  answered or not. A fetch for another org drops the rows first, so one
+   *  org's policies never show under another org's page, and a save or a
+   *  delete answered for another org leaves this org's list as it is. */
+  const policiesTenantId = ref<string | null>(null)
+  // Only the latest fetch writes, the refusal included: the answer for an org
+  // asked before it (the page moved on to another org) is dropped.
+  let seq = 0
+  /** A save or a delete answered for `tenantId` touches the list only when the
+   *  list is not another org's. */
+  const listIsOf = (tenantId: string) =>
+    policiesTenantId.value === null || policiesTenantId.value === tenantId
 
   async function fetchPolicies(tenantId: string) {
+    const mySeq = ++seq
+    if (policiesTenantId.value !== null && policiesTenantId.value !== tenantId) {
+      policies.value = []
+      total.value = 0
+    }
+    policiesTenantId.value = tenantId
     loading.value = true
     error.value = null
+    refused.value = false
+    truncated.value = false
     try {
-      const resp = await api.get<TunnelPolicyListResponse>(
+      const may = await mayManageTunnelPolicies(tenantId)
+      if (mySeq !== seq) return
+      if (!may) {
+        refused.value = true
+        policies.value = []
+        total.value = 0
+        return
+      }
+      // Every page, not the route's first 25 (#4188). A failed page lands in
+      // the catch below like the one request did, refusal included.
+      const all = await fetchAllPages<TunnelPolicy, TunnelPolicyListResponse>(
         `/tenant/${tenantId}/tunnel-policy`,
       )
-      policies.value = resp.items
-      total.value = resp.total
+      if (mySeq !== seq) return
+      policies.value = all.items
+      total.value = all.last.total
+      truncated.value = all.truncated
     } catch (e) {
-      error.value = (e as Error).message
+      if (mySeq !== seq) return
+      if (isRefusal(e)) refused.value = true
+      else error.value = (e as Error).message
       policies.value = []
       total.value = 0
     } finally {
-      loading.value = false
+      if (mySeq === seq) loading.value = false
     }
   }
 
@@ -151,8 +213,10 @@ export const useTunnelPolicyStore = defineStore('tunnelPolicies', () => {
       `/tenant/${tenantId}/tunnel-policy`,
       body,
     )
-    policies.value = [created, ...policies.value]
-    total.value += 1
+    if (listIsOf(tenantId)) {
+      policies.value = [created, ...policies.value]
+      total.value += 1
+    }
     return created
   }
 
@@ -166,12 +230,13 @@ export const useTunnelPolicyStore = defineStore('tunnelPolicies', () => {
       body,
     )
     const idx = policies.value.findIndex((p) => p.id === policyId)
-    if (idx >= 0) policies.value[idx] = updated
+    if (listIsOf(tenantId) && idx >= 0) policies.value[idx] = updated
     return updated
   }
 
   async function deletePolicy(tenantId: string, policyId: string): Promise<void> {
     await api.delete(`/tenant/${tenantId}/tunnel-policy/${policyId}`)
+    if (!listIsOf(tenantId)) return
     policies.value = policies.value.filter((p) => p.id !== policyId)
     total.value = Math.max(0, total.value - 1)
   }
@@ -181,6 +246,9 @@ export const useTunnelPolicyStore = defineStore('tunnelPolicies', () => {
     total,
     loading,
     error,
+    refused,
+    truncated,
+    policiesTenantId,
     fetchPolicies,
     createPolicy,
     updatePolicy,

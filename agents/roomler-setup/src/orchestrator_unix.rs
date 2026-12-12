@@ -38,6 +38,16 @@
 //! 5. `--user-steps --role daemon` (`--system` answers "no user half"), as
 //!    the person: the systemd user unit, the LaunchAgent kickstart.
 //!
+//! **A one-row Mac** (FR-141 P2, [`Layout::OneRow`]; FR-43) takes steps 1-3
+//! alone. The preflight reads the one-row form again
+//! ([`crate::one_row_form::read_here`]) and makes the person's folders as the
+//! person (D5-A, [`ud::make_person_folders`]), both before the token is spent.
+//! Step 2 enrolls ROOT's config with the one token, under the device's own
+//! name and with the two one-row switches; step 3 places it with
+//! `--one-row` before the one package run, whose guard starts root's service.
+//! There is no person's enrollment and no user half: the root service starts
+//! the screen worker, and nothing here starts a LaunchAgent beside it (#4092).
+//!
 //! **Secrets.** The tokens stay in this process: never in argv, never in a
 //! URL, never in a line. The root-owned config file holds the agent JWT and
 //! the WireGuard key; it is shredded the moment the privileged half has
@@ -57,14 +67,18 @@ use std::ffi::OsString;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use roomler_ai_remote_control::setup_diagnostics::{ErrorCode, Step};
+use anyhow::Context as _;
+use roomler_ai_remote_control::setup_diagnostics::ErrorCode;
 use tauri::ipc::Channel;
 use wizard_shared::progress::{ProgressEvent, replay_log};
 
 use crate::commands::{DoneReport, RootHalfReport};
-use crate::diagnostics::{Diagnostics, cancel_requested, enroll_error_code, failed};
+use crate::diagnostics::{Diagnostics, cancel_requested, enroll_error_code};
+use crate::failure::{Failure, Said};
 use crate::orchestrator_agent::AdvancedOptions;
-use crate::role::{HostOs, Role, Scope, scope_for};
+use crate::pairing::InstallTokens;
+use crate::role::{HostOs, Layout, Role, Scope, scope_for};
+use crate::steps::{OrFail, StepId, Steps};
 use crate::unix_daemon::{self as ud, Half, HalfOutcome, KeptEnrollment, Scratch, Tool};
 
 /// The `EnrollOk` kind of the macOS root half's enrollment: a device of its
@@ -74,54 +88,42 @@ pub const ROOT_HALF_PRINCIPAL_KIND: &str = "agent_root_half";
 /// Drive a full daemon install on Linux or macOS. Streams ProgressEvent
 /// over the channel; mirrors every emit into the replay log.
 ///
-/// `root_token` (FR-129 B2): the macOS root half's own enrollment token —
-/// the pairing's second, or the second one pasted — when this install adds
-/// the root half beside the person's; `None` otherwise.
+/// `tokens` hold the install's [`Layout`]: one device's token, or on a Mac
+/// the root half's beside the person's (FR-129 B2: the pairing's second, or
+/// the second one pasted), or a one-row Mac's one token, root's (FR-141 P2).
 pub async fn run_install(
     role: Role,
     server: String,
-    token: String,
-    root_token: Option<String>,
+    tokens: InstallTokens,
     device_name: String,
     advanced: AdvancedOptions,
     on_event: Channel<ProgressEvent>,
-) -> Result<DoneReport, String> {
+) -> Result<DoneReport, Failure> {
     crate::INSTALL_IN_PROGRESS.store(true, Ordering::SeqCst);
     crate::CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     crate::ACTIVE_MSI_PID.store(0, Ordering::SeqCst);
     replay_log().reset();
 
-    let diag = Diagnostics::global();
-    diag.server_known(&crate::orchestrator_agent::diagnostics_server(&server));
-    diag.pipeline_started();
+    Diagnostics::global().server_known(&crate::orchestrator_agent::diagnostics_server(&server));
+    // #3590: the steps every run takes; the enrolls get their rows when they
+    // begin. A one-row Mac has no user half (FR-141 P2).
+    let plan: &[StepId] = if tokens.layout() == Layout::OneRow {
+        &[StepId::Preflight, StepId::Package]
+    } else {
+        &[StepId::Preflight, StepId::Package, StepId::UserSteps]
+    };
+    Steps::global().started(plan, Some(crate::steps::to_page(&on_event)));
 
-    let outcome = run_install_inner(
-        role,
-        server,
-        token,
-        root_token,
-        device_name,
-        advanced,
-        &on_event,
-    )
-    .await;
+    let outcome = run_install_inner(role, server, tokens, device_name, advanced, &on_event).await;
 
     crate::INSTALL_IN_PROGRESS.store(false, Ordering::SeqCst);
 
-    match outcome {
-        Ok(r) => Ok(r),
-        Err(e) => {
-            diag.abandon(ErrorCode::Other, cancel_requested());
-            emit(
-                &on_event,
-                ProgressEvent::Error {
-                    step: "install".to_string(),
-                    message: e.clone(),
-                },
-            );
-            Err(e)
-        }
+    // #3432 — the terminal event names the step that failed, to the page,
+    // the replay log (a late-attached listener sees it) and the wizard's log.
+    if let Err(failure) = &outcome {
+        crate::failure::conclude(&on_event, failure);
     }
+    outcome
 }
 
 /// The overlay box's default for a role on this OS when the person never
@@ -204,10 +206,11 @@ struct Resume {
 }
 
 /// Is a finished privileged half's work still in place? The daemon binary,
-/// and for a system scope or a root half the placed config.
-fn privileged_work_in_place(os: HostOs, scope: Scope, root_half: bool) -> bool {
+/// and for a system scope or a Mac's root config (the root half's, or a
+/// one-row Mac's) the placed config.
+fn privileged_work_in_place(os: HostOs, scope: Scope, root_config: bool) -> bool {
     ud::daemon_binary(os).is_file()
-        && ((scope == Scope::PerUser && !root_half) || ud::system_config_path().is_file())
+        && ((scope == Scope::PerUser && !root_config) || ud::system_config_path().is_file())
 }
 
 /// F5 — read what was kept, against what is on disk now (`in_place`:
@@ -262,53 +265,66 @@ fn enrollment_in(cfg: Option<&roomlerd::config::AgentConfig>, agent_id: &str) ->
 struct Made {
     /// The system scope's device, or the person's.
     ids: Option<(String, String)>,
-    /// FR-129 B2: the macOS root half's.
+    /// The macOS root half's: beside the person's (FR-129 B2), or the Mac's
+    /// one row (FR-141 P2).
     root_half_ids: Option<(String, String)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_install_inner(
     role: Role,
     server: String,
-    token: String,
-    root_token: Option<String>,
+    tokens: InstallTokens,
     device_name: String,
     advanced: AdvancedOptions,
     on_event: &Channel<ProgressEvent>,
-) -> Result<DoneReport, String> {
+) -> Result<DoneReport, Failure> {
     emit(on_event, ProgressEvent::Started);
-    let diag = Diagnostics::global();
+    let steps = Steps::global();
     let os = HostOs::current();
+    // The install's layout, and its tokens: the device's own (the person's
+    // or a system scope's), and root's on a Mac.
+    let layout = tokens.layout();
+    let (token, root_token) = match tokens {
+        InstallTokens::Device(token) => (token, None),
+        InstallTokens::TwoRows { person, root } => (person, Some(root)),
+        // FR-141 P2: no person's enrollment, so no token of its own.
+        InstallTokens::OneRow { root } => (String::new(), Some(root)),
+    };
+    // FR-129 B2: the root half beside the person's device.
+    let root_half = layout == Layout::TwoRows;
+    // FR-141 P2: root's service is this Mac's one row.
+    let one_row = layout == Layout::OneRow;
+    // Either way this install enrolls a root-owned config on a Mac.
+    let root_config = root_half || one_row;
 
     // --- Step 1: preflight -----------------------------------------------
-    diag.begin(Step::Preflight);
+    steps.begin(StepId::Preflight);
     check_cancel()?;
     advanced
         .validate()
-        .map_err(|e| failed(ErrorCode::AdvancedOptions, e))?;
-    let scope = scope_for(os, role).ok_or_else(|| {
-        failed(
+        .map_err(Said)
+        .or_fail(ErrorCode::AdvancedOptions)?;
+    let scope = scope_for(os, role)
+        .ok_or_else(|| Said(format!("role {role:?} installs no daemon on {}", os.wire())))
+        .or_fail(ErrorCode::UnsupportedPlatform)?;
+    if root_config && !(os == HostOs::Macos && scope == Scope::PerUser) {
+        return Err(steps.fail(
             ErrorCode::UnsupportedPlatform,
-            format!("role {role:?} installs no daemon on {}", os.wire()),
-        )
-    })?;
-    let root_half = root_token.is_some();
-    if root_half && !(os == HostOs::Macos && scope == Scope::PerUser) {
-        return Err(failed(
-            ErrorCode::UnsupportedPlatform,
-            format!(
+            Said(format!(
                 "the root half is a macOS daemon install's; this is {} ({})",
                 os.wire(),
                 scope.wire()
-            ),
+            )),
         ));
     }
-    let tool = ud::elevation_tool(os).ok_or_else(|| {
-        failed(
-            ErrorCode::UnsupportedPlatform,
-            format!("no administrator prompt is known for {}", os.wire()),
-        )
-    })?;
+    let tool = ud::elevation_tool(os)
+        .ok_or_else(|| {
+            Said(format!(
+                "no administrator prompt is known for {}",
+                os.wire()
+            ))
+        })
+        .or_fail(ErrorCode::UnsupportedPlatform)?;
     emit(on_event, ProgressEvent::PreflightStarted);
     let detected = ud::detect(os);
     emit(
@@ -325,27 +341,59 @@ async fn run_install_inner(
     }
     // The server's word for this OS, for the server the person chose (after
     // the role).
-    let features = crate::features::fetch(&server).await;
+    // #3432: a server that could not be asked fails here with its cause; only
+    // its answer can say it does not offer the install.
+    let features = crate::features::fetch(&server)
+        .await
+        .map_err(|e| steps.fail(ErrorCode::Preflight, e))?;
     if !features.daemon_offered(os) {
-        return Err(failed(
+        return Err(steps.fail(
             ErrorCode::UnsupportedPlatform,
-            format!(
+            Said(format!(
                 "{server} does not offer the daemon install from this wizard on {} (its setup \
                  features say so, or it is an older server). Install from a terminal with \
                  `curl -fsSL {}/api/setup/install.sh | sh -s -- --role daemon …`, pick the \
                  tunnel client, or choose another server.",
                 os.wire(),
                 server.trim_end_matches('/')
-            ),
+            )),
         ));
     }
-    diag.ok();
+    // FR-141 P3 — a Mac that is one row already: nothing is installed, and the
+    // token the person brought is not used (D2-A).
+    if let Some(stop) = crate::reinstall_guard::stop(
+        os,
+        features.reinstall_guard_on(),
+        crate::reinstall_guard::one_row_here().await.as_ref(),
+        &server,
+    ) {
+        return Err(steps.fail(ErrorCode::Preflight, Said(stop)));
+    }
+    if one_row {
+        // FR-141 P2 — the one-row form read again, on the answer this install
+        // runs under, before the one token is spent: a form closed since the
+        // page (or the pairing) read it makes nothing.
+        if let Err(closed) =
+            crate::one_row_form::read_here(&server, features, ud::kept_one_row(&server)).await
+        {
+            return Err(steps.fail(
+                ErrorCode::Preflight,
+                Said(crate::one_row_form::closed_since_read(&closed)),
+            ));
+        }
+        // D5-A — the person's folders, made by this process as the person
+        // before root's enroll: nothing as root makes one in a home (FR-147).
+        ud::make_person_folders()
+            .map_err(Said)
+            .or_fail(ErrorCode::ConfigWrite)?;
+    }
+    steps.ok();
 
+    // Between two steps, so a failure here is the preflight's (#3432), and
+    // the diagnostics record none, as before.
     let config_path = match scope {
         Scope::System => ud::system_config_path(),
-        Scope::PerUser => {
-            ud::per_user_config_path().map_err(|e| failed(ErrorCode::ConfigWrite, e))?
-        }
+        Scope::PerUser => ud::per_user_config_path().or_fail(ErrorCode::ConfigWrite)?,
     };
     let install_info = |scope: Scope| {
         let mut install = roomlerd::enrollment::InstallInfo::new(
@@ -355,14 +403,14 @@ async fn run_install_inner(
                 Scope::PerUser => roomlerd::enrollment::InstallScope::PerUser,
             },
         );
-        install.run = diag.run_id();
+        install.run = Diagnostics::global().run_id();
         install
     };
     // F5 — an earlier attempt's work, for the same server, name and scope.
     let (resume, resume_note) = resume_from(
-        ud::take_kept(scope, &server, &device_name, root_half),
+        ud::take_kept(scope, &server, &device_name, layout),
         scope,
-        privileged_work_in_place(os, scope, root_half),
+        privileged_work_in_place(os, scope, root_config),
     );
     if let Some(message) = resume_note {
         warn(on_event, message);
@@ -371,10 +419,11 @@ async fn run_install_inner(
     if skip_privileged {
         warn(
             on_event,
-            match (scope, root_half) {
+            match (scope, layout) {
                 (Scope::System, _) => "Picking up the previous attempt: its administrator steps already ran to the end (the package is installed and this device enrolled, its service running), so neither the password nor the token is asked for again.",
-                (Scope::PerUser, true) => "Picking up the previous attempt: its administrator steps already ran to the end (the package is installed and the private network's root half enrolled, its service running), so neither the password nor that half's token is asked for again.",
-                (Scope::PerUser, false) => "Picking up the previous attempt: its administrator steps already ran to the end (the package is installed), so the password is not asked for again.",
+                (Scope::PerUser, Layout::TwoRows) => "Picking up the previous attempt: its administrator steps already ran to the end (the package is installed and the private network's root half enrolled, its service running), so neither the password nor that half's token is asked for again.",
+                (Scope::PerUser, Layout::OneRow) => "Picking up the previous attempt: its administrator steps already ran to the end (the package is installed and this Mac enrolled as one device, its root service running), so neither the password nor the token is asked for again.",
+                (Scope::PerUser, Layout::Device) => "Picking up the previous attempt: its administrator steps already ran to the end (the package is installed), so the password is not asked for again.",
             }
             .to_string(),
         );
@@ -392,7 +441,7 @@ async fn run_install_inner(
                 scope,
                 server: server.clone(),
                 device_name: device_name.clone(),
-                root_half,
+                layout,
                 ids: made.ids.clone(),
                 root_half_ids: made.root_half_ids.clone(),
                 config_path: config_path.clone(),
@@ -406,7 +455,7 @@ async fn run_install_inner(
             scope,
             server: server.clone(),
             device_name: device_name.clone(),
-            root_half,
+            layout,
             ids: made.ids.clone(),
             root_half_ids: made.root_half_ids.clone(),
             config_path: config_path.clone(),
@@ -416,11 +465,16 @@ async fn run_install_inner(
     };
 
     // --- Step 2: a root-owned config — enroll in-process, into the scratch
-    //     file: the Linux system scope's, or the macOS root half's ---------
+    //     file: the Linux system scope's, the macOS root half's, or a
+    //     one-row Mac's -------------------------------------------------------
     let mut scratch: Option<Scratch> = None;
     let mut take: Vec<String> = Vec::new();
-    if (scope == Scope::System || root_half) && !skip_privileged {
-        diag.begin(Step::Enroll);
+    if (scope == Scope::System || root_config) && !skip_privileged {
+        steps.begin(if root_half {
+            StepId::RootHalf
+        } else {
+            StepId::Enroll
+        });
         if let Err(e) = check_cancel() {
             // A kept enrollment goes back for the next attempt: dropping its
             // scratch would shred a config whose token is already spent.
@@ -431,16 +485,16 @@ async fn run_install_inner(
         }
         emit(on_event, ProgressEvent::EnrollStarted);
         // The kept enrollment for THIS config: the system device's, or the
-        // root half's.
-        let kept_root_ids = if root_half {
+        // root half's (a one-row Mac's included).
+        let kept_root_ids = if root_config {
             made.root_half_ids.clone()
         } else {
             kept_ids.clone()
         };
-        let root_options = if root_half {
-            root_half_options(&advanced)
-        } else {
-            advanced.clone()
+        let root_options = match layout {
+            Layout::TwoRows => root_half_options(&advanced),
+            Layout::OneRow => one_row_options(&advanced),
+            Layout::Device => advanced.clone(),
         };
         let enrolled = match (kept_scratch, kept_root_ids) {
             (Some(s), Some((agent_id, tenant_id))) if s.config_from().is_file() => {
@@ -456,13 +510,14 @@ async fn run_install_inner(
                 (s, (agent_id, tenant_id))
             }
             _ => {
-                let (s, ids) = if root_half {
+                let (s, ids) = if root_config {
                     enroll_root_half(
                         &server,
                         root_token.as_deref().unwrap_or_default(),
                         &device_name,
                         install_info(Scope::System),
                         &root_options,
+                        one_row,
                         on_event,
                     )
                     .await?
@@ -483,26 +538,36 @@ async fn run_install_inner(
             }
         };
         let (s, ids) = enrolled;
-        if root_half {
-            emit_enrolled(on_event, ROOT_HALF_PRINCIPAL_KIND, &ids.0, &ids.1);
+        if root_config {
+            // A one-row Mac's root service is the device itself.
+            let kind = if one_row {
+                "agent"
+            } else {
+                ROOT_HALF_PRINCIPAL_KIND
+            };
+            emit_enrolled(on_event, kind, &ids.0, &ids.1);
             made.root_half_ids = Some(ids);
         } else {
             emit_enrolled(on_event, "agent", &ids.0, &ids.1);
             made.ids = Some(ids);
         }
-        take = root_options.touched_keys();
+        // A one-row Mac's config is placed whole: nothing to fold (the
+        // script refuses `--config-take` beside `--one-row`).
+        if !one_row {
+            take = root_options.touched_keys();
+        }
         scratch = Some(s);
-        diag.ok();
+        steps.ok();
     }
     let has_root_config = scratch.is_some();
     let scratch = match scratch {
         Some(s) => s,
-        None => Scratch::create().map_err(|e| failed(ErrorCode::ConfigWrite, e))?,
+        None => Scratch::create().or_fail(ErrorCode::ConfigWrite)?,
     };
 
     // --- Step 3: the privileged half, under ONE native prompt ------------
     if !skip_privileged {
-        diag.begin(Step::Msi);
+        steps.begin(StepId::Package);
         if let Err(e) = check_cancel() {
             keep_unplaced(scratch, &made);
             return Err(e);
@@ -515,18 +580,30 @@ async fn run_install_inner(
             scope,
             config_from: config_from.as_deref(),
             take: &take,
+            one_row,
         });
         let done = {
             // The window refuses to close while this runs: the wizard's exit
             // would remove the scratch directory from under it.
             let _running = ud::PrivilegedRunning::begin();
-            run_privileged(tool, &args, &scratch, os, scope, root_half, on_event).await
+            let half = HalfFor {
+                scope,
+                layout,
+                server: &server,
+                device_name: &device_name,
+            };
+            run_privileged(tool, &args, &scratch, os, half, on_event).await
         };
         let done = match done {
             Ok(done) => done,
-            Err(e) => {
-                keep_unplaced(scratch, &made);
-                return Err(e);
+            Err(stopped) => {
+                // FR-141 P2's follow-up — a refusal the script words itself
+                // keeps nothing: a Retry would meet it again, and its words
+                // may tell the person to delete the device it enrolled.
+                if stopped.keep {
+                    keep_unplaced(scratch, &made);
+                }
+                return Err(stopped.failure);
             }
         };
         // FR-129 B2 — the half's success is not the config's placement: on
@@ -538,23 +615,59 @@ async fn run_install_inner(
             placement_problem(has_root_config, ud::system_config_path().is_file())
         {
             keep_unplaced(scratch, &made);
-            return Err(failed(ErrorCode::MsiFatal, problem));
+            return Err(steps.fail(ErrorCode::MsiFatal, Said(problem)));
         }
-        diag.ok();
+        steps.ok();
         // Placed: the file has done its job.
         scratch.shred_config();
         // F1 — a cancel that came while the half ran (or the moment after):
         // it ran to its end, and the install stops here, saying so.
         if done.cancelled_late || cancel_requested() {
-            keep_after_privileged(&made);
-            Diagnostics::global().cancelled();
-            return Err(cancelled_after_privileged(scope, root_half));
+            match cancelled_after_privileged(scope, layout) {
+                LateCancel::Stop(words) => {
+                    keep_after_privileged(&made);
+                    return Err(steps.cancelled_with(words));
+                }
+                // FR-141 P2's follow-up — a one-row Mac's half was its whole
+                // install, so it ends as done, keeping nothing: no Retry then
+                // meets the reinstall guard (#4133) over its own Mac.
+                LateCancel::Finish(words) => warn(on_event, words),
+            }
         }
+    }
+
+    // --- FR-141 P2: a one-row Mac is done here ------------------------------
+    // No person's enrollment and no user half: the package's guard started
+    // root's service, which starts the screen worker in the person's session,
+    // and a LaunchAgent started beside it would serve the row twice (#4092).
+    if one_row {
+        let (agent_id, tenant_id) = made
+            .root_half_ids
+            .clone()
+            .ok_or_else(|| {
+                Said(
+                    "this Mac's root service was not enrolled (a bug: the one-row install \
+                     reached its end without it)"
+                        .to_string(),
+                )
+            })
+            .or_fail(ErrorCode::Other)?;
+        return Ok(finish_install(
+            on_event,
+            os,
+            role,
+            scope,
+            (agent_id, tenant_id),
+            ud::SYSTEM_CONFIG.to_string(),
+            None,
+            true,
+            scratch,
+        ));
     }
 
     // --- Step 4 (per-user): enroll in-process, as the person -------------
     if scope == Scope::PerUser {
-        diag.begin(Step::Enroll);
+        steps.begin(StepId::Enroll);
         if let Err(e) = check_cancel() {
             keep_after_privileged(&made);
             return Err(e);
@@ -568,14 +681,14 @@ async fn run_install_inner(
             Ok(existing) => existing,
             Err(said) => {
                 keep_after_privileged(&made);
-                return Err(failed(
+                return Err(steps.fail(
                     ErrorCode::ConfigWrite,
-                    format!(
+                    Said(format!(
                         "{said} It belongs to another account: give it back to yours (sudo chown \
                          \"$USER\" '{}') or remove it, then retry. Nothing was enrolled, and the \
                          enrollment token is still unused.",
                         config_path.display()
-                    ),
+                    )),
                 ));
             }
         };
@@ -601,6 +714,7 @@ async fn run_install_inner(
                     &token,
                     &device_name,
                     install_info(Scope::PerUser),
+                    crate::enroll_step::ENROLL,
                 )
                 .await;
                 let crate::enroll_step::Enrolled {
@@ -611,10 +725,8 @@ async fn run_install_inner(
                     Ok(e) => e,
                     Err(e) => {
                         keep_after_privileged(&made);
-                        return Err(failed(
-                            enroll_error_code(&e),
-                            person_enroll_refusal(&e, root_half),
-                        ));
+                        let advice = enroll_advice(&e, root_half);
+                        return Err(steps.fail(enroll_error_code(&e), e).advise(advice));
                     }
                 };
                 let note = crate::enroll_step::finish(
@@ -624,7 +736,8 @@ async fn run_install_inner(
                     &device_options(os, &advanced),
                     overlay_default(os, scope),
                 )
-                .map_err(|e| failed(ErrorCode::AdvancedOptions, e))?;
+                .map_err(Said)
+                .or_fail(ErrorCode::AdvancedOptions)?;
                 if let Some(message) = note {
                     warn(on_event, message);
                 }
@@ -637,9 +750,9 @@ async fn run_install_inner(
                 if let Some(message) = give_netstack_port(os, &mut cfg) {
                     warn(on_event, message);
                 }
-                roomlerd::config::save(&config_path, &cfg).map_err(|e| {
-                    failed(ErrorCode::ConfigWrite, format!("write config.toml: {e}"))
-                })?;
+                roomlerd::config::save(&config_path, &cfg)
+                    .context("write config.toml")
+                    .or_fail(ErrorCode::ConfigWrite)?;
                 // The device this install enrolled: on an org added beside the
                 // primary, that org's row, never the primary's.
                 let (agent_id, tenant_id) = roomlerd::enrollment::enrolled_identity(&cfg, &outcome);
@@ -647,24 +760,32 @@ async fn run_install_inner(
                 made.ids = Some((agent_id, tenant_id));
             }
         }
-        diag.ok();
-    }
-    let (agent_id, tenant_id) = made.ids.clone().ok_or_else(|| {
-        failed(
-            ErrorCode::Other,
-            "no enrollment was made (a bug: the pipeline reached the user half without one)"
-                .to_string(),
-        )
-    })?;
-    if root_half && made.root_half_ids.is_none() {
-        return Err(failed(
-            ErrorCode::Other,
-            "the root half was not enrolled (a bug: the pipeline reached the user half without it)"
-                .to_string(),
-        ));
+        steps.ok();
     }
 
     // --- Step 5: the user half, as the person ----------------------------
+    // (No diagnostics step of its own: #3432's tracker names it.)
+    steps.begin(StepId::UserSteps);
+    let (agent_id, tenant_id) = made
+        .ids
+        .clone()
+        .ok_or_else(|| {
+            Said(
+                "no enrollment was made (a bug: the pipeline reached the user half without one)"
+                    .to_string(),
+            )
+        })
+        .or_fail(ErrorCode::Other)?;
+    if root_half && made.root_half_ids.is_none() {
+        return Err(steps.fail(
+            ErrorCode::Other,
+            Said(
+                "the root half was not enrolled (a bug: the pipeline reached the user half \
+                 without it)"
+                    .to_string(),
+            ),
+        ));
+    }
     if let Err(e) = check_cancel() {
         keep_after_privileged(&made);
         return Err(e);
@@ -703,18 +824,22 @@ async fn run_install_inner(
         Ok(run) => run,
         Err(e) => {
             keep_after_privileged(&made);
-            return Err(failed(
-                ErrorCode::Other,
-                format!(
-                    "the user steps could not start: {e}. The daemon is installed and enrolled; run `sh {} --user-steps --role daemon{}` yourself.",
-                    scratch.script.display(),
-                    if scope == Scope::System {
-                        " --system"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
+            let yourself = format!(
+                "The daemon is installed and enrolled; run `sh {} --user-steps --role daemon{}` \
+                 yourself.",
+                scratch.script.display(),
+                if scope == Scope::System {
+                    " --system"
+                } else {
+                    ""
+                }
+            );
+            return Err(steps
+                .fail(
+                    ErrorCode::Other,
+                    anyhow::Error::from(e).context("the user steps could not start"),
+                )
+                .advise(yourself.as_str()));
         }
     };
     match ud::classify(Tool::Sh, &run) {
@@ -735,25 +860,67 @@ async fn run_install_inner(
             );
             keep_after_privileged(&made);
             check_cancel()?;
-            return Err(failed(
+            return Err(steps.fail(
                 ErrorCode::Other,
-                format!(
+                Said(format!(
                     "the user steps failed (exit {code}): {}. The daemon is installed and enrolled; Retry runs the steps again without enrolling twice.",
                     last_line(&run.stderr_tail)
-                ),
+                )),
             ));
         }
         HalfOutcome::Cancelled | HalfOutcome::Unavailable(_) => {
             keep_after_privileged(&made);
             return Err(check_cancel().err().unwrap_or_else(|| {
-                failed(ErrorCode::Other, "the user steps did not run".to_string())
+                steps.fail(
+                    ErrorCode::Other,
+                    Said("the user steps did not run".to_string()),
+                )
             }));
         }
     }
+    steps.ok();
 
     // --- Done ------------------------------------------------------------
+    let root_half_report = made
+        .root_half_ids
+        .map(|(principal_id, tenant_id)| RootHalfReport {
+            principal_id,
+            tenant_id,
+            name: crate::role::root_half_name(&device_name),
+            config_path: ud::SYSTEM_CONFIG.to_string(),
+        });
+    Ok(finish_install(
+        on_event,
+        os,
+        role,
+        scope,
+        (agent_id, tenant_id),
+        config_path.display().to_string(),
+        root_half_report,
+        false,
+        scratch,
+    ))
+}
+
+/// The end of an install that ran to it: the page told, the steps closed,
+/// nothing kept for a Retry, and the report. `principal` is the device the
+/// install made: the person's or a system scope's, or a one-row Mac's root
+/// service (FR-141 P2, `one_row`), whose config is root's and whose flavour
+/// is the system's; `root_half` is FR-129 B2's second device.
+#[allow(clippy::too_many_arguments)]
+fn finish_install(
+    on_event: &Channel<ProgressEvent>,
+    os: HostOs,
+    role: Role,
+    scope: Scope,
+    (principal_id, tenant_id): (String, String),
+    config_path: String,
+    root_half: Option<RootHalfReport>,
+    one_row: bool,
+    scratch: Scratch,
+) -> DoneReport {
     emit(on_event, ProgressEvent::Done);
-    diag.done();
+    Steps::global().done();
     ud::clear_kept();
     let binary = ud::daemon_binary(os);
     let tag = ud::installed_version(&binary)
@@ -765,30 +932,26 @@ async fn run_install_inner(
         _ => None,
     };
     drop(scratch);
+    let flavour = if one_row { Scope::System } else { scope };
 
-    Ok(DoneReport {
+    DoneReport {
+        warnings: Steps::global().warnings(),
         principal_kind: "agent".to_string(),
-        principal_id: agent_id,
+        principal_id,
         tenant_id,
         tag,
         role,
-        flavour: Some(scope.wire().to_string()),
+        flavour: Some(flavour.wire().to_string()),
         binary_path: cli.map(|p| p.display().to_string()),
-        config_path: Some(config_path.display().to_string()),
+        config_path: Some(config_path),
         path_updated: None,
         shortcut_created: None,
         cli_included,
         desktop_installed: Some(ud::companion_present(os)),
         anchored: None,
-        root_half: made
-            .root_half_ids
-            .map(|(principal_id, tenant_id)| RootHalfReport {
-                principal_id,
-                tenant_id,
-                name: crate::role::root_half_name(&device_name),
-                config_path: ud::SYSTEM_CONFIG.to_string(),
-            }),
-    })
+        root_half,
+        one_row,
+    }
 }
 
 /// Step 2 for a Linux system scope: the enroll B1 made, into a fresh scratch
@@ -805,8 +968,9 @@ async fn enroll_system(
     options: &AdvancedOptions,
     overlay_default: Option<bool>,
     on_event: &Channel<ProgressEvent>,
-) -> Result<(Scratch, (String, String)), String> {
-    let s = Scratch::create().map_err(|e| failed(ErrorCode::ConfigWrite, e))?;
+) -> Result<(Scratch, (String, String)), Failure> {
+    let steps = Steps::global();
+    let s = Scratch::create().or_fail(ErrorCode::ConfigWrite)?;
     // F3 — which device the root daemon here is, before the enroll makes one
     // (it may make ANOTHER: see below).
     let root = if ud::system_config_path().is_file() {
@@ -818,17 +982,26 @@ async fn enroll_system(
     // privileged half folds into it (#2338).
     let crate::enroll_step::Enrolled {
         mut cfg, outcome, ..
-    } = crate::enroll_step::enroll_folded(config_path, None, server, token, device_name, install)
-        .await
-        .map_err(|e| failed(enroll_error_code(&e), enroll_refusal(&e)))?;
-    crate::enroll_step::finish(&mut cfg, &outcome, false, options, overlay_default)
-        .map_err(|e| failed(ErrorCode::AdvancedOptions, e))?;
-    roomlerd::config::save(&s.config_from(), &cfg).map_err(|e| {
-        failed(
-            ErrorCode::ConfigWrite,
-            format!("write the enrolled config: {e}"),
-        )
+    } = crate::enroll_step::enroll_folded(
+        config_path,
+        None,
+        server,
+        token,
+        device_name,
+        install,
+        crate::enroll_step::ENROLL,
+    )
+    .await
+    .map_err(|e| {
+        let advice = enroll_advice(&e, false);
+        steps.fail(enroll_error_code(&e), e).advise(advice)
     })?;
+    crate::enroll_step::finish(&mut cfg, &outcome, false, options, overlay_default)
+        .map_err(Said)
+        .or_fail(ErrorCode::AdvancedOptions)?;
+    roomlerd::config::save(&s.config_from(), &cfg)
+        .context("write the enrolled config")
+        .or_fail(ErrorCode::ConfigWrite)?;
     if let Some(message) = root
         .as_ref()
         .and_then(|r| r.new_row_warning(&cfg.agent_id, &cfg.tenant_id))
@@ -850,15 +1023,23 @@ async fn enroll_system(
 /// reads or copies the person's config: the two halves never share a key
 /// (`wg_key_taken_by_other` would refuse the second), and the root daemon
 /// mints its own at its first start.
+///
+/// FR-141 P2 — `one_row`: root's daemon is the Mac's ONE row, so it enrolls
+/// with the install's one token under the device's own name (D9-A, as the
+/// terminal's `install.sh --one-row` names it) and its config carries the two
+/// one-row switches ([`root_half_config`]); the machine id is the root
+/// half's, from the hardware, for the same reasons.
 async fn enroll_root_half(
     server: &str,
     token: &str,
     device_name: &str,
     install: roomlerd::enrollment::InstallInfo,
     options: &AdvancedOptions,
+    one_row: bool,
     on_event: &Channel<ProgressEvent>,
-) -> Result<(Scratch, (String, String)), String> {
-    let s = Scratch::create().map_err(|e| failed(ErrorCode::ConfigWrite, e))?;
+) -> Result<(Scratch, (String, String)), Failure> {
+    let steps = Steps::global();
+    let s = Scratch::create().or_fail(ErrorCode::ConfigWrite)?;
     let id = roomlerd::machine::resolve_root_half_machine_id(
         roomlerd::machine::read_mac_hardware(),
         random_bytes,
@@ -870,18 +1051,37 @@ async fn enroll_root_half(
     if let Some(note) = &id.note {
         warn(on_event, note.clone());
     }
-    let name = crate::role::root_half_name(device_name);
-    let crate::enroll_step::Enrolled { cfg, .. } =
-        crate::enroll_step::enroll_fresh_as(server, token, &name, &id.machine_id, install)
-            .await
-            .map_err(|e| failed(enroll_error_code(&e), root_half_refusal(&e)))?;
-    let cfg = root_half_config(cfg, options)?;
-    roomlerd::config::save(&s.config_from(), &cfg).map_err(|e| {
-        failed(
-            ErrorCode::ConfigWrite,
-            format!("write the root half's enrolled config: {e}"),
-        )
+    let name = if one_row {
+        device_name.to_string()
+    } else {
+        crate::role::root_half_name(device_name)
+    };
+    let crate::enroll_step::Enrolled { cfg, .. } = crate::enroll_step::enroll_fresh_as(
+        server,
+        token,
+        &name,
+        &id.machine_id,
+        install,
+        crate::enroll_step::ENROLL,
+    )
+    .await
+    .map_err(|e| {
+        let advice = enroll_advice(&e, false);
+        let failed = steps.fail(enroll_error_code(&e), e).advise(advice);
+        // A one-row Mac's enroll is the install's only one: no half
+        // of it came first or comes after (rule 5).
+        if one_row {
+            failed
+        } else {
+            failed.advise(ROOT_HALF_STOPPED)
+        }
     })?;
+    let cfg = root_half_config(cfg, options, one_row)
+        .map_err(Said)
+        .or_fail(ErrorCode::AdvancedOptions)?;
+    roomlerd::config::save(&s.config_from(), &cfg)
+        .context("write the root half's enrolled config")
+        .or_fail(ErrorCode::ConfigWrite)?;
     let ids = (cfg.agent_id.clone(), cfg.tenant_id.clone());
     Ok((s, ids))
 }
@@ -892,9 +1092,15 @@ async fn enroll_root_half(
 /// WireGuard key; the key is minted by the root daemon at its first
 /// overlay-enabled start (or kept from the root half's own previous config by
 /// the fold in the privileged half).
+///
+/// FR-141 P2 — `one_row` adds what `roomlerd enroll --one-row` writes beside
+/// the enrollment (FR-43 P3d), so root's first start is already the Mac's
+/// one row: its supervisor on (`macos_supervise_gui_worker`) and the worker
+/// holding no enrollment of its own (`macos_one_row`).
 fn root_half_config(
     fresh: roomlerd::config::AgentConfig,
     options: &AdvancedOptions,
+    one_row: bool,
 ) -> Result<roomlerd::config::AgentConfig, String> {
     let mut cfg = fresh;
     crate::enroll_step::finish(
@@ -903,9 +1109,24 @@ fn root_half_config(
         false,
         options,
         Some(true),
-    )
-    .map_err(|e| failed(ErrorCode::AdvancedOptions, e))?;
+    )?;
+    if one_row {
+        cfg.macos_supervise_gui_worker = true;
+        cfg.macos_one_row = true;
+    }
     Ok(cfg)
+}
+
+/// FR-141 P2 — the Advanced options for a one-row Mac's root service: ALL of
+/// them, since it is the one device (the session consent and the tunnel
+/// mesh's subnets with the overlay's), and the overlay on, the reason the
+/// form exists. B2 split them between two devices
+/// ([`device_options`], [`root_half_options`]).
+pub fn one_row_options(advanced: &AdvancedOptions) -> AdvancedOptions {
+    AdvancedOptions {
+        overlay_enabled: Some(true),
+        ..advanced.clone()
+    }
 }
 
 /// 32 bytes from the OS's generator, for a one-time machine id: two v4 UUIDs
@@ -942,52 +1163,195 @@ fn placement_problem(enrolled_root_config: bool, placed: bool) -> Option<String>
     })
 }
 
+/// F1 — what a cancel that came after the administrator steps had started
+/// does to the install: they ran to the end either way.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LateCancel {
+    /// The install stops here, and the words say what the steps left.
+    Stop(String),
+    /// FR-141 P2's follow-up — the steps were the whole install (a one-row
+    /// Mac's): it ends as done, and the words are its warning.
+    Finish(String),
+}
+
 /// F1 — the install stopped by a cancel that came after the administrator
 /// steps had started: they ran to the end, and this says what that left.
-pub fn cancelled_after_privileged(scope: Scope, root_half: bool) -> String {
-    match (scope, root_half) {
-        (Scope::System, _) => "Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end: the package is installed and this device is enrolled, its service running. Nothing else was done. Retry finishes the install without asking for the password or a token again.".to_string(),
-        (Scope::PerUser, true) => "Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end: the package is installed and this Mac's private network (its root half) is enrolled, its service running, but the screen half is not enrolled yet. Retry finishes the install without asking for the password or the private network's token again.".to_string(),
-        (Scope::PerUser, false) => "Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end: the package is installed, but this device is not enrolled yet. Retry finishes the install without asking for the password again.".to_string(),
+///
+/// FR-141 P2's follow-up (F2) — on a one-row Mac those steps were the whole
+/// install ([`finish_install`] only reports), so it ends as done, with these
+/// words as its warning, and keeps nothing. Stopped, it kept the attempt for
+/// a Retry, and that Retry met the reinstall guard (#4133) over the Mac this
+/// run had just made one device: the Done page never showed.
+pub fn cancelled_after_privileged(scope: Scope, layout: Layout) -> LateCancel {
+    match (scope, layout) {
+        (Scope::System, _) => LateCancel::Stop("Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end: the package is installed and this device is enrolled, its service running. Nothing else was done. Retry finishes the install without asking for the password or a token again.".to_string()),
+        (Scope::PerUser, Layout::TwoRows) => LateCancel::Stop("Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end: the package is installed and this Mac's private network (its root half) is enrolled, its service running, but the screen half is not enrolled yet. Retry finishes the install without asking for the password or the private network's token again.".to_string()),
+        (Scope::PerUser, Layout::OneRow) => LateCancel::Finish("Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end, and they were this Mac's whole install: the package is installed and this Mac is enrolled as one device, its root service running. Nothing was left to stop, so the install is done.".to_string()),
+        (Scope::PerUser, Layout::Device) => LateCancel::Stop("Cancelled after the administrator steps had started. A step running as root cannot be stopped from here, so they ran to the end: the package is installed, but this device is not enrolled yet. Retry finishes the install without asking for the password again.".to_string()),
     }
 }
 
-/// The enroll's refusal, for the person: a token the server already took
-/// (a Retry of an attempt that spent it, a token used twice) needs a new one.
-fn enroll_refusal(e: &anyhow::Error) -> String {
-    let text = format!("{e:#}");
-    if text.contains("already been used") {
-        format!(
-            "enrollment: {text}. An enrollment token works once: get a new one (or pair again) and Retry."
-        )
-    } else {
-        format!("enrollment: {text}")
+/// What the administrator steps' words name: the install they ran for.
+#[derive(Clone, Copy, Debug)]
+pub struct HalfFor<'a> {
+    pub scope: Scope,
+    pub layout: Layout,
+    /// The server the person chose, for a command they can paste.
+    pub server: &'a str,
+    /// The device's name, for a device the words tell them to delete.
+    pub device_name: &'a str,
+}
+
+/// The words when the person cancelled the administrator prompt: nothing was
+/// installed.
+///
+/// FR-141 P2's follow-up (F3) — where the enrollment came before the prompt (a
+/// system scope's device, a Mac's root half, a one-row Mac), it used its token
+/// already. The attempt is kept, so a Retry in this window reuses it; closing
+/// the window drops it ([`ud::clear_kept`]), and the next install then needs a
+/// new token. A person's own device enrolls after the prompt: its words stay.
+pub fn prompt_cancelled(scope: Scope, layout: Layout) -> String {
+    const RETRY: &str = "Retry in this window and enter your password: it reuses that \
+                         enrollment, with no new token. Closing the window drops that \
+                         enrollment, and the next install then needs a new";
+    match (scope, layout) {
+        (Scope::PerUser, Layout::Device) => "cancelled at the administrator prompt — nothing \
+             was installed. Try again and enter your password, or pick the tunnel client, which \
+             needs none."
+            .to_string(),
+        (Scope::PerUser, Layout::TwoRows) => format!(
+            "cancelled at the administrator prompt — nothing was installed, but the enrollment \
+             before it used the private network's token: this Mac's root half is enrolled, not \
+             installed yet, and the screen's token is not used yet. {RETRY} private-network \
+             token."
+        ),
+        // One device (rule 5): no half, and no second token.
+        (Scope::PerUser, Layout::OneRow) => format!(
+            "cancelled at the administrator prompt — nothing was installed, but the enrollment \
+             before it used the token: this Mac is enrolled as one device, not installed yet. \
+             {RETRY} token."
+        ),
+        (Scope::System, _) => format!(
+            "cancelled at the administrator prompt — nothing was installed, but the enrollment \
+             before it used the token: this device is enrolled, not installed yet. {RETRY} token."
+        ),
+    }
+}
+
+/// What the person reads when the administrator steps exited with a failure,
+/// and whether the attempt is kept for a Retry.
+#[derive(Debug)]
+pub struct ExitWords {
+    pub words: String,
+    pub keep: bool,
+}
+
+/// The words for the administrator steps' exit with `code` (not 0), from the
+/// last lines they wrote to stderr; `cancelled` when a cancel came while they
+/// ran.
+///
+/// FR-141 P2's follow-up — a refusal the script words itself
+/// ([`ud::HalfRefusal`], F1 and F3) is said as its own case and keeps
+/// nothing: the steps stopped before they changed anything, and a Retry would
+/// meet the refusal again. Any other failure keeps the attempt for a Retry,
+/// and where the enrollment came before the steps, the words say what it used
+/// (F3): a Retry in this window reuses it, and a close drops it.
+pub fn privileged_exit(half: &HalfFor, code: i32, cancelled: bool, stderr_tail: &str) -> ExitWords {
+    if let Some(words) = ud::HalfRefusal::read(stderr_tail).and_then(|r| half_refused(half, r)) {
+        return ExitWords { words, keep: false };
+    }
+    // What the enrollment before the steps used, and what a new start then
+    // needs. A person's own device enrolls after them.
+    let used = match (half.scope, half.layout) {
+        (Scope::PerUser, Layout::Device) => None,
+        (Scope::PerUser, Layout::TwoRows) => Some((
+            "the private network's token (the screen's is not used yet)",
+            "a new private-network token",
+        )),
+        _ => Some(("the token", "a new token")),
+    };
+    let words = match (cancelled, used) {
+        (true, _) => format!(
+            "Cancelled while the administrator steps were running — a step running as root cannot be stopped from here — and they failed (exit {code}): see the lines above. Retry runs them again{}.",
+            if used.is_some() {
+                " with the same enrollment"
+            } else {
+                ""
+            }
+        ),
+        (false, None) => format!(
+            "the privileged install steps failed (exit {code}) — see the lines above. Nothing was enrolled on this side that a Retry cannot reuse."
+        ),
+        (false, Some((used, new))) => format!(
+            "the privileged install steps failed (exit {code}) — see the lines above. The enrollment before them used {used}: Retry in this window runs them again with that enrollment and needs no new token. Closing the window drops it, and the next install then needs {new}."
+        ),
+    };
+    ExitWords { words, keep: true }
+}
+
+/// FR-141 P2's follow-up (F1, F3) — the words for a refusal the script words
+/// itself, by this install's layout: the steps stopped before they changed
+/// anything, so a Retry will not help; what the enrollment before them used;
+/// and the person's road, as commands for the server they chose. `None` for a
+/// refusal this layout's half never writes, which then reads as any failure.
+fn half_refused(half: &HalfFor, refusal: ud::HalfRefusal) -> Option<String> {
+    let script = format!(
+        "curl -fsSL {}/api/setup/install.sh | sh -s --",
+        crate::reinstall_guard::terminal_server(half.server)
+    );
+    let name = half.device_name;
+    match (half.layout, refusal) {
+        // F1 — the two-row half (FR-129 B2) over a root config that is one
+        // row already: an attempt left half-placed, a one-row Mac removed with
+        // --keep-config, or one whose daemon missed the reinstall guard. In
+        // one organization its enrollment took that Mac's own row (both use
+        // the hardware's machine id), which comes back online when the Mac is
+        // finished as one device; in another it made a row that stays offline.
+        (Layout::TwoRows, ud::HalfRefusal::OneRowAlready) => Some(format!(
+            "This Mac is set up as one device already: its root config makes the root service hold the enrollment and start the screen worker in your session, so the two devices this install adds cannot run beside it. The administrator steps stopped before they changed anything. Retrying will not help. To finish this Mac as one device, run `{script} --role daemon --one-row` in Terminal: with no token, it installs only the package. To remove it instead, run `{script} --uninstall`, then start Roomler Setup again. The enrollment before these steps used the private network's token (the screen's is not used): if the device «{}» stays offline after that, delete it in the device list.",
+            crate::role::root_half_name(name)
+        )),
+        // F3 — the one-row half's two refusals (`install_macos_one_row_half`).
+        // One device in the words (rule 5).
+        (Layout::OneRow, ud::HalfRefusal::OneRowAlready) => Some(format!(
+            "This Mac is one device already, under another enrollment (another organization, or one made in Terminal), so the administrator steps stopped before they changed anything, and it stays as it was. Retrying will not help. The enrollment before these steps used the token, for a device this Mac will not run: delete the offline device «{name}» in the device list. To install this Mac here instead, remove Roomler with `{script} --uninstall` in Terminal, then start Roomler Setup again with a new token."
+        )),
+        (Layout::OneRow, ud::HalfRefusal::RowOfItsOwn) => Some(format!(
+            "This Mac's root service is enrolled already, as a device of its own, so the Mac keeps the layout it has: the administrator steps stopped before they changed anything. Retrying will not help. The enrollment before these steps used the token, for a device this Mac will not run: delete the offline device «{name}» in the device list. To make the Mac one device as it is, run `sudo roomlerd one-row` in Terminal: it says its plan and asks first, and `sudo roomlerd one-row --revert` puts the Mac back."
+        )),
+        _ => None,
+    }
+}
+
+/// What a refused enrollment adds to its words for this install (#3432).
+/// Keyed on the server's answer as a type (`EnrollRejected` and its status),
+/// never on its text; the server's own sentence is in the words already. A 401
+/// is the token: one works once (a Retry of an attempt that spent it, a token
+/// used twice) and expires. A 403 after a Mac's root half took a device is
+/// most likely the plan's device limit (FR-129 B2): a Mac is two devices, and
+/// the second may not fit.
+fn enroll_advice(e: &anyhow::Error, after_root_half: bool) -> Option<&'static str> {
+    let rejected = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<roomlerd::enrollment::EnrollRejected>())?;
+    match rejected.status {
+        reqwest::StatusCode::UNAUTHORIZED => Some(
+            "An enrollment token works once, and expires: get a new one (or pair again) and Retry.",
+        ),
+        reqwest::StatusCode::FORBIDDEN if after_root_half => Some(
+            "If it is the plan's device limit: this Mac is two devices, and its private-network \
+             half took the last free one. Remove a device or upgrade the plan, then Retry, which \
+             reuses the private network's enrollment.",
+        ),
+        _ => None,
     }
 }
 
 /// FR-129 B2 — the root half's enroll refused: said as the private network's,
 /// since it comes first — before the administrator steps, and before the
 /// person's own half is enrolled.
-fn root_half_refusal(e: &anyhow::Error) -> String {
-    format!(
-        "the private network's root half could not be enrolled — {}. The install stopped before the administrator steps.",
-        enroll_refusal(e)
-    )
-}
-
-/// The person's half refused. After a root half that WAS enrolled (FR-129
-/// B2) the plan's device limit is the likely cause and worth naming: a Mac is
-/// two devices, and the second may not fit.
-fn person_enroll_refusal(e: &anyhow::Error, root_half: bool) -> String {
-    let said = enroll_refusal(e);
-    if root_half && said.contains("Device limit") {
-        format!(
-            "{said} This Mac is two devices, and its private-network half took the last free one: remove a device or upgrade the plan, then Retry, which reuses the private network's enrollment."
-        )
-    } else {
-        said
-    }
-}
+const ROOT_HALF_STOPPED: &str =
+    "This was the private network's root half: the install stopped before the administrator steps.";
 
 /// What the privileged half did, when it did not fail.
 #[derive(Debug)]
@@ -996,16 +1360,31 @@ struct PrivilegedDone {
     cancelled_late: bool,
 }
 
+/// The privileged half did not finish: the failure, and whether the attempt
+/// is kept for a Retry.
+struct HalfStopped {
+    failure: Failure,
+    keep: bool,
+}
+
+impl From<Failure> for HalfStopped {
+    fn from(failure: Failure) -> Self {
+        HalfStopped {
+            failure,
+            keep: true,
+        }
+    }
+}
+
 /// The privileged half under the prompt tool, with the terminal fallback.
 async fn run_privileged(
     tool: Tool,
     args: &[OsString],
     scratch: &Scratch,
     os: HostOs,
-    scope: Scope,
-    root_half: bool,
+    half: HalfFor<'_>,
     on_event: &Channel<ProgressEvent>,
-) -> Result<PrivilegedDone, String> {
+) -> Result<PrivilegedDone, HalfStopped> {
     let files = scratch.half_files();
     let cmd = ud::prompt_command(tool, &files, args);
     emit(
@@ -1015,7 +1394,7 @@ async fn run_privileged(
             tool: tool.wire().to_string(),
         },
     );
-    let (outcome, cancelled_late) = match ud::run_privileged_half(
+    let (outcome, cancelled_late, stderr_tail) = match ud::run_privileged_half(
         &cmd,
         &files,
         on_event,
@@ -1024,8 +1403,16 @@ async fn run_privileged(
     )
     .await
     {
-        Ok(run) => (ud::classify(tool, &run), run.cancelled_late),
-        Err(e) => (HalfOutcome::Unavailable(ud::spawn_failure(tool, &e)), false),
+        Ok(run) => (
+            ud::classify(tool, &run),
+            run.cancelled_late,
+            run.stderr_tail,
+        ),
+        Err(e) => (
+            HalfOutcome::Unavailable(ud::spawn_failure(tool, &e)),
+            false,
+            String::new(),
+        ),
     };
     match outcome {
         HalfOutcome::Exited(0) => {
@@ -1046,23 +1433,18 @@ async fn run_privileged(
                     code,
                 },
             );
-            // `failed` records a cancel when the flag is set; the message
+            // `fail` records a cancel when the flag is set; the message
             // says both, since the half ran on and failed regardless.
-            let message = if cancelled_late || cancel_requested() {
-                format!(
-                    "Cancelled while the administrator steps were running — a step running as root cannot be stopped from here — and they failed (exit {code}): see the lines above. Retry runs them again{}.",
-                    if scope == Scope::System || root_half {
-                        " with the same enrollment"
-                    } else {
-                        ""
-                    }
-                )
-            } else {
-                format!(
-                    "the privileged install steps failed (exit {code}) — see the lines above. Nothing was enrolled on this side that a Retry cannot reuse."
-                )
-            };
-            Err(failed(ErrorCode::MsiFatal, message))
+            let exit = privileged_exit(
+                &half,
+                code,
+                cancelled_late || cancel_requested(),
+                &stderr_tail,
+            );
+            Err(HalfStopped {
+                failure: Steps::global().fail(ErrorCode::MsiFatal, Said(exit.words)),
+                keep: exit.keep,
+            })
         }
         HalfOutcome::Cancelled => {
             emit(
@@ -1071,20 +1453,23 @@ async fn run_privileged(
                     half: Half::Privileged.wire().to_string(),
                 },
             );
-            Diagnostics::global().cancelled();
-            Err(
-                "cancelled at the administrator prompt — nothing was installed. Try again and \
-                 enter your password, or pick the tunnel client, which needs none."
-                    .to_string(),
-            )
+            Err(Steps::global()
+                .cancelled_with(prompt_cancelled(half.scope, half.layout))
+                .into())
         }
-        HalfOutcome::Unavailable(reason) => {
-            terminal_fallback(args, reason, os, scope, root_half, on_event)
-                .await
-                .map(|()| PrivilegedDone {
-                    cancelled_late: false,
-                })
-        }
+        HalfOutcome::Unavailable(reason) => terminal_fallback(
+            args,
+            reason,
+            os,
+            half.scope,
+            half.layout != Layout::Device,
+            on_event,
+        )
+        .await
+        .map(|()| PrivilegedDone {
+            cancelled_late: false,
+        })
+        .map_err(HalfStopped::from),
     }
 }
 
@@ -1096,9 +1481,10 @@ async fn terminal_fallback(
     reason: String,
     os: HostOs,
     scope: Scope,
-    root_half: bool,
+    root_config: bool,
     on_event: &Channel<ProgressEvent>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
+    let steps = Steps::global();
     let command = ud::terminal_command(args);
     tracing::warn!(%reason, "no administrator prompt; showing the terminal command");
     emit(
@@ -1118,19 +1504,22 @@ async fn terminal_fallback(
         tokio::select! {
             res = &mut confirmed => {
                 if res.is_err() {
-                    return Err(failed(ErrorCode::Other, "the terminal step was abandoned".to_string()));
+                    return Err(steps.fail(
+                        ErrorCode::Other,
+                        Said("the terminal step was abandoned".to_string()),
+                    ));
                 }
                 break;
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 check_cancel()?;
                 if started.elapsed() > ud::TERMINAL_BUDGET {
-                    return Err(failed(
+                    return Err(steps.fail(
                         ErrorCode::Other,
-                        format!(
+                        Said(format!(
                             "no confirmation within {} minutes that the terminal command ran",
                             ud::TERMINAL_BUDGET.as_secs() / 60
-                        ),
+                        )),
                     ));
                 }
             }
@@ -1139,21 +1528,21 @@ async fn terminal_fallback(
     // Their word, checked.
     let binary = ud::daemon_binary(os);
     if !binary.is_file() {
-        return Err(failed(
+        return Err(steps.fail(
             ErrorCode::Other,
-            format!(
+            Said(format!(
                 "the daemon is not installed yet ({} is missing): run the command shown, then click Continue",
                 binary.display()
-            ),
+            )),
         ));
     }
-    if (scope == Scope::System || root_half) && !ud::system_config_path().is_file() {
-        return Err(failed(
+    if (scope == Scope::System || root_config) && !ud::system_config_path().is_file() {
+        return Err(steps.fail(
             ErrorCode::Other,
-            format!(
+            Said(format!(
                 "the enrolled config was not placed ({} is missing): run the command shown, then click Continue",
                 ud::SYSTEM_CONFIG
-            ),
+            )),
         ));
     }
     emit(
@@ -1195,22 +1584,33 @@ fn give_netstack_port(os: HostOs, cfg: &mut roomlerd::config::AgentConfig) -> Op
     }
 }
 
-/// The Welcome page's words for what is here. On macOS the root config is
-/// the root half's (FR-129 B2).
+/// The preflight row's words: what is here already and what this install
+/// does to it, as a person reads them. The package is replaced; an
+/// enrollment of the other scope stays beside it, which
+/// [`other_scope_warning`] says. On macOS the root config is the root
+/// half's (FR-129 B2).
 pub fn label_existing(d: &ud::UnixDetect, os: HostOs) -> String {
-    let version = d.daemon_version.as_deref().unwrap_or("unknown version");
+    let version = match d.daemon_version.as_deref() {
+        Some(v) => format!("version {v}"),
+        None => "version unknown".to_string(),
+    };
     let root = if os == HostOs::Macos {
-        "its root half (the private network)"
+        "in its root half (the private network)"
     } else {
         "as a system daemon"
     };
-    match (d.daemon_installed, d.per_user_config, d.system_config) {
-        (false, false, false) => "clean".to_string(),
-        (false, _, _) => "an enrollment without the daemon (the package was removed)".to_string(),
-        (true, true, true) => format!("daemon {version}, enrolled per-user AND {root}"),
-        (true, true, false) => format!("daemon {version}, enrolled per-user"),
-        (true, false, true) => format!("daemon {version}, enrolled {root}"),
-        (true, false, false) => format!("daemon {version}, not enrolled"),
+    let enrolled = match (d.per_user_config, d.system_config) {
+        (true, true) => format!("enrolled for you and {root}"),
+        (true, false) => "enrolled for you".to_string(),
+        (false, true) => format!("enrolled {root}"),
+        (false, false) => "not enrolled".to_string(),
+    };
+    match (d.daemon_installed, d.per_user_config || d.system_config) {
+        (false, false) => "Roomler is not installed here yet".to_string(),
+        (false, true) => format!("Roomler was removed from here, but it is still {enrolled}"),
+        (true, _) => {
+            format!("Roomler is installed here ({version}), {enrolled}: this install replaces it")
+        }
     }
 }
 
@@ -1265,13 +1665,14 @@ fn last_line(text: &str) -> &str {
 
 fn emit(channel: &Channel<ProgressEvent>, event: ProgressEvent) {
     replay_log().push(event.clone());
+    // #3590: the checklist hears it (a warning gets its row, a step its words).
+    Steps::global().saw(&event);
     let _ = channel.send(event);
 }
 
-fn check_cancel() -> Result<(), String> {
+fn check_cancel() -> Result<(), Failure> {
     if crate::CANCEL_REQUESTED.load(Ordering::SeqCst) {
-        Diagnostics::global().cancelled();
-        Err("install cancelled by operator".to_string())
+        Err(Steps::global().cancelled())
     } else {
         Ok(())
     }
@@ -1294,7 +1695,10 @@ mod tests {
     #[test]
     fn existing_label_and_other_scope_warning() {
         let clean = ud::UnixDetect::default();
-        assert_eq!(label_existing(&clean, HostOs::Linux), "clean");
+        assert_eq!(
+            label_existing(&clean, HostOs::Linux),
+            "Roomler is not installed here yet"
+        );
         assert!(other_scope_warning(&clean, Scope::System, HostOs::Linux).is_none());
         let per_user = ud::UnixDetect {
             daemon_installed: true,
@@ -1304,7 +1708,17 @@ mod tests {
         };
         assert_eq!(
             label_existing(&per_user, HostOs::Linux),
-            "daemon 0.4.181, enrolled per-user"
+            "Roomler is installed here (version 0.4.181), enrolled for you: this install replaces it"
+        );
+        let removed = ud::UnixDetect {
+            daemon_installed: false,
+            daemon_version: None,
+            per_user_config: true,
+            system_config: false,
+        };
+        assert_eq!(
+            label_existing(&removed, HostOs::Linux),
+            "Roomler was removed from here, but it is still enrolled for you"
         );
         assert!(
             other_scope_warning(&per_user, Scope::System, HostOs::Linux)
@@ -1320,7 +1734,8 @@ mod tests {
         };
         assert_eq!(
             label_existing(&system, HostOs::Linux),
-            "daemon unknown version, enrolled as a system daemon"
+            "Roomler is installed here (version unknown), enrolled as a system daemon: this \
+             install replaces it"
         );
         assert!(
             other_scope_warning(&system, Scope::PerUser, HostOs::Linux)
@@ -1342,7 +1757,8 @@ mod tests {
         };
         assert_eq!(
             label_existing(&both, HostOs::Macos),
-            "daemon 0.4.183, enrolled per-user AND its root half (the private network)"
+            "Roomler is installed here (version 0.4.183), enrolled for you and in its root half \
+             (the private network): this install replaces it"
         );
         assert!(other_scope_warning(&both, Scope::PerUser, HostOs::Macos).is_none());
         assert!(other_scope_warning(&both, Scope::PerUser, HostOs::Linux).is_some());
@@ -1491,7 +1907,7 @@ mod tests {
         fresh.agent_id = "aid-root".into();
         fresh.overlay_enabled = false;
         fresh.overlay_wg_secret_key = None;
-        let root = root_half_config(fresh, &root_half_options(&all)).unwrap();
+        let root = root_half_config(fresh, &root_half_options(&all), false).unwrap();
         assert!(root.overlay_enabled);
         assert_eq!(root.overlay_advertised_routes, vec!["192.168.7.0/24"]);
         assert_eq!(
@@ -1499,6 +1915,39 @@ mod tests {
             "minted by the root daemon"
         );
         assert_ne!(root.agent_id, person.agent_id);
+        assert!(
+            !root.macos_supervise_gui_worker && !root.macos_one_row,
+            "B2's root half is a row of its own"
+        );
+    }
+
+    /// FR-141 P2 — a one-row Mac's root config: its own fresh enrollment with
+    /// the overlay on, ALL the Advanced options (it is the one device), and
+    /// the two switches `roomlerd enroll --one-row` writes, so its first start
+    /// is one row. No WireGuard key: the root daemon mints it.
+    #[test]
+    fn a_one_row_macs_root_config_is_the_whole_device() {
+        let all = AdvancedOptions {
+            overlay_enabled: None,
+            auto_grant_session: Some(true),
+            ..advanced(&["auto_grant_session"])
+        };
+        let options = one_row_options(&all);
+        assert_eq!(options.overlay_enabled, Some(true), "the reason it exists");
+        assert_eq!(options.auto_grant_session, Some(true), "not split off");
+        assert_eq!(options.advertise_routes, all.advertise_routes);
+        assert_eq!(options.touched, all.touched);
+
+        let mut fresh = roomlerd::config::test_fixture();
+        fresh.agent_id = "aid-one".into();
+        fresh.overlay_enabled = false;
+        fresh.overlay_wg_secret_key = None;
+        let cfg = root_half_config(fresh, &options, true).unwrap();
+        assert!(cfg.macos_supervise_gui_worker && cfg.macos_one_row);
+        assert!(cfg.overlay_enabled);
+        assert_eq!(cfg.overlay_advertised_routes, vec!["192.168.7.0/24"]);
+        assert_eq!(cfg.overlay_wg_secret_key, None);
+        assert_eq!(cfg.agent_id, "aid-one");
     }
 
     fn kept(scope: Scope, privileged_done: bool, scratch: Option<Scratch>) -> KeptEnrollment {
@@ -1506,7 +1955,7 @@ mod tests {
             scope,
             server: "https://example.invalid".into(),
             device_name: "lab".into(),
-            root_half: false,
+            layout: Layout::Device,
             ids: Some(("aid".into(), "tid".into())),
             root_half_ids: None,
             config_path: std::path::PathBuf::from(ud::SYSTEM_CONFIG),
@@ -1520,7 +1969,7 @@ mod tests {
             scope: Scope::PerUser,
             server: "https://example.invalid".into(),
             device_name: "lab".into(),
-            root_half: true,
+            layout: Layout::TwoRows,
             ids: None,
             root_half_ids: Some(("aid-root".into(), "tid".into())),
             config_path: std::path::PathBuf::from("/Users/lab/config.toml"),
@@ -1637,23 +2086,63 @@ mod tests {
         assert_eq!(resume.ids, Some(("aid".into(), "tid".into())));
     }
 
+    /// FR-141 P2 — F5 for a one-row Mac: one enrollment, root's, kept as the
+    /// root half's is. Its unplaced config goes to the Retry with its device;
+    /// after the privileged half nothing is run again; with the work removed
+    /// the spent token is said, and no person's enrollment is handed on (there
+    /// is none). Its work in place is the binary AND root's config.
+    #[test]
+    fn a_retry_of_a_one_row_mac_reposts_no_token() {
+        let one_row = |privileged_done, scratch| KeptEnrollment {
+            layout: Layout::OneRow,
+            ..kept_root_half(privileged_done, scratch)
+        };
+        let scratch = Scratch::create().unwrap();
+        std::fs::write(scratch.config_from(), "agent_id = \"aid-root\"").unwrap();
+        let (resume, note) =
+            resume_from(Some(one_row(false, Some(scratch))), Scope::PerUser, false);
+        assert!(note.is_none() && !resume.privileged_done);
+        assert_eq!(
+            resume.root_half_ids,
+            Some(("aid-root".into(), "tid".into()))
+        );
+        assert!(resume.scratch.expect("kept").config_from().is_file());
+
+        let (resume, note) = resume_from(Some(one_row(true, None)), Scope::PerUser, true);
+        assert!(note.is_none() && resume.privileged_done);
+        assert!(resume.ids.is_none(), "no person's enrollment");
+
+        let (resume, note) = resume_from(Some(one_row(true, None)), Scope::PerUser, false);
+        assert!(!resume.privileged_done && resume.ids.is_none() && resume.root_half_ids.is_none());
+        let note = note.expect("said");
+        assert!(note.contains("already used"), "{note}");
+    }
+
+    /// The words of a late cancel that stops the install.
+    fn stops(scope: Scope, layout: Layout) -> String {
+        match cancelled_after_privileged(scope, layout) {
+            LateCancel::Stop(words) => words,
+            LateCancel::Finish(words) => panic!("{scope:?} {layout:?} finishes: {words}"),
+        }
+    }
+
     /// F1 — what a cancel after the start reports: never "nothing was
     /// installed"; the state the half left, per scope, and that a Retry does
     /// not ask again.
     #[test]
     fn a_late_cancel_says_what_the_half_left() {
-        let system = cancelled_after_privileged(Scope::System, false);
+        let system = stops(Scope::System, Layout::Device);
         assert!(system.contains("ran to the end"), "{system}");
         assert!(system.contains("enrolled"), "{system}");
         assert!(!system.contains("nothing was installed"), "{system}");
         assert!(system.contains("password or a token"), "{system}");
-        let per_user = cancelled_after_privileged(Scope::PerUser, false);
+        let per_user = stops(Scope::PerUser, Layout::Device);
         assert!(per_user.contains("not enrolled yet"), "{per_user}");
         assert!(!per_user.contains("nothing was installed"), "{per_user}");
         // FR-129 B2: a Mac's root half was placed by that half; the screen
         // half was not enrolled yet, and neither the password nor the root
         // half's token is asked again.
-        let mac = cancelled_after_privileged(Scope::PerUser, true);
+        let mac = stops(Scope::PerUser, Layout::TwoRows);
         assert!(
             mac.contains("private network") && mac.contains("is enrolled"),
             "{mac}"
@@ -1662,6 +2151,226 @@ mod tests {
         assert!(
             mac.contains("password or the private network's token"),
             "{mac}"
+        );
+    }
+
+    /// FR-141 P2's follow-up (F2) — a cancel that came while a one-row Mac's
+    /// administrator steps ran: they were its whole install, so the install
+    /// ends as done, with a warning that says so, and nothing is kept for a
+    /// Retry, which would meet the reinstall guard (#4133) over its own Mac.
+    /// It is one device (rule 5).
+    #[test]
+    fn a_late_cancel_of_a_one_row_install_ends_as_done() {
+        match cancelled_after_privileged(Scope::PerUser, Layout::OneRow) {
+            LateCancel::Finish(words) => {
+                assert!(words.contains("ran to the end"), "{words}");
+                assert!(words.contains("enrolled as one device"), "{words}");
+                assert!(words.contains("the install is done"), "{words}");
+                for not in ["Retry", "half", "two devices", "second"] {
+                    assert!(!words.contains(not), "{not}: {words}");
+                }
+            }
+            LateCancel::Stop(words) => panic!("a one-row Mac's late cancel stops: {words}"),
+        }
+    }
+
+    const SERVER: &str = "https://roomler.example";
+
+    /// The install the words are for, on a device named "studio".
+    fn half_for(scope: Scope, layout: Layout) -> HalfFor<'static> {
+        HalfFor {
+            scope,
+            layout,
+            server: SERVER,
+            device_name: "studio",
+        }
+    }
+
+    /// The layouts whose enrollment comes before the administrator steps.
+    const ENROLLED_FIRST: [(Scope, Layout); 3] = [
+        (Scope::System, Layout::Device),
+        (Scope::PerUser, Layout::TwoRows),
+        (Scope::PerUser, Layout::OneRow),
+    ];
+
+    /// FR-141 P2's follow-up (F3) — a cancel at the administrator prompt
+    /// after the enrollment that comes before it: nothing is installed, but
+    /// its token is used, and only a Retry in this window reuses it. A
+    /// person's own device enrolls after the prompt, so its words stay.
+    #[test]
+    fn a_prompt_cancel_after_the_enroll_says_the_token_is_used() {
+        let device = prompt_cancelled(Scope::PerUser, Layout::Device);
+        assert_eq!(
+            device,
+            "cancelled at the administrator prompt — nothing was installed. Try again and enter \
+             your password, or pick the tunnel client, which needs none."
+        );
+        for (scope, layout) in ENROLLED_FIRST {
+            let words = prompt_cancelled(scope, layout);
+            assert!(words.contains("nothing was installed"), "{words}");
+            assert!(
+                words.contains("used the") && words.contains("token"),
+                "{words}"
+            );
+            assert!(
+                words.contains("Retry in this window") && words.contains("no new token"),
+                "{words}"
+            );
+            assert!(
+                words.contains("Closing the window") && words.contains("needs a new"),
+                "{words}"
+            );
+        }
+        let two = prompt_cancelled(Scope::PerUser, Layout::TwoRows);
+        assert!(
+            two.contains("the private network's token") && two.contains("screen's token is not"),
+            "{two}"
+        );
+        let one = prompt_cancelled(Scope::PerUser, Layout::OneRow);
+        assert!(one.contains("enrolled as one device"), "{one}");
+        for not in ["half", "two devices", "second"] {
+            assert!(!one.contains(not), "{not}: {one}");
+        }
+    }
+
+    /// FR-141 P2's follow-up (F3) — the administrator steps failed after the
+    /// enrollment that comes before them: what it used, that a Retry in this
+    /// window reuses it, and that a close does not. Kept for that Retry. A
+    /// person's own device, and a cancel while they ran, read as before.
+    #[test]
+    fn a_failed_half_after_the_enroll_says_the_token_is_used() {
+        let failed = "error: the package did not install /Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd";
+        let device = privileged_exit(&half_for(Scope::PerUser, Layout::Device), 1, false, failed);
+        assert!(device.keep);
+        assert_eq!(
+            device.words,
+            "the privileged install steps failed (exit 1) — see the lines above. Nothing was \
+             enrolled on this side that a Retry cannot reuse."
+        );
+        for (scope, layout) in ENROLLED_FIRST {
+            let exit = privileged_exit(&half_for(scope, layout), 1, false, failed);
+            assert!(exit.keep, "{scope:?} {layout:?}");
+            let words = &exit.words;
+            assert!(
+                words.starts_with(
+                    "the privileged install steps failed (exit 1) — see the lines above."
+                ),
+                "{words}"
+            );
+            assert!(
+                words.contains("used the") && words.contains("token"),
+                "{words}"
+            );
+            assert!(
+                words.contains("Retry in this window") && words.contains("no new token"),
+                "{words}"
+            );
+            assert!(words.contains("Closing the window"), "{words}");
+            assert!(!words.contains("Retrying will not help"), "{words}");
+        }
+        let late = privileged_exit(&half_for(Scope::PerUser, Layout::OneRow), 1, true, failed);
+        assert!(late.keep);
+        assert!(
+            late.words
+                .starts_with("Cancelled while the administrator steps were running")
+                && late
+                    .words
+                    .ends_with("Retry runs them again with the same enrollment."),
+            "{}",
+            late.words
+        );
+    }
+
+    /// FR-141 P2's follow-up (F1) — the two-row half (FR-129 B2) refused a
+    /// Mac whose root config is one row already. Nothing changed and a Retry
+    /// will not help, so nothing is kept; the words name the roads that
+    /// finish or remove the Mac as commands for the person's server, and the
+    /// token the enrollment before it used. A late cancel reads the same.
+    #[test]
+    fn a_two_row_install_over_a_one_row_mac_names_its_roads() {
+        let tail = "==> resolving the latest roomlerd release from https://roomler.example\nerror: this Mac is one row already (/etc/roomler/config.toml): its root service holds its one row";
+        for cancelled in [false, true] {
+            let exit = privileged_exit(
+                &half_for(Scope::PerUser, Layout::TwoRows),
+                1,
+                cancelled,
+                tail,
+            );
+            assert!(!exit.keep, "a refusal keeps nothing");
+            let words = &exit.words;
+            assert!(words.contains("one device already"), "{words}");
+            assert!(
+                words.contains("stopped before they changed anything")
+                    && words.contains("Retrying will not help"),
+                "{words}"
+            );
+            assert!(
+                words.contains(
+                    "`curl -fsSL https://roomler.example/api/setup/install.sh | sh -s -- --role daemon --one-row`"
+                ),
+                "{words}"
+            );
+            assert!(
+                words.contains(
+                    "`curl -fsSL https://roomler.example/api/setup/install.sh | sh -s -- --uninstall`"
+                ),
+                "{words}"
+            );
+            assert!(
+                words.contains("the private network's token") && words.contains("«studio-daemon»"),
+                "{words}"
+            );
+        }
+    }
+
+    /// FR-141 P2's follow-up (F3) — the one-row half's two refusals: nothing
+    /// changed and a Retry will not help, so nothing is kept; the token was
+    /// used for a device this Mac will not run, and each names its road. One
+    /// device in the words (rule 5).
+    #[test]
+    fn the_one_row_halfs_refusals_say_a_retry_will_not_help() {
+        let one = half_for(Scope::PerUser, Layout::OneRow);
+        let other = privileged_exit(
+            &one,
+            1,
+            false,
+            "error: this Mac is one row already (/etc/roomler/config.toml), under another enrollment, so this install changes nothing",
+        );
+        let own = privileged_exit(
+            &one,
+            1,
+            false,
+            "error: this Mac's root half is enrolled already (/etc/roomler/config.toml), as a row of its own, so it keeps its layout",
+        );
+        for exit in [&other, &own] {
+            assert!(!exit.keep, "a refusal keeps nothing");
+            let words = &exit.words;
+            assert!(
+                words.contains("stopped before they changed anything")
+                    && words.contains("Retrying will not help"),
+                "{words}"
+            );
+            assert!(
+                words.contains("used the token") && words.contains("«studio»"),
+                "{words}"
+            );
+            for not in ["half", "two devices", "second"] {
+                assert!(!words.contains(not), "{not}: {words}");
+            }
+        }
+        assert!(
+            other.words.contains("under another enrollment")
+                && other.words.contains(
+                    "`curl -fsSL https://roomler.example/api/setup/install.sh | sh -s -- --uninstall`"
+                ),
+            "{}",
+            other.words
+        );
+        assert!(
+            own.words.contains("`sudo roomlerd one-row`")
+                && own.words.contains("`sudo roomlerd one-row --revert`"),
+            "{}",
+            own.words
         );
     }
 
@@ -1695,19 +2404,49 @@ mod tests {
         assert!(!enrollment_in(None, "aid"), "no config: nothing kept");
     }
 
-    /// F5 — a spent token's refusal names the remedy.
+    /// The server's refusal, as the enroll raises it: a type.
+    fn rejected(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+        roomlerd::enrollment::EnrollRejected {
+            status,
+            body: body.to_string(),
+        }
+        .into()
+    }
+
+    /// F5 — a spent token's refusal names the remedy. #3432: the server's
+    /// typed answer decides, never its text: the same sentence as plain text
+    /// gets no advice.
     #[test]
     fn a_spent_token_names_the_remedy() {
-        let e = anyhow::anyhow!(
+        let e = rejected(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "This enrollment token has already been used",
+        );
+        let advice = enroll_advice(&e, false).expect("a 401 is the token");
+        assert!(
+            advice.contains("works once") && advice.contains("pair again"),
+            "{advice}"
+        );
+        let words = crate::failure::Failure::build(
+            crate::steps::StepId::Enroll,
+            ErrorCode::EnrollRejected,
+            false,
+            &e,
+        )
+        .advise(advice)
+        .words;
+        assert!(
+            words.contains("already been used") && words.ends_with(advice),
+            "{words}"
+        );
+        let as_text = anyhow::anyhow!(
             "enrollment rejected (status 401 Unauthorized): This enrollment token has already been used"
         );
-        let said = enroll_refusal(&e);
-        assert!(
-            said.contains("works once") && said.contains("pair again"),
-            "{said}"
+        assert_eq!(enroll_advice(&as_text, false), None);
+        assert_eq!(
+            enroll_advice(&anyhow::anyhow!("connection refused"), false),
+            None
         );
-        let other = enroll_refusal(&anyhow::anyhow!("connection refused"));
-        assert_eq!(other, "enrollment: connection refused");
     }
 
     /// FR-129 B2 — the refusals of a Mac's two enrollments. The root half's
@@ -1716,23 +2455,23 @@ mod tests {
     /// the likely reason, and the Retry reuses the root half.
     #[test]
     fn a_macs_two_refusals_say_which_half_and_why() {
-        let e = anyhow::anyhow!(
-            "enrollment rejected (status 403 Forbidden): Device limit reached for the Free plan (100 of 100 devices used). Upgrade the plan or remove a device first."
+        let e = rejected(
+            reqwest::StatusCode::FORBIDDEN,
+            "Device limit reached for the Free plan (100 of 100 devices used). Upgrade the plan or remove a device first.",
         );
-        let root = root_half_refusal(&e);
         assert!(
-            root.contains("private network's root half")
-                && root.contains("stopped before the administrator steps"),
-            "{root}"
+            ROOT_HALF_STOPPED.contains("private network's root half")
+                && ROOT_HALF_STOPPED.contains("stopped before the administrator steps"),
+            "{ROOT_HALF_STOPPED}"
         );
-        let person = person_enroll_refusal(&e, true);
+        let person = enroll_advice(&e, true).expect("a 403 after the root half");
         assert!(
             person.contains("two devices") && person.contains("reuses the private network"),
             "{person}"
         );
-        assert_eq!(person_enroll_refusal(&e, false), enroll_refusal(&e));
+        assert_eq!(enroll_advice(&e, false), None);
         let other = anyhow::anyhow!("connection refused");
-        assert_eq!(person_enroll_refusal(&other, true), enroll_refusal(&other));
+        assert_eq!(enroll_advice(&other, true), None);
         let note = two_devices_note("studio");
         assert!(
             note.contains("\"studio\"") && note.contains("\"studio-daemon\""),

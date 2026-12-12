@@ -35,11 +35,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use tokio::sync::Notify;
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice::network_type::NetworkType;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -49,8 +49,8 @@ const CHUNK: usize = 16 * 1024;
 
 async fn loopback_peer() -> Result<Arc<RTCPeerConnection>> {
     let mut setting = SettingEngine::default();
-    setting.set_include_loopback_candidate(true);
-    setting.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket.
+    confine_to_loopback(&mut setting);
     setting.set_network_types(vec![NetworkType::Udp4]);
     let api = APIBuilder::new().with_setting_engine(setting).build();
     Ok(Arc::new(

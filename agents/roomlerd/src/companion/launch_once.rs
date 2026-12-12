@@ -15,6 +15,15 @@
 //! This module holds the decision (pure, table-tested) and the marker
 //! handling; `super::launch_once_after_install` drives it with real facts.
 //!
+//! On Windows the SCM host's marker, and a SYSTEM worker's, sit in the
+//! machine folder beside the machine config. FR-145 P3a — that marker is made
+//! and released by handle, below the machine folder held at the end of a walk
+//! from `%PROGRAMDATA%` ([`record_in`]): never through a link, never in a
+//! parent or machine folder owned by an account other than an administrator,
+//! and made with SYSTEM and Administrators alone. A per-user worker's marker
+//! beside its own config is written by path. `ROOMLERD_MACHINE_TREE_HELD=0`
+//! writes the machine one by path too, with one WARN.
+//!
 //! macOS compiles the decision but never drives it — the `.pkg`'s LaunchAgent
 //! already opens the companion after install and at login — hence the
 //! dead-code allowance there and only there.
@@ -142,7 +151,56 @@ pub(crate) enum LaunchOutcome {
 /// (the `Adopt` / `RecordRunning` decisions). `Ok(false)` = it already
 /// existed.
 pub(crate) fn record(path: &Path, outcome: &str) -> std::io::Result<bool> {
+    record_in(machine_base_of(path).as_deref(), path, outcome)
+}
+
+/// FR-145 P3a — the machine's `%PROGRAMDATA%` when `path` is a marker in the
+/// machine folder (the SCM host's, and a SYSTEM worker's beside the machine
+/// config); `None` for a marker anywhere else.
+fn machine_base_of(path: &Path) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    if path.parent() == Some(crate::appdirs::machine_global_dir().as_path()) {
+        return Some(crate::appdirs::machine_program_data());
+    }
+    let _ = path;
+    None
+}
+
+/// [`record`] for a marker in the machine folder below `machine` (the
+/// machine's `%PROGRAMDATA%`, or a test's stand-in), or, with `None`, anywhere
+/// else.
+///
+/// FR-145 P3a — a marker in the machine folder is made below that folder,
+/// held by its own handle at the end of a walk from `machine`
+/// (`machine_tree::HeldPath::machine_owned`): never through a link, and
+/// refused, with nothing made, when the parent or the machine folder is owned
+/// by an account other than an administrator. `FILE_CREATE` is the arbiter
+/// there, as `create_new` is by path, and the marker is made with SYSTEM and
+/// Administrators alone. With `ROOMLERD_MACHINE_TREE_HELD=0`, by path, with
+/// one WARN.
+pub(crate) fn record_in(
+    machine: Option<&Path>,
+    path: &Path,
+    outcome: &str,
+) -> std::io::Result<bool> {
     use std::io::Write;
+    #[cfg(target_os = "windows")]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("launch marker")
+    {
+        use roomler_node_core::machine_tree::{HeldPath, Seal};
+        let folder = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other(format!("{} has no folder", path.display())))?;
+        let held = HeldPath::machine_owned(base, folder, Seal::Private)?;
+        return Ok(held.write_file_new(
+            marker_name(path)?,
+            marker_body(outcome).as_bytes(),
+            Seal::Private,
+        )?);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = machine;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -154,16 +212,7 @@ pub(crate) fn record(path: &Path, outcome: &str) -> std::io::Result<bool> {
         .open(path)
     {
         Ok(mut f) => {
-            let at_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let body = serde_json::json!({
-                "outcome": outcome,
-                "at_unix": at_unix,
-                "version": env!("CARGO_PKG_VERSION"),
-            });
-            f.write_all(body.to_string().as_bytes())?;
+            f.write_all(marker_body(outcome).as_bytes())?;
             f.sync_all()?;
             Ok(true)
         }
@@ -172,13 +221,45 @@ pub(crate) fn record(path: &Path, outcome: &str) -> std::io::Result<bool> {
     }
 }
 
+/// What a marker holds: the decision, when, and the version that made it.
+fn marker_body(outcome: &str) -> String {
+    let at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    serde_json::json!({
+        "outcome": outcome,
+        "at_unix": at_unix,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+/// The marker's own name, for a write below the folder that holds it.
+#[cfg(target_os = "windows")]
+fn marker_name(path: &Path) -> std::io::Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other(format!("{} has no file name", path.display())))
+}
+
 /// Write the marker FIRST, then `spawn` — and never `spawn` when the write
 /// fails or the marker already exists.
 pub(crate) fn launch_behind_marker(
     path: &Path,
     spawn: impl FnOnce() -> anyhow::Result<()>,
 ) -> LaunchOutcome {
-    match record(path, "launched") {
+    launch_behind_marker_in(machine_base_of(path).as_deref(), path, spawn)
+}
+
+/// [`launch_behind_marker`] for a marker in the machine folder below
+/// `machine`, or, with `None`, anywhere else ([`record_in`]).
+pub(crate) fn launch_behind_marker_in(
+    machine: Option<&Path>,
+    path: &Path,
+    spawn: impl FnOnce() -> anyhow::Result<()>,
+) -> LaunchOutcome {
+    match record_in(machine, path, "launched") {
         Ok(true) => {}
         Ok(false) => return LaunchOutcome::AlreadyDecided,
         Err(e) => return LaunchOutcome::MarkerFailed(e.to_string()),
@@ -189,10 +270,32 @@ pub(crate) fn launch_behind_marker(
             // Nobody saw a window; release the marker so a later start can
             // try again. Best-effort — a marker we cannot remove just means
             // the login start covers this person instead.
-            let _ = std::fs::remove_file(path);
+            release(machine, path);
             LaunchOutcome::SpawnFailed(format!("{e:#}"))
         }
     }
+}
+
+/// Remove the marker at `path` ([`record_in`]'s `machine`). Best-effort.
+/// FR-145 P3a — one in the machine folder is removed below that folder, held
+/// by the same walk, which makes nothing: never through a link.
+fn release(machine: Option<&Path>, path: &Path) {
+    #[cfg(target_os = "windows")]
+    if let Some(base) = machine
+        && roomler_node_core::machine_tree::held_switch_on("launch marker")
+    {
+        if let Some(folder) = path.parent()
+            && let Ok(name) = marker_name(path)
+            && let Ok(Some(held)) =
+                roomler_node_core::machine_tree::HeldPath::machine_owned_if_there(base, folder)
+        {
+            let _ = held.remove_file(name);
+        }
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = machine;
+    let _ = std::fs::remove_file(path);
 }
 
 // ─── the driver ─────────────────────────────────────────────────────────────
@@ -457,10 +560,10 @@ mod windows {
         let token = token?;
         // SAFETY: a live WTSQueryUserToken token, held for the call.
         let roaming = unsafe { companion_spawn::roaming_app_data_for_token(token.raw()) }?;
-        let path = roaming
-            .join("roomler")
-            .join("roomler")
-            .join("config")
+        // #3747: the tree the console user's own processes pick. A config read
+        // needs no local data folder: those decide only where neither tree
+        // holds a config folder, and then neither holds a `config.toml`.
+        let path = roomler_node_core::appdirs::config_dir_in_profile(&roaming, None, Path::exists)
             .join("config.toml");
         crate::config::read_if_present(&path)
     }
@@ -805,5 +908,245 @@ mod tests {
         );
         let raw = std::fs::read_to_string(&marker).unwrap();
         assert!(raw.contains("\"adopted\""), "{raw}");
+    }
+
+    /// FR-145 P3a — the markers in the machine folder, on trees made below a
+    /// stand-in `%PROGRAMDATA%` by `machine_tree::test_support`, never this
+    /// computer's. Owners and seals take an elevated token.
+    #[cfg(target_os = "windows")]
+    mod in_the_machine_folder {
+        use super::super::*;
+        use roomler_node_core::machine_tree::test_support::{
+            USERS, aces, elevated_or_skip, icacls, junction, local_guest, owner, program_data,
+            protected, sddl,
+        };
+        use std::cell::Cell;
+        use std::path::PathBuf;
+
+        /// The names in `dir`, sorted; none when it is not there.
+        fn entries_of(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// A stand-in `%PROGRAMDATA%` under `root` with the parent and the
+        /// machine folder, Administrators their owner, and a folder beside
+        /// it that nothing names: `(program data, machine folder, elsewhere)`.
+        fn tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+            let pd = program_data(root);
+            let folder = pd.join("roomler").join("roomler");
+            std::fs::create_dir_all(&folder).unwrap();
+            for dir in [pd.join("roomler"), folder.clone()] {
+                assert!(icacls(&dir, &["/setowner", "*S-1-5-32-544"]));
+            }
+            let elsewhere = root.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            (pd, folder, elsewhere)
+        }
+
+        /// The marker is written below the machine folder its writer holds:
+        /// with a junction where the machine folder goes, nothing is written
+        /// where it leads, and nothing is launched. Control: in the folder
+        /// itself the marker is made with SYSTEM and Administrators alone,
+        /// and the first writer wins.
+        #[test]
+        fn a_machine_marker_is_written_below_the_folder_it_holds() {
+            if !elevated_or_skip("the launch marker beside a junction") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (pd, folder, elsewhere) = tree(root.path());
+            let marker = folder.join(MARKER_FILE);
+            std::fs::remove_dir(&folder).unwrap();
+            junction(&folder, &elsewhere);
+            let launched = Cell::new(false);
+            let out = launch_behind_marker_in(Some(&pd), &marker, || {
+                launched.set(true);
+                Ok(())
+            });
+            assert!(
+                entries_of(&elsewhere).is_empty(),
+                "nothing is written where the junction leads: {:?} ({out:?})",
+                entries_of(&elsewhere)
+            );
+            assert!(matches!(out, LaunchOutcome::MarkerFailed(_)), "{out:?}");
+            assert!(!launched.get(), "nothing is launched");
+
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            assert!(icacls(&folder, &["/setowner", "*S-1-5-32-544"]));
+            assert!(record_in(Some(&pd), &marker, "adopted").expect("made"));
+            assert!(
+                !record_in(Some(&pd), &marker, "launched").expect("there"),
+                "the first writer wins"
+            );
+            let raw = std::fs::read_to_string(&marker).unwrap();
+            assert!(raw.contains("\"adopted\""), "{raw}");
+            let got = sddl(&marker);
+            let mut entries = aces(&got);
+            entries.sort();
+            assert!(
+                owner(&got) == "BA" && protected(&got) && entries == ["A;;FA;;;BA", "A;;FA;;;SY"],
+                "{got}"
+            );
+        }
+
+        /// A marker released after a failed launch is removed below the
+        /// machine folder, never through a link: the folder swapped for a
+        /// junction during the launch leaves the file where the junction
+        /// leads as it was.
+        #[test]
+        fn a_released_marker_is_never_removed_through_a_link() {
+            if !elevated_or_skip("a released launch marker beside a junction") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (pd, folder, elsewhere) = tree(root.path());
+            let marker = folder.join(MARKER_FILE);
+            std::fs::write(elsewhere.join(MARKER_FILE), b"theirs").unwrap();
+            let aside = folder.with_file_name("roomler.aside");
+            let out = launch_behind_marker_in(Some(&pd), &marker, || {
+                std::fs::rename(&folder, &aside)?;
+                junction(&folder, &elsewhere);
+                anyhow::bail!("a launch that failed")
+            });
+            assert!(matches!(out, LaunchOutcome::SpawnFailed(_)), "{out:?}");
+            assert_eq!(
+                std::fs::read(elsewhere.join(MARKER_FILE)).ok(),
+                Some(b"theirs".to_vec()),
+                "nothing is removed where the junction leads"
+            );
+        }
+
+        /// A machine folder that an account that is not an administrator
+        /// owns is left as found: no marker is made in it, its owner and DACL
+        /// stay as they were, and nothing is launched.
+        #[test]
+        fn a_machine_marker_leaves_a_folder_another_account_owns_as_found() {
+            if !elevated_or_skip("the launch marker in a folder another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (pd, folder, _) = tree(root.path());
+            let marker = folder.join(MARKER_FILE);
+            let other = local_guest().unwrap_or_else(|| USERS.to_string());
+            assert!(icacls(&folder, &["/setowner", &format!("*{other}")]));
+            let found = sddl(&folder);
+            let launched = Cell::new(false);
+            let out = launch_behind_marker_in(Some(&pd), &marker, || {
+                launched.set(true);
+                Ok(())
+            });
+            assert!(matches!(out, LaunchOutcome::MarkerFailed(_)), "{out:?}");
+            assert!(!launched.get(), "nothing is launched");
+            assert!(entries_of(&folder).is_empty(), "{:?}", entries_of(&folder));
+            assert_eq!(sddl(&folder), found, "as found");
+        }
+
+        /// The folder a switch case's child makes its stand-in in.
+        const ROOT: &str = "ROOMLERD_TEST_HELD_SWITCH_ROOT";
+        /// What a switch case in a child process says once it has run.
+        const CHECKED: &str = "held switch case: checked";
+
+        /// With `ROOMLERD_MACHINE_TREE_HELD=0` this crate's writers in the
+        /// machine's `%PROGRAMDATA%` write by path: the launch marker, the
+        /// SystemContext attempt record and the peer-presence lock are
+        /// written, the marker and the lock with what their folders hand
+        /// down, and each site logs one WARN that names the switch. Every
+        /// worker writes the lock. The case runs in a child process of this
+        /// test binary, which the switch is set for.
+        #[test]
+        fn with_the_switch_at_0_the_machine_folder_is_written_by_path() {
+            const NAME: &str = "with_the_switch_at_0_the_machine_folder_is_written_by_path";
+            let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+                if !elevated_or_skip("the machine folder's writers with the switch at 0") {
+                    return;
+                }
+                let root = tempfile::tempdir().unwrap();
+                let module = module_path!();
+                let test = format!(
+                    "{}::{NAME}",
+                    module.split_once("::").map_or(module, |(_, rest)| rest)
+                );
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                    .env(ROOT, root.path())
+                    .env("ROOMLERD_MACHINE_TREE_HELD", "0")
+                    .output()
+                    .unwrap();
+                let said = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(out.status.success(), "{said}");
+                assert!(said.contains(CHECKED), "the child ran the case: {said}");
+                return;
+            };
+            let (pd, folder, _) = tree(&root);
+            let by_path = |path: &Path| {
+                let got = sddl(path);
+                assert!(!protected(&got), "by path: {} {got}", path.display());
+            };
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
+                .with_target(false)
+                .finish();
+            roomler_log_capture::with_default(subscriber, || {
+                let marker = folder.join(MARKER_FILE);
+                assert!(record_in(Some(&pd), &marker, "adopted").expect("written"));
+                by_path(&marker);
+
+                use crate::win_service::system_context_attempt as attempt;
+                attempt::record_in(&pd, &attempt::Attempt::ok(attempt::ENABLE_COMMAND))
+                    .expect("written");
+                assert!(
+                    pd.join("roomler")
+                        .join("last-system-context-attempt.json")
+                        .exists(),
+                    "written"
+                );
+
+                #[cfg(feature = "system-context")]
+                {
+                    use crate::system_context::peer_presence;
+                    let writes = peer_presence::writes_the_lock(false);
+                    assert!(writes, "every worker writes the lock");
+                    peer_presence::on_peer_state_in(
+                        writes,
+                        peer_presence::PeerState::Connected,
+                        &pd,
+                    );
+                    let lock = peer_presence::marker_path_in(&pd);
+                    assert!(lock.exists(), "written");
+                    by_path(lock.parent().unwrap());
+                    by_path(&lock);
+                }
+            });
+            let text = log.text();
+            let mut sites = vec!["launch marker", "attempt record"];
+            if cfg!(feature = "system-context") {
+                sites.push("peer-presence lock");
+            }
+            for site in sites {
+                assert_eq!(
+                    text.lines()
+                        .filter(|l| l.contains("WARN")
+                            && l.contains(site)
+                            && l.contains("ROOMLERD_MACHINE_TREE_HELD=0"))
+                        .count(),
+                    1,
+                    "one WARN for {site}: {text}"
+                );
+            }
+            println!("{CHECKED}");
+        }
     }
 }

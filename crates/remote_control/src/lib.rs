@@ -8,7 +8,7 @@
 //!
 //! Module map:
 //!
-//! - [`hub`]         — process-global registry of online agents and live sessions
+//! - [`clock`]       — #4637: an `Instant` before now, as a timer seed or an age cutoff
 //! - [`connect_code`] — FR-52: the dictatable handle an outsider names a device by
 //! - [`session`]     — session state machine (Pending → AwaitingConsent → Active → Closed)
 //! - [`signaling`]   — `rc:*` WebSocket message types and dispatch
@@ -18,31 +18,35 @@
 //! - [`turn_url`]    — port-correct TURN URL parsing + transport-variant expansion
 //! - [`audit`]       — write-side of the remote_audit collection
 //! - [`models`]      — Mongo-backed entities (Agent, RemoteSession, RemoteAuditEvent)
-//! - [`hive`]        — FR-90 Hive vocabulary: session refusals, run states, limits
 //! - [`error`]       — unified error type
 //!
-//! This crate intentionally does NOT depend on the mediasoup crate. The SFU
-//! bridge for N-watcher sessions lives in a sibling crate (`sfu`) and is
-//! invoked via a trait object passed into [`hub::Hub::new`].
+//! This crate intentionally does NOT depend on the mediasoup crate:
+//! `roomler-ai-mod-conference` is the only one that does. The agent Hub that
+//! drives these sessions left this crate for `roomler-ai-mod-fleet` in FR-69
+//! P5a.
 
-// P3e Phase 3: `audit` (the Mongo-backed DAO) and `hub` (the server-side
-// session hub, whose constructor takes an AuditSink) are SERVER-only — no
-// agent-side crate names either — and they are the only production code in
-// this crate that touches the mongodb driver. Gating them keeps the driver
-// (and ~40 transitive crates) out of every agent/CLI/tray/derp-relay binary;
-// `server` is a default feature, so api/services/tests are unchanged, and
-// agent-side consumers opt out with `default-features = false`.
+// P3e Phase 3: `audit` (the Mongo-backed DAO) is SERVER-only — no agent-side
+// crate names it — and, with `error`'s `Mongo` variant behind the same gate,
+// it is the only production code in this crate that touches the mongodb
+// driver. Gating it keeps the driver (and ~40 transitive crates) out of every
+// agent/CLI/tray/derp-relay binary; `server` is a default feature, so
+// api/services/tests are unchanged, and agent-side consumers opt out with
+// `default-features = false`. (`hub`, the server-side session hub, sat beside
+// it until FR-69 P5a moved it to the fleet module.)
 #[cfg(feature = "server")]
 pub mod audit;
+/// #4637 — an `Instant` some time before now without the panic: the seed and
+/// the cutoff forms that the agent, tunnel-core and the server share. Outside
+/// `server` on purpose: the agent side is who needs it.
+pub mod clock;
 pub mod connect_code;
 pub mod consent;
 pub mod derp_frame;
 pub mod derp_ticket;
 pub mod error;
-pub mod hive;
-/// FR-90 P4-3 — knowhow's scan vocabulary: a scan's findings, their bounds,
-/// and the credential shapes both ends refuse.
-pub mod knowhow;
+/// FR-22 Part 5 — how far a control socket's hand-over may go: the word the
+/// device's key, the server's setting and `rc:agent.handover` all hold.
+pub mod handover;
 pub mod models;
 pub mod permissions;
 pub mod serde_helpers;
@@ -58,10 +62,13 @@ pub mod turn_creds;
 /// collector and by a PoP's `derp-relay` alike.
 pub mod turn_stats;
 pub mod turn_url;
-/// FR-90 P3-3b — the vault's lease vocabulary: refusal words and bounds both
-/// ends read.
-pub mod vault;
+/// #3656 — where a native client's credential travels on an upgrade, read by
+/// the server, the regional relay and both clients alike.
+pub mod upgrade_auth;
 pub mod worker_pick;
+/// FR-22 P5a — what a control socket's close frame says when the socket was
+/// a hand-over probe that was not used. The agent writes it, the server reads it.
+pub mod ws_close;
 
 pub use error::{Error, Result};
 pub use models::{Agent, AgentStatus, RemoteSession, SessionPhase};

@@ -2,7 +2,8 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #3357 (FR-128 D2) — a device enrolled from now on starts on
 //! `rc_overlay = auto`, whichever door it came through, and a device that
-//! exists keeps what it has.
+//! exists keeps what it has. A removed device that enrolls again is a new
+//! device (#3627): its row comes back where a new device starts.
 //!
 //! The default is WRITTEN into a new row, and never read into an old one:
 //! `rc_overlay_mode()` still reads a missing field as `off`. Reading it as
@@ -251,14 +252,17 @@ async fn an_ephemeral_key_starts_on_auto() {
     assert_starts_on_auto(&app, &t, &id).await;
 }
 
-/// Whatever a row says, enrolling its machine again changes none of it: a
-/// live row, and a removed one, which the enrollment revives. The unique
-/// `(tenant_id, machine_id)` index is why it's always the same row.
+/// Whatever a live row says, enrolling its machine again changes none of it.
+/// The unique `(tenant_id, machine_id)` index is why it's always the same row.
 ///
 /// The first two cases are the ones that matter: most of the fleet never
 /// chose, and those rows must stay `off`, not pick up the default.
+///
+/// A removed row is another matter since #3627: the enrollment revives it as a
+/// new device, which inherits nothing the removed one was allowed. So it comes
+/// back where a new device starts, whatever it said before.
 #[tokio::test]
-async fn a_known_machine_keeps_its_policy_when_it_enrolls_again() {
+async fn a_known_machine_keeps_its_policy_and_a_removed_one_starts_as_a_new_device() {
     let app = TestApp::spawn().await;
     let t = app.seed_tenant("d2known").await;
     app.set_plan(&t.tenant_id, "business").await;
@@ -327,8 +331,7 @@ async fn a_known_machine_keeps_its_policy_when_it_enrolls_again() {
         let token = enrollment_token(&app, &t).await;
         let revived = enroll(&app, &token, &machine, "linux").await;
         assert_eq!(revived, id, "{what}: a removed row is revived");
-        assert_eq!(stored_policy(&app, &id).await, policy, "{what}: revived");
-        assert_eq!(mode(&app, &id).await, want, "{what}: revived");
+        assert_starts_on_auto(&app, &t, &id).await;
     }
 }
 

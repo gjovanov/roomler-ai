@@ -62,6 +62,9 @@ pub const STATS_USAGE_1H: &str = "stats_usage_1h";
 pub const STATS_USAGE_1D: &str = "stats_usage_1d";
 pub const CALL_SESSIONS: &str = "call_sessions";
 pub const STATS_META: &str = "stats_meta";
+/// FR-162 — one document per pod, process and hour: how many sockets each
+/// role's identities held at most. Counts, and no identity.
+pub const STATS_SOCKETS: &str = "stats_sockets";
 
 /// Raw-sample bucket widths (seconds).
 pub const RELAY_BUCKET_SECS: i64 = 30;
@@ -384,6 +387,14 @@ impl StatsDao {
         .await
     }
 
+    /// FR-162 — one pod's hour of its socket table, whole. `id` names the
+    /// pod, the process and the hour, so each is written by one process only
+    /// and a second write of the same hour replaces the first.
+    pub async fn put_socket_hour(&self, id: &str, hour: Document) -> DaoResult<()> {
+        self.upsert(STATS_SOCKETS, doc! { "_id": id }, doc! { "$set": hour })
+            .await
+    }
+
     /// Presence transition ledger entry. The caller (`note_transition`)
     /// already won the `agents.last_presence` CAS, so this is
     /// exactly-once across pods by construction.
@@ -450,6 +461,28 @@ impl StatsDao {
             )
             .await?;
         Ok(r.modified_count > 0)
+    }
+
+    /// Close every open call of a room that was deleted. The room's
+    /// `current_call_id` went with its document, and so did its org for the
+    /// pod that finds the room gone on its own (`conference`'s reconcile), so
+    /// the call is found by its room alone, an id no other org's room has:
+    /// among the open calls (the `ended_at` index). The `ended_at: null`
+    /// filter leaves a call another closer reached first as it is. Returns
+    /// how many this caller closed.
+    pub async fn close_call_sessions_of_room(
+        &self,
+        room_id: ObjectId,
+        reason: &str,
+    ) -> DaoResult<u64> {
+        let r = self
+            .coll(CALL_SESSIONS)
+            .update_many(
+                doc! { "room_id": room_id, "ended_at": Bson::Null },
+                doc! { "$set": { "ended_at": DateTime::now(), "end_reason": reason } },
+            )
+            .await?;
+        Ok(r.modified_count)
     }
 
     /// The call's accounting window: `(started_at, ended_at)`.

@@ -12,7 +12,7 @@
         size="small"
         class="mr-2 d-none d-sm-inline-flex"
         :disabled="agentStore.agents.length === 0"
-        @click="updateAllDialogOpen = true"
+        @click="openUpdateAll"
       >
         Update all
       </v-btn>
@@ -27,7 +27,7 @@
         :disabled="agentStore.agents.length === 0"
         aria-label="Update all"
         title="Update all"
-        @click="updateAllDialogOpen = true"
+        @click="openUpdateAll"
       />
       <!-- ONE enroll entry point for both kinds, at every width. -->
       <v-menu>
@@ -73,6 +73,25 @@
         class="mb-4"
       >
         {{ updateNotice }}
+      </v-alert>
+
+      <!-- FR-156 P2a — the last update push's result, a line per target: how
+           long it may wait for its live work, that it installs at once, that
+           it is offline, or why it was not pushed. -->
+      <v-alert
+        v-if="updateResults.length > 0"
+        type="info"
+        variant="tonal"
+        closable
+        @click:close="updateResults = []"
+        class="mb-4"
+      >
+        {{ pushSummary }}
+        <ul class="ml-4 mt-1 push-results" data-testid="update-push-results">
+          <li v-for="r in updateResults" :key="r.agent_id">
+            <strong>{{ pushTargetName(r.agent_id) }}</strong>: {{ pushLine(r) }}
+          </li>
+        </ul>
       </v-alert>
 
       <!-- ONE toolbar for the grid and the cards: the same search, the same
@@ -170,6 +189,7 @@
                 :client="clientFor(item)"
                 :node="nodeFor(item)"
                 :network-mounted="caps.has('network')"
+                :may-read-diagnostics="mayReadDiagnostics"
                 :update-busy="updateBusy === item.id"
                 :rotate-key-busy="rotateKeyBusy === item.id"
                 :update-blocked="updateBlockedText(agentFor(item))"
@@ -223,7 +243,7 @@
               </span>
               <span class="mx-1">·</span>
               <span :title="`machine_id: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
-              <span v-if="item.version"> · v{{ item.version }}</span>
+              <span :title="versionTitle(item)"> · {{ versionLabel(item.version) }}</span>
               <!-- FR-27 — the companion's own version, and only when it
                    DISAGREES with the daemon's. Shown at all because the two
                    update by different mechanisms on every platform, so
@@ -292,6 +312,50 @@
             >
               {{ stallChip(agentFor(item)!)!.text }}
             </FactChip>
+            <!-- FR-67 P5 — only when the last install needs a look: at work,
+                 never reported, or a verdict short of verified. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && installChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-package-down"
+              :color="installChipFor(agentFor(item)!)!.color"
+              :explain="installChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-install-chip"
+            >
+              {{ installChipFor(agentFor(item)!)!.text }}
+            </FactChip>
+            <!-- FR-156 P2a — an update push: sent and not answered yet, or
+                 the device's own word for it (waits, installing, dropped). -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && pushChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-timer-sand"
+              :color="pushChipFor(agentFor(item)!)!.color"
+              :explain="pushChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-push-chip"
+            >
+              {{ pushChipFor(agentFor(item)!)!.text }}
+            </FactChip>
+            <!-- #3332 — only while the host crashes or its crash ladder has
+                 tripped. Its tap opens the crash reports, which say what it
+                 means, so it stays a plain chip (FactChip's rule). -->
+            <v-chip
+              v-if="item.kind === 'agent' && agentFor(item) && crashChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-alert-octagon-outline"
+              :color="crashChipFor(agentFor(item)!)!.color"
+              :title="crashChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-crash-chip"
+              @click="openCrashes(agentFor(item)!)"
+            >
+              {{ crashChipFor(agentFor(item)!)!.text }}
+            </v-chip>
             <v-chip
               v-if="item.kind === 'agent' && agentFor(item) && remoteConfigChip(agentFor(item)!)"
               size="x-small"
@@ -588,7 +652,7 @@
                     <div v-if="!xs || isCardOpen(item)" class="text-caption text-medium-emphasis text-break">
                       <span v-if="secondaryDeviceName(item, hideNameWhenDisplay)">{{ item.name }} · </span>
                       <v-icon size="x-small" :icon="osIcon(item.os)" class="mr-1" />{{ item.os }}
-                      <span v-if="item.version"> · v{{ item.version }}</span>
+                      <span :title="versionTitle(item)"> · {{ versionLabel(item.version) }}</span>
                       <span :title="fmtDate(item.last_seen_at)"> · {{ fmtRelative(item.last_seen_at) }}</span>
                     </div>
                   </div>
@@ -628,6 +692,7 @@
                     :client="clientFor(item)"
                     :node="nodeFor(item)"
                     :network-mounted="caps.has('network')"
+                    :may-read-diagnostics="mayReadDiagnostics"
                     :update-busy="updateBusy === item.id"
                     :rotate-key-busy="rotateKeyBusy === item.id"
                     :update-blocked="updateBlockedText(agentFor(item))"
@@ -685,6 +750,42 @@
                   >
                     {{ stallChip(agentFor(item)!)!.text }}
                   </FactChip>
+                  <!-- FR-67 P5 and #3332 — the same two markers as the table view's. -->
+                  <FactChip
+                    v-if="installChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-package-down"
+                    :color="installChipFor(agentFor(item)!)!.color"
+                    :explain="installChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-install-chip"
+                  >
+                    {{ installChipFor(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <!-- FR-156 P2a — the same push marker as the table view's. -->
+                  <FactChip
+                    v-if="pushChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-timer-sand"
+                    :color="pushChipFor(agentFor(item)!)!.color"
+                    :explain="pushChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-push-chip"
+                  >
+                    {{ pushChipFor(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <v-chip
+                    v-if="crashChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-alert-octagon-outline"
+                    :color="crashChipFor(agentFor(item)!)!.color"
+                    :title="crashChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-crash-chip"
+                    @click="openCrashes(agentFor(item)!)"
+                  >
+                    {{ crashChipFor(agentFor(item)!)!.text }}
+                  </v-chip>
                   <v-chip
                     v-if="remoteConfigChip(agentFor(item)!)"
                     size="x-small"
@@ -863,6 +964,15 @@
                         <dt>Device key</dt>
                         <dd class="text-mono">{{ agentFor(item)!.peer_auth_fingerprint }}</dd>
                       </template>
+                      <!-- FR-67 P5 — the last install's verdict, a verified one
+                           too: the detail behind the marker, and on a touch
+                           screen the only place a verified one is said. -->
+                      <template v-if="agentFor(item) && installSentence(agentFor(item)!.capabilities?.last_install)">
+                        <dt>Update</dt>
+                        <dd data-testid="agent-install-sentence">
+                          {{ installSentence(agentFor(item)!.capabilities?.last_install) }}
+                        </dd>
+                      </template>
                       <template v-if="agentFor(item) && codecChips(agentFor(item)!).length > 0">
                         <dt>Codecs</dt>
                         <dd class="d-flex flex-wrap ga-1">
@@ -906,6 +1016,7 @@
                   :client="clientFor(item)"
                   :node="nodeFor(item)"
                   :network-mounted="caps.has('network')"
+                  :may-read-diagnostics="mayReadDiagnostics"
                   :update-busy="updateBusy === item.id"
                   :rotate-key-busy="rotateKeyBusy === item.id"
                   :update-blocked="updateBlockedText(agentFor(item))"
@@ -1017,7 +1128,7 @@
             <strong>{{ nodeLabel(evictTarget) }}</strong> is still enrolled, so it
             rejoins automatically on its next connect — with a
             <strong>different</strong> overlay address. This does not revoke
-            access; to remove the device for good, delete the agent or tunnel
+            access; to remove the device for good, delete the device or tunnel
             client.
           </li>
           <li v-else>
@@ -1073,6 +1184,7 @@
     :tenant-id="tenantId"
     :agent-id="crashesTarget?.id ?? ''"
     :agent-name="deviceLabel(crashesTarget)"
+    :health="crashSentence(crashesTarget?.capabilities?.crash_health)"
   />
 
   <!-- Logs viewer modal (centralized agent-log upload, rc.58/rc.59) -->
@@ -1155,17 +1267,37 @@
   <v-dialog v-model="updateAllDialogOpen" max-width="480" scrollable :fullscreen="fullscreen">
     <v-card>
       <v-card-title class="d-flex align-center ga-2">
-        <span class="text-wrap" style="min-width: 0">Update all agents?</span>
+        <span class="text-wrap" style="min-width: 0">Update all devices?</span>
         <v-spacer />
         <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="updateAllDialogOpen = false" />
       </v-card-title>
       <v-card-text>
-        Pushes an immediate self-update to every agent in this tenant
+        Sends an update to every device in this organization
         ({{ agentStore.agents.length }} total,
         {{ agentStore.agents.filter((a) => a.is_online).length }} online).
-        Each agent downloads the latest release, installs it, and restarts —
-        active remote-control sessions on updating agents will drop for a few
-        seconds. Offline agents update on their next periodic check.
+        Each roomlerd downloads the latest release, installs it and restarts.
+        <template v-if="deadlineOffered">
+          A roomlerd that waits for live work (a remote-control session, an SSH
+          connection, a tunnel flow, a command or a file transfer) lets it end
+          first, for up to the time below, then installs. One that does not wait
+          installs at once, and a remote session on it drops for a few seconds.
+        </template>
+        <template v-else>
+          Each installs at once: a remote session on an updating device drops for
+          a few seconds.
+        </template>
+        Offline devices update on their next periodic check.
+        <v-select
+          v-if="deadlineOffered"
+          v-model="updateDeadline"
+          :items="pushDeadlineChoices"
+          label="Wait for live work, at most"
+          density="compact"
+          variant="outlined"
+          hide-details
+          class="mt-4"
+          data-testid="update-deadline-all"
+        />
         <div v-if="wontUpdateHere.length > 0" class="mt-3">
           {{ wontUpdateHere.length }} will not take it from here:
           <ul class="ml-4">
@@ -1180,6 +1312,52 @@
         <v-btn variant="text" @click="updateAllDialogOpen = false">Cancel</v-btn>
         <v-btn color="primary" variant="flat" @click="doUpdateAll" :loading="updatingAll">
           Update all
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <!-- FR-156 P2a — one device's update, with how long it may wait -->
+  <v-dialog v-model="updateDialogOpen" max-width="480" scrollable :fullscreen="fullscreen">
+    <v-card>
+      <v-card-title class="d-flex align-center ga-2">
+        <!-- The question names the device: it wraps, never clips. -->
+        <span class="text-wrap" style="min-width: 0">Update {{ deviceLabel(updateTarget) }}?</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="updateDialogOpen = false" />
+      </v-card-title>
+      <v-card-text>
+        Its roomlerd downloads the latest release, installs it and restarts.
+        <template v-if="deadlineOffered">
+          If it waits for live work (a remote-control session, an SSH connection,
+          a tunnel flow, a command or a file transfer), it lets that end first,
+          for up to the time below, then installs. A roomlerd that does not wait
+          installs at once, and a remote session on it drops for a few seconds.
+        </template>
+        <template v-else>
+          It installs at once: a remote session on it drops for a few seconds.
+        </template>
+        <template v-if="updateTarget && !updateTarget.is_online">
+          <br /><br />
+          The device is offline: it updates on its next periodic check.
+        </template>
+        <v-select
+          v-if="deadlineOffered"
+          v-model="updateDeadline"
+          :items="pushDeadlineChoices"
+          label="Wait for live work, at most"
+          density="compact"
+          variant="outlined"
+          hide-details
+          class="mt-4"
+          data-testid="update-deadline-one"
+        />
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" @click="updateDialogOpen = false">Cancel</v-btn>
+        <v-btn color="primary" variant="flat" :loading="updateBusy !== null" @click="doUpdate">
+          Update
         </v-btn>
       </v-card-actions>
     </v-card>
@@ -1205,14 +1383,14 @@
             later be assigned to a <strong>different</strong> machine.
           </li>
           <li>
-            The agent stays installed on the host. It can be enrolled again with
+            roomlerd stays installed on the host. It can be enrolled again with
             a new enrollment token, but it comes back with a
             <strong>new overlay address and a new name</strong>.
           </li>
         </ul>
         <v-alert type="warning" variant="tonal" density="compact" class="mb-0">
           Anything pinned to the old identity stops working — scripts using this
-          agent id, tunnel forwards targeting it, firewall rules on its old
+          device id, tunnel forwards targeting it, firewall rules on its old
           overlay address, and any client configured with
           <code>overlay_exit_node = "{{ deleteTarget?.name }}"</code>.
         </v-alert>
@@ -1250,7 +1428,7 @@
           variant="tonal"
           density="compact"
           class="mb-3"
-          text="This device runs an agent version that predates remote org-join. Update it
+          text="This device runs a roomlerd version that predates remote org-join. Update it
                 first, or enroll it at the keyboard."
         />
         <v-alert
@@ -1299,9 +1477,9 @@
           variant="tonal"
           density="compact"
           class="mt-3"
-          text="This device's agent started with a single organization, so it holds its
+          text="This device's roomlerd started with a single organization, so it holds its
                 network adapter exclusively. The join is applied right away, but mesh
-                access begins after the agent restarts — the next auto-update does that."
+                access begins after roomlerd restarts — the next auto-update does that."
         />
         <v-alert
           v-if="joinOrgError"
@@ -1373,7 +1551,7 @@
         <p class="text-body-2 mb-3">
           CIDRs that <strong>{{ deviceLabel(routesTarget) }}</strong> advertises for the
           mesh (<code>roomler socks5</code>). A LAN target IP matching one of
-          these routes is dialed by this agent, so the mesh can reach non-agent
+          these routes is dialed by this device, so the mesh can reach other
           devices behind it (a NAS, a printer, a database host). Access is still
           gated by your <strong>Tunnel ACL</strong> — a route steers the dial, it
           doesn't authorize it.
@@ -1394,12 +1572,12 @@
           </v-chip>
         </div>
         <p v-else class="text-body-2 text-medium-emphasis mb-3">
-          No routes yet — this agent only reaches its own host.
+          No routes yet — this device reaches only itself.
         </p>
 
         <div v-if="advertisedSuggestions.length" class="mb-3">
           <p class="text-caption text-medium-emphasis mb-1">
-            Advertised by the agent — click to approve into the routes above:
+            Advertised by the device — click to approve into the routes above:
           </p>
           <div class="d-flex flex-wrap ga-2">
             <v-chip
@@ -1444,7 +1622,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import {
@@ -1459,7 +1637,17 @@ import { codecChips, permissionWarnings } from './agentCodecChips'
 import { keepBusyBriefTitle } from '@/composables/keepBusy'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
+import { crashChip, crashSentence, installChip, installSentence } from '@/utils/deviceHealth'
+import { reportedVersion, versionLabel } from '@/utils/deviceVersion'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
+import {
+  deadlineChoices,
+  defaultDeadline,
+  pushChip,
+  pushFollowed,
+  pushLine,
+  type PushResult,
+} from '@/utils/updateWait'
 import AgentCrashesDialog from './AgentCrashesDialog.vue'
 import AgentLogsDialog from './AgentLogsDialog.vue'
 import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
@@ -1482,6 +1670,8 @@ import {
 import { useDeviceStore, type DeviceRow } from '@/stores/devices'
 import { presenceColor, presenceIcon, presenceLabel, presenceTitle } from '@/utils/devicePresence'
 import { useAuthStore } from '@/stores/auth'
+import { useTenantStore } from '@/stores/tenant'
+import { canReadDeviceDiagnostics } from '@/utils/permissions'
 import { useGridColumns } from '@/composables/useGridColumns'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useOpenRows } from '@/composables/useOpenRows'
@@ -1508,6 +1698,12 @@ const deviceStore = useDeviceStore()
 // module, and a menu item that leads to a 404 is worse than none.
 const caps = useCapabilitiesStore()
 const auth = useAuthStore()
+// A device's crash reports and uploaded logs are MANAGE_AGENTS on the server;
+// the menu leaves both out for a caller the mask says may not read them.
+const tenantStore = useTenantStore()
+const mayReadDiagnostics = computed(() =>
+  canReadDeviceDiagnostics(tenantStore.myPermissions, tenantStore.isOwner),
+)
 // Declared before the grid state below — gridKind's initializer reads
 // route.query.
 const route = useRoute()
@@ -1642,6 +1838,27 @@ function stallChip(a: Agent) {
   return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases)
 }
 
+/** FR-67 P5 — the last install's marker for a device, or `null`: the device's
+ *  own word (`capabilities.last_install`), shown beside presence and never
+ *  instead of it. */
+function installChipFor(a: Agent) {
+  return installChip(a.capabilities?.last_install)
+}
+
+/** #3332 — the crash marker for a device, or `null`: the host's crash ladder
+ *  (`capabilities.crash_health`). Its tap opens the crash reports. */
+function crashChipFor(a: Agent) {
+  return crashChip(a.capabilities?.crash_health)
+}
+
+/** FR-156 P2a — the row's marker for an update push, or `null`: the push this
+ *  page sent the device (`sentPushes`) and the device's own word for it
+ *  (`capabilities.update_wait`), shown beside presence and never instead of
+ *  it. "Sent, no answer yet" until a word names the push. */
+function pushChipFor(a: Agent) {
+  return pushChip(a.capabilities?.update_wait, agentStore.sentPushes[a.id], Date.now())
+}
+
 /** FR-27 — the companion version to display, or `''` when there is nothing
  *  worth saying.
  *
@@ -1653,7 +1870,23 @@ function stallChip(a: Agent) {
  *  in a table cell would be worse than saying nothing. */
 function companionSkew(row: DeviceRow): string {
   const cv = agentFor(row)?.companion_version
-  return cv && cv !== row.version ? cv : ''
+  // #3565: with no version from the daemon there is nothing to disagree with.
+  const daemon = reportedVersion(row.version)
+  return cv && daemon && cv !== daemon ? cv : ''
+}
+
+/** #3565 — the version's tooltip: for a device whose daemon has not reported
+ *  a version yet, which program enrolled it. A row's version is its daemon's
+ *  own, never the enrolling program's. */
+function versionTitle(row: DeviceRow): string | undefined {
+  // FR-67 P5 — a version the daemon reported carries its last install's
+  // verdict, a verified one too, which shows no marker.
+  if (reportedVersion(row.version)) {
+    return installSentence(agentFor(row)?.capabilities?.last_install) || undefined
+  }
+  const p = agentFor(row)?.enrolling_program
+  const by = p ? ` Enrolled by ${p.name}${p.version ? ` ${p.version}` : ''}.` : ''
+  return `Its daemon has not reported its version yet: it does once it connects.${by}`
 }
 const clientById = computed(() => {
   const m = new Map<string, TunnelClient>()
@@ -1684,7 +1917,7 @@ function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   }
   if (!a) return
   switch (action) {
-    case 'update': return void triggerUpdate(a)
+    case 'update': return openUpdate(a)
     case 'rotate-key': return openRotateKey(a)
     case 'crashes': return openCrashes(a)
     case 'logs': return openLogs(a)
@@ -1709,6 +1942,9 @@ function cardHasChips(row: DeviceRow): boolean {
   return !!(
     credentialChip(a.token_expires_at) ||
     stallChip(a) ||
+    installChipFor(a) ||
+    pushChipFor(a) ||
+    crashChipFor(a) ||
     remoteConfigChip(a) ||
     keyRotationChip(a) ||
     companionSkew(row) ||
@@ -2051,6 +2287,20 @@ const updateNotice = ref<string | null>(null)
 const updateAllDialogOpen = ref(false)
 const updatingAll = ref(false)
 
+// FR-156 P2a — an update push's deadline: how long a device that waits for
+// its live work may wait before it installs. `features.update_wait` fails
+// closed: until the server says its switch is on, no deadline is offered, the
+// dialogs say the push installs at once, and the push says 0, which an older
+// server ignores and makes true.
+const deadlineOffered = computed(() => caps.feature('update_wait'))
+const pushDeadlineChoices = computed(() => deadlineChoices(deadlineOffered.value))
+const updateDeadline = ref(defaultDeadline(false))
+const updateDialogOpen = ref(false)
+const updateTarget = ref<Agent | null>(null)
+// The last push's result: a summary, then a line per target.
+const pushSummary = ref('')
+const updateResults = ref<PushResult[]>([])
+
 // FR-40 — overlay-key rotation (docs/fr/FR-40-overlay-key-rotation.md)
 const rotateKeyDialogOpen = ref(false)
 const rotateKeyTarget = ref<Agent | null>(null)
@@ -2144,22 +2394,59 @@ function keyRotationChip(
       return {
         color: 'grey',
         icon: 'mdi-update',
-        text: 'agent too old for key rotation',
+        text: 'roomlerd too old for key rotation',
         tooltip:
-          "This device's agent predates key rotation (0.4.25+). Update it — the order stays queued.",
+          "This device's roomlerd predates key rotation (0.4.25+). Update it — the order stays queued.",
       }
     default:
       return null
   }
 }
 
-async function triggerUpdate(a: Agent) {
+/** FR-156 P2a — the deadline a push from here names: the one picked, or 0
+ *  (at once) while no deadline is offered, as the dialogs then say. */
+function pushDeadline(): number {
+  return deadlineOffered.value ? updateDeadline.value : 0
+}
+
+/** FR-156 P2a — one device's update opens its dialog, with the deadline,
+ *  rather than pushing on the click. */
+function openUpdate(a: Agent) {
+  updateTarget.value = a
+  updateDeadline.value = defaultDeadline(deadlineOffered.value)
+  updateDialogOpen.value = true
+}
+
+function openUpdateAll() {
+  updateDeadline.value = defaultDeadline(deadlineOffered.value)
+  updateAllDialogOpen.value = true
+}
+
+/** The name a push's result line gives a target: its device's, or its id
+ *  for a device this page has not loaded. */
+function pushTargetName(agentId: string): string {
+  const a = agentById.value.get(agentId)
+  return a ? deviceLabel(a) : agentId
+}
+
+/** FR-156 P2a — a push's result: the summary and each target's line, by
+ *  name. The page then reads the rows again while a push it sent is open. */
+function showPush(summary: string, results: PushResult[]) {
+  pushSummary.value = summary
+  updateResults.value = [...results].sort((x, y) =>
+    pushTargetName(x.agent_id).localeCompare(pushTargetName(y.agent_id)),
+  )
+  followPushes()
+}
+
+async function doUpdate() {
+  const a = updateTarget.value
+  if (!a) return
   updateBusy.value = a.id
   try {
-    const delivered = await agentStore.triggerUpdate(props.tenantId, a.id)
-    updateNotice.value = delivered
-      ? `Update pushed to ${deviceLabel(a)} — it will download, install, and restart shortly.`
-      : `${deviceLabel(a)} is offline — it will update on its next periodic check instead.`
+    const r = await agentStore.triggerUpdate(props.tenantId, a.id, pushDeadline())
+    showPush(r.delivered ? 'Update sent.' : 'Update not sent: the device is offline.', [r])
+    updateDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
   } finally {
@@ -2167,9 +2454,40 @@ async function triggerUpdate(a: Agent) {
   }
 }
 
+/** FR-156 P2a — how often the rows are read again while a push from here is
+ *  open: a device answers in its heartbeats, so a closer look buys nothing. */
+const PUSH_FOLLOW_MS = 30_000
+let pushFollow: ReturnType<typeof setInterval> | null = null
+
+/** Whether a push this page sent to a device on it still asks for a look. */
+function anyPushFollowed(nowMs: number): boolean {
+  return Object.entries(agentStore.sentPushes).some(([id, sent]) => {
+    const a = agentById.value.get(id)
+    return !!a && pushFollowed(a.capabilities?.update_wait, sent, nowMs)
+  })
+}
+
+function followPushes() {
+  if (pushFollow !== null) return
+  pushFollow = setInterval(() => {
+    if (!anyPushFollowed(Date.now())) return stopFollowingPushes()
+    // A hidden tab skips its turn: nobody reads its rows.
+    if (document.visibilityState === 'hidden') return
+    agentStore.fetchAgents(props.tenantId)
+    fetchGrid()
+  }, PUSH_FOLLOW_MS)
+}
+
+function stopFollowingPushes() {
+  if (pushFollow !== null) clearInterval(pushFollow)
+  pushFollow = null
+}
+
+onBeforeUnmount(stopFollowingPushes)
+
 // FR-67 P7 — devices that will not act on an update ordered from here, from
 // their hellos: named in the dialog BEFORE the click, and greyed out on their
-// own "Update now". The server refuses those pushes anyway (the source of
+// own "Update…". The server refuses those pushes anyway (the source of
 // truth); this only stops the dashboard promising what will not happen.
 const wontUpdateHere = computed(() =>
   agentStore.agents
@@ -2185,21 +2503,13 @@ function updateBlockedText(a: Agent | undefined | null): string | undefined {
 async function doUpdateAll() {
   updatingAll.value = true
   try {
-    const res = await agentStore.triggerUpdateAll(props.tenantId)
-    const names = new Map(agentStore.agents.map((a) => [a.id, deviceLabel(a)]))
-    const skipped = res.results.filter((r) => r.refused_code)
-    let notice =
-      `Update pushed to ${res.delivered} of ${res.requested} agents — ` +
-      `offline agents update on their next periodic check.`
-    if (skipped.length > 0) {
-      notice +=
-        ` ${skipped.length} not updated from here: ` +
-        skipped
-          .map((r) => `${names.get(r.agent_id) ?? r.agent_id} (${refusalShort(r.refused_code)})`)
-          .join(', ') +
-        '.'
-    }
-    updateNotice.value = notice
+    const res = await agentStore.triggerUpdateAll(props.tenantId, pushDeadline())
+    // FR-156 P2a — each target's line says what it does with the push: how
+    // long it may wait, that it installs at once, that it is offline (it
+    // updates on its next periodic check), or why it was not pushed.
+    let summary = `Update sent to ${res.delivered} of ${res.requested} devices.`
+    if (res.refused > 0) summary += ` ${res.refused} not updated from here.`
+    showPush(summary, res.results)
     updateAllDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
@@ -2332,11 +2642,11 @@ function remoteConfigChip(
       return {
         color: 'grey',
         icon: 'mdi-update',
-        text: 'agent too old',
+        text: 'roomlerd too old',
         tooltip:
           state === 'push_unsupported'
-            ? 'This agent predates remote configuration; nothing is sent to it.'
-            : 'This agent applies pushed config but cannot report what it did.',
+            ? 'roomlerd on this device predates remote configuration; nothing is sent to it.'
+            : 'roomlerd on this device applies pushed config but cannot report what it did.',
       }
     default:
       return null
@@ -2555,7 +2865,7 @@ async function confirmJoinOrg() {
       : `${deviceLabel(joinOrgTarget.value)} is joining as "${res.label}". It appears in that organization's device list shortly.`
     // Say the quiet part: the enrollment landed, the MESH did not.
     updateNotice.value = res.restart_required
-      ? `${base} Mesh access is configured but starts after the device's agent restarts — the next auto-update delivers that.`
+      ? `${base} Mesh access is configured but starts after the device's roomlerd restarts — the next auto-update delivers that.`
       : base
   } catch (e) {
     joinOrgError.value = (e as Error).message
@@ -2725,6 +3035,7 @@ onMounted(() => {
 watch(() => props.tenantId, (tid) => {
   if (tid) {
     agentStore.fetchAgents(tid)
+    agentStore.fetchTenantMembers(tid)
     loadNetworkStores(tid)
     // Reset the grid to a clean first page for the new org.
     gridSearch.value = ''
@@ -2842,5 +3153,12 @@ watch(() => props.tenantId, (tid) => {
 
 .companion-skew {
   color: rgb(var(--v-theme-warning));
+}
+
+/* FR-156 P2a — a fleet's push lists every target: it scrolls, never
+   pushes the devices below the fold. */
+.push-results {
+  max-height: 240px;
+  overflow-y: auto;
 }
 </style>

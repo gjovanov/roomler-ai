@@ -182,6 +182,112 @@ impl InstallScope {
     }
 }
 
+/// #3565 — the program that enrolled a device, and the version it was built
+/// as, as the enroll request names them. Shared by both ends of
+/// `POST /api/agent/enroll`, like [`InstallInfo`].
+///
+/// It says how the device was enrolled. It is neither the device's version
+/// ([`Agent::agent_version`], which only the daemon's own hello writes) nor
+/// who enrolled it ([`Agent::enrolled_by`], a person): a different name, and
+/// a different type from both.
+///
+/// Strings on the wire and on the row: a name this build has never heard of
+/// is **clamped to `other`**, never refused, so an older server keeps
+/// enrolling a newer program. [`EnrollingProgramName`] is the vocabulary.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EnrollingProgram {
+    /// One of [`EnrollingProgramName`]'s spellings.
+    pub name: String,
+    /// The version the program was built as. Empty when the server kept none
+    /// of what it was sent ([`EnrollingProgram::clamped`]).
+    #[serde(default)]
+    pub version: String,
+}
+
+/// The ceiling on an enrolling program's version the server keeps.
+pub const ENROLLING_PROGRAM_VERSION_MAX_LEN: usize = 64;
+
+impl EnrollingProgram {
+    pub fn new(name: EnrollingProgramName, version: &str) -> Self {
+        Self {
+            name: name.wire().to_string(),
+            version: version.to_string(),
+        }
+    }
+
+    /// What the server stores for an enroll request without the field: an
+    /// enroller from before #3565. The request's `agent_version` is that
+    /// program's own version, so it is kept here, and only here.
+    pub fn older_enroller(agent_version: &str) -> Self {
+        Self::new(EnrollingProgramName::Unknown, agent_version).clamped()
+    }
+
+    /// The server's view of a client's claim: a name outside the vocabulary
+    /// is `other`, and a version that is not a short version string is
+    /// dropped (kept empty). Never an error: the enroll must succeed whatever
+    /// this says.
+    pub fn clamped(&self) -> Self {
+        let name =
+            EnrollingProgramName::parse(self.name.trim()).unwrap_or(EnrollingProgramName::Other);
+        let version = self.version.trim();
+        let keep = !version.is_empty()
+            && version.len() <= ENROLLING_PROGRAM_VERSION_MAX_LEN
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'));
+        Self {
+            name: name.wire().to_string(),
+            version: if keep {
+                version.to_string()
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
+/// The programs that enroll a device. The wire spelling is the stored
+/// spelling, so it is locked by a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnrollingProgramName {
+    /// The daemon's own `roomlerd enroll`, and its join of another org.
+    Roomlerd,
+    /// The setup wizard, which enrolls in-process.
+    RoomlerSetup,
+    /// The companion's enroll form.
+    RoomlerDesktop,
+    /// A spelling this build does not know: the server's clamp.
+    Other,
+    /// The request did not say: an enroller from before #3565.
+    /// Server-assigned; a client never needs to send it.
+    Unknown,
+}
+
+impl EnrollingProgramName {
+    pub const ALL: [EnrollingProgramName; 5] = [
+        EnrollingProgramName::Roomlerd,
+        EnrollingProgramName::RoomlerSetup,
+        EnrollingProgramName::RoomlerDesktop,
+        EnrollingProgramName::Other,
+        EnrollingProgramName::Unknown,
+    ];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            EnrollingProgramName::Roomlerd => "roomlerd",
+            EnrollingProgramName::RoomlerSetup => "roomler-setup",
+            EnrollingProgramName::RoomlerDesktop => "roomler-desktop",
+            EnrollingProgramName::Other => "other",
+            EnrollingProgramName::Unknown => "unknown",
+        }
+    }
+
+    /// Exact, case-sensitive, like [`InstallMethod::parse`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|n| n.wire() == raw)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -229,9 +335,14 @@ pub struct AgentCaps {
     /// * `upload`   — browser → host file uploads (the v1 default).
     /// * `download` — host → browser single-file downloads.
     /// * `download-folder` — host → browser folder zip streams.
+    /// * `resume`   — an interrupted upload resumes from the agent's
+    ///   accepted offset (`files:resume`, file-DC v3).
     /// * `browse`   — browser can navigate the host's filesystem
     ///   via `files:dir`. Conditional on the agent's
     ///   `enable_remote_browse` config flag.
+    /// * `dir-pages` — with `browse` (#4121): a listing too large for one
+    ///   message (64 KiB) reaches a viewer that sends `paged: true` in
+    ///   pages. Matched by equality, as every token here.
     ///
     /// Empty / unset (older agents) deserialises to `[]`; browsers
     /// that see an empty list fall back to `supports_file_transfer`
@@ -358,6 +469,43 @@ pub struct AgentCaps {
     /// newer agent may say something this server has never heard of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_mode: Option<String>,
+    /// FR-67 P5 — the last install's verdict, as this device's post-install
+    /// watcher recorded it ([`LastInstallWord`]). Live, like `update_mode`:
+    /// stamped at every announcement, and the heartbeat re-announces the caps
+    /// when it changes. On Windows the first hello after an update says
+    /// `InProgress`, because the new service starts while the watcher still
+    /// waits on the installer; the verdict lands later and is news on the next
+    /// beat. A CLAIM by the host, like `desktop`: shown, never enforced on.
+    ///
+    /// `None` = an agent older than P5, whose row shows nothing new. ⚠️ Never
+    /// read it as "no install": that is the word `Absent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_install: Option<LastInstallWord>,
+    /// #3332 — the crash ladder's state on this host ([`CrashHealth`]): the
+    /// crashes inside the current window, and whether the ladder rolled back
+    /// or could not. Host-wide, so every org's row of a multi-org device
+    /// carries the same. Live, like `last_install`: the clean-run promotion
+    /// clearing a count is news on the next beat. A CLAIM by the host.
+    ///
+    /// `None` = an agent older than the word. ⚠️ Never read it as "no
+    /// crashes": that is the word `ok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_health: Option<CrashHealth>,
+    /// FR-156 P2a — this device's report of the last update push it took
+    /// ([`UpdateWaitWord`]): the push it answers, by the frame's `push_id`,
+    /// and what it does with it. Live, like `last_install`: stamped at every
+    /// announcement (a beat's caps replace the row's, so a word written into
+    /// the hello alone would be gone at the first beat that carries caps), and
+    /// only on the machine's primary enrollment, whose `update_mode` is
+    /// `self`: a secondary enrollment never acts on a push (FR-67 P7). A CLAIM
+    /// by the host, shown, never enforced on.
+    ///
+    /// `None` = no push to report, or an agent older than FR-156 P2b. A
+    /// dashboard reads "sent, no answer yet" from its push until a word that
+    /// names the push arrives, never "waiting" on the strength of a result's
+    /// `waits` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_wait: Option<UpdateWaitWord>,
     /// VP9 chroma format the agent will emit on the
     /// `data-channel-vp9-444` transport. Values: `"yuv444"` (default,
     /// current behaviour, VP9 profile 1) for sharpest text via
@@ -528,6 +676,14 @@ pub struct AgentCaps {
     /// heartbeat when it changes. `None` off Linux and from older agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopBrief>,
+    /// FR-157 — the screen worker this Mac's daemon supervises, as its
+    /// delegation channel and its supervisor see it. `None` = not reported:
+    /// an agent older than FR-157 P1, the worker itself, and every platform
+    /// but macOS (D1). Every reader reads `None` as
+    /// [`GuiWorkerBrief::UNKNOWN`], never as attached or not. A CLAIM by the
+    /// host, like `desktop`: the server counts it and never enforces on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui_worker: Option<GuiWorkerBrief>,
     /// FR-101 P2b — the device's OWN session policy (its owner's `rc_clipboard`,
     /// `rc_files`, `rc_audio`), so the hub can strip what this device will
     /// refuse and say why (`device_policy_off`) instead of the viewer finding
@@ -553,7 +709,10 @@ pub struct AgentCaps {
     /// * `sas` — Ctrl+Alt+Del is sent as ordinary keys (`keys-only`): on
     ///   Windows they miss the lock and sign-in screens until FR-97 P4a sends
     ///   the real secure attention sequence; on Linux the desktop binds them.
-    ///   On macOS the chord means nothing (`not-applicable`).
+    ///   On macOS the chord means nothing (`not-applicable`). #3387: a Windows
+    ///   machine-wide service that has no machine enrollment yet runs the
+    ///   signed-in person's own enrollment as that person, and says so here
+    ///   (`no-machine-enrollment`).
     /// * `display-match` — FR-97 P3e-2: this host's display cannot be switched
     ///   to the viewer's stage (macOS; a Linux system install, a Wayland
     ///   desktop). Until P3e-2 the viewer offered the toggle on Windows only,
@@ -937,174 +1096,6 @@ pub enum RpcCap {
     /// `ssh` would wait out its whole bound on every grant to such a device.
     /// Equality-matched, locked by test.
     SshGrantAck,
-    /// FR-90 — `rc:hive.start` / `rc:hive.stop`: the agent runs Hive agent
-    /// sessions — it answers a start with `rc:hive.start_ack` and reports
-    /// each session's lifecycle with `rc:hive.state`
-    /// (`docs/roomler-hive-design.md` §3.4).
-    ///
-    /// ⚠️ Never sent blind, for the `exec` reason: a caller waits for the
-    /// start's answer, and a pre-feature agent drops the unknown tag at
-    /// `debug!`. Advertising it says the frames are UNDERSTOOD — the device's
-    /// own `hive_enabled` (default off), `hive_accounts` and `hive_roots`
-    /// still decide whether anything runs.
-    ///
-    /// ⚠️ `hive` is the prefix of `hive-replica` (P2c), and the two mean
-    /// different things — running sessions is not holding copies of other
-    /// devices' — so matching stays equality, as for `ssh` / `ssh-consent`.
-    Hive,
-    /// FR-90 P0d-2 — `rc:hive.view.*`: the agent serves a session's
-    /// transcript to a browser over a data-only WebRTC peer. It answers a view
-    /// grant with `rc:hive.view.grant_ack` before the browser is told to dial,
-    /// answers the relayed offer, and closes the peer when the grant ends.
-    ///
-    /// ⚠️ `hive` is its prefix and the two are different promises — a P0c
-    /// agent runs sessions and drops every `rc:hive.view.*` frame at `debug!`,
-    /// so a server that read `hive-view` out of `hive` would leave the viewer
-    /// waiting out its bound on every open. Equality-matched, locked by test.
-    HiveView,
-    /// FR-90 P1e — `rc:hive.memory`: the agent understands a session's
-    /// core-memory snapshot, sent just before its start. Advertising it says
-    /// the frame is UNDERSTOOD; the device's own `hive_core_memory` (default
-    /// off) still decides whether a session ever sees it, because the model
-    /// reads core memory as the user's own overriding instructions.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: an agent before P1e
-    /// drops the frame at `debug!`. Equality-matched, locked by test.
-    HiveMemory,
-    /// FR-90 P1j — `rc:hive.adopt`: the agent mirrors terminal sessions its
-    /// accounts adopted (`roomler hive adopt`), and its own `hive_adopt` (default
-    /// off, never pushable) is on. Advertised only then: a device whose owner
-    /// has not allowed adopting offers nothing, and the server honours an
-    /// offer only from a device that advertises it.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise — running sessions
-    /// a person starts from Roomler is not mirroring the ones they started in a
-    /// terminal. Equality-matched, locked by test.
-    HiveAdopt,
-    /// FR-90 P2c — the agent holds copies of its owner's sessions run on other
-    /// devices: its own `hive_replica` (default off, never pushable) is on.
-    /// Advertised only then — the gate that survives a compromised server — so
-    /// a device that does not advertise it is never placed in a replicaset,
-    /// and it refuses a join on its own word too.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: running sessions is
-    /// not holding copies of other devices'. Equality-matched, locked by test.
-    HiveReplica,
-    /// FR-90 P2c — the agent offers itself as an archive replica: its own
-    /// `hive_archive` (default off, never pushable) is on, beside
-    /// `hive_replica`. An archive holds every session the org's rules allow
-    /// once an `ADMINISTRATOR` designates it: offering is the device's,
-    /// designating the org's.
-    ///
-    /// ⚠️ Neither `hive` nor `hive-replica` is this promise: a replica that is
-    /// no archive holds its owner's own sessions only. Equality-matched,
-    /// locked by test.
-    HiveArchive,
-    /// FR-90 P2d — the agent carries replica streams: it serves a session it
-    /// holds to a member over QUIC (`rc:hive.replica.grant`), and, as a
-    /// member, asks for and dials one (`rc:hive.replica.want`). A build
-    /// capability, advertised while its store is open: a primary serves the
-    /// sessions it runs whether or not its owner lets it hold copies of
-    /// others' (`hive-replica`).
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before P2d
-    /// drops every stream frame. Equality-matched, locked by test.
-    HiveStream,
-    /// FR-90 P2e-2 — the agent holds a leased session to the server's word:
-    /// it runs one, and lets it call the model, after a restart or a
-    /// reconnect only once the server has said on THAT connection that it
-    /// still holds the session (`rc:hive.lease`). Only a connection with it
-    /// is sent the word, or a start that asks for it (`lease`).
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before P2e-2
-    /// runs what it hosts on its own word. Equality-matched, locked by test.
-    HiveLease,
-    /// FR-90 P2e-3 — the agent takes part in a promotion at either end: as
-    /// the member a session moves to, it answers `rc:hive.prepare` with
-    /// `rc:hive.prepare_ack` and runs the move (`rc:hive.move`, then the
-    /// start); as the primary it moves from, it answers `rc:hive.drain` with
-    /// `rc:hive.drained`, and a later `rc:hive.lease` at the same fence lifts
-    /// the drain. The server promotes only between two connections that
-    /// advertise it.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before it
-    /// drops every one of those frames, so a server that read it out of
-    /// `hive` would wait out every bound of a promotion and leave the
-    /// primary drained. Equality-matched, locked by test.
-    HivePromote,
-    /// FR-90 P2f-1a — the agent takes part in a teleport, a move to a device
-    /// that holds no copy of the session yet, at either end: as the target,
-    /// a `rc:hive.prepare` with `teleport` passes every start gate but the
-    /// copy, and admits that one session's `teleport` join whatever its
-    /// owner's `hive_replica`; as the primary, a join in the primary's role
-    /// takes the session's first checkpoint at once when no turn runs, and
-    /// says where its copy ends either way. A build property, like
-    /// `hive-promote`: the device still refuses what its own gates refuse.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before it
-    /// refuses a teleport's prepare for want of a copy, and its primary says
-    /// nothing at a join, so a server that read it out of `hive` would wait
-    /// out a teleport's every bound. Equality-matched, locked by test.
-    HiveTeleport,
-    /// FR-90 P2f-3a — `hive-fork`: the device starts a fork of a session it
-    /// holds a copy of. A start carrying `fork_of` takes the parent's last
-    /// checkpoint under the fork's ids and launches `--resume <parent>
-    /// --fork-session --session-id <fork>`, and the fork's checkpoints keep
-    /// the parent's history beside its own. A build property.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before it
-    /// ignores `fork_of` and starts the fork EMPTY, a new conversation in
-    /// the folder as it is. Equality-matched, locked by test.
-    HiveFork,
-    /// FR-90 P2f-4a — `hive-manage`: the device makes a terminal session it
-    /// adopted, whose terminal ended there, a managed one. A start carrying
-    /// `from_terminal` puts the terminal's own history in place as the
-    /// account it ran as, by this device's record of whose terminal it was,
-    /// and resumes it. A build property, on the platforms that adopt.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before it
-    /// ignores `from_terminal` and starts the conversation afresh, under the
-    /// terminal's session id. Equality-matched, locked by test.
-    HiveManage,
-    /// FR-90 P2g-1 — `hive-purge`: the device purges a session on
-    /// `rc:hive.purge` and answers `rc:hive.purge_ack` per part: its own copy,
-    /// and, as the session's account, its state directory and the refs its
-    /// checkpoints left. A build property, on every build that runs sessions.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before it
-    /// drops the frame, so a purge pushed to it would wait for an answer that
-    /// never comes. Equality-matched, locked by test.
-    HivePurge,
-    /// FR-90 P2g-4a — `hive-purge-all`: the device purges every session it
-    /// holds on `rc:hive.purge_all`, which its enrollment's removal sends. A
-    /// build property, on every build that runs sessions.
-    ///
-    /// ⚠️ `hive` and `hive-purge` are its prefixes and NOT the same promise:
-    /// `agent-v0.4.136` purges a session but cannot decode this frame, and
-    /// would log a dropped frame at every removal. Nothing waits on the frame,
-    /// so a build without it is sent nothing and keeps what it held, as one
-    /// offline at its removal does. Equality-matched, locked by test.
-    HivePurgeAll,
-    /// #2294 — `hive-purge-drain`: on a goodbye (`AgentDeleted`) the daemon
-    /// finishes the removal purge `rc:hive.purge_all` started before it exits,
-    /// bounded. So a removal's kick may tell it at once: the goodbye that
-    /// follows the purge's frame no longer cuts the purge short. A build
-    /// property, on every build that runs sessions.
-    ///
-    /// ⚠️ `hive` and `hive-purge` are its prefixes and NOT the same promise:
-    /// `agent-v0.4.137` purges at its removal but exits at once on the
-    /// goodbye, so the kick leaves its socket open instead. Equality-matched,
-    /// locked by test.
-    HivePurgeDrain,
-    /// FR-90 P2i-1 — `hive-search`: the device answers full-text search over
-    /// the copies it holds, for the sessions a `rc:hive.search.grant` names,
-    /// to that grant's viewer peer. Only while it offers itself as an
-    /// archive replica (`hive-archive`), whose copies it serves.
-    ///
-    /// ⚠️ `hive` is its prefix and NOT the same promise: a build before it
-    /// drops the grant, and a viewer would wait for an answer that never
-    /// comes. Equality-matched, locked by test.
-    HiveSearch,
     /// FR-94 — a Windows device runs Fleet RPC as SYSTEM through its
     /// session-0 service. An administrator anchored the device (the service
     /// holds its own credential, in a file only SYSTEM and Administrators can
@@ -1129,21 +1120,10 @@ pub enum RpcCap {
     /// worker runs an SSH server", which on an attended install is the
     /// signed-in user. Equality-matched, locked by test.
     SshSystem,
-    /// FR-90 P3-8 — the device's SSH server holds a grant marked
-    /// `one_command` to one `exec` and refuses anything else on it: a shell,
-    /// a PTY, a forward, a subsystem. The server sends an agent session's
-    /// grant only to a device saying so (P3-8-1b); the device's half is
-    /// P3-8-2a.
-    ///
-    /// ⚠️ `ssh` is its prefix and NOT the same promise: an `ssh` device that
-    /// cannot read the field would serve a session's key a shell.
-    /// Equality-matched, locked by test.
-    SshOneCommand,
     /// FR-99 — the device serves privacy mode: it understands the `PRIVACY`
     /// permission, can cover the local screen with a curtain the capture
     /// does not see, and its owner allowed it (`privacy_mode_allowed`,
-    /// device-owned, default off, never pushable). Advertised only then, like
-    /// [`Self::HiveAdopt`].
+    /// device-owned, default off, never pushable). Advertised only then.
     ///
     /// ⚠️ The hub sends `PRIVACY` ONLY to a connection advertising this. The
     /// `rc:*` wire carries `Permissions` as names, and an agent that does not
@@ -1201,15 +1181,6 @@ pub enum RpcCap {
     /// session's `console_user` itself ("a Windows concept"), so that half
     /// fails closed either way, and the server still refuses to store it.
     ConsoleUser,
-    /// FR-90 P3-3b — the agent takes vault leases: it sends `rc:vault.lease`
-    /// for its sessions and opens the sealed `rc:vault.leased` with the key
-    /// its hello carried (`AgentHello::vault_key`). Advertised only while that
-    /// key is, on the primary enrollment's connection.
-    ///
-    /// ⚠️ The vault answers a lease request only from a connection that
-    /// advertises this AND whose hello stored a key: an agent without it
-    /// cannot open what it would be sent.
-    Vault,
     /// FR-52 — this device understands **cross-org remote access**: it honours
     /// `external_access_enabled` (gate 3), can verify the device-held password
     /// (gate 4), and tells the person at the machine that the controller is
@@ -1252,34 +1223,6 @@ pub enum RpcCap {
     /// advertising this. No other verb starts with `peer`, and matching stays
     /// equality regardless.
     PeerAuth,
-    /// FR-90 P4-3 — this build answers `rc:knowhow.scan`: it reads the roots
-    /// its owner lists in `knowhow_scan_roots` (decision 38) and answers
-    /// `rc:knowhow.scanned`. The server asks no device that does not
-    /// advertise it, since one that cannot scan would never answer.
-    ///
-    /// A BUILD property: a device whose owner lists no root still advertises
-    /// it, and answers `no_roots`.
-    KnowhowScan,
-    /// FR-90 P4-4-1 — this build's agent sessions can ask the organization's
-    /// map (`rc:knowhow.search`, `rc:knowhow.get`) through their toolbelt.
-    /// The server tells such a device at each hello whether the map is there
-    /// for it (`rc:knowhow.served`, decision 49), and tells no other: an
-    /// older agent would log the frame it cannot read.
-    ///
-    /// A BUILD property, like `knowhow-scan`, which it is not a prefix of:
-    /// matching stays equality regardless.
-    KnowhowTools,
-    /// FR-90 P4-5 — this build answers `rc:knowhow.probe`: it reaches the
-    /// target the server read from the map only when its owner's
-    /// `knowhow_probe_reach` allows it (decision 53), connects and never
-    /// converses (decision 55), and answers `rc:knowhow.probed`. The server
-    /// asks no device that does not advertise it, since one that cannot probe
-    /// would never answer.
-    ///
-    /// A BUILD property: a device whose owner lists nothing still advertises
-    /// it, and answers `not_allowed`. Not a prefix of another verb, nor
-    /// another of it, and matching stays equality regardless.
-    KnowhowProbe,
     /// FR-121 — this device reports its loopback-TURN relay to the server
     /// (`rc:agent.local_relay`), so a viewer on it can be handed the relay
     /// without fetching 127.0.0.1. The viewer lists only such devices as
@@ -1303,6 +1246,67 @@ pub enum RpcCap {
     /// switched on (`ROOMLERD_MEDIA_PLAN`, default on). Not a prefix of another
     /// verb, nor another of it.
     MediaPlan,
+    /// FR-138 — this device keeps a live session's peer through the loss of
+    /// its control socket, for the window the server announced it
+    /// (`rc:agent.resume_window`), and claims the session back in its next
+    /// hello (`kept_sessions`). Advertised only while the device's own switch
+    /// is on. The server announces a window, and keeps a session through a
+    /// socket loss, only for a connection advertising this; for any other, a
+    /// socket loss ends the session as it always has.
+    ///
+    /// ⚠️ Equality-matched like every verb here. `rc-overlay-auto` shares its
+    /// `rc-` start, and neither is a prefix of the other.
+    RcResume,
+    /// FR-22 Part 5 — at a network change this device can open a second
+    /// control socket beside the one it has, and it reads the server's say on
+    /// that (`rc:agent.handover`). Advertised unless the device's own
+    /// `control_ws_handover` key is `off`. The server announces its level only
+    /// to a connection advertising this, and a device opens no second socket
+    /// on a connection whose server announced none.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `ws-`, and it is a prefix of none.
+    WsHandover,
+    /// FR-158 P2: this device keeps a live quic-v1 tunnel session across the
+    /// loss of its control socket, and reads the window the server announces
+    /// for it (`rc:agent.tunnel_resume_window`). The server announces that
+    /// window only to a connection advertising this, and keeps a session only
+    /// when both of its devices hold one.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `tunnel-`, and it is a prefix of none.
+    TunnelResume,
+    /// FR-156 P2 — a push (`rc:agent.update`) waits on this device for its
+    /// live work to end, up to the push's `deadline_secs`, before it
+    /// installs, and the device reports the push it answers in its caps'
+    /// `update_wait` word. Advertised per install path, never per build:
+    /// Windows and a Linux system daemon from P2b, a per-user Linux daemon
+    /// under its root helper from P2b2, a Mac from P2c. The server reads it
+    /// into each push's `waits` (P2a). A device that does not advertise it
+    /// installs a push at once.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `update-` yet; P3's `update-notice` will, and neither is a prefix of
+    /// the other.
+    UpdateWait,
+    /// FR-163 P2 — this device reads `rc:ssh.revoke`: it ends every roomler
+    /// SSH session a named grant admitted, and drops a named grant no session
+    /// has redeemed yet, so a later copy of it is refused. The server sends
+    /// the frame only to a connection advertising this. Advertised by a build
+    /// with the `ssh-server` feature while the device's own switch is on
+    /// (`ROOMLERD_ACCESS_ENDS`, default on).
+    ///
+    /// ⚠️ `ssh` is its prefix and NOT the same promise: `ssh` says only that
+    /// the device runs an SSH server. Equality-matched, locked by test.
+    SshRevoke,
+    /// FR-163 P2 — this device reads `rc:tunnel.tcp.end` and
+    /// `rc:tunnel.udp.end`: it ends a named flow of a tunnel session it
+    /// serves as the exit, or originated, and the exit closes it with
+    /// `server_terminated`. The server sends the frames only to a connection
+    /// advertising this. Advertised by every build with the tunnel acceptor
+    /// while the device's own switch is on (`ROOMLERD_ACCESS_ENDS`, default
+    /// on). Equality-matched, locked by test.
+    TunnelFlowEnd,
 }
 
 impl RpcCap {
@@ -1323,46 +1327,31 @@ impl RpcCap {
             Self::RelayServer => "relay-server",
             Self::KeyRotate => "key-rotate",
             Self::SshGrantAck => "ssh-grant-ack",
-            Self::Hive => "hive",
-            Self::HiveView => "hive-view",
-            Self::HiveMemory => "hive-memory",
-            Self::HiveAdopt => "hive-adopt",
-            Self::HiveReplica => "hive-replica",
-            Self::HiveArchive => "hive-archive",
-            Self::HiveStream => "hive-stream",
-            Self::HiveLease => "hive-lease",
-            Self::HivePromote => "hive-promote",
-            Self::HiveTeleport => "hive-teleport",
-            Self::HiveFork => "hive-fork",
-            Self::HiveManage => "hive-manage",
-            Self::HivePurge => "hive-purge",
-            Self::HivePurgeAll => "hive-purge-all",
-            Self::HivePurgeDrain => "hive-purge-drain",
-            Self::HiveSearch => "hive-search",
             Self::ExecSystem => "exec-system",
             Self::SshSystem => "ssh-system",
-            Self::SshOneCommand => "ssh-one-command",
             Self::PrivacyMode => "privacy-mode",
             Self::PrivacyAvailable => "privacy-available",
             Self::SessionPolicy => "session-policy",
             Self::IdleTimeout => "idle-timeout",
             Self::LockOnEnd => "lock-on-end",
             Self::ConsoleUser => "console-user",
-            Self::Vault => "vault",
             Self::ExternalAccess => "external-access",
             Self::ExternalSession => "external-session",
             Self::PeerAuth => "peer-auth",
-            Self::KnowhowScan => "knowhow-scan",
-            Self::KnowhowTools => "knowhow-tools",
-            Self::KnowhowProbe => "knowhow-probe",
             Self::LocalRelay => "local-relay",
             Self::RcOverlayAuto => "rc-overlay-auto",
             Self::MediaPlan => "media-plan",
+            Self::RcResume => "rc-resume",
+            Self::WsHandover => "ws-handover",
+            Self::TunnelResume => "tunnel-resume",
+            Self::UpdateWait => "update-wait",
+            Self::SshRevoke => "ssh-revoke",
+            Self::TunnelFlowEnd => "tunnel-flow-end",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 44] = [
+    pub const ALL: [RpcCap; 29] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1372,41 +1361,26 @@ impl RpcCap {
         Self::RelayServer,
         Self::KeyRotate,
         Self::SshGrantAck,
-        Self::Hive,
-        Self::HiveView,
-        Self::HiveMemory,
-        Self::HiveAdopt,
-        Self::HiveReplica,
-        Self::HiveArchive,
-        Self::HiveStream,
-        Self::HiveLease,
-        Self::HivePromote,
-        Self::HiveTeleport,
-        Self::HiveFork,
-        Self::HiveManage,
-        Self::HivePurge,
-        Self::HivePurgeAll,
-        Self::HivePurgeDrain,
-        Self::HiveSearch,
         Self::ExecSystem,
         Self::SshSystem,
-        Self::SshOneCommand,
         Self::PrivacyMode,
         Self::PrivacyAvailable,
         Self::SessionPolicy,
         Self::IdleTimeout,
         Self::LockOnEnd,
         Self::ConsoleUser,
-        Self::Vault,
         Self::ExternalAccess,
         Self::ExternalSession,
         Self::PeerAuth,
-        Self::KnowhowScan,
-        Self::KnowhowTools,
-        Self::KnowhowProbe,
         Self::LocalRelay,
         Self::RcOverlayAuto,
         Self::MediaPlan,
+        Self::RcResume,
+        Self::WsHandover,
+        Self::TunnelResume,
+        Self::UpdateWait,
+        Self::SshRevoke,
+        Self::TunnelFlowEnd,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -1415,6 +1389,55 @@ impl RpcCap {
         Self::ALL.into_iter().find(|c| c.wire() == s)
     }
 }
+
+/// FR-137 S-B4 — the 21 verbs FR-90 (Hive) added, retired with it when it was
+/// parked, and RESERVED: no new verb may ever be spelled like one of them.
+///
+/// ⚠️ Agents up to 0.4.199 keep advertising these until they update, and a
+/// verb is matched by EQUALITY ([`AgentCaps::has_rpc`]). A new [`RpcCap`]
+/// reusing one of these spellings would read as present on every such device,
+/// fleet-wide, the day it shipped: a silent claim, not an error. `hive` is a
+/// prefix of every `hive-*`, which is one more reason matching stays equality.
+/// Locked by `retired_rpc_verbs_are_never_reused`. Never removable.
+pub const RETIRED_RPC_VERBS: [&str; 21] = [
+    "hive",
+    "hive-view",
+    "hive-memory",
+    "hive-adopt",
+    "hive-replica",
+    "hive-archive",
+    "hive-stream",
+    "hive-lease",
+    "hive-promote",
+    "hive-teleport",
+    "hive-fork",
+    "hive-manage",
+    "hive-purge",
+    "hive-purge-all",
+    "hive-purge-drain",
+    "hive-search",
+    "ssh-one-command",
+    "vault",
+    "knowhow-scan",
+    "knowhow-tools",
+    "knowhow-probe",
+];
+
+/// FR-137 S-B4 — the `rc:*` tag families FR-90 used, RESERVED for the reason
+/// [`RETIRED_RPC_VERBS`] is: a 0.4.199 agent still sends and expects frames
+/// under them, so a new `ClientMsg` or `ServerMsg` named into one would be
+/// fed, or would feed, a build that means something else by it. Locked by
+/// `retired_wire_families_and_module_ids_are_never_reused`.
+pub const RETIRED_RC_TAG_FAMILIES: [&str; 3] = ["rc:hive.", "rc:vault.", "rc:knowhow."];
+
+/// FR-137 S-B4 — the user socket's retired namespace: a browser tab opened
+/// before FR-90 was parked still speaks `hive:view.*` and `hive:search.*`.
+/// No module may register it again (checked in `composition_tests`).
+pub const RETIRED_USER_WS_NAMESPACES: [&str; 1] = ["hive"];
+
+/// FR-137 S-B4 — FR-90's module ids: no [`crate::signaling::Owner`] and no
+/// module in the server's graph may be named one again.
+pub const RETIRED_MODULE_IDS: [&str; 3] = ["hive", "vault", "knowhow"];
 
 /// FR-85 P3 — a remote-recording capability word in [`AgentCaps::record`].
 /// The [`RpcCap`] pattern: variant → [`RecordCap::wire`] (the compatibility
@@ -2114,6 +2137,257 @@ pub struct DesktopBrief {
     pub input_reach: String,
 }
 
+/// FR-157 — whether a Mac's screen worker is attached, and why not, as the
+/// daemon that supervises it says. A CLAIM by the host, counted by the server
+/// and never enforced on, like [`DesktopBrief`]: no session decision, consent
+/// check, permission or ACL reads it. Strings, not enums, for the
+/// additive-wire reason: a newer agent's state or reason must reach an older
+/// reader as a word it can show, not as a parse failure.
+///
+/// The spellings are fixed ([`Self::STATES`], [`Self::REASONS`], locked by
+/// test) and only ever added to.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GuiWorkerBrief {
+    /// `unsupervised` · `attached` · `not-attached`.
+    pub state: String,
+    /// With `not-attached` only: `no-console-user` · `launchd-owns` ·
+    /// `starting` · `gave-up` · `supervisor-off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `macos_one_row` is set in the daemon's config.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_row: bool,
+}
+
+impl GuiWorkerBrief {
+    /// The states a daemon may send, in wire spelling.
+    pub const STATES: [&'static str; 3] = ["unsupervised", "attached", "not-attached"];
+    /// The reasons a `not-attached` word may carry, in wire spelling.
+    pub const REASONS: [&'static str; 5] = [
+        "no-console-user",
+        "launchd-owns",
+        "starting",
+        "gave-up",
+        "supervisor-off",
+    ];
+    /// The server's word for a row that carries no `gui_worker`: an agent
+    /// older than FR-157 P1, or a platform that sends none. No agent sends
+    /// it.
+    pub const UNKNOWN: &'static str = "unknown";
+
+    // FR-157 P1 — each spelling by name, for the daemon that says it. Read
+    // out of the two lists above, so a name never holds a second copy of a
+    // word, and the lock on the lists locks the names.
+    /// Nothing on this daemon supervises a worker: a session here is never
+    /// handed to one.
+    pub const UNSUPERVISED: &'static str = Self::STATES[0];
+    /// A worker holds the delegation channel.
+    pub const ATTACHED: &'static str = Self::STATES[1];
+    /// No worker holds the channel; `reason` says why.
+    pub const NOT_ATTACHED: &'static str = Self::STATES[2];
+    /// Nobody is at the console: the login window.
+    pub const NO_CONSOLE_USER: &'static str = Self::REASONS[0];
+    /// The LaunchAgent is loaded, so launchd owns the worker.
+    pub const LAUNCHD_OWNS: &'static str = Self::REASONS[1];
+    /// A worker was spawned or runs, and has not attached yet.
+    pub const STARTING: &'static str = Self::REASONS[2];
+    /// The supervisor stopped respawning.
+    pub const GAVE_UP: &'static str = Self::REASONS[3];
+    /// `macos_one_row` is on and the supervisor is off: nothing runs a
+    /// worker for this row.
+    pub const SUPERVISOR_OFF: &'static str = Self::REASONS[4];
+}
+
+/// FR-67 P5 — the last install's verdict, as a device's caps carry it
+/// ([`AgentCaps::last_install`]): the post-install watcher's record
+/// (`last-install.json`) as the daemon reads it back, cut down to what a
+/// server may store and an org's admins may see.
+///
+/// Only words, versions and unix times. Never the record's note, its path or
+/// an exit code: a device-local path can carry a person's name (a Windows
+/// profile path), and caps are stored server-side. Strings, not enums, for the
+/// additive-wire reason: a newer agent's word reaches an older reader as a
+/// word it can skip, not as a parse failure. The spellings are fixed
+/// ([`Self::STATUSES`], locked by test) and are the record's own, so one grep
+/// finds the file, the watcher's `post-install verdict:` line and this.
+///
+/// ⚠️ `Absent` (no install on record) and `InProgress` (an install whose
+/// verdict has not come) are different words on purpose, and
+/// [`Self::never_reported`] marks an `InProgress` older than any watcher's
+/// life (`docs/update-outcome.md` §3).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LastInstallWord {
+    /// One of [`Self::STATUSES`]. A word a reader does not know is ignored,
+    /// as an unrecognised `update_mode` is.
+    #[serde(default)]
+    pub status: String,
+    /// `InProgress` and older than the watcher's whole life (25 min): the
+    /// install never reported. It flips once, so it re-announces once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never_reported: bool,
+    /// The release the install was for, as the record names it
+    /// (`agent-v0.4.240`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    /// The version the new binary's `--version` answered (`0.4.240`), when
+    /// the watcher's probe ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_binary_version: Option<String>,
+    /// When the watcher started, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix: Option<u64>,
+    /// When it wrote its verdict, unix seconds; unset while `InProgress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_unix: Option<u64>,
+}
+
+impl LastInstallWord {
+    /// No record: this device's updater has installed nothing yet.
+    pub const ABSENT: &'static str = "Absent";
+    /// A record with no verdict yet: a watcher at work, or, with
+    /// [`Self::never_reported`], one that was killed first.
+    pub const IN_PROGRESS: &'static str = "InProgress";
+    /// The installer exited 0 and the new binary answered the expected version.
+    pub const SUCCEEDED_VERIFIED: &'static str = "SucceededVerified";
+    /// The installer exited 0 and the version probe did not confirm it.
+    pub const SUCCEEDED_UNVERIFIED: &'static str = "SucceededUnverified";
+    /// The installer exited non-zero.
+    pub const INSTALLER_FAILED: &'static str = "InstallerFailed";
+    /// The installer did not exit within the watcher's budget.
+    pub const TIMEOUT: &'static str = "Timeout";
+    /// Nothing wrote a verdict in the watcher's whole life, and the daemon
+    /// that settled the record is not the version it was for.
+    pub const WATCHER_STOPPED: &'static str = "WatcherStopped";
+    /// A record is there and does not parse.
+    pub const UNREADABLE: &'static str = "Unreadable";
+    /// Every word a daemon may send, in wire spelling.
+    pub const STATUSES: [&'static str; 8] = [
+        Self::ABSENT,
+        Self::IN_PROGRESS,
+        Self::SUCCEEDED_VERIFIED,
+        Self::SUCCEEDED_UNVERIFIED,
+        Self::INSTALLER_FAILED,
+        Self::TIMEOUT,
+        Self::WATCHER_STOPPED,
+        Self::UNREADABLE,
+    ];
+}
+
+/// #3332 — the crash ladder's state, as a device's caps carry it
+/// ([`AgentCaps::crash_health`]): what the daemon's own start counted
+/// (`crash_count`, `last_crash_unix`), whether the ladder tripped and what it
+/// did, and the version it would go back to. Read fresh from the daemon's
+/// config and its attention sentinels, so the clean-run promotion clears it
+/// without a restart.
+///
+/// Three states stay apart on every reader: no word (`None`, an agent older
+/// than it), nothing to report ([`Self::OK`]) and something to report. Only
+/// words, versions and unix times, as [`LastInstallWord`]: never a sentinel's
+/// message or path. The spellings are fixed ([`Self::STATES`], locked by
+/// test) and only ever added to.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CrashHealth {
+    /// One of [`Self::STATES`]. A word a reader does not know is ignored.
+    #[serde(default)]
+    pub state: String,
+    /// The crashes counted inside the current window, 0 once the window has
+    /// passed or a clean run reset the count.
+    #[serde(default)]
+    pub crashes: u32,
+    /// The window the count is kept in, in seconds (10 min).
+    #[serde(default)]
+    pub window_secs: u64,
+    /// When the last crash inside the window was counted, unix seconds;
+    /// unset when `crashes` is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_crash_unix: Option<u64>,
+    /// With [`Self::ROLLBACK_FAILED`] only: the version the ladder accuses,
+    /// which is the one running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accused_version: Option<String>,
+    /// The last version that ran clean for five minutes: what the ladder
+    /// rolls back to. Unset on a fresh install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_good: Option<String>,
+}
+
+impl CrashHealth {
+    /// Nothing to report: no crash inside the window, no rollback pending.
+    pub const OK: &'static str = "ok";
+    /// Crashes inside the window, and the ladder has not tripped.
+    pub const CRASHING: &'static str = "crashing";
+    /// The ladder tripped and its rollback runs: the build running is
+    /// [`Self::last_known_good`], until its own clean run.
+    pub const ROLLED_BACK: &'static str = "rolled_back";
+    /// The ladder tripped and could not roll back: the running build is the
+    /// accused one ([`Self::accused_version`]), as the device's own
+    /// `rollback_failed` sentinel says.
+    pub const ROLLBACK_FAILED: &'static str = "rollback_failed";
+    /// Every state a daemon may send, in wire spelling.
+    pub const STATES: [&'static str; 4] = [
+        Self::OK,
+        Self::CRASHING,
+        Self::ROLLED_BACK,
+        Self::ROLLBACK_FAILED,
+    ];
+}
+
+/// FR-156 P2a — a device's report of an update push, as its caps carry it
+/// ([`AgentCaps::update_wait`]): the push it answers and its state for it,
+/// with what it waits for and until when while it waits.
+///
+/// Only words, versions and unix times, as [`LastInstallWord`]: what it waits
+/// for is counted live work in `Busy`'s own words ("1 remote-control
+/// session(s)", "1 SSH connection(s)"), never a peer, a user or a path.
+/// Strings, not enums, for the additive-wire reason: a newer agent's state
+/// (FR-156 P3's "noticed") reaches an older reader as a word it can show or
+/// skip, not as a parse failure. The spellings are fixed ([`Self::STATES`],
+/// locked by test) and only ever added to. Every field has a default, so no
+/// shape a newer agent sends can fail the hello it rides in.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateWaitWord {
+    /// The push this word answers: the `push_id` of the `rc:agent.update` it
+    /// took. A dashboard matches it against the id its push's result carried.
+    #[serde(default)]
+    pub push_id: String,
+    /// One of [`Self::STATES`]. A word a reader does not know is shown as the
+    /// device's own word, or skipped, never an error.
+    #[serde(default)]
+    pub state: String,
+    /// While [`Self::WAITING`]: what a restart would cut, in `Busy`'s words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<String>,
+    /// While [`Self::WAITING`]: when the deadline passes, unix seconds, on the
+    /// device's clock. It installs then whatever is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_unix: Option<u64>,
+    /// The release the push installs (`0.4.243`), or, with
+    /// [`Self::UP_TO_DATE`], the one the device already runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl UpdateWaitWord {
+    /// Live work holds the install, until it ends or the deadline passes.
+    pub const WAITING: &'static str = "waiting";
+    /// The install runs: the device restarts when it is done.
+    pub const INSTALLING: &'static str = "installing";
+    /// The device already runs the release the push names: nothing to install.
+    pub const UP_TO_DATE: &'static str = "up_to_date";
+    /// The device installed the release the push named.
+    pub const DONE: &'static str = "done";
+    /// The device will not act on the push: auto-update is off on it, or the check, download or install start the push asked for failed.
+    pub const DROPPED: &'static str = "dropped";
+    /// Every state a daemon may send, in wire spelling.
+    pub const STATES: [&'static str; 5] = [
+        Self::WAITING,
+        Self::INSTALLING,
+        Self::UP_TO_DATE,
+        Self::DONE,
+        Self::DROPPED,
+    ];
+}
+
 /// FR-92 P5b — what a device says about its keep busy, on every heartbeat.
 ///
 /// A CLAIM by the device, like `ssh_activity`: shown to the org (which
@@ -2384,7 +2658,15 @@ pub struct Agent {
     /// FR-97 P0d — the agent binary runs under emulation on that hardware.
     #[serde(default)]
     pub arch_emulated: bool,
-    pub agent_version: String,
+    /// The version the device's daemon reported in its hello. #3565: the
+    /// hello (`AgentDao::update_hello`) is its one writer, and an enrollment
+    /// never writes it, so a row's version is its daemon's own. `None` until
+    /// the daemon first connects: "not reported yet", absent from the row,
+    /// and `""` on the API's wire. Read it through
+    /// [`Agent::reported_version`], which also takes a hello's empty value as
+    /// not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     /// FR-27 — the version of the `roomler-desktop` companion INSTALLED on this
     /// host, reported on the heartbeat. `None` means one of three different
     /// things and the grid must not flatten them: a pre-FR-27 agent that never
@@ -2433,18 +2715,6 @@ pub struct Agent {
     /// key on the device is enough to move the fleet view with it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_host_pubkey: String,
-    /// FR-90 P3-3a — the public half of the vault key the device's daemon
-    /// holds now, as its last hello reported it (standard base64 of 32 bytes,
-    /// [`crate::signaling::vault_key_is_well_formed`]): what the vault seals
-    /// a leased value to.
-    ///
-    /// Written on EVERY hello, the empty string included, so it never outlives
-    /// the process that made it: the daemon makes a new key at each start and
-    /// keeps it in memory only. Empty = the device takes no leases (its
-    /// `vault_enabled` is off, a build without the `vault` feature, an agent
-    /// before P3-3a, or a hello whose key was not well formed).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub vault_key: String,
     /// FR-100 P1a — the public half of this enrollment's device key, as its
     /// last hello reported it ([`crate::signaling::peer_auth_key_is_well_formed`]).
     /// A HINT for a browser's first pin, never an authority: the browser
@@ -2464,9 +2734,9 @@ pub struct Agent {
     /// its `gen` claim equals this. Removing the device bumps it
     /// (`AgentDao::soft_delete`), so every token minted before the removal
     /// is refused, even after the same machine re-enrolls and revives this
-    /// row. Enrollment and renewal mint at the current value. 0 on every row
-    /// that was never removed, which is also what every pre-FR-103 token
-    /// carries.
+    /// row; so does a token rotation (FR-155, `AgentDao::rotate_token`).
+    /// Enrollment and renewal mint at the current value. 0 on a row never
+    /// removed or rotated, as on every pre-FR-103 token.
     #[serde(default)]
     pub token_gen: u32,
     /// FR-103: the `exp` of the agent token this device last connected with,
@@ -2475,6 +2745,10 @@ pub struct Agent {
     /// before it drops. `None` on rows that have not connected since FR-103.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_exp: Option<DateTime>,
+    /// FR-155: the device's last token rotation (`POST /api/agent/self/rotate`).
+    /// Absent on a row that never rotated; a revived row starts without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_rotation: Option<TokenRotation>,
     pub status: AgentStatus,
     pub last_seen_at: DateTime,
     /// P4 — the presence value (`online`/`stale`/`offline`) most recently
@@ -2531,6 +2805,14 @@ pub struct Agent {
     /// `None` and `unknown` as *unknown*.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallInfo>,
+    /// #3565 — the program that enrolled the device, and its version, as the
+    /// latest enrollment's request named them ([`EnrollingProgram`]):
+    /// `{name: "unknown", version: <its agent_version>}` for an enroller from
+    /// before the field. How the device was enrolled, never its version
+    /// ([`Self::agent_version`]) nor who enrolled it ([`Self::enrolled_by`]).
+    /// `None` on a row whose latest enrollment came before #3565.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolling_program: Option<EnrollingProgram>,
     /// Roomler-SSH policy for this device (gate 3). Same shape and the same
     /// closed default as [`Self::exec_policy`] — every pre-feature row
     /// deserialises to [`SshMode::Off`].
@@ -2651,6 +2933,17 @@ pub struct Agent {
 
 impl Agent {
     pub const COLLECTION: &'static str = "agents";
+
+    /// #3565 — the version the device's daemon reported, or `None` while it
+    /// has not reported one yet: no hello since the row was made, or a hello
+    /// that sent an empty value. Every reader of the row's version goes
+    /// through this, so "not reported yet" never reads as a version.
+    pub fn reported_version(&self) -> Option<&str> {
+        self.agent_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2757,7 +3050,27 @@ pub mod ssh_limits {
     /// makes immediately after receiving it, so this only has to cover
     /// signalling latency plus a slow WireGuard handshake. A grant that
     /// lingered would be a standing key to the device.
+    ///
+    /// An agent with #3511 counts it from the grant's ARRIVAL, on its own
+    /// monotonic clock; the caller's `expires_at_ms` is mint + this.
     pub const GRANT_TTL_SECS: u64 = 60;
+    /// #3511 — added to the `expires_at_ms` the TARGET is told (`rc:ssh.grant`,
+    /// and the FR-105 `ssh_pending` row its SYSTEM service claims), and only
+    /// there.
+    ///
+    /// It exists for agents released before #3511, which judge that
+    /// timestamp against their own wall clock, `min(expires_at_ms - now,
+    /// GRANT_TTL_SECS)`, and refuse a zero window as `expired`: a device whose
+    /// clock ran a minute ahead of the server's refused every grant. With
+    /// this slack they take up to ten minutes of skew, while the
+    /// `GRANT_TTL_SECS` ceiling every released agent applies (it came with
+    /// SSH itself, #544) still caps the window at 60 s from arrival. A newer
+    /// agent reads the timestamp only for its log.
+    ///
+    /// Not a longer grant: the caller's `expires_at_ms` stays mint +
+    /// `GRANT_TTL_SECS`, and the row's `claim_by` and TTL stay on the
+    /// server's clock.
+    pub const DEVICE_EXPIRY_SLACK_SECS: u64 = 600;
     /// FR-83 — how long the server holds the CALLER while it waits for the
     /// target to confirm a grant (`rc:ssh.grant_ack`). No confirmation in
     /// time ⇒ the request is refused as unconfirmed, never answered with an
@@ -2820,7 +3133,7 @@ pub enum SshMode {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SshAccountMode {
-    /// The daemon's own identity — SYSTEM on Windows, root under systemd.
+    /// The daemon's identity: root under systemd; on Windows the worker's or the service's.
     ///
     /// The default *today* because it is what P2 can actually do, and it is
     /// why `SshMode::On` is root-equivalent until the P5 privilege-drop slice
@@ -2835,10 +3148,9 @@ pub enum SshAccountMode {
 }
 
 impl SshAccountMode {
-    /// FR-90 P3-8-1a — the word for each mode, as serde spells it: what
-    /// `rc:ssh.grant` carries, and what the vault's `ssh:run` reads as
-    /// `context.account` and its ticket names. ⚠️ A compatibility surface,
-    /// locked by test against serde's own spelling.
+    /// The word for each mode, as serde spells it: what `rc:ssh.grant`
+    /// carries in `account_mode`. ⚠️ A compatibility surface, locked by test
+    /// against serde's own spelling.
     pub const fn wire(self) -> &'static str {
         match self {
             Self::Daemon => "daemon",
@@ -2901,13 +3213,6 @@ pub struct SshServiceEndpoint {
     /// requires it to name the device's CURRENT anchor.
     pub anchor_id: String,
     pub published_at: DateTime,
-    /// FR-90 P3-8-2a — the service said it holds an agent session's grant to
-    /// one command. Only then is such a grant routed to it: the worker's
-    /// `ssh-one-command` speaks for the worker's own server, never for a
-    /// service that may be older. Absent (false) in every record published
-    /// before it.
-    #[serde(default)]
-    pub one_command: bool,
 }
 
 /// Device config an operator has requested, for the agent to reconcile
@@ -3021,6 +3326,25 @@ pub struct DesiredConfig {
     /// (`the_device_owned_refusals_are_not_pushable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_copy_deny: Option<String>,
+    /// FR-135 §7.1 — the media paths a session must run on their OLD code
+    /// (`rc_media_legacy`): comma-separated path names, one per FR-135 phase
+    /// (`media_plan`, `stats`, …), or `none`. Pushable with `MANAGE_AGENTS` for
+    /// the denylists' reason: a push sends sessions back to code the device
+    /// already ran, or clears the list back to the built-in defaults, and never
+    /// further. It cannot turn a path's new code on ahead of its default. As
+    /// with `zero_copy_deny`, pushed and local values share the one key, so a
+    /// push that clears it also clears an entry the owner set on the device.
+    /// The server checks the shape (`check_media_path_list`) and not the names,
+    /// which belong to the device's build: it ignores one it does not know.
+    /// Blank clears the device's key. LIVE on the device: its one read site is
+    /// each session's open, so it applies from the next session with no
+    /// restart.
+    ///
+    /// ⚠️ `rc_media_canary`, the key that turns a path's new code ON early, is
+    /// ABSENT and stays absent: turning a path on is a decision made on the
+    /// device or by a release, as `zero_copy` is (FR-132 decision 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rc_media_legacy: Option<String>,
     /// Bumped on every write. The agent reports the revision it has applied,
     /// so "asked for" and "actually running" can be told apart in the UI —
     /// without it, a device that refused the config and one that never heard
@@ -3046,6 +3370,7 @@ impl DesiredConfig {
             && self.fps_deny.is_none()
             && self.color_description.is_none()
             && self.zero_copy_deny.is_none()
+            && self.rc_media_legacy.is_none()
     }
 
     /// Whether this request touches the Fleet-RPC grant. Drives the
@@ -3096,6 +3421,8 @@ impl DesiredConfig {
             color_description: _,
             // FR-132 P1 — neither: the GPU-input denylist only removes.
             zero_copy_deny: _,
+            // FR-135 — neither: it only sends a session back to old code.
+            rc_media_legacy: _,
             revision: _,
             updated_by: _,
             updated_at: _,
@@ -3131,6 +3458,47 @@ pub fn parse_pushed_tribool(v: &str) -> Result<Option<bool>, String> {
     }
 }
 
+/// FR-135 §7.1 — the SHAPE of an `rc_media_legacy` / `rc_media_canary` value:
+/// comma-separated path names (lowercase letters, digits and underscores, at
+/// most 32 characters each, at most 32 of them), `none`, or blank. Checked at
+/// the server's door and by `roomler config set`, so a typo (`media-plan`,
+/// `Media_Plan`, `media_plan;stats`) is a 400 there instead of a push the
+/// device reports applied and reads as nothing. The names themselves belong to
+/// the device's build, which ignores one it does not know: a later phase's
+/// name passes here.
+pub fn check_media_path_list(v: &str) -> Result<(), String> {
+    const MAX_ENTRY: usize = 32;
+    const MAX_ENTRIES: usize = 32;
+    let v = v.trim();
+    if v.is_empty() || v == "none" {
+        return Ok(());
+    }
+    let entries: Vec<&str> = v
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.len() > MAX_ENTRIES {
+        return Err(format!(
+            "at most {MAX_ENTRIES} path names, got {}",
+            entries.len()
+        ));
+    }
+    for entry in entries {
+        if entry.len() > MAX_ENTRY
+            || !entry
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            let shown: String = entry.chars().take(MAX_ENTRY).collect();
+            return Err(format!(
+                "{shown:?} is not a path name: lowercase letters, digits and underscores (e.g. media_plan)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The spelling the server stores and pushes for what [`parse_pushed_tribool`]
 /// read: `on`, `off`, or blank (clear the key).
 pub fn pushed_tribool_wire(v: Option<bool>) -> &'static str {
@@ -3155,8 +3523,8 @@ pub enum ConfigOutcome {
     /// down is in `live` / `needs_restart` — see [`ConfigReport`].
     Applied,
     /// The device already matched; nothing was written. Distinct from
-    /// `Applied` with two empty lists so a reader can tell "converged" from
-    /// "applied nothing, and I am not sure why".
+    /// `Applied` with two empty lists, which says a key was written back to the
+    /// value the daemon runs (FR-132 P1c): the file changed and nothing waits.
     Noop,
     /// The device has not opted in: `remote_config_enabled` is off. This is
     /// gate 4 doing its job, not an error — the operator's move is to set the
@@ -3238,8 +3606,16 @@ pub struct KeyRotationRequest {
     /// lets a report about an EARLIER order be told apart from the answer to
     /// this one — compare ids, never outcomes alone.
     pub request_id: String,
+    /// The operator who ordered it. The zero id when no user asked: see
+    /// [`Self::trigger`].
     pub requested_by: ObjectId,
     pub requested_at: DateTime,
+    /// FR-40 P2 — `None`: an operator's order. `Some(why)`: the SERVER placed
+    /// it, and `requested_by` is the zero id: [`KEY_ROTATION_TRIGGER_KEY_RETIRED`]
+    /// or [`KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION`]. A string, not an enum, because
+    /// this rides the agent row every agent request reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
     /// When the order was actually pushed to a live socket. Absent = queued
     /// for the device's next connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3321,6 +3697,66 @@ pub struct OverlayIdentity {
     #[serde(default)]
     pub key_epoch: u32,
     pub joined_at: DateTime,
+}
+
+/// FR-40 P2 — the [`KeyRotationRequest::trigger`] of an order the SERVER
+/// placed: the device presented a retired key at its join, and it advertises
+/// `key-rotate`, so it is ordered to rotate instead of being left off the mesh.
+pub const KEY_ROTATION_TRIGGER_KEY_RETIRED: &str = "key_retired";
+
+/// FR-155 P1d — the [`KeyRotationRequest::trigger`] of the order a token
+/// rotation places: the device's agent token moved to the next generation,
+/// and its overlay key follows it (`docs/fr/FR-155-one-row-new-credentials.md`).
+pub const KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION: &str = "credential_rotation";
+
+/// FR-40 P2 — one overlay public key a node has moved away from, kept on its
+/// [`OverlayNode`] row (`retired_keys`) so that the key can never be used to
+/// join this network again (`docs/overlay-key-rotation.md` § Retired keys).
+///
+/// Written at ONE moment only: an accepted join under a different key, which
+/// is the verified identity change (the P1c proof). Never on a device's
+/// report — a report is a claim, and it can be lost or raced.
+///
+/// ⚠️ PUBLIC halves only. The server never sees a private key.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct RetiredKey {
+    /// Base64 WireGuard public key.
+    pub public_key: String,
+    /// The epoch the key carried while it was live.
+    #[serde(default)]
+    pub key_epoch: u32,
+    pub retired_at: DateTime,
+    pub reason: RetiredKeyReason,
+}
+
+/// Why a key left a node — forensic, never acted on.
+///
+/// `Deserialize` is hand-written for the reason [`RetiredKeyMode`]'s is: these
+/// entries ride the node row the netmap build lists for the WHOLE network, so
+/// a reason this build does not know must not fail every row read. Unknown
+/// decodes to [`Rejoin`](RetiredKeyReason::Rejoin), the claim-free arm.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RetiredKeyReason {
+    /// The join that replaced it is the one that satisfied a standing
+    /// rotation order (an operator's, or the server's own for a retired key).
+    Rotate,
+    /// Any other key change at a join: a re-enrollment, a restored or
+    /// rolled-back config, a second install on the same machine.
+    Rejoin,
+}
+
+impl<'de> Deserialize<'de> for RetiredKeyReason {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.as_str() {
+            "rotate" => RetiredKeyReason::Rotate,
+            _ => RetiredKeyReason::Rejoin,
+        })
+    }
 }
 
 /// Per-device roomler-SSH policy — gate 3 of four, the exact shape of
@@ -3483,12 +3919,22 @@ pub struct TunnelClient {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// True once an admin renamed this client server-side (see
-    /// `Agent::name_admin_set` — same rehydrate-clobber protection; a
-    /// CLIENT-side rename can't rename in place at all, it derives a new
-    /// machine_id and enrolls a new row).
+    /// `Agent::name_admin_set` — same rehydrate-clobber protection). A
+    /// CLIENT-side rename of an older client can't rename in place at all: it
+    /// derives a new machine_id and enrolls a new row. An FR-159 client found
+    /// by its `instance_id` is renamed in place, unless this is set.
     #[serde(default)]
     pub name_admin_set: bool,
+    /// The id an older client sends: a hash of its name and its host
+    /// (`roomler enroll`'s `derive_machine_id`). Written once, at the insert,
+    /// and never after: the client's overlay node is keyed by it. A row an
+    /// FR-159 client creates holds that client's `instance_id` here too.
     pub machine_id: String,
+    /// FR-159 — the id of the install that holds this row: one it made at
+    /// random and keeps on its machine. Absent on a row no FR-159 client has
+    /// claimed, and never cleared. Unique per tenant where it is a string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub os: OsKind,
     pub client_version: String,
     pub status: AgentStatus,
@@ -4008,6 +4454,65 @@ pub enum PeerRelayMode {
     On,
 }
 
+/// FR-40 P2 — the org's switch for refusing RETIRED overlay keys
+/// (`docs/overlay-key-rotation.md` § Retired keys).
+///
+/// The ledger ([`OverlayNode::retired_keys`]) records in every mode; this
+/// decides only what a join or a DERP registration presenting a retired key
+/// gets. A switch exists although a refusal fails closed: a WRONG refusal
+/// still costs a legitimate device the mesh, which is exactly what the P1b,
+/// P1c and P1d field runs found in this same flow.
+///
+/// `Deserialize` is hand-written, unlike [`OverlayAclMode`]'s, because this
+/// lives on the row EVERY join reads: a value a rolled-back build does not
+/// know must not fail the row and refuse the whole org's mesh. Unknown
+/// decodes to [`Off`](RetiredKeyMode::Off), today's behaviour.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetiredKeyMode {
+    /// Nothing is checked: a retired key is admitted as before P2. The
+    /// default, so deploying P2 changes no device's behaviour.
+    #[default]
+    Off,
+    /// Check and LOG what would be refused (`would refuse — key_retired`), but
+    /// admit, and order nothing.
+    Warn,
+    /// Refuse `key_retired`, and order a device that advertises `key-rotate`
+    /// to rotate instead of leaving it off the mesh.
+    Enforce,
+}
+
+impl RetiredKeyMode {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Enforce => "enforce",
+        }
+    }
+
+    /// The STRICT parse, for an admin's write: a typo must be a 400, never a
+    /// quiet `off`. Only a stored row decodes leniently (the `Deserialize`).
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "warn" => Some(Self::Warn),
+            "enforce" => Some(Self::Enforce),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RetiredKeyMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::from_wire(&s).unwrap_or(Self::Off))
+    }
+}
+
 /// FR-19 gate 3 — may THIS device serve as an org relay for its tenant?
 /// Per-device and admin-set; the device's own `relay_server_enabled` (gate 4)
 /// is separate and device-local, so approving here does nothing on a device
@@ -4495,7 +5000,7 @@ impl ExternalRcDenyReason {
                  (clearing it does not)"
             }
             Self::DeviceUnsupported => {
-                "this device's agent is too old for external access — it cannot tell the \
+                "this device's daemon is too old for external access — it cannot tell the \
                  person at the machine that the controller is from outside the organization"
             }
         }
@@ -5021,21 +5526,138 @@ pub struct TunnelAuditEvent {
     /// `"dial: connection refused"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// FR-90 P3-7-2a — the agent SESSION whose own flows this tunnel
-    /// carries, under a grant the vault signed. `origin_agent_id` is then
-    /// the device it runs on, and `user_id` the session's owner. `None`
-    /// for every tunnel that carries a device's or a person's flows, and in
-    /// every row from before P3-7-2a.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<ObjectId>,
-    /// FR-90 P3-7-2a — the grant's id, as the vault recorded its allow
-    /// (`vault_audit`, target `grant:<id>`). Set with `session_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant_id: Option<String>,
 }
 
 impl TunnelAuditEvent {
     pub const COLLECTION: &'static str = "tunnel_audit";
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// FR-158 P2 — a tunnel session kept across its sockets' drops
+// ────────────────────────────────────────────────────────────────────────────
+
+/// FR-158 P2 — who opened a kept tunnel session: a device. `tunnel_client`
+/// is reserved for the phase that keeps a tunnel client's sessions.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelOpenerKind {
+    Agent,
+    TunnelClient,
+}
+
+/// FR-158 P2 — the client half of a kept session's record: the opener, the
+/// connection and pod that hold the half (`conn` is null while it is away),
+/// when it last attached, and when it left.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionClient {
+    pub kind: TunnelOpenerKind,
+    pub id: ObjectId,
+    pub conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    pub attached_at: DateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+}
+
+/// FR-158 P2 — the exit half of a kept session's record: the target device,
+/// in the client half's shape.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionExit {
+    pub agent_id: ObjectId,
+    pub conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    pub attached_at: DateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+}
+
+/// FR-158 P2 — what ended a kept session's record.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelEndSource {
+    /// The opener's own terminate.
+    Client,
+    /// The exit's own terminate.
+    Exit,
+    /// A socket loss the session was not kept across.
+    Drop,
+    /// One of its devices was removed.
+    Removed,
+    /// A claim was refused.
+    Claim,
+    /// The pod that held a waiting half, at `resume_by`.
+    Timer,
+    /// The sweep, for a record no pod ended at `resume_by`.
+    Sweep,
+    /// A device's registration that did not claim it (P2b).
+    Registration,
+}
+
+impl TunnelEndSource {
+    /// The word the record stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Exit => "exit",
+            Self::Drop => "drop",
+            Self::Removed => "removed",
+            Self::Claim => "claim",
+            Self::Timer => "timer",
+            Self::Sweep => "sweep",
+            Self::Registration => "registration",
+        }
+    }
+}
+
+/// FR-158 P2 — one record per tunnel session kept across its sockets' drops
+/// (`tunnel_sessions`), `_id` the session id. Inserted when the session goes
+/// live, written at each detach and claim, ended once. A session that is not
+/// kept has none. `attach_seq` fences every write a pod decides.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionRecord {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    /// The org both devices are in.
+    pub tenant_id: ObjectId,
+    pub client: TunnelSessionClient,
+    pub exit: TunnelSessionExit,
+    /// The opener's owner: the subject a user policy matches.
+    pub owner_user_id: ObjectId,
+    /// `quic-v1`, the only transport kept.
+    pub transport: String,
+    /// The fencing number: 0 at the insert, bumped by each claim.
+    pub attach_seq: i64,
+    /// The earliest detach of a half still away; absent while whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+    /// When the session ends unless claimed; absent while whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_by: Option<DateTime>,
+    pub created_at: DateTime,
+    /// Always written: null until the end.
+    #[serde(default)]
+    pub ended_at: Option<DateTime>,
+    /// The `CloseReason` word the end sent, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_source: Option<TunnelEndSource>,
+    /// Retention, always set: the last attach plus 30 days while whole,
+    /// `resume_by` plus a day while a half is away, `ended_at` plus a week
+    /// once ended.
+    pub expires_at: DateTime,
+}
+
+impl TunnelSessionRecord {
+    pub const COLLECTION: &'static str = "tunnel_sessions";
+    /// While whole, a record is kept this long past its last attach.
+    pub const WHOLE_RETENTION_MS: i64 = 30 * 86_400_000;
+    /// While a half is away, this long past `resume_by`.
+    pub const AWAY_RETENTION_MS: i64 = 86_400_000;
+    /// Once ended, this long past `ended_at`.
+    pub const ENDED_RETENTION_MS: i64 = 7 * 86_400_000;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -5157,9 +5779,9 @@ pub enum SshDenyReason {
     /// lived only in the device's log, and the caller was told to dial a port
     /// that nothing intercepts when SSH is off — a bare `Connection refused`.
     AgentDisabled,
-    /// FR-83 — the grant had already expired when the device received it:
-    /// the device's clock is ahead of the server's, or its control connection
-    /// is slower than the grant's whole life.
+    /// FR-83 — the grant had already expired when the device received it. Since #3511
+    /// only an older agent sends it, from about 11 minutes ahead of the server's clock:
+    /// [`ssh_limits::GRANT_TTL_SECS`] + [`ssh_limits::DEVICE_EXPIRY_SLACK_SECS`].
     GrantExpiredOnArrival,
     /// FR-83 — the device refused the grant for a reason with no dedicated
     /// variant (an unusable key, or a reason newer than this server).
@@ -5175,16 +5797,20 @@ pub enum SshDenyReason {
     /// or another device's. Not told apart, so a forged ring learns nothing.
     /// Audited with no user: the device's service asked, not a person.
     ClaimRefused,
-    /// FR-90 P3-8-1b — an agent session's request carried a ticket that does
-    /// not hold: not one this server signed, ended, for another organization,
-    /// device or target, or naming an account the target's policy no longer
-    /// maps. Never served as the owner's request instead.
+    /// FR-137 S-B5 (decision D7) — the request carried FR-90's retired
+    /// agent-session ticket (`SshRequest::ssh_ticket`, kept parse-only by
+    /// S-B3). Still written: a 0.4.199 agent can send one, and the server
+    /// refuses it, never serving it as the owner's request instead.
     TicketRefused,
-    /// FR-90 P3-8-1b — gate 3 for an agent session: no SSH policy names
-    /// sessions yet (decision 22), so none admits one.
+    /// FR-137 S-B5 (decision D7) — FR-90's gate 3 for an agent session.
+    /// Retired with FR-90 and written by no build now, but stored `ssh_audit`
+    /// rows hold it, and this enum has no `#[serde(other)]`: one unknown word
+    /// fails a whole listing. Removable 90 days (the collection's TTL) after
+    /// P1's roll.
     SessionNotAllowed,
-    /// FR-90 P3-8-1b — the target does not advertise `ssh-one-command`, so it
-    /// could not hold an agent session's grant to one command.
+    /// FR-137 S-B5 (decision D7) — FR-90's refusal for a target that could
+    /// not hold an agent session's grant to one command. Kept for stored rows,
+    /// as [`Self::SessionNotAllowed`] is.
     TargetTooOld,
 }
 
@@ -5204,7 +5830,7 @@ impl SshDenyReason {
                 "the device you are calling from is not permitted to originate SSH sessions"
             }
             Self::Unsupported => {
-                "this device's agent does not support roomler SSH (needs a build with the \
+                "this device's daemon does not support roomler SSH (needs a build with the \
                  ssh-server feature)"
             }
             Self::Offline => "the device is offline",
@@ -5218,8 +5844,8 @@ impl SshDenyReason {
                  setting) — only someone with access to that device can turn it on"
             }
             Self::GrantExpiredOnArrival => {
-                "the grant had already expired when the device received it — the \
-                 device's clock is probably ahead of the server's by a minute or more"
+                "the grant expired before the device got it — its clock is probably about 11 \
+                 minutes or more ahead; fix that clock, or update its daemon to 0.4.202 or later"
             }
             Self::GrantRefused => {
                 "the device refused the session grant — its own log (`roomler logs \
@@ -5235,12 +5861,12 @@ impl SshDenyReason {
                  it (unknown, already claimed, withdrawn, expired or another device's)"
             }
             Self::TicketRefused => {
-                "the agent session's SSH ticket does not hold for this request (ended, \
-                 for another device or target, or the target's account changed)"
+                "the request carried an agent session's SSH ticket, which this server no \
+                 longer honours (agent sessions are retired)"
             }
             Self::SessionNotAllowed => "no SSH policy on this device admits agent sessions",
             Self::TargetTooOld => {
-                "this device's agent cannot hold an agent session to one command (needs a \
+                "this device's daemon cannot hold an agent session to one command (needs a \
                  build that advertises ssh-one-command)"
             }
         }
@@ -5313,13 +5939,15 @@ pub struct ExecAuditEvent {
     /// The command verbatim, as submitted.
     pub command: String,
     pub at: DateTime,
-    /// `None` when the request never ran (see [`Self::denied`]) or the agent
-    /// failed to report one.
+    /// `None` when the request never ran or ended before its result (see
+    /// [`Self::denied`]), or the agent failed to report one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Refusal reason; `None` = the command ran.
+    /// Refusal reason; `None` = the command ran. With [`Self::ran_as`] set too,
+    /// the call was sent to the device and ended before its result (FR-163):
+    /// the command may have run until the device stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denied: Option<ExecDenyReason>,
     /// Redacted, truncated output sample (both streams, capped).
@@ -5333,14 +5961,12 @@ pub struct ExecAuditEvent {
     pub output_bytes: u64,
     #[serde(default)]
     pub truncated: bool,
-    /// FR-94 — the identity the server routed the command to:
-    /// - `system` (a Windows device's SYSTEM service);
-    /// - `console_user` (the same service, as the signed-in user);
-    /// - `worker` (the agent's own process, as before FR-94: root under
-    ///   systemd, the signed-in user on an attended Windows install).
-    ///
-    /// `None` on a refusal, and on every row written before FR-94. The
-    /// device's own report rides in the outcome beside it.
+    /// FR-94 — the identity the server routed the command to: `system` (a
+    /// Windows device's SYSTEM service), `console_user` (the same service, as
+    /// the signed-in user) or `worker` (the agent's own process, as before
+    /// FR-94: root under systemd, the signed-in user on an attended Windows
+    /// install). `None` on a refusal at the gates, and on every row written
+    /// before FR-94. The device's own report rides in the outcome beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_as: Option<String>,
 }
@@ -5455,17 +6081,9 @@ pub struct SshAuditEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_id: Option<String>,
     /// `cli` (device LocalAPI leg) | `api` (authenticated HTTP caller) |
-    /// (FR-90 P3-8-1b) `session` (an agent session's request, with its ticket).
+    /// `session` (a request carrying FR-90's retired agent-session ticket,
+    /// refused: FR-137 S-B3). A plain string, so every stored row parses.
     pub source: String,
-    /// FR-90 P3-8-1b — the agent session that asked, once its ticket held:
-    /// the acting principal then, with `user_id` the person it acts for.
-    /// Absent on every other row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<ObjectId>,
-    /// FR-90 P3-8-1b — the vault's ticket the session presented, by its id
-    /// (`ticket:<id>` in `vault_audit`). Absent on every other row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_ticket_id: Option<String>,
     /// Display name of the principal, as it was pushed to the device.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caller: String,
@@ -5515,11 +6133,6 @@ pub struct SshPending {
     pub session_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_mode: Option<ConsentMode>,
-    /// FR-90 P3-8-1b — an agent session's grant: the SYSTEM service holds it
-    /// to one `exec`, as `rc:ssh.grant`'s `one_command` says. False on every
-    /// other row.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub one_command: bool,
     /// [`SshPending::PENDING`] → [`SshPending::CLAIMED`], or
     /// [`SshPending::CANCELLED`] when the caller stopped waiting first.
     pub state: String,
@@ -5587,10 +6200,15 @@ pub struct KeyRotationAuditEvent {
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub agent_id: ObjectId,
-    /// Who asked.
+    /// Who asked. The zero id when no user did: see [`Self::trigger`].
     pub user_id: ObjectId,
     pub at: DateTime,
     pub request_id: String,
+    /// FR-40 P2 — `None`: an operator's order. `Some(why)`: the server's own
+    /// ([`KEY_ROTATION_TRIGGER_KEY_RETIRED`] or [`KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION`]),
+    /// with the zero `user_id`. Copied onto the order it audits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
     /// `pushed` (a live socket took it) or `queued` (the device was offline
     /// and will be ordered on connect). `None` on a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5602,6 +6220,66 @@ pub struct KeyRotationAuditEvent {
 
 impl KeyRotationAuditEvent {
     pub const COLLECTION: &'static str = "key_rotation_audit";
+}
+
+/// FR-155: what a token rotation records on the device row
+/// ([`Agent::token_rotation`]). It lets a device whose answer was lost ask
+/// again with the same rotation key and receive a token of the generation
+/// the rotation made, and its `at` is the once-an-hour ceiling.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TokenRotation {
+    /// The generation this rotation made.
+    #[serde(rename = "gen")]
+    pub generation: u32,
+    /// The sha256 of the rotation key's 32 bytes, lowercase hex. The key
+    /// itself is never stored.
+    pub key_sha256: String,
+    /// When the rotation committed.
+    pub at: DateTime,
+    /// FR-155 P1e — when the work the commit started reached its end, written
+    /// by that work (`rotation_work` in the fleet module) on the pod that
+    /// committed. An answer asked again waits for it. Absent until then, and
+    /// on a rotation a pod before P1e made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<DateTime>,
+}
+
+/// FR-155 — one decision of `POST /api/agent/self/rotate`, in
+/// `token_rotation_audit`: a rotation that committed (`first`), the answer to
+/// one asked again with its rotation key (`replay`), a refusal with its reason
+/// (`refused`), a first call within the hour of the last rotation
+/// (`rate_limited`), a call the server's switches answer 404 (`unsupported`,
+/// the switch as the reason), or a commit after which a module's hook failed
+/// (`hook_failed`, the modules as the reason). The SERVER's record of what it
+/// decided. A request whose token does not verify names no device: no row.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TokenRotationAuditEvent {
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub agent_id: ObjectId,
+    pub at: DateTime,
+    /// `first`, `replay`, `refused`, `rate_limited`, `unsupported` or `hook_failed`.
+    pub decision: String,
+    /// Why, on a `refused`, `unsupported` or `hook_failed` row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The caller's address, by the server's one rule
+    /// (`roomler_core::client_ip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    /// The generation of the token presented.
+    pub gen_from: u32,
+    /// The row's generation once the decision is made: one more than
+    /// `gen_from` after a `first`, and the row's as it stands otherwise.
+    /// `None` when the row was not read (it is gone, or a switch answered
+    /// first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_to: Option<u32>,
+}
+
+impl TokenRotationAuditEvent {
+    pub const COLLECTION: &'static str = "token_rotation_audit";
 }
 
 /// What a device reported doing inside an SSH session (P8).
@@ -5950,6 +6628,124 @@ pub struct SessionStats {
     pub decode_errors: Option<u32>,
 }
 
+/// FR-132 P1d — what a session's video ran on, as the agent last sampled it:
+/// the source a canary week reads per session (decision 8). The heartbeat
+/// carries the encoder and the input form but no capture backend, and reading a
+/// week from it means grepping `agent_logs`.
+///
+/// One reading, the newest: an encoder that swaps mid-session reports where it
+/// ended. Absent is **not reported**, never "CPU": a session on an older agent,
+/// a follower on a shared pipeline (its owner's row has the reading), or a pump
+/// without an input form to name.
+///
+/// FR-135 R0 (N16) extends the same reading with the session's media summary,
+/// so one bounded query over `remote_sessions` says which cell a session ran,
+/// for how long in motion, and what it encoded: the proof of a cell (FR-135
+/// §6.5). Every summary field is absent until the pump has folded a window,
+/// and absent is **not counted**, never zero. The struct defaults field by
+/// field, so a later agent that drops one costs that reading, through
+/// [`Self::checked`], and never the rest of the sample.
+///
+/// Two counts are the viewer's (`frames_painted`, `freezes`): its decode worker
+/// reports them on `rc:decodestat`, and the agent passes them on. The agent
+/// keeps only a count inside this struct's bounds, so a viewer cannot send one
+/// that would have the whole reading dropped here.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionVideo {
+    /// The encoder's own name: `h264_qsv`, `av1_nvenc`, `hevc_videotoolbox`.
+    pub encoder: String,
+    /// The capturer's own name, its `backend()`: `wgc`, `scrap`,
+    /// `system-context`, `portal`, `mutter`, `drm`.
+    pub capture: String,
+    /// `gpu` or `cpu`, the heartbeat's `input_path`.
+    pub input_path: String,
+    /// Why the frames came through memory, the heartbeat's `input_reason`.
+    /// Absent on GPU input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_reason: Option<String>,
+    /// FR-135 R0 — `yuv420` or `yuv444`: with `encoder`, the cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<String>,
+    /// FR-135 R0 — seconds of 2 s windows capturing 5 or more frames a second
+    /// (FR-135 §2.1's moving), and the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moving_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sparse_s: Option<u32>,
+    /// FR-135 R0 — frames the encoder returned, and of them the keepalive
+    /// re-encodes of an unchanged screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_encoded: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_keepalive: Option<u64>,
+    /// FR-135 R0 — the most viewers that shared this session's pipeline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followers: Option<u32>,
+    /// FR-135 R0 — from the pump's start to its first frame in the channel's
+    /// queue: the agent's half of the time to the first frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_frame_ms: Option<u32>,
+    /// FR-135 R0 (N16) — frames the session's viewer drew, as its decode
+    /// worker last reported them on `rc:decodestat`: beside `frames_encoded`,
+    /// what the encoder made against what reached the screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_painted: Option<u64>,
+    /// FR-135 R0 (N11) — the viewer's freezes, counted by its decode worker: paint
+    /// gaps more than 200 ms longer than the host's own longest framing pause in
+    /// them (#3875, `ui/src/workers/rc-freeze.ts`); before #3875, every gap over 200 ms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freezes: Option<u32>,
+}
+
+impl SessionVideo {
+    /// The longest name a field may hold. The agent's are all well under it.
+    pub const MAX_NAME: usize = 32;
+    /// The most seconds a count may hold: 30 days, past any session.
+    pub const MAX_SECS: u32 = 30 * 24 * 3600;
+    /// The most frames a count may hold: 30 days at 240 fps.
+    pub const MAX_FRAMES: u64 = 30 * 24 * 3600 * 240;
+    /// The most followers a pipeline has (`rc_max_sessions` caps at 8).
+    pub const MAX_FOLLOWERS: u32 = 64;
+    /// The longest first frame worth storing: an hour.
+    pub const MAX_FIRST_FRAME_MS: u32 = 3_600_000;
+    /// The most freezes a count may hold: one lasts over 200 ms, so at most
+    /// five a second, for 30 days.
+    pub const MAX_FREEZES: u32 = 30 * 24 * 3600 * 5;
+
+    /// The reading if every name is a short lowercase name and every count is
+    /// in range, else `None`. Checked on receipt: the reporting side is the
+    /// untrusted one, and a row is no place for whatever a host chose to send.
+    /// Dropped whole, so the row keeps the last reading it could trust, as a
+    /// bad carrier does.
+    pub fn checked(self) -> Option<Self> {
+        let name = |s: &str| {
+            !s.is_empty()
+                && s.len() <= Self::MAX_NAME
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        };
+        let secs = |v: Option<u32>| v.is_none_or(|s| s <= Self::MAX_SECS);
+        let frames = |v: Option<u64>| v.is_none_or(|f| f <= Self::MAX_FRAMES);
+        (name(&self.encoder)
+            && name(&self.capture)
+            && name(&self.input_path)
+            && self.input_reason.as_deref().is_none_or(name)
+            && self.chroma.as_deref().is_none_or(name)
+            && secs(self.moving_s)
+            && secs(self.sparse_s)
+            && frames(self.frames_encoded)
+            && frames(self.frames_keepalive)
+            && self.followers.is_none_or(|f| f <= Self::MAX_FOLLOWERS)
+            && self
+                .first_frame_ms
+                .is_none_or(|ms| ms <= Self::MAX_FIRST_FRAME_MS)
+            && frames(self.frames_painted)
+            && self.freezes.is_none_or(|f| f <= Self::MAX_FREEZES))
+        .then_some(self)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RemoteSession {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -5981,6 +6777,80 @@ pub struct RemoteSession {
     /// session that ended before the observation landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier: Option<String>,
+    /// FR-132 P1d — what the session's video ran on. Set by the live stats
+    /// merge and beside `stats`, for the carrier's reason. **Absent is not
+    /// reported, never CPU.**
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<SessionVideo>,
+    /// FR-138 — the session's fencing number: 0 when it is created, bumped by
+    /// each claim that resumes it. A hub's own write about a session it holds
+    /// (a detach, an end it decides) applies only at the number it holds, so
+    /// a pod that no longer holds the session cannot detach or end one that
+    /// another pod resumed (spec §4.4).
+    ///
+    /// ⚠️ Absent reads 0, and is never written as 0: every row created before
+    /// FR-138 lacks it. A filter for 0 must match a missing field too
+    /// (`{"$in": [0, null]}`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub attach_seq: u32,
+    /// FR-138 — when the device's control socket dropped and this session was
+    /// kept: set by the detach, cleared by the claim that resumes it. Absent
+    /// on a session that was never detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+    /// FR-138 — the detach plus the window: a detached session nobody claimed
+    /// by then is ended. Set and cleared with `detached_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_by: Option<DateTime>,
+    /// FR-138 — when the live stats merge last wrote this row: about every
+    /// 15 s while the session lives. The clock an end nobody saw is dated by
+    /// when the row has no `detached_at` (spec §4.4). Absent on a row the
+    /// merge never reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_at: Option<DateTime>,
+    /// FR-138 — who ended a session whose end nobody saw: the read at the
+    /// device's registration, the sweep, or a redial that named it in
+    /// `replaces` while it was detached. Absent on every session whose end
+    /// was seen, so an hour-weighted read can leave out the inferred ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_source: Option<EndSource>,
+    /// FR-138 (review 1, L6) — an external session (FR-52's door) requested
+    /// while its device's connection held a resume window. A device never
+    /// keeps one (D3), so a claim of a row marked external is refused. Absent
+    /// on every other row, and on an external session requested with no
+    /// window (harmless: the device does not keep it either).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+}
+
+/// `skip_serializing_if` for a count whose zero is its absence.
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// FR-138 — what ended a session whose end nobody saw (`RemoteSession`'s
+/// `end_source`). The server is the only writer.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndSource {
+    /// The device registered again and did not claim the session.
+    Registration,
+    /// The sweep found it detached past `resume_by`, or its device offline for
+    /// longer than the window.
+    Sweep,
+    /// P1b-2 — the one-time close of a row a pod that died before FR-138 left
+    /// open (`POST /api/admin/rc-sessions/close-dead`), dated by the row's own
+    /// last clock. An older image reads it as [`Self::Unknown`].
+    Backfill,
+    /// D5 = A — a redial named it in `replaces` while it was detached: its
+    /// viewer gave it up (its peer gone, or its own deadline passed) while
+    /// the device was away, and hung up nothing first, so nobody saw how the
+    /// device's side ended. Dated by the row's own last clock. An older image
+    /// reads it as [`Self::Unknown`].
+    Redial,
+    /// A source a newer server wrote: the row still reads.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RemoteSession {
@@ -6535,6 +7405,12 @@ pub enum AuditKind {
         /// admin asked for that this session's end will not take.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lock_enforced: Option<bool>,
+        /// FR-138 (review 1, L6) — an external session (FR-52's door), whose
+        /// device's connection held a resume window when it was requested:
+        /// projected onto the row, where a claim refuses it (D3). Written only
+        /// then, so a session with no window records what it always did.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external: bool,
     },
     ConsentPrompted,
     ConsentGranted,
@@ -6564,6 +7440,26 @@ pub enum AuditKind {
         /// variant, so a pod on an older build can still read the row.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,
+        /// FR-138 — the fencing number the writer held, for an end a hub
+        /// decided on its own (a socket loss, an orphan, the length limit, a
+        /// reaper, an inferred end): the row takes it only while it is open
+        /// and still at that number, so a pod that no longer holds the session
+        /// cannot end one another pod resumed. Absent for an end someone asked
+        /// for (an admin's, the controller's, the person's at the device),
+        /// which applies at any number, as every end did before FR-138.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach_seq: Option<u32>,
+        /// FR-138 — an end nobody saw, dated by the row's own last clock
+        /// (`detached_at`, else `stats_at`, else `started_at`), never by the
+        /// reader's. Absent: the session ended when this event was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<DateTime>,
+        /// FR-138 — who inferred that end (the read at the device's
+        /// registration, the sweep, or a redial's `replaces` of a detached
+        /// session), written onto the row so an hour-weighted read can leave
+        /// it out. Absent on every end seen.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_source: Option<EndSource>,
     },
     // FR-101 P3 — the four clipboard and file kinds below are never written.
     // A transfer is something the DEVICE reports (the payload never crosses
@@ -6606,6 +7502,28 @@ pub enum AuditKind {
     AdminOverride {
         reason: String,
     },
+    /// FR-138 — the device's control socket dropped and the session was kept,
+    /// not ended: the device holds its peer until `resume_by`. Written by the
+    /// hub that held the session, at the fencing number it held, and
+    /// projected onto the row as `detached_at` and `resume_by` (spec §4.4).
+    SessionDetached {
+        /// The row's `attach_seq` the detaching hub held.
+        #[serde(default)]
+        attach_seq: u32,
+        /// When the session ends unless a claim resumes it first.
+        resume_by: DateTime,
+    },
+    /// FR-138 — a claim resumed the session on the pod that took it.
+    SessionResumed {
+        /// The row's `attach_seq` after the claim bumped it.
+        #[serde(default)]
+        attach_seq: u32,
+    },
+    /// A kind this build does not know, written by a newer one. The listing
+    /// reads a whole page of rows, so one unknown kind must not fail it
+    /// (FR-137 S-B5's class, FR-138 §2.5). Never written.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -6795,6 +7713,14 @@ pub struct OverlayNode {
     /// Bumped on key rotation (Phase 5). `0` at first join.
     #[serde(default)]
     pub key_epoch: u32,
+    /// FR-40 P2 — every key this node has moved away from, oldest first:
+    /// appended when a join under a DIFFERENT key is accepted, deduplicated by
+    /// key, capped at [`Self::MAX_RETIRED_KEYS`]. Kept on tombstones too, as
+    /// the forensic record. A join or a DERP registration presenting a key
+    /// found here, on any row of the network, is refused `key_retired` when
+    /// the org's [`OverlayNetwork::retired_key_mode`] is `enforce`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_keys: Vec<RetiredKey>,
     /// Current connectivity candidates (srflx / relay), as `host:port`
     /// strings the peer can dial. REPLACED on each `rc:overlay.endpoints`
     /// trickle from the relay coordinator.
@@ -6940,6 +7866,11 @@ pub struct OverlayNode {
     /// the table with no word of why. `None` on an older device or row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_offer_withheld: Option<String>,
+    /// #3562 — whether this exit serves IPv6, as its last join stated it
+    /// (`NetmapPeer::exit_serves_v6`): `None` = an older device or row, kept
+    /// ABSENT in the document (never `null`), so its clients keep the old rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_serves_v6: Option<bool>,
     pub status: AgentStatus,
     pub last_seen_at: DateTime,
     pub created_at: DateTime,
@@ -6949,6 +7880,11 @@ pub struct OverlayNode {
 
 impl OverlayNode {
     pub const COLLECTION: &'static str = "overlay_nodes";
+
+    /// FR-40 P2 — how many retired keys a node row keeps (the newest win).
+    /// A device rotating weekly fills it in over a year; the cap only bounds
+    /// a pathological flapper (two installs fighting over one node).
+    pub const MAX_RETIRED_KEYS: i32 = 64;
 
     /// FR-97 P0b — the routes this node may carry for its peers: those an admin
     /// APPROVED **and** the device still ADVERTISES.
@@ -7026,6 +7962,12 @@ pub struct OverlayNetwork {
     /// is [`PeerRelayMode::Off`] so nothing is minted until an admin opts in.
     #[serde(default)]
     pub peer_relay_mode: PeerRelayMode,
+    /// FR-40 P2 — whether a join or a DERP registration presenting a RETIRED
+    /// overlay key is refused here. `#[serde(default)]` for the reason
+    /// `acl_mode` gives, and the default is [`RetiredKeyMode::Off`]: today's
+    /// behaviour, byte for byte, until an admin opts the org in.
+    #[serde(default)]
+    pub retired_key_mode: RetiredKeyMode,
     pub created_at: DateTime,
     pub updated_at: DateTime,
 }
@@ -7714,6 +8656,82 @@ mod tests {
         );
     }
 
+    /// #3565 — the enrolling program's name is a stored spelling: renaming
+    /// one would make every existing row name a program no build sends.
+    /// Locked, and matched by equality only.
+    #[test]
+    fn enrolling_program_spellings_are_locked() {
+        let names: Vec<&str> = EnrollingProgramName::ALL.iter().map(|n| n.wire()).collect();
+        assert_eq!(
+            names,
+            [
+                "roomlerd",
+                "roomler-setup",
+                "roomler-desktop",
+                "other",
+                "unknown"
+            ]
+        );
+        for n in EnrollingProgramName::ALL {
+            assert_eq!(EnrollingProgramName::parse(n.wire()), Some(n));
+        }
+        // `roomler` is not a program, and `roomlerd` is a prefix of no other.
+        assert_eq!(EnrollingProgramName::parse("roomler"), None);
+        assert_eq!(EnrollingProgramName::parse("roomler-setup.exe"), None);
+        assert_eq!(EnrollingProgramName::parse("Roomlerd"), None);
+        assert_eq!(EnrollingProgramName::parse(""), None);
+    }
+
+    /// The server's clamp: a name from the future is `other`, a version that
+    /// is not a short version string is dropped, and a known value passes
+    /// through untouched. The enroll never fails on any of it.
+    #[test]
+    fn enrolling_program_clamps_instead_of_refusing() {
+        let known = EnrollingProgram::new(EnrollingProgramName::RoomlerSetup, "0.4.215");
+        assert_eq!(known.clamped(), known);
+        assert_eq!(
+            serde_json::to_string(&known).unwrap(),
+            r#"{"name":"roomler-setup","version":"0.4.215"}"#
+        );
+
+        let future = EnrollingProgram {
+            name: "a-program-from-later".into(),
+            version: "1.0.0-beta.2+build.7".into(),
+        };
+        assert_eq!(
+            future.clamped(),
+            EnrollingProgram {
+                name: "other".into(),
+                version: "1.0.0-beta.2+build.7".into(),
+            }
+        );
+        let junk = EnrollingProgram {
+            name: " roomlerd ".into(),
+            version: "<script>alert(1)</script>".into(),
+        };
+        assert_eq!(
+            junk.clamped(),
+            EnrollingProgram {
+                name: "roomlerd".into(),
+                version: String::new(),
+            }
+        );
+        let long = EnrollingProgram::new(EnrollingProgramName::Roomlerd, &"9".repeat(65));
+        assert_eq!(long.clamped().version, "");
+
+        // An enroller from before the field: its agent_version is its own.
+        assert_eq!(
+            EnrollingProgram::older_enroller("0.4.190"),
+            EnrollingProgram {
+                name: "unknown".into(),
+                version: "0.4.190".into(),
+            }
+        );
+        // On the wire, `version` may be absent.
+        let wire: EnrollingProgram = serde_json::from_str(r#"{"name":"roomlerd"}"#).unwrap();
+        assert_eq!(wire.version, "");
+    }
+
     /// FR-19 — the `relay-server` verb: spelling locked (a rename silently
     /// un-advertises the feature fleet-wide), and only ever equality-matched —
     /// a future `relay` verb must not be implied by it, nor it by `relay`.
@@ -7756,6 +8774,7 @@ mod tests {
             fps_deny: Some("*:144".into()),
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
+            rc_media_legacy: Some("media_plan".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -7803,6 +8822,7 @@ mod tests {
             fps_deny: Some("*:144".into()),
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
+            rc_media_legacy: Some("media_plan".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -7834,6 +8854,7 @@ mod tests {
             fps_deny: Some("*:144".into()),
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
+            rc_media_legacy: Some("media_plan".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -7885,6 +8906,7 @@ mod tests {
             fps_deny: Some("*:144".into()),
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
+            rc_media_legacy: Some("media_plan".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -7929,6 +8951,7 @@ mod tests {
             fps_deny: Some("*:144".into()),
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
+            rc_media_legacy: Some("media_plan".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8047,6 +9070,215 @@ mod tests {
         );
     }
 
+    /// FR-67 P5 / #3332 — the caps an agent sends, as JSON, with `words`
+    /// written in: every other key as `AgentCaps::default()` serialises it, so
+    /// the parse fails on nothing but the words (`has_input_permission`, for
+    /// one, has no serde default).
+    fn caps_json_with(words: serde_json::Value) -> serde_json::Value {
+        let mut caps = serde_json::to_value(AgentCaps::default()).unwrap();
+        for (key, value) in words.as_object().unwrap() {
+            caps[key.as_str()] = value.clone();
+        }
+        caps
+    }
+
+    /// FR-67 P5 / #3332 — both health words survive every road the caps take:
+    /// the agent's JSON parsed into `AgentCaps` (the hello, and a heartbeat's
+    /// re-announce), the BSON the server stores (`AgentDao::
+    /// update_capabilities` replaces the row's caps wholesale) and the JSON it
+    /// serves back to the devices page. A word the struct does not declare is
+    /// dropped by the parse, and then no row ever shows it.
+    #[test]
+    fn the_caps_keep_the_install_verdict_and_the_crash_health() {
+        let sent = caps_json_with(serde_json::json!({
+            "last_install": {
+                "status": "InProgress",
+                "never_reported": true,
+                "expected_version": "agent-v0.4.240",
+                "started_unix": 1_795_000_000u64,
+            },
+            "crash_health": {
+                "state": "rollback_failed",
+                "crashes": 3,
+                "window_secs": 600,
+                "last_crash_unix": 1_795_000_100u64,
+                "accused_version": "0.4.240",
+                "last_known_good": "0.4.239",
+            },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        let back = serde_json::to_value(&caps).unwrap();
+        assert_eq!(back["last_install"], sent["last_install"], "{back}");
+        assert_eq!(back["crash_health"], sent["crash_health"], "{back}");
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(
+            served["last_install"], sent["last_install"],
+            "via BSON: {served}"
+        );
+        assert_eq!(
+            served["crash_health"], sent["crash_health"],
+            "via BSON: {served}"
+        );
+    }
+
+    /// FR-67 P5 / #3332 — "nothing to report" is a word, never the absence of
+    /// one: a device with no install on record and no crash says so, and that
+    /// survives the round trips apart from a hello that carries neither key
+    /// (an agent older than the words, whose row shows nothing new).
+    #[test]
+    fn nothing_to_report_stays_apart_from_an_agent_that_cannot_say() {
+        let sent = caps_json_with(serde_json::json!({
+            "last_install": { "status": "Absent" },
+            "crash_health": { "state": "ok", "crashes": 0, "window_secs": 600 },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(served["last_install"], sent["last_install"], "{served}");
+        assert_eq!(served["crash_health"], sent["crash_health"], "{served}");
+
+        let older = caps_json_with(serde_json::json!({}));
+        let caps: AgentCaps = serde_json::from_value(older).unwrap();
+        let served = serde_json::to_value(&caps).unwrap();
+        assert!(served.get("last_install").is_none(), "{served}");
+        assert!(served.get("crash_health").is_none(), "{served}");
+    }
+
+    /// FR-67 P5 / #3332 — the typed side of the two words: a hello without
+    /// them is `None` (an agent that cannot say), a word this build has never
+    /// heard of parses and is carried as it is (readers skip it, as they skip
+    /// an unrecognised `update_mode`), and a word missing its key parses too,
+    /// so no shape a newer agent sends can fail the hello it rides in.
+    #[test]
+    fn the_health_words_decode_absent_unknown_and_short() {
+        let caps: AgentCaps =
+            serde_json::from_value(caps_json_with(serde_json::json!({}))).unwrap();
+        assert_eq!(caps.last_install, None);
+        assert_eq!(caps.crash_health, None);
+
+        let caps: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "last_install": { "status": "SomethingNew", "rolled_by": "a newer field" },
+            "crash_health": { "state": "something-new", "crashes": 9, "lag_secs": 1 },
+        })))
+        .unwrap();
+        let install = caps.last_install.expect("an unknown word still parses");
+        assert_eq!(install.status, "SomethingNew");
+        assert!(!LastInstallWord::STATUSES.contains(&install.status.as_str()));
+        let crash = caps.crash_health.expect("an unknown state still parses");
+        assert_eq!(crash.state, "something-new");
+        assert_eq!(crash.crashes, 9);
+        assert!(!CrashHealth::STATES.contains(&crash.state.as_str()));
+
+        let caps: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "last_install": {},
+            "crash_health": {},
+        })))
+        .unwrap();
+        assert_eq!(caps.last_install.map(|w| w.status), Some(String::new()));
+        assert_eq!(caps.crash_health.map(|w| w.window_secs), Some(0));
+    }
+
+    /// Spelled out literally rather than derived, so a rename has to be a
+    /// deliberate edit here: every deployed device would otherwise look as if
+    /// it said nothing.
+    #[test]
+    fn the_health_word_spellings_are_locked() {
+        assert_eq!(
+            LastInstallWord::STATUSES,
+            [
+                "Absent",
+                "InProgress",
+                "SucceededVerified",
+                "SucceededUnverified",
+                "InstallerFailed",
+                "Timeout",
+                "WatcherStopped",
+                "Unreadable",
+            ]
+        );
+        assert_eq!(
+            CrashHealth::STATES,
+            ["ok", "crashing", "rolled_back", "rollback_failed"]
+        );
+    }
+
+    /// FR-156 P2a — spelled out literally, as the health words are: a rename
+    /// has to be a deliberate edit here, or every device's report would read
+    /// as a word the dashboard does not know.
+    #[test]
+    fn the_update_wait_states_are_locked() {
+        assert_eq!(
+            UpdateWaitWord::STATES,
+            ["waiting", "installing", "up_to_date", "done", "dropped"]
+        );
+    }
+
+    /// FR-156 P2a — a push's report survives every road the caps take, as
+    /// the health words do: the agent's JSON parsed into `AgentCaps` (the
+    /// hello, and a beat's re-announce), the BSON the server stores
+    /// (`AgentDao::update_capabilities` replaces the row's caps wholesale)
+    /// and the JSON it serves back to the devices page. A word the struct did
+    /// not declare would be dropped by the parse, and no row would show it.
+    #[test]
+    fn the_caps_keep_the_update_wait_word() {
+        let sent = caps_json_with(serde_json::json!({
+            "update_wait": {
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d0",
+                "state": "waiting",
+                "waits_for": ["1 remote-control session(s)", "1 SSH connection(s)"],
+                "until_unix": 1_796_000_900u64,
+                "version": "0.4.243",
+            },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        let word = caps.update_wait.clone().expect("the word parses");
+        assert_eq!(word.state, UpdateWaitWord::WAITING);
+        assert_eq!(word.waits_for.len(), 2);
+        let back = serde_json::to_value(&caps).unwrap();
+        assert_eq!(back["update_wait"], sent["update_wait"], "{back}");
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(
+            served["update_wait"], sent["update_wait"],
+            "via BSON: {served}"
+        );
+    }
+
+    /// FR-156 P2a — the typed side: caps without the word are `None` (no push
+    /// to report, or an agent older than P2b) and serve no key; a state this
+    /// build has never heard of parses and is carried as it is (FR-156 P3's
+    /// "noticed"); and a word missing its keys parses too, so no shape a newer
+    /// agent sends can fail the hello it rides in.
+    #[test]
+    fn the_update_wait_word_decodes_absent_unknown_and_short() {
+        let caps: AgentCaps =
+            serde_json::from_value(caps_json_with(serde_json::json!({}))).unwrap();
+        assert_eq!(caps.update_wait, None);
+        let served = serde_json::to_value(&caps).unwrap();
+        assert!(served.get("update_wait").is_none(), "{served}");
+
+        let caps: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "update_wait": { "push_id": "p1", "state": "noticed", "noticed_unix": 1 },
+        })))
+        .unwrap();
+        let word = caps.update_wait.expect("an unknown state still parses");
+        assert_eq!(
+            (word.push_id.as_str(), word.state.as_str()),
+            ("p1", "noticed")
+        );
+        assert!(!UpdateWaitWord::STATES.contains(&word.state.as_str()));
+
+        let caps: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "update_wait": {},
+        })))
+        .unwrap();
+        let word = caps.update_wait.expect("an empty word parses");
+        assert_eq!((word.push_id.as_str(), word.state.as_str()), ("", ""));
+        assert!(word.waits_for.is_empty());
+        assert_eq!((word.until_unix, word.version), (None, None));
+    }
+
     /// Spelled out literally rather than derived, so a rename has to be a
     /// deliberate edit here.
     #[test]
@@ -8059,58 +9291,134 @@ mod tests {
         assert_eq!(RpcCap::ConfigReport.wire(), "config-report");
         assert_eq!(RpcCap::KeyRotate.wire(), "key-rotate");
         assert_eq!(RpcCap::SshGrantAck.wire(), "ssh-grant-ack");
-        assert_eq!(RpcCap::Hive.wire(), "hive");
-        assert_eq!(RpcCap::HiveView.wire(), "hive-view");
-        assert_eq!(RpcCap::HiveMemory.wire(), "hive-memory");
-        assert_eq!(RpcCap::HiveAdopt.wire(), "hive-adopt");
-        assert_eq!(RpcCap::HiveReplica.wire(), "hive-replica");
-        assert_eq!(RpcCap::HiveArchive.wire(), "hive-archive");
-        assert_eq!(RpcCap::HiveStream.wire(), "hive-stream");
-        assert_eq!(RpcCap::HiveLease.wire(), "hive-lease");
-        assert_eq!(RpcCap::HivePromote.wire(), "hive-promote");
-        assert_eq!(RpcCap::HiveTeleport.wire(), "hive-teleport");
-        assert_eq!(RpcCap::HiveFork.wire(), "hive-fork");
-        assert_eq!(RpcCap::HiveManage.wire(), "hive-manage");
-        assert_eq!(RpcCap::HivePurge.wire(), "hive-purge");
-        assert_eq!(RpcCap::HivePurgeAll.wire(), "hive-purge-all");
-        assert_eq!(RpcCap::HivePurgeDrain.wire(), "hive-purge-drain");
-        assert_eq!(RpcCap::HiveSearch.wire(), "hive-search");
         assert_eq!(RpcCap::PrivacyMode.wire(), "privacy-mode");
         assert_eq!(RpcCap::PrivacyAvailable.wire(), "privacy-available");
         assert_eq!(RpcCap::SessionPolicy.wire(), "session-policy");
         assert_eq!(RpcCap::IdleTimeout.wire(), "idle-timeout");
         assert_eq!(RpcCap::LockOnEnd.wire(), "lock-on-end");
         assert_eq!(RpcCap::ConsoleUser.wire(), "console-user");
-        assert_eq!(RpcCap::Vault.wire(), "vault");
         assert_eq!(RpcCap::ExternalAccess.wire(), "external-access");
         assert_eq!(RpcCap::ExternalSession.wire(), "external-session");
         assert_eq!(RpcCap::PeerAuth.wire(), "peer-auth");
-        assert_eq!(RpcCap::KnowhowScan.wire(), "knowhow-scan");
-        assert_eq!(RpcCap::KnowhowTools.wire(), "knowhow-tools");
-        assert_eq!(RpcCap::KnowhowProbe.wire(), "knowhow-probe");
         assert_eq!(RpcCap::LocalRelay.wire(), "local-relay");
         assert_eq!(RpcCap::RcOverlayAuto.wire(), "rc-overlay-auto");
         assert_eq!(RpcCap::MediaPlan.wire(), "media-plan");
     }
 
-    /// FR-90 P4-4-1 — `knowhow-tools` and `knowhow-scan` are two verbs: a
-    /// device that scans says nothing of its sessions' tools, and the reverse.
+    /// FR-137 S-B4 — FR-90's 21 verbs are retired and RESERVED. A 0.4.199
+    /// agent keeps advertising them until it updates, and a verb matches by
+    /// equality, so a new verb spelled like one would be claimed by every such
+    /// device at once. The list is spelled out so a change to it is a
+    /// deliberate edit, and checked against `ALL` both ways: no verb this
+    /// build knows equals a retired one, and no retired one parses as a verb.
     #[test]
-    fn knowhow_tools_and_knowhow_scan_are_matched_whole() {
-        let caps = |rpc: &[&str]| AgentCaps {
-            rpc: rpc.iter().map(|s| s.to_string()).collect(),
+    fn retired_rpc_verbs_are_never_reused() {
+        assert_eq!(
+            RETIRED_RPC_VERBS,
+            [
+                "hive",
+                "hive-view",
+                "hive-memory",
+                "hive-adopt",
+                "hive-replica",
+                "hive-archive",
+                "hive-stream",
+                "hive-lease",
+                "hive-promote",
+                "hive-teleport",
+                "hive-fork",
+                "hive-manage",
+                "hive-purge",
+                "hive-purge-all",
+                "hive-purge-drain",
+                "hive-search",
+                "ssh-one-command",
+                "vault",
+                "knowhow-scan",
+                "knowhow-tools",
+                "knowhow-probe",
+            ]
+        );
+        let unique: std::collections::BTreeSet<&str> = RETIRED_RPC_VERBS.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            RETIRED_RPC_VERBS.len(),
+            "a retired verb listed twice"
+        );
+        for cap in RpcCap::ALL {
+            assert!(
+                !RETIRED_RPC_VERBS.contains(&cap.wire()),
+                "`{}` reuses a retired FR-90 verb: every 0.4.199 agent would claim it",
+                cap.wire()
+            );
+        }
+        for verb in RETIRED_RPC_VERBS {
+            assert_eq!(RpcCap::from_wire(verb), None, "{verb}");
+        }
+        // A 0.4.199 device's hello lists them; this build reads none of them
+        // as a verb it gates on, and still reads the verbs it does know.
+        let old = AgentCaps {
+            rpc: RETIRED_RPC_VERBS
+                .iter()
+                .map(|v| v.to_string())
+                .chain(["ssh".to_string(), "exec".to_string()])
+                .collect(),
             ..Default::default()
         };
-        assert!(caps(&["knowhow-tools"]).has_rpc(RpcCap::KnowhowTools));
-        assert!(!caps(&["knowhow-tools"]).has_rpc(RpcCap::KnowhowScan));
-        assert!(!caps(&["knowhow-scan"]).has_rpc(RpcCap::KnowhowTools));
-        assert!(!caps(&["knowhow-tool", "knowhow"]).has_rpc(RpcCap::KnowhowTools));
-        // P4-5 — and `knowhow-probe` a third: scanning or offering a session
-        // the map says nothing of probing, and the reverse.
-        assert!(caps(&["knowhow-probe"]).has_rpc(RpcCap::KnowhowProbe));
-        assert!(!caps(&["knowhow-scan", "knowhow-tools"]).has_rpc(RpcCap::KnowhowProbe));
-        assert!(!caps(&["knowhow-probe"]).has_rpc(RpcCap::KnowhowScan));
-        assert!(!caps(&["knowhow-probes", "knowhow-prob"]).has_rpc(RpcCap::KnowhowProbe));
+        assert!(old.has_rpc(RpcCap::Ssh) && old.has_rpc(RpcCap::Exec));
+        for cap in RpcCap::ALL {
+            if !matches!(cap, RpcCap::Ssh | RpcCap::Exec) {
+                assert!(
+                    !old.has_rpc(cap),
+                    "{} read out of a retired verb",
+                    cap.wire()
+                );
+            }
+        }
+    }
+
+    /// FR-137 S-B4 — the `rc:hive.`, `rc:vault.` and `rc:knowhow.` families and
+    /// FR-90's module ids stay retired. Read from the wire's one source: every
+    /// `rename` in `signaling.rs` (both directions) and the client owner table.
+    #[test]
+    fn retired_wire_families_and_module_ids_are_never_reused() {
+        let source = include_str!("signaling.rs");
+        let mut renames = 0;
+        let mut rest = source;
+        while let Some(i) = rest.find("rename = \"") {
+            rest = &rest[i + "rename = \"".len()..];
+            let end = rest.find('"').expect("a closed rename string");
+            let tag = &rest[..end];
+            renames += 1;
+            for family in RETIRED_RC_TAG_FAMILIES {
+                assert!(
+                    !tag.starts_with(family),
+                    "`{tag}` reuses the retired family `{family}`"
+                );
+            }
+            rest = &rest[end..];
+        }
+        // A positive control: the scan found the wire, not nothing.
+        assert!(
+            renames >= 80,
+            "only {renames} renames found in signaling.rs"
+        );
+        for (tag, owner) in crate::signaling::CLIENT_MSG_OWNERS {
+            for family in RETIRED_RC_TAG_FAMILIES {
+                assert!(!tag.starts_with(family), "`{tag}` reuses `{family}`");
+            }
+            assert!(
+                !RETIRED_MODULE_IDS.contains(&owner.id()),
+                "`{tag}` is owned by the retired module `{}`",
+                owner.id()
+            );
+        }
+        assert_eq!(RETIRED_MODULE_IDS, ["hive", "vault", "knowhow"]);
+        assert_eq!(RETIRED_USER_WS_NAMESPACES, ["hive"]);
+        assert_eq!(
+            RETIRED_RC_TAG_FAMILIES,
+            ["rc:hive.", "rc:vault.", "rc:knowhow."]
+        );
     }
 
     /// FR-101 P4b-2 — the device's idle setting as a limit: unset and `0`
@@ -8251,70 +9559,22 @@ mod tests {
     /// right on the devices that already exist.
     #[test]
     fn the_only_prefix_related_verbs_are_the_deliberate_ones() {
-        const KNOWN: [(RpcCap, RpcCap); 23] = [
+        const KNOWN: [(RpcCap, RpcCap); 6] = [
             (RpcCap::Ssh, RpcCap::SshConsent),
             (RpcCap::Config, RpcCap::ConfigReport),
             // FR-83 — the third, and the same idea again: "runs an SSH
             // server" is not "confirms a grant". Locked by
             // `ssh_does_not_imply_ssh_grant_ack`.
             (RpcCap::Ssh, RpcCap::SshGrantAck),
-            // FR-90 P0d-2 — "runs sessions" is not "serves them to a
-            // browser". Locked by `hive_does_not_imply_hive_view`.
-            (RpcCap::Hive, RpcCap::HiveView),
-            // FR-90 P1e — nor "understands core memory". Locked by
-            // `hive_does_not_imply_hive_memory`.
-            (RpcCap::Hive, RpcCap::HiveMemory),
-            // FR-90 P1j — nor "mirrors adopted terminal sessions". Locked by
-            // `hive_does_not_imply_hive_adopt`.
-            (RpcCap::Hive, RpcCap::HiveAdopt),
-            // FR-90 P2c — nor "holds copies of other devices' sessions", nor
-            // "offers itself as an archive". Locked by
-            // `hive_replica_and_hive_archive_are_promises_of_their_own`.
-            (RpcCap::Hive, RpcCap::HiveReplica),
-            (RpcCap::Hive, RpcCap::HiveArchive),
-            // FR-90 P2d — nor "carries replica streams". Locked by
-            // `hive_stream_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HiveStream),
-            // FR-90 P2e-2 — nor "holds a leased session to the server's
-            // word". Locked by `hive_lease_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HiveLease),
-            // FR-90 P2e-3 — nor "takes part in a promotion". Locked by
-            // `hive_promote_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HivePromote),
-            // FR-90 P2f-1a — nor "takes part in a teleport". Locked by
-            // `hive_teleport_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HiveTeleport),
-            // FR-90 P2f-3a — nor "starts a fork from a copy". Locked by
-            // `hive_fork_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HiveFork),
-            // FR-90 P2f-4a — nor "makes an ended terminal session a managed
-            // one". Locked by `hive_manage_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HiveManage),
-            // FR-90 P2g-1 — nor "purges a session and answers it". Locked by
-            // `hive_purge_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HivePurge),
-            // FR-90 P2g-4a — nor "purges everything it holds at its removal",
-            // and neither is "purges a session". Locked by
-            // `hive_purge_all_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HivePurgeAll),
-            (RpcCap::HivePurge, RpcCap::HivePurgeAll),
-            // #2294 — nor "finishes a removal purge before its goodbye exit",
-            // and neither is "purges a session". Locked by
-            // `hive_purge_drain_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HivePurgeDrain),
-            (RpcCap::HivePurge, RpcCap::HivePurgeDrain),
-            // FR-90 P2i-1 — nor "answers a search over its copies". Locked by
-            // `hive_search_is_a_promise_of_its_own`.
-            (RpcCap::Hive, RpcCap::HiveSearch),
             // FR-94 — "runs Fleet RPC" is not "runs it as SYSTEM through a
             // service". Locked by `exec_does_not_imply_exec_system`.
             (RpcCap::Exec, RpcCap::ExecSystem),
             // FR-105 — "runs an SSH server" is not "serves SSH from the
             // SYSTEM service". Locked by `ssh_does_not_imply_ssh_system`.
             (RpcCap::Ssh, RpcCap::SshSystem),
-            // FR-90 P3-8 — nor "holds a session's grant to one command".
-            // Locked by `ssh_does_not_imply_ssh_one_command`.
-            (RpcCap::Ssh, RpcCap::SshOneCommand),
+            // FR-163 P2 — "runs an SSH server" is not "ends a grant's
+            // sessions on order". Locked by `ssh_does_not_imply_ssh_revoke`.
+            (RpcCap::Ssh, RpcCap::SshRevoke),
         ];
         for a in RpcCap::ALL {
             for b in RpcCap::ALL {
@@ -8693,39 +9953,9 @@ mod tests {
         assert_eq!(RpcCap::from_wire("ssh-system"), Some(RpcCap::SshSystem));
     }
 
-    /// FR-90 P3-8 — every SSH-capable agent advertises `ssh`, and one that
-    /// cannot read `one_command` would serve an agent session's key a shell.
-    /// A prefix matcher would send a session's grant to exactly that device.
-    #[test]
-    fn ssh_does_not_imply_ssh_one_command() {
-        let ssh_only = AgentCaps {
-            rpc: vec![
-                "ssh".into(),
-                "ssh-consent".into(),
-                "ssh-grant-ack".into(),
-                "ssh-system".into(),
-            ],
-            ..Default::default()
-        };
-        assert!(ssh_only.has_rpc(RpcCap::Ssh));
-        assert!(
-            !ssh_only.has_rpc(RpcCap::SshOneCommand),
-            "an agent before P3-8-2a must NOT read as holding a grant to one command"
-        );
-        let both = AgentCaps {
-            rpc: vec!["ssh".into(), "ssh-one-command".into()],
-            ..Default::default()
-        };
-        assert!(both.has_rpc(RpcCap::Ssh) && both.has_rpc(RpcCap::SshOneCommand));
-        assert_eq!(RpcCap::SshOneCommand.wire(), "ssh-one-command");
-        assert_eq!(
-            RpcCap::from_wire("ssh-one-command"),
-            Some(RpcCap::SshOneCommand)
-        );
-    }
-
-    /// FR-90 P3-8-1b — an agent session's three refusals, spelled out so a
-    /// rename is a deliberate edit: a session's daemon shows them in words.
+    /// FR-137 S-B5 (decision D7) — FR-90's three refusals stay, spelled out:
+    /// stored `ssh_audit` rows hold them, and an unknown word would fail a
+    /// whole listing (`BaseDao` reads a page with `try_next()?`).
     #[test]
     fn ssh_session_refusals_are_locked() {
         for (reason, word) in [
@@ -8742,6 +9972,38 @@ mod tests {
                 reason
             );
             assert!(!reason.message().is_empty(), "{word}");
+        }
+    }
+
+    /// FR-137 compatibility test 6 (S-B5) — `ssh_audit` rows written before P2
+    /// load as they are: FR-90's three refusals, its `session` source, and the
+    /// two fields this model no longer has (`session_id`, `ssh_ticket_id`).
+    /// `BaseDao` decodes a page this way, row by row, and one row that failed
+    /// would fail the whole listing.
+    #[test]
+    fn ssh_audit_rows_written_before_p2_still_load() {
+        let id = ObjectId::new();
+        for word in ["ticket_refused", "session_not_allowed", "target_too_old"] {
+            let row = bson::doc! {
+                "_id": ObjectId::new(),
+                "tenant_id": id,
+                "agent_id": id,
+                "user_id": id,
+                "grant_id": "g-1",
+                "source": "session",
+                "session_id": ObjectId::new(),
+                "ssh_ticket_id": "t-1",
+                "caller": "an agent session",
+                "at": DateTime::now(),
+                "denied": word,
+            };
+            let ev: SshAuditEvent =
+                bson::from_document(row).unwrap_or_else(|e| panic!("{word}: {e}"));
+            assert_eq!(ev.source, "session");
+            assert_eq!(
+                serde_json::to_value(ev.denied).unwrap(),
+                serde_json::json!(word)
+            );
         }
     }
 
@@ -8769,9 +10031,8 @@ mod tests {
         assert!(acking.has_rpc(RpcCap::SshGrantAck));
     }
 
-    /// FR-90 P3-8-1a — an account mode's word is serde's, spelled out here so
-    /// a rename is a deliberate edit: a policy's `context.account ==
-    /// "daemon"` and a ticket's account must read what `rc:ssh.grant` sends.
+    /// An account mode's word is serde's, spelled out here so a rename is a
+    /// deliberate edit: what `rc:ssh.grant` carries is what a device reads.
     #[test]
     fn ssh_account_mode_words_are_locked_and_are_serdes() {
         let words: Vec<&str> = SshAccountMode::ALL.iter().map(|m| m.wire()).collect();
@@ -8785,362 +10046,6 @@ mod tests {
         }
         assert_eq!(SshAccountMode::from_wire("root"), None);
         assert_eq!(SshAccountMode::from_wire("Daemon"), None);
-    }
-
-    /// FR-90 — `hive` is matched by equality, in both directions that
-    /// matter: the replica verb (P2c) must not read as "runs sessions", and no
-    /// other verb reads as `hive`. A device that holds copies of other
-    /// devices' sessions has not agreed to run them.
-    #[test]
-    fn hive_is_matched_by_equality() {
-        let runs = AgentCaps {
-            rpc: vec!["exec".into(), "hive".into()],
-            ..Default::default()
-        };
-        assert!(runs.has_rpc(RpcCap::Hive));
-
-        let replica_only = AgentCaps {
-            rpc: vec!["hive-replica".into(), "hives".into()],
-            ..Default::default()
-        };
-        assert!(
-            !replica_only.has_rpc(RpcCap::Hive),
-            "a verb that merely starts with `hive` must not read as `hive`"
-        );
-        assert_eq!(
-            RpcCap::from_wire("hive-replica"),
-            Some(RpcCap::HiveReplica),
-            "its own verb, never `hive`'s"
-        );
-    }
-
-    /// FR-90 P0d-2 — `hive` (runs sessions) does not imply `hive-view`
-    /// (serves them to a browser), nor the other way round: a P0c agent drops
-    /// every view frame, and a server that read the view verb out of `hive`
-    /// would leave each viewer waiting out its bound.
-    #[test]
-    fn hive_does_not_imply_hive_view() {
-        let runs = AgentCaps {
-            rpc: vec!["hive".into()],
-            ..Default::default()
-        };
-        assert!(runs.has_rpc(RpcCap::Hive));
-        assert!(!runs.has_rpc(RpcCap::HiveView));
-
-        let serves = AgentCaps {
-            rpc: vec!["hive-view".into()],
-            ..Default::default()
-        };
-        assert!(serves.has_rpc(RpcCap::HiveView));
-        assert!(!serves.has_rpc(RpcCap::Hive));
-        assert_eq!(RpcCap::HiveView.wire(), "hive-view");
-        assert_eq!(RpcCap::from_wire("hive-view"), Some(RpcCap::HiveView));
-        assert!(RpcCap::from_wire("hive-views").is_none());
-    }
-
-    /// FR-90 P1e — a device that runs sessions may still drop the core-memory
-    /// frame (every build before P1e does), so `hive` never implies it, and
-    /// `hive-memory` alone says nothing about running sessions.
-    #[test]
-    fn hive_does_not_imply_hive_memory() {
-        let runs = AgentCaps {
-            rpc: vec!["hive".into(), "hive-view".into()],
-            ..Default::default()
-        };
-        assert!(!runs.has_rpc(RpcCap::HiveMemory));
-        let understands = AgentCaps {
-            rpc: vec!["hive-memory".into()],
-            ..Default::default()
-        };
-        assert!(understands.has_rpc(RpcCap::HiveMemory));
-        assert!(!understands.has_rpc(RpcCap::Hive));
-        assert_eq!(RpcCap::from_wire("hive-memory"), Some(RpcCap::HiveMemory));
-        assert!(RpcCap::from_wire("hive-memories").is_none());
-    }
-
-    /// FR-90 P1j — running sessions is not mirroring adopted terminal ones:
-    /// a device advertising `hive` has not been allowed to adopt.
-    #[test]
-    fn hive_does_not_imply_hive_adopt() {
-        let runs = AgentCaps {
-            rpc: vec!["hive".into(), "hive-view".into(), "hive-memory".into()],
-            ..Default::default()
-        };
-        assert!(!runs.has_rpc(RpcCap::HiveAdopt));
-        let adopts = AgentCaps {
-            rpc: vec!["hive-adopt".into()],
-            ..Default::default()
-        };
-        assert!(adopts.has_rpc(RpcCap::HiveAdopt));
-        assert!(!adopts.has_rpc(RpcCap::Hive));
-        assert_eq!(RpcCap::from_wire("hive-adopt"), Some(RpcCap::HiveAdopt));
-        assert!(RpcCap::from_wire("hive-adopted").is_none());
-    }
-
-    /// FR-90 P2c — holding copies of other devices' sessions, and offering to
-    /// be an archive of the org's, are promises of their own: neither follows
-    /// from running sessions, nor one from the other. A device placed by a
-    /// verb it never advertised would be handed sessions its owner never
-    /// agreed to hold.
-    #[test]
-    fn hive_replica_and_hive_archive_are_promises_of_their_own() {
-        let runs = AgentCaps {
-            rpc: vec!["hive".into(), "hive-view".into(), "hive-adopt".into()],
-            ..Default::default()
-        };
-        assert!(!runs.has_rpc(RpcCap::HiveReplica));
-        assert!(!runs.has_rpc(RpcCap::HiveArchive));
-        let replica = AgentCaps {
-            rpc: vec!["hive-replica".into()],
-            ..Default::default()
-        };
-        assert!(replica.has_rpc(RpcCap::HiveReplica));
-        assert!(
-            !replica.has_rpc(RpcCap::HiveArchive),
-            "a replica is no archive"
-        );
-        assert!(!replica.has_rpc(RpcCap::Hive), "nor runs sessions");
-        let archive = AgentCaps {
-            rpc: vec!["hive-archive".into()],
-            ..Default::default()
-        };
-        assert!(archive.has_rpc(RpcCap::HiveArchive));
-        assert!(!archive.has_rpc(RpcCap::HiveReplica));
-        assert_eq!(RpcCap::from_wire("hive-archive"), Some(RpcCap::HiveArchive));
-        assert!(RpcCap::from_wire("hive-replicas").is_none());
-        assert!(RpcCap::from_wire("hive-archives").is_none());
-    }
-
-    /// FR-90 P2d — carrying replica streams is a promise of its own: a build
-    /// that runs sessions or holds copies but predates P2d drops every stream
-    /// frame, so a grant pushed to it would wait out its whole timeout. Nor
-    /// does carrying streams imply holding copies: a primary serves its own
-    /// sessions whatever its owner said of others'.
-    #[test]
-    fn hive_stream_is_a_promise_of_its_own() {
-        let older = AgentCaps {
-            rpc: vec!["hive".into(), "hive-replica".into(), "hive-archive".into()],
-            ..Default::default()
-        };
-        assert!(!older.has_rpc(RpcCap::HiveStream));
-        let streams = AgentCaps {
-            rpc: vec!["hive".into(), "hive-stream".into()],
-            ..Default::default()
-        };
-        assert!(streams.has_rpc(RpcCap::HiveStream));
-        assert!(
-            !streams.has_rpc(RpcCap::HiveReplica),
-            "serving its own sessions is not holding others'"
-        );
-        assert_eq!(RpcCap::from_wire("hive-stream"), Some(RpcCap::HiveStream));
-        assert!(RpcCap::from_wire("hive-streams").is_none());
-    }
-
-    /// FR-90 P2e-2 — holding a leased session to the server's word is its own
-    /// promise: a build that runs sessions but predates it runs what it hosts
-    /// on its own word, so it must never be read as one that waits.
-    #[test]
-    fn hive_lease_is_a_promise_of_its_own() {
-        let older = AgentCaps {
-            rpc: vec!["hive".into(), "hive-stream".into(), "hive-replica".into()],
-            ..Default::default()
-        };
-        assert!(!older.has_rpc(RpcCap::HiveLease));
-        let leased = AgentCaps {
-            rpc: vec!["hive".into(), "hive-lease".into()],
-            ..Default::default()
-        };
-        assert!(leased.has_rpc(RpcCap::HiveLease));
-        assert!(!leased.has_rpc(RpcCap::HiveStream));
-        assert_eq!(RpcCap::from_wire("hive-lease"), Some(RpcCap::HiveLease));
-        assert!(RpcCap::from_wire("hive-leases").is_none());
-    }
-
-    /// FR-90 P2e-3 — taking part in a promotion is a promise of its own: an
-    /// agent that holds leases (P2e-2) answers no prepare and no drain, and a
-    /// server that read the one out of the other would leave a primary
-    /// drained until every bound ran out.
-    #[test]
-    fn hive_promote_is_a_promise_of_its_own() {
-        let leased = AgentCaps {
-            rpc: vec![
-                "hive".into(),
-                "hive-replica".into(),
-                "hive-stream".into(),
-                "hive-lease".into(),
-            ],
-            ..Default::default()
-        };
-        assert!(!leased.has_rpc(RpcCap::HivePromote));
-        let promotes = AgentCaps {
-            rpc: vec!["hive".into(), "hive-promote".into()],
-            ..Default::default()
-        };
-        assert!(promotes.has_rpc(RpcCap::HivePromote));
-        assert!(!promotes.has_rpc(RpcCap::HiveLease));
-        assert_eq!(RpcCap::from_wire("hive-promote"), Some(RpcCap::HivePromote));
-        assert!(RpcCap::from_wire("hive-promotes").is_none());
-    }
-
-    /// FR-90 P2f-1a — taking part in a teleport is a promise of its own: an
-    /// agent that takes part in a promotion (P2e-3) refuses a teleport's
-    /// prepare for want of a copy, and its primary says nothing at a join, so
-    /// a server that read the one out of the other would wait out a
-    /// teleport's every bound.
-    #[test]
-    fn hive_teleport_is_a_promise_of_its_own() {
-        let promotes = AgentCaps {
-            rpc: vec![
-                "hive".into(),
-                "hive-stream".into(),
-                "hive-lease".into(),
-                "hive-promote".into(),
-            ],
-            ..Default::default()
-        };
-        assert!(!promotes.has_rpc(RpcCap::HiveTeleport));
-        let teleports = AgentCaps {
-            rpc: vec!["hive".into(), "hive-teleport".into()],
-            ..Default::default()
-        };
-        assert!(teleports.has_rpc(RpcCap::HiveTeleport));
-        assert!(!teleports.has_rpc(RpcCap::HivePromote));
-        assert_eq!(
-            RpcCap::from_wire("hive-teleport"),
-            Some(RpcCap::HiveTeleport)
-        );
-        assert!(RpcCap::from_wire("hive-teleports").is_none());
-    }
-
-    /// FR-90 P2f-3a — `hive-fork` is its own promise: a build before it would
-    /// start a fork empty, so a server that read it out of `hive`, or out of
-    /// `hive-teleport`, would hand a person a fresh conversation for a fork.
-    #[test]
-    fn hive_fork_is_a_promise_of_its_own() {
-        let teleports = AgentCaps {
-            rpc: vec!["hive".into(), "hive-teleport".into()],
-            ..Default::default()
-        };
-        assert!(!teleports.has_rpc(RpcCap::HiveFork));
-        let forks = AgentCaps {
-            rpc: vec!["hive".into(), "hive-fork".into()],
-            ..Default::default()
-        };
-        assert!(forks.has_rpc(RpcCap::HiveFork));
-        assert!(!forks.has_rpc(RpcCap::HiveTeleport));
-        assert_eq!(RpcCap::from_wire("hive-fork"), Some(RpcCap::HiveFork));
-        assert!(RpcCap::from_wire("hive-forks").is_none());
-    }
-
-    /// FR-90 P2f-4a — `hive-manage` is its own promise: a build before it
-    /// would start an adopted session's conversation afresh, so a server that
-    /// read it out of `hive`, or out of `hive-adopt`, would hand a person an
-    /// empty session for the terminal they ran.
-    #[test]
-    fn hive_manage_is_a_promise_of_its_own() {
-        let adopts = AgentCaps {
-            rpc: vec!["hive".into(), "hive-adopt".into(), "hive-fork".into()],
-            ..Default::default()
-        };
-        assert!(!adopts.has_rpc(RpcCap::HiveManage));
-        let manages = AgentCaps {
-            rpc: vec!["hive".into(), "hive-manage".into()],
-            ..Default::default()
-        };
-        assert!(manages.has_rpc(RpcCap::HiveManage));
-        assert!(!manages.has_rpc(RpcCap::HiveAdopt));
-        assert_eq!(RpcCap::from_wire("hive-manage"), Some(RpcCap::HiveManage));
-        assert!(RpcCap::from_wire("hive-managed").is_none());
-    }
-
-    /// FR-90 P2g-1 — `hive-purge` is its own promise: a build before it drops
-    /// `rc:hive.purge`, so a server that read it out of `hive` would push a
-    /// purge to a device that never answers, and wait on it for ever.
-    #[test]
-    fn hive_purge_is_a_promise_of_its_own() {
-        let runs = AgentCaps {
-            rpc: vec!["hive".into(), "hive-promote".into(), "hive-manage".into()],
-            ..Default::default()
-        };
-        assert!(!runs.has_rpc(RpcCap::HivePurge));
-        let purges = AgentCaps {
-            rpc: vec!["hive".into(), "hive-purge".into()],
-            ..Default::default()
-        };
-        assert!(purges.has_rpc(RpcCap::HivePurge));
-        assert!(!purges.has_rpc(RpcCap::HivePromote));
-        assert_eq!(RpcCap::from_wire("hive-purge"), Some(RpcCap::HivePurge));
-        assert!(RpcCap::from_wire("hive-purged").is_none());
-    }
-
-    /// FR-90 P2g-4a — `hive-purge-all` is its own promise: `agent-v0.4.136`
-    /// says `hive` and `hive-purge` and cannot decode `rc:hive.purge_all`, so
-    /// a server that read it out of either would send every such device, at
-    /// its removal, a frame it drops. Nor does it imply purging a session.
-    #[test]
-    fn hive_purge_all_is_a_promise_of_its_own() {
-        let v0_4_136 = AgentCaps {
-            rpc: vec!["hive".into(), "hive-purge".into()],
-            ..Default::default()
-        };
-        assert!(!v0_4_136.has_rpc(RpcCap::HivePurgeAll));
-        let at_removal = AgentCaps {
-            rpc: vec!["hive".into(), "hive-purge-all".into()],
-            ..Default::default()
-        };
-        assert!(at_removal.has_rpc(RpcCap::HivePurgeAll));
-        assert!(!at_removal.has_rpc(RpcCap::HivePurge));
-        assert_eq!(
-            RpcCap::from_wire("hive-purge-all"),
-            Some(RpcCap::HivePurgeAll)
-        );
-        assert!(RpcCap::from_wire("hive-purge-alls").is_none());
-    }
-
-    /// #2294 — `hive-purge-drain` is its own promise: `agent-v0.4.137` purges
-    /// at its removal (`hive-purge-all`) but exits at once on the goodbye that
-    /// follows, so a server that read the drain out of `hive-purge-all` (or
-    /// out of `hive-purge`, its prefix) would cut that purge short.
-    #[test]
-    fn hive_purge_drain_is_a_promise_of_its_own() {
-        let v0_4_137 = AgentCaps {
-            rpc: vec!["hive".into(), "hive-purge".into(), "hive-purge-all".into()],
-            ..Default::default()
-        };
-        assert!(!v0_4_137.has_rpc(RpcCap::HivePurgeDrain));
-        let drains = AgentCaps {
-            rpc: vec!["hive".into(), "hive-purge-drain".into()],
-            ..Default::default()
-        };
-        assert!(drains.has_rpc(RpcCap::HivePurgeDrain));
-        assert!(!drains.has_rpc(RpcCap::HivePurge));
-        assert!(!drains.has_rpc(RpcCap::HivePurgeAll));
-        assert_eq!(
-            RpcCap::from_wire("hive-purge-drain"),
-            Some(RpcCap::HivePurgeDrain)
-        );
-        assert!(RpcCap::from_wire("hive-purge-drains").is_none());
-    }
-
-    /// FR-90 P2i-1 — `hive-search` is its own promise: a device that holds
-    /// copies, an archive replica among them, but predates it drops
-    /// `rc:hive.search.grant`, so a server that read it out of `hive`,
-    /// `hive-replica` or `hive-archive` would leave a searcher waiting.
-    #[test]
-    fn hive_search_is_a_promise_of_its_own() {
-        let archive_before = AgentCaps {
-            rpc: vec!["hive".into(), "hive-replica".into(), "hive-archive".into()],
-            ..Default::default()
-        };
-        assert!(!archive_before.has_rpc(RpcCap::HiveSearch));
-        let searches = AgentCaps {
-            rpc: vec!["hive-archive".into(), "hive-search".into()],
-            ..Default::default()
-        };
-        assert!(searches.has_rpc(RpcCap::HiveSearch));
-        assert!(!searches.has_rpc(RpcCap::Hive));
-        assert_eq!(RpcCap::from_wire("hive-search"), Some(RpcCap::HiveSearch));
-        assert!(RpcCap::from_wire("hive-searches").is_none());
     }
 
     /// Forward compatibility: a NEWER agent may advertise verbs this build has
@@ -9400,6 +10305,155 @@ mod tests {
         assert_eq!(future.kind, "mir");
     }
 
+    /// FR-157 — the screen worker's word. Caps without it carry no key and
+    /// parse to `None`, which every reader reads as `unknown`; a word carries
+    /// `reason` and `one_row` only when it has them; and a newer agent's word,
+    /// with a key, a state or a reason this build has never heard of, still
+    /// parses as words.
+    #[test]
+    fn gui_worker_wire_shape_is_locked_and_additive() {
+        // No word (an agent older than P1, any OS but macOS): nothing on the
+        // wire, and an older agent's caps parse to `None`.
+        let wire = serde_json::to_string(&AgentCaps::default()).unwrap();
+        assert!(!wire.contains("gui_worker"), "{wire}");
+        let old: AgentCaps = serde_json::from_str(
+            r#"{"hw_encoders":[],"codecs":["h264"],"has_input_permission":true,"supports_clipboard":false,"supports_file_transfer":false,"max_simultaneous_sessions":1}"#,
+        )
+        .unwrap();
+        assert!(old.gui_worker.is_none());
+
+        // #3802's state, on the wire and back.
+        let gave_up = GuiWorkerBrief {
+            state: "not-attached".into(),
+            reason: Some("gave-up".into()),
+            one_row: true,
+        };
+        let caps = AgentCaps {
+            gui_worker: Some(gave_up.clone()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&caps).unwrap();
+        assert_eq!(
+            wire["gui_worker"],
+            serde_json::json!({ "state": "not-attached", "reason": "gave-up", "one_row": true })
+        );
+        let back: AgentCaps = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.gui_worker, Some(gave_up));
+
+        // A healthy two-row Mac: no reason and not one row, so neither key.
+        let two_row = GuiWorkerBrief {
+            state: "unsupervised".into(),
+            reason: None,
+            one_row: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&two_row).unwrap(),
+            serde_json::json!({ "state": "unsupervised" })
+        );
+        let back: GuiWorkerBrief = serde_json::from_str(r#"{"state":"unsupervised"}"#).unwrap();
+        assert_eq!(back, two_row);
+
+        // A newer agent's word: an unknown key inside it, and a state and a
+        // reason this build has never heard of.
+        let future: AgentCaps = serde_json::from_str(
+            r#"{"hw_encoders":[],"codecs":[],"has_input_permission":false,"supports_clipboard":false,"supports_file_transfer":false,"max_simultaneous_sessions":1,"gui_worker":{"state":"paused","reason":"asleep","since":12,"extra":{"a":1}}}"#,
+        )
+        .unwrap();
+        let word = future.gui_worker.expect("the word parses");
+        assert_eq!(word.state, "paused");
+        assert_eq!(word.reason.as_deref(), Some("asleep"));
+        assert!(!word.one_row);
+    }
+
+    /// FR-157 — an older reader. A server built before the word has an
+    /// `AgentCaps` with no field for it, and `AgentCaps` has no
+    /// `deny_unknown_fields`, so it parses caps that carry the word and keeps
+    /// the rest. `OlderCaps` is such a reader; the second half keeps this
+    /// build such a reader for the next word.
+    #[test]
+    fn an_older_reader_parses_caps_that_carry_the_gui_worker_word() {
+        #[derive(Deserialize)]
+        struct OlderCaps {
+            codecs: Vec<String>,
+            #[serde(default)]
+            permissions: Option<Vec<String>>,
+        }
+        let caps = AgentCaps {
+            codecs: vec!["h264".into()],
+            permissions: Some(vec!["no-gui-session".into()]),
+            gui_worker: Some(GuiWorkerBrief {
+                state: "not-attached".into(),
+                reason: Some("no-console-user".into()),
+                one_row: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&caps).unwrap();
+        assert!(wire.contains("\"gui_worker\""), "{wire}");
+        let older: OlderCaps = serde_json::from_str(&wire).expect("an older reader drops the word");
+        assert_eq!(older.codecs, ["h264"]);
+        // `permissions` keeps its meaning: the word says why, not what.
+        assert_eq!(older.permissions, Some(vec!["no-gui-session".to_string()]));
+
+        // This build drops a word it has never heard of the same way.
+        let mut newer = serde_json::to_value(&caps).unwrap();
+        newer["a_later_word"] = serde_json::json!({ "state": "x" });
+        let parsed: AgentCaps = serde_json::from_value(newer).expect("unknown keys are ignored");
+        assert_eq!(parsed.gui_worker, caps.gui_worker);
+    }
+
+    /// WIRE LOCK. FR-157 (D4, ruled 2026-11-27): the states and reasons are
+    /// fixed when the server's read (P2) merges, and only ever added to. A
+    /// renamed word does not fail loudly: every Mac that sends the old one
+    /// reads as a state nobody counts.
+    #[test]
+    fn gui_worker_spellings_are_locked() {
+        assert_eq!(
+            GuiWorkerBrief::STATES,
+            ["unsupervised", "attached", "not-attached"]
+        );
+        assert_eq!(
+            GuiWorkerBrief::REASONS,
+            [
+                "no-console-user",
+                "launchd-owns",
+                "starting",
+                "gave-up",
+                "supervisor-off"
+            ]
+        );
+        assert_eq!(GuiWorkerBrief::UNKNOWN, "unknown");
+        assert!(
+            !GuiWorkerBrief::STATES.contains(&GuiWorkerBrief::UNKNOWN),
+            "`unknown` is the reader's word for no word, never a daemon's"
+        );
+        // FR-157 P1 — and each name says the word it is named for.
+        assert_eq!(
+            [
+                GuiWorkerBrief::UNSUPERVISED,
+                GuiWorkerBrief::ATTACHED,
+                GuiWorkerBrief::NOT_ATTACHED,
+            ],
+            ["unsupervised", "attached", "not-attached"]
+        );
+        assert_eq!(
+            [
+                GuiWorkerBrief::NO_CONSOLE_USER,
+                GuiWorkerBrief::LAUNCHD_OWNS,
+                GuiWorkerBrief::STARTING,
+                GuiWorkerBrief::GAVE_UP,
+                GuiWorkerBrief::SUPERVISOR_OFF,
+            ],
+            [
+                "no-console-user",
+                "launchd-owns",
+                "starting",
+                "gave-up",
+                "supervisor-off"
+            ]
+        );
+    }
+
     #[test]
     fn exec_policy_defaults_are_closed() {
         // The whole safety story rests on this: a device row that predates
@@ -9500,7 +10554,7 @@ mod tests {
             allowed_user_ids: vec![user],
             allowed_role_ids: vec![role],
             account_mode: SshAccountMode::ConsoleUser,
-            account: Some("goran".into()),
+            account: Some("casey".into()),
             consent_mode: Some(ConsentMode::Prompt),
         };
         let (gates, spec) = policy.split();
@@ -9509,7 +10563,7 @@ mod tests {
         assert_eq!(gates.allowed_user_ids, vec![user]);
         assert_eq!(gates.allowed_role_ids, vec![role]);
         assert_eq!(spec.account_mode, SshAccountMode::ConsoleUser);
-        assert_eq!(spec.account.as_deref(), Some("goran"));
+        assert_eq!(spec.account.as_deref(), Some("casey"));
         assert_eq!(spec.consent_mode, Some(ConsentMode::Prompt));
     }
 
@@ -9789,6 +10843,7 @@ mod tests {
             fps_deny: Some("*:144".into()),
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
+            rc_media_legacy: Some("media_plan".into()),
             revision: 1,
             updated_by: Some(ObjectId::new()),
             updated_at: Some(DateTime::now()),
@@ -9803,12 +10858,11 @@ mod tests {
         // FR-84 D3 — nor may the server switch the LOCAL restart on, or ask
         // for a restart at all: the daemon restarts itself only when a local
         // client asks over the LocalAPI.
-        // FR-90 — nor any Hive gate. Which local account runs an agent
-        // session (`hive_accounts`) and where it may run (`hive_roots`) are
-        // exactly what a compromised server must not be able to choose, and
-        // `hive_enabled` is the device's refusal like `exec_enabled` is. (The
-        // design allows `hive_enabled` to become pushable to devices that
-        // opted into remote config; until a change argues that here, none is.)
+        // FR-137 S-B6 — nor any of FR-90's 23 retired keys. Every device's
+        // config.toml still carries them (the unknown-key merge keeps them
+        // through each save), and a build from a revert reads them again: a
+        // server able to push one could switch agent sessions on, or choose
+        // their accounts, on that rollback. Never pushable, then or now.
         for forbidden in [
             "remote_config_enabled",
             "ssh_max_privilege",
@@ -9816,60 +10870,25 @@ mod tests {
             "hive_enabled",
             "hive_accounts",
             "hive_roots",
+            "hive_max_sessions",
             "hive_harness",
             "hive_api_key_helper",
             "hive_api_workspace_id",
-            "hive_max_sessions",
             "hive_update_wait_secs",
-            // FR-90 P1e — the one gate on server-authored text reaching a
-            // session's model; a server that could set it would vouch for
-            // itself.
             "hive_core_memory",
-            // FR-90 P1j — whether this machine reports on its terminals at
-            // all (decision 11): the device owner's alone.
             "hive_adopt",
-            // FR-90 decision 15 — whether an agent on a Mac may be root; a
-            // server that could set it could give itself root on the device.
             "hive_allow_passwordless_sudo",
-            // FR-90 P2c — whether this device holds copies of other devices'
-            // sessions, offers itself as the org's archive, and how much it
-            // keeps: a server that could set them could copy every session to
-            // a device of its choosing.
             "hive_replica",
             "hive_archive",
-            "hive_store_quota",
-            // FR-90 P3-3 — whether org secrets are ever decrypted on this
-            // machine: a server that could set it would choose where its own
-            // vault's values are opened.
+            "hive_store_quota_mib",
             "vault_enabled",
-            // FR-90 P3-4d-2 — whether the device describes what it does with
-            // its leases: the device's own word about itself, as
-            // `ssh_activity_log` is.
             "vault_activity_log",
-            // FR-90 P3-7-3c — whether a session here may reach a network
-            // beyond this device: a server that could set it could open
-            // that path from every device it runs sessions on.
             "hive_net",
-            // FR-90 P3-8-2b-2 — whether a session here may run a command on
-            // another device over SSH: a server that could set it could
-            // reach from every device it runs sessions on into every device
-            // whose SSH policy admits a session.
             "hive_ssh",
-            // FR-90 P3b-1b-2 — whether every session here runs sandboxed,
-            // its egress decided by the vault: a server that could clear it
-            // would hand every session here the device's own network.
             "hive_egress",
-            // FR-90 P4-3b-1 — which folders a knowhow scan reads (decision
-            // 38): a server that could set it could make every device read,
-            // and describe to the map, whatever folder it named.
+            "hive_worker",
             "knowhow_scan_roots",
-            // FR-90 P4-3b-3 — whether a scan reports the ports a device
-            // listens on (decision 47): the owner's word about what the
-            // machine runs, never the server's.
             "knowhow_scan_listeners",
-            // FR-90 P4-5-1b — where a knowhow probe may go (decision 53): a
-            // server that could set it could make every device connect from
-            // inside its own network to whatever the map names.
             "knowhow_probe_reach",
             // FR-99 — whether a controller may cover this screen: a server
             // that could set it could curtain any device it controls.
@@ -9887,6 +10906,11 @@ mod tests {
             // session ends. A server may ask for stricter on a session (P3b),
             // never set the floor.
             "lock_on_end",
+            // FR-164 — how the device reads its console's lock: set at the
+            // device, as `lock_on_end` is, never pushed.
+            "lock_from_session",
+            // FR-164 P2a — and how its lock readings wait.
+            "lock_one_flight",
             // FR-108 — whether a controller may switch this device's display.
             // A server that could set it could take every screen it reaches.
             "display_match",
@@ -9907,6 +10931,15 @@ mod tests {
              is the device's decision, or a release's. Got keys: {keys:?}"
         );
         assert!(keys.contains(&"zero_copy_deny"), "{keys:?}");
+        // FR-135 §7.1 — the same split for the media paths: the key that sends
+        // a session back to old code is pushable, and the key that turns new
+        // code on early is not. Whole keys again, never a prefix.
+        assert!(
+            !keys.contains(&"rc_media_canary"),
+            "rc_media_canary must never be pushable by the server: turning a media path's \
+             new code on is the device's decision, or a release's. Got keys: {keys:?}"
+        );
+        assert!(keys.contains(&"rc_media_legacy"), "{keys:?}");
         assert!(
             !keys.iter().any(|k| k.contains("restart")),
             "remote configuration never restarts a daemon (docs/remote-config.md §7b): {keys:?}"
@@ -10108,6 +11141,7 @@ mod tests {
                 idle_enforced: None,
                 lock_on_end: None,
                 lock_enforced: None,
+                external: false,
             },
             // FR-99 — the new bit takes the same raw path.
             AuditKind::SessionRequested {
@@ -10126,6 +11160,7 @@ mod tests {
                 // FR-99 P3b — and a lock it cannot take.
                 lock_on_end: Some(LockOnEnd::Always),
                 lock_enforced: Some(false),
+                external: true,
             },
             AuditKind::PermissionsChanged {
                 permissions: Permissions::VIEW,
@@ -10204,6 +11239,13 @@ mod tests {
             recording_url: None,
             stats: SessionStats::default(),
             carrier: None,
+            video: None,
+            attach_seq: 0,
+            detached_at: None,
+            resume_by: None,
+            stats_at: None,
+            end_source: None,
+            external: false,
         };
         let names = bson::to_document(&row).unwrap();
         assert_eq!(
@@ -10652,6 +11694,24 @@ pub fn should_redeliver(
     }
 }
 
+/// FR-40 P2 — is a standing order being EXECUTED right now? Then a join that
+/// presents a retired key gets no second order: the one on the row is seconds
+/// from its answer (the P1b window, [`REDELIVER_AFTER_SECS`]). An order that
+/// is satisfied, answered, still queued, or delivered longer ago than that is
+/// not in flight, and a device presenting a retired key past it may be ordered
+/// again — under the per-device ceiling.
+pub fn order_in_flight(
+    request: &KeyRotationRequest,
+    report: Option<&KeyRotationReport>,
+    identity: Option<&OverlayIdentity>,
+    now: DateTime,
+) -> bool {
+    !order_is_satisfied(request, identity)
+        && report.is_none_or(|r| r.request_id != request.request_id)
+        && request.delivered_at.is_some()
+        && !should_redeliver(request, report, now)
+}
+
 #[cfg(test)]
 mod power_brief_tests {
     use super::*;
@@ -10689,5 +11749,1060 @@ mod power_brief_tests {
         let back: SleepNotice = bson::from_document(b).expect("decode");
         assert_eq!(back, n);
         assert!(!back.power.by_policy(), "held: it slept past the hold");
+    }
+}
+
+#[cfg(test)]
+mod session_video_tests {
+    use super::*;
+
+    fn reading() -> SessionVideo {
+        SessionVideo {
+            encoder: "hevc_videotoolbox".into(),
+            capture: "system-context".into(),
+            input_path: "cpu".into(),
+            input_reason: Some("adapter_mismatch".into()),
+            ..Default::default()
+        }
+    }
+
+    /// FR-135 R0 — the summary's counts are kept in range, and one out of range
+    /// drops the reading whole, as a bad name does.
+    #[test]
+    fn a_summary_out_of_range_is_dropped_whole() {
+        let summary = SessionVideo {
+            chroma: Some("yuv444".into()),
+            moving_s: Some(60),
+            sparse_s: Some(600),
+            frames_encoded: Some(4_000),
+            frames_keepalive: Some(600),
+            followers: Some(1),
+            first_frame_ms: Some(900),
+            frames_painted: Some(3_950),
+            freezes: Some(2),
+            ..reading()
+        };
+        assert_eq!(summary.clone().checked(), Some(summary.clone()));
+        let at_the_bounds = SessionVideo {
+            frames_painted: Some(SessionVideo::MAX_FRAMES),
+            freezes: Some(SessionVideo::MAX_FREEZES),
+            ..summary.clone()
+        };
+        assert!(at_the_bounds.checked().is_some());
+        for bad in [
+            // FR-135 R0 — the viewer's two counts, bounded as the agent's are.
+            SessionVideo {
+                frames_painted: Some(SessionVideo::MAX_FRAMES + 1),
+                ..summary.clone()
+            },
+            SessionVideo {
+                freezes: Some(SessionVideo::MAX_FREEZES + 1),
+                ..summary.clone()
+            },
+            SessionVideo {
+                chroma: Some("YUV444".into()),
+                ..summary.clone()
+            },
+            SessionVideo {
+                moving_s: Some(SessionVideo::MAX_SECS + 1),
+                ..summary.clone()
+            },
+            SessionVideo {
+                frames_encoded: Some(SessionVideo::MAX_FRAMES + 1),
+                ..summary.clone()
+            },
+            SessionVideo {
+                followers: Some(SessionVideo::MAX_FOLLOWERS + 1),
+                ..summary.clone()
+            },
+            SessionVideo {
+                first_frame_ms: Some(SessionVideo::MAX_FIRST_FRAME_MS + 1),
+                ..summary.clone()
+            },
+        ] {
+            assert_eq!(bad.clone().checked(), None, "{bad:?}");
+        }
+    }
+
+    /// FR-135 R0 — the reviewer's risk on P1d: a sample whose reading lacks a
+    /// field still parses, the reading is then dropped by `checked`, and the
+    /// rest of the sample survives. An absent summary stays absent on the wire.
+    #[test]
+    fn a_reading_missing_a_field_costs_the_reading_and_nothing_else() {
+        let partial: SessionVideo =
+            serde_json::from_value(serde_json::json!({ "encoder": "h264_qsv", "capture": "wgc" }))
+                .expect("a missing field defaults");
+        assert_eq!(partial.input_path, "");
+        assert_eq!(partial.checked(), None, "an empty name drops the reading");
+        let s = serde_json::to_string(&reading()).unwrap();
+        for absent in [
+            "chroma",
+            "moving_s",
+            "sparse_s",
+            "frames_encoded",
+            "frames_keepalive",
+            "followers",
+            "first_frame_ms",
+            "frames_painted",
+            "freezes",
+        ] {
+            assert!(!s.contains(absent), "{absent}: {s}");
+        }
+    }
+
+    /// FR-135 R0 — a reading from an agent before the viewer's counts parses
+    /// with both absent, and one with them keeps them on the row and the wire.
+    #[test]
+    fn the_viewers_counts_are_absent_until_reported_and_kept_when_they_are() {
+        let old: SessionVideo = serde_json::from_value(serde_json::json!({
+            "encoder": "hevc_qsv", "capture": "wgc", "input_path": "gpu",
+            "frames_encoded": 900,
+        }))
+        .unwrap();
+        assert_eq!((old.frames_painted, old.freezes), (None, None));
+        assert!(old.checked().is_some());
+        let new = SessionVideo {
+            frames_painted: Some(880),
+            freezes: Some(0),
+            ..reading()
+        };
+        let d = bson::to_document(&new).unwrap();
+        assert_eq!(d.get_i64("frames_painted"), Ok(880));
+        assert_eq!(
+            d.get_i64("freezes").or(d.get_i32("freezes").map(i64::from)),
+            Ok(0)
+        );
+        let back: SessionVideo = bson::from_document(d).unwrap();
+        assert_eq!(back, new, "a measured zero stays a zero");
+    }
+
+    /// FR-132 P1d — every name the agent sends passes, `system-context`'s
+    /// hyphen included, and GPU input has no reason to give.
+    #[test]
+    fn the_agents_own_names_are_kept() {
+        assert_eq!(reading().checked(), Some(reading()));
+        let gpu = SessionVideo {
+            input_path: "gpu".into(),
+            input_reason: None,
+            ..reading()
+        };
+        assert_eq!(gpu.clone().checked(), Some(gpu));
+        for capture in ["wgc", "scrap", "portal", "mutter", "drm"] {
+            let named = SessionVideo {
+                capture: capture.into(),
+                ..reading()
+            };
+            assert!(named.checked().is_some(), "{capture}");
+        }
+    }
+
+    /// The device is the only writer, so a compromised one must not get a
+    /// string field to fill. Any field that is not a short lowercase name
+    /// drops the reading whole.
+    #[test]
+    fn a_reading_that_is_not_names_is_dropped_whole() {
+        let long = "x".repeat(SessionVideo::MAX_NAME + 1);
+        let bad = [
+            SessionVideo {
+                encoder: String::new(),
+                ..reading()
+            },
+            SessionVideo {
+                encoder: long.clone(),
+                ..reading()
+            },
+            SessionVideo {
+                encoder: "H264".into(),
+                ..reading()
+            },
+            SessionVideo {
+                input_path: "c p u".into(),
+                ..reading()
+            },
+            SessionVideo {
+                capture: String::new(),
+                ..reading()
+            },
+            SessionVideo {
+                capture: "<b>".into(),
+                ..reading()
+            },
+            SessionVideo {
+                input_reason: Some(long),
+                ..reading()
+            },
+        ];
+        for b in bad {
+            assert_eq!(b.clone().checked(), None, "{b:?}");
+        }
+        let at_the_limit = SessionVideo {
+            encoder: "x".repeat(SessionVideo::MAX_NAME),
+            ..reading()
+        };
+        assert!(at_the_limit.checked().is_some());
+    }
+
+    /// FR-132 P2 — the server holds no list of reasons. `default_off`, which
+    /// an agent sends from P2 on, is kept as it came, on the row and on the
+    /// wire, and so is a reason some later agent adds: a new reason never
+    /// waits for a server to ship first.
+    #[test]
+    fn a_reason_this_server_never_listed_is_kept_as_it_came() {
+        for reason in ["switch_off", "default_off", "a_reason_from_a_later_agent"] {
+            let r = SessionVideo {
+                input_reason: Some(reason.into()),
+                ..reading()
+            };
+            assert_eq!(r.clone().checked(), Some(r.clone()), "{reason}");
+            let row: SessionVideo = bson::from_document(bson::to_document(&r).unwrap()).unwrap();
+            assert_eq!(row, r, "{reason}");
+            let wire: SessionVideo =
+                serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+            assert_eq!(wire, r, "{reason}");
+        }
+    }
+
+    /// GPU input's missing reason stays absent on the row and on the wire.
+    #[test]
+    fn no_reason_is_absent_on_the_row_and_the_wire() {
+        let gpu = SessionVideo {
+            input_reason: None,
+            ..reading()
+        };
+        let d = bson::to_document(&gpu).unwrap();
+        assert!(d.get("input_reason").is_none());
+        let back: SessionVideo = bson::from_document(d).unwrap();
+        assert_eq!(back, gpu);
+        let s = serde_json::to_string(&gpu).unwrap();
+        assert!(!s.contains("input_reason"), "{s}");
+    }
+}
+
+/// FR-40 P2 — the retired-key shapes. Each rides a row that every join or
+/// every agent request reads, so each decodes leniently from storage, and the
+/// lock that nothing here carries a private key stays with them.
+#[cfg(test)]
+mod retired_key_tests {
+    use super::*;
+
+    fn network_doc(mode: Option<&str>) -> bson::Document {
+        let mut d = bson::doc! {
+            "tenant_id": ObjectId::new(),
+            "cidr": "100.64.0.0/10",
+            "next_host": 1_i64,
+            "mtu": 1280_i32,
+            "created_at": DateTime::now(),
+            "updated_at": DateTime::now(),
+        };
+        if let Some(m) = mode {
+            d.insert("retired_key_mode", m);
+        }
+        d
+    }
+
+    /// A row from before P2 has no switch; a row written by a newer build may
+    /// hold a mode this one does not know. Both must decode, as `off` — a
+    /// failed decode here refuses every join of the org `network_unavailable`.
+    #[test]
+    fn a_missing_or_unknown_mode_reads_as_off() {
+        let read = |m| -> RetiredKeyMode {
+            bson::from_document::<OverlayNetwork>(network_doc(m))
+                .expect("the network row must decode")
+                .retired_key_mode
+        };
+        assert_eq!(read(None), RetiredKeyMode::Off);
+        assert_eq!(read(Some("enforce_strictly_v9")), RetiredKeyMode::Off);
+        assert_eq!(read(Some("warn")), RetiredKeyMode::Warn);
+        assert_eq!(read(Some("enforce")), RetiredKeyMode::Enforce);
+        assert_eq!(RetiredKeyMode::default(), RetiredKeyMode::Off);
+    }
+
+    /// An admin's write is parsed strictly: a typo is refused, never stored as
+    /// a quiet `off`. The wire strings are what the route and the docs name.
+    #[test]
+    fn the_admin_write_is_strict_and_the_wire_strings_are_locked() {
+        for m in [
+            RetiredKeyMode::Off,
+            RetiredKeyMode::Warn,
+            RetiredKeyMode::Enforce,
+        ] {
+            assert_eq!(RetiredKeyMode::from_wire(m.wire()), Some(m));
+            assert_eq!(serde_json::to_value(m).unwrap(), m.wire());
+        }
+        assert_eq!(RetiredKeyMode::Enforce.wire(), "enforce");
+        assert_eq!(RetiredKeyMode::from_wire("enforced"), None);
+        assert_eq!(RetiredKeyMode::from_wire("Enforce"), None);
+        assert_eq!(RetiredKeyMode::from_wire(""), None);
+    }
+
+    /// The ledger rides the node row the netmap build lists for the whole
+    /// network: a reason this build does not know must not fail that read.
+    #[test]
+    fn an_unknown_retirement_reason_reads_as_rejoin() {
+        let entry = |reason: &str| -> RetiredKey {
+            bson::from_document(bson::doc! {
+                "public_key": "OLD==",
+                "key_epoch": 2_i64,
+                "retired_at": DateTime::now(),
+                "reason": reason,
+            })
+            .expect("a ledger entry must decode")
+        };
+        assert_eq!(entry("rotate").reason, RetiredKeyReason::Rotate);
+        assert_eq!(entry("rejoin").reason, RetiredKeyReason::Rejoin);
+        assert_eq!(entry("revoked_v9").reason, RetiredKeyReason::Rejoin);
+        assert_eq!(
+            serde_json::to_value(RetiredKeyReason::Rotate).unwrap(),
+            "rotate"
+        );
+    }
+
+    /// A node row from before P2 decodes with an empty ledger and is written
+    /// back without the field: P2 changes no existing row's shape until a key
+    /// actually retires.
+    #[test]
+    fn a_pre_p2_node_row_has_an_empty_ledger_and_keeps_its_shape() {
+        let now = DateTime::now();
+        let row = bson::doc! {
+            "tenant_id": ObjectId::new(),
+            "node_ref": { "kind": "agent", "id": ObjectId::new() },
+            "network_id": ObjectId::new(),
+            "machine_id": "m",
+            "overlay_ip": "100.64.0.9",
+            "wg_public_key": "CURRENT==",
+            "status": "online",
+            "last_seen_at": now,
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": bson::Bson::Null,
+        };
+        let node: OverlayNode = bson::from_document(row).expect("decode");
+        assert!(node.retired_keys.is_empty());
+        let back = bson::to_document(&node).expect("encode");
+        assert!(!back.contains_key("retired_keys"), "{back:?}");
+    }
+
+    /// The order the SERVER places, and its audit row, name no user and say
+    /// why — and neither holds a private key: the only key-shaped field on
+    /// the order is the PUBLIC key it snapshots, and the audit row holds none.
+    #[test]
+    fn the_server_order_and_its_audit_row_hold_no_private_key() {
+        let req = KeyRotationRequest {
+            request_id: "r1".into(),
+            requested_by: ObjectId::from_bytes([0; 12]),
+            requested_at: DateTime::now(),
+            trigger: Some(KEY_ROTATION_TRIGGER_KEY_RETIRED.to_string()),
+            delivered_at: None,
+            public_key_before: Some("RETIRED==".into()),
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["trigger"], "key_retired");
+        for k in v.as_object().unwrap().keys() {
+            let k = k.to_ascii_lowercase();
+            assert!(
+                !k.contains("secret") && !k.contains("priv"),
+                "a private-key-shaped field on the order: {k}"
+            );
+            assert!(
+                !k.contains("key") || k == "public_key_before",
+                "the only key on the order is the public one it snapshots: {k}"
+            );
+        }
+        // An operator's order keeps its pre-P2 shape: no `trigger` at all.
+        let mut operator = req.clone();
+        operator.trigger = None;
+        let v = serde_json::to_value(&operator).unwrap();
+        assert!(v.get("trigger").is_none(), "{v}");
+
+        let audit = KeyRotationAuditEvent {
+            id: None,
+            tenant_id: ObjectId::new(),
+            agent_id: ObjectId::new(),
+            user_id: ObjectId::from_bytes([0; 12]),
+            at: DateTime::now(),
+            request_id: "r1".into(),
+            trigger: Some(KEY_ROTATION_TRIGGER_KEY_RETIRED.to_string()),
+            dispatch: Some("pushed".into()),
+            denied: None,
+        };
+        let v = serde_json::to_value(&audit).unwrap();
+        for k in v.as_object().unwrap().keys() {
+            assert!(
+                !k.to_ascii_lowercase().contains("key"),
+                "the audit row stores no key of any kind: {k}"
+            );
+        }
+        assert_eq!(v["trigger"], "key_retired");
+    }
+}
+
+// #3511 — the expired-on-arrival refusal names, in minutes, the skew an agent
+// released before #3511 needs before it refuses a grant from a server that has
+// it: the TTL plus the slack that server adds. This keeps the text in step with
+// the two constants. It sits at the end of the file so no anchor above moves.
+#[cfg(test)]
+mod expired_on_arrival_text {
+    use super::*;
+
+    #[test]
+    fn names_the_skew_an_old_agent_needs() {
+        let secs = ssh_limits::GRANT_TTL_SECS + ssh_limits::DEVICE_EXPIRY_SLACK_SECS;
+        assert_eq!(secs % 60, 0, "the bound is a whole number of minutes");
+        let text = SshDenyReason::GrantExpiredOnArrival.message();
+        assert!(
+            text.contains(&format!("about {} minutes", secs / 60)),
+            "{text}"
+        );
+        assert!(text.contains("0.4.202"), "{text}");
+    }
+}
+
+/// FR-135 §7.1 — the shape the server's door and `roomler config set` both
+/// check for the media-path lists.
+#[cfg(test)]
+mod media_path_list_tests {
+    use super::check_media_path_list;
+
+    #[test]
+    fn names_none_and_blank_pass_and_a_later_phases_name_passes_too() {
+        for ok in [
+            "",
+            "  ",
+            "none",
+            "media_plan",
+            "media_plan, stats",
+            "later_phase_2",
+        ] {
+            assert_eq!(check_media_path_list(ok), Ok(()), "{ok:?}");
+        }
+    }
+
+    /// The review's typos: each would be written, reported applied, and read by
+    /// the device as nothing.
+    #[test]
+    fn a_spelling_no_device_can_read_is_refused() {
+        let long = "x".repeat(33);
+        let many = vec!["a"; 33].join(",");
+        for bad in [
+            "media-plan",
+            "Media_Plan",
+            "media_plan;stats",
+            "media plan",
+            long.as_str(),
+            many.as_str(),
+        ] {
+            assert!(check_media_path_list(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+/// FR-138 P1a — the verb, the session row's resume fields and the two audit
+/// kinds, all inert: nothing writes them yet. At the end of the file so no
+/// anchor above moves.
+#[cfg(test)]
+mod fr138_resume_tests {
+    use super::*;
+
+    fn caps(rpc: &[&str]) -> AgentCaps {
+        AgentCaps {
+            rpc: rpc.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The spelling is a compatibility surface, and the verb is matched by
+    /// equality: no near spelling and no other verb reads as it (the `ssh` /
+    /// `ssh-consent` trap).
+    #[test]
+    fn rc_resume_is_spelled_once_and_matched_by_equality() {
+        assert_eq!(RpcCap::RcResume.wire(), "rc-resume");
+        assert_eq!(RpcCap::from_wire("rc-resume"), Some(RpcCap::RcResume));
+        assert!(RpcCap::ALL.contains(&RpcCap::RcResume));
+        assert!(!RETIRED_RPC_VERBS.contains(&"rc-resume"));
+        for near in [
+            "rc",
+            "rc-",
+            "rc-resum",
+            "rc-resume ",
+            "rc-resume-x",
+            "RC-RESUME",
+            "resume",
+            "rc-overlay-auto",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::RcResume),
+                "{near:?} must not read as rc-resume"
+            );
+        }
+        let both = caps(&["rc-overlay-auto", "rc-resume"]);
+        assert!(both.has_rpc(RpcCap::RcResume) && both.has_rpc(RpcCap::RcOverlayAuto));
+        assert!(!caps(&["rc-resume"]).has_rpc(RpcCap::RcOverlayAuto));
+        for cap in RpcCap::ALL.into_iter().filter(|c| *c != RpcCap::RcResume) {
+            assert!(
+                !cap.wire().starts_with("rc-resume") && !"rc-resume".starts_with(cap.wire()),
+                "{cap:?} and rc-resume must not be prefixes of each other"
+            );
+        }
+    }
+
+    /// FR-158 P2: the tunnel verb is the 26th, spelled once, and matched by
+    /// equality: no near spelling and no other verb reads as it.
+    #[test]
+    fn tunnel_resume_is_spelled_once_and_matched_by_equality() {
+        assert_eq!(RpcCap::TunnelResume.wire(), "tunnel-resume");
+        assert_eq!(
+            RpcCap::from_wire("tunnel-resume"),
+            Some(RpcCap::TunnelResume)
+        );
+        assert!(!RETIRED_RPC_VERBS.contains(&"tunnel-resume"));
+        for near in [
+            "tunnel",
+            "tunnel-",
+            "tunnel-resum",
+            "tunnel-resume ",
+            "TUNNEL-RESUME",
+            "rc-resume",
+            "resume",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::TunnelResume),
+                "{near:?} must not read as tunnel-resume"
+            );
+        }
+        assert!(!caps(&["tunnel-resume"]).has_rpc(RpcCap::RcResume));
+        for cap in RpcCap::ALL
+            .into_iter()
+            .filter(|c| *c != RpcCap::TunnelResume)
+        {
+            assert!(
+                !cap.wire().starts_with("tunnel-resume")
+                    && !"tunnel-resume".starts_with(cap.wire()),
+                "{cap:?} and tunnel-resume must not be prefixes of each other"
+            );
+        }
+    }
+
+    /// FR-156 P2a: the push's verb is the 27th, spelled once, and matched by
+    /// equality: no near spelling and no other verb reads as it. A push's
+    /// `waits` is true only for a device that advertises exactly this, so a
+    /// near spelling read as it would show a wait the device never makes.
+    #[test]
+    fn update_wait_is_spelled_once_and_matched_by_equality() {
+        assert_eq!(RpcCap::UpdateWait.wire(), "update-wait");
+        assert_eq!(RpcCap::from_wire("update-wait"), Some(RpcCap::UpdateWait));
+        assert_eq!(RpcCap::ALL[26], RpcCap::UpdateWait);
+        assert!(!RETIRED_RPC_VERBS.contains(&"update-wait"));
+        for near in [
+            "update",
+            "update-",
+            "update-wai",
+            "update-wait ",
+            "update-waits",
+            "UPDATE-WAIT",
+            "update-notice",
+            "wait",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::UpdateWait),
+                "{near:?} must not read as update-wait"
+            );
+        }
+        let both = caps(&["tunnel-resume", "update-wait"]);
+        assert!(both.has_rpc(RpcCap::UpdateWait) && both.has_rpc(RpcCap::TunnelResume));
+        assert!(!caps(&["update-wait"]).has_rpc(RpcCap::TunnelResume));
+        for cap in RpcCap::ALL.into_iter().filter(|c| *c != RpcCap::UpdateWait) {
+            assert!(
+                !cap.wire().starts_with("update-wait") && !"update-wait".starts_with(cap.wire()),
+                "{cap:?} and update-wait must not be prefixes of each other"
+            );
+        }
+    }
+
+    fn row() -> RemoteSession {
+        RemoteSession {
+            id: Some(ObjectId::new()),
+            agent_id: ObjectId::new(),
+            tenant_id: ObjectId::new(),
+            controller_user_id: ObjectId::new(),
+            watchers: Vec::new(),
+            permissions: Permissions::VIEW,
+            phase: SessionPhase::Active,
+            created_at: bson::DateTime::now(),
+            started_at: Some(bson::DateTime::now()),
+            ended_at: None,
+            end_reason: None,
+            recording_url: None,
+            stats: SessionStats::default(),
+            carrier: None,
+            video: None,
+            attach_seq: 0,
+            detached_at: None,
+            resume_by: None,
+            stats_at: None,
+            end_source: None,
+            external: false,
+        }
+    }
+
+    const FR138_KEYS: [&str; 5] = [
+        "attach_seq",
+        "detached_at",
+        "resume_by",
+        "stats_at",
+        "end_source",
+    ];
+
+    /// A row written before FR-138 (none of its fields) reads, at fencing
+    /// number 0 with nothing detached; and a row written now, with nothing
+    /// set, holds none of them, so the sink's projection writes the bytes it
+    /// wrote before.
+    #[test]
+    fn a_row_from_before_reads_and_an_unset_row_writes_none_of_the_fields() {
+        let doc = bson::to_document(&row()).unwrap();
+        for key in FR138_KEYS {
+            assert!(!doc.contains_key(key), "{key} written unset: {doc}");
+        }
+        let back: RemoteSession = bson::from_document(doc).unwrap();
+        assert_eq!(back.attach_seq, 0);
+        assert!(back.detached_at.is_none() && back.resume_by.is_none());
+        assert!(back.stats_at.is_none() && back.end_source.is_none());
+    }
+
+    /// The fields as a later phase writes them read back, the fencing number
+    /// whichever integer type `$inc` left it in, and an `end_source` this
+    /// build does not know reads as `Unknown` instead of failing the row.
+    #[test]
+    fn a_row_with_the_fields_reads_and_an_unknown_end_source_does_not_fail_it() {
+        let at = bson::DateTime::from_millis(1_762_700_000_000);
+        let by = bson::DateTime::from_millis(1_762_700_060_000);
+        let mut set = row();
+        set.attach_seq = 3;
+        set.detached_at = Some(at);
+        set.resume_by = Some(by);
+        set.stats_at = Some(at);
+        set.end_source = Some(EndSource::Sweep);
+        let doc = bson::to_document(&set).unwrap();
+        assert_eq!(doc.get_str("end_source").unwrap(), "sweep");
+        let back: RemoteSession = bson::from_document(doc.clone()).unwrap();
+        assert_eq!(back.attach_seq, 3);
+        assert_eq!(back.detached_at, Some(at));
+        assert_eq!(back.resume_by, Some(by));
+        assert_eq!(back.stats_at, Some(at));
+        assert_eq!(back.end_source, Some(EndSource::Sweep));
+
+        for seq in [bson::Bson::Int32(7), bson::Bson::Int64(7)] {
+            let mut d = doc.clone();
+            d.insert("attach_seq", seq);
+            let back: RemoteSession = bson::from_document(d).unwrap();
+            assert_eq!(back.attach_seq, 7);
+        }
+        let mut d = doc.clone();
+        d.insert("end_source", "registration");
+        let back: RemoteSession = bson::from_document(d).unwrap();
+        assert_eq!(back.end_source, Some(EndSource::Registration));
+        // P1b-2 — the one-time close of the rows a dead pod left open.
+        let mut d = doc.clone();
+        d.insert("end_source", "backfill");
+        let back: RemoteSession = bson::from_document(d).unwrap();
+        assert_eq!(back.end_source, Some(EndSource::Backfill));
+        assert_eq!(
+            bson::to_bson(&EndSource::Backfill).unwrap(),
+            bson::Bson::String("backfill".into())
+        );
+        // D5 = A — a redial's `replaces` of a detached session.
+        let mut d = doc.clone();
+        d.insert("end_source", "redial");
+        let back: RemoteSession = bson::from_document(d).unwrap();
+        assert_eq!(back.end_source, Some(EndSource::Redial));
+        assert_eq!(
+            bson::to_bson(&EndSource::Redial).unwrap(),
+            bson::Bson::String("redial".into())
+        );
+        let mut d = doc;
+        d.insert("end_source", "a_later_source");
+        let back: RemoteSession = bson::from_document(d).unwrap();
+        assert_eq!(back.end_source, Some(EndSource::Unknown));
+        assert_eq!(
+            serde_json::from_str::<EndSource>(r#""a_later_source""#).unwrap(),
+            EndSource::Unknown
+        );
+    }
+
+    fn event(kind: bson::Document) -> bson::Document {
+        bson::doc! {
+            "_id": ObjectId::new(),
+            "session_id": ObjectId::new(),
+            "agent_id": ObjectId::new(),
+            "tenant_id": ObjectId::new(),
+            "at": bson::DateTime::now(),
+            "event": kind,
+        }
+    }
+
+    /// The two new kinds round-trip through BSON, as the sink writes them and
+    /// the listing reads them, and through JSON, as the listing answers.
+    #[test]
+    fn the_detach_and_resume_kinds_round_trip() {
+        let by = bson::DateTime::from_millis(1_762_700_060_000);
+        let kinds = [
+            AuditKind::SessionDetached {
+                attach_seq: 2,
+                resume_by: by,
+            },
+            AuditKind::SessionResumed { attach_seq: 3 },
+        ];
+        for kind in kinds {
+            let ev = RemoteAuditEvent {
+                id: None,
+                session_id: ObjectId::new(),
+                agent_id: ObjectId::new(),
+                tenant_id: ObjectId::new(),
+                at: bson::DateTime::now(),
+                event: kind,
+            };
+            let doc = bson::to_document(&ev).unwrap();
+            let back: RemoteAuditEvent = bson::from_document(doc.clone()).unwrap();
+            match (&ev.event, &back.event) {
+                (
+                    AuditKind::SessionDetached {
+                        attach_seq: a,
+                        resume_by: r,
+                    },
+                    AuditKind::SessionDetached {
+                        attach_seq: b,
+                        resume_by: s,
+                    },
+                ) => assert_eq!((a, r), (b, s)),
+                (
+                    AuditKind::SessionResumed { attach_seq: a },
+                    AuditKind::SessionResumed { attach_seq: b },
+                ) => assert_eq!(a, b),
+                other => panic!("round trip changed the kind: {other:?}"),
+            }
+            let raw = bson::to_raw_document_buf(&ev).unwrap();
+            let _: RemoteAuditEvent = bson::from_slice(raw.as_bytes()).unwrap();
+            let json = serde_json::to_value(&ev.event).unwrap();
+            assert!(
+                json["kind"] == "session_detached" || json["kind"] == "session_resumed",
+                "{json}"
+            );
+        }
+    }
+
+    /// A kind this build does not know, as a newer image would write it,
+    /// reads as `Unknown` and does not fail the page it is on. Before this
+    /// variant, one such row failed the whole audit listing (§2.5).
+    #[test]
+    fn an_audit_page_holding_an_unknown_kind_still_reads() {
+        let page = vec![
+            event(bson::doc! { "kind": "consent_prompted" }),
+            event(bson::doc! { "kind": "session_paused_in_a_later_build", "why": "x", "n": 3 }),
+            event(bson::doc! { "kind": "a_later_unit_kind" }),
+            event(bson::doc! { "kind": "session_resumed", "attach_seq": 1 }),
+            event(bson::doc! { "kind": "session_ended", "reason": "agent_disconnect" }),
+        ];
+        let read: Vec<RemoteAuditEvent> = page
+            .into_iter()
+            .map(|d| bson::from_document(d).expect("every row of the page reads"))
+            .collect();
+        assert!(matches!(read[0].event, AuditKind::ConsentPrompted));
+        assert!(matches!(read[1].event, AuditKind::Unknown));
+        assert!(matches!(read[2].event, AuditKind::Unknown));
+        assert!(matches!(
+            read[3].event,
+            AuditKind::SessionResumed { attach_seq: 1 }
+        ));
+        assert!(matches!(
+            read[4].event,
+            AuditKind::SessionEnded {
+                reason: EndReason::AgentDisconnect,
+                ..
+            }
+        ));
+        let json: serde_json::Value =
+            serde_json::from_str(r#"{"kind":"another_later_kind","with":{"a":1}}"#).unwrap();
+        assert!(matches!(
+            serde_json::from_value::<AuditKind>(json).unwrap(),
+            AuditKind::Unknown
+        ));
+        assert_eq!(
+            serde_json::to_value(AuditKind::Unknown).unwrap(),
+            serde_json::json!({ "kind": "unknown" })
+        );
+    }
+}
+
+/// FR-138 P1b-1 — `SessionEnded`'s fencing and inferred-end fields. At the
+/// end of the file so no anchor above moves.
+#[cfg(test)]
+mod fr138_session_ended_tests {
+    use super::*;
+
+    /// An end with none of the new fields is the end every build before
+    /// FR-138 wrote, byte for byte, and one an older build wrote reads with
+    /// none of them: an end someone asked for, at any fencing number.
+    #[test]
+    fn an_end_without_the_fields_is_the_end_an_older_build_wrote() {
+        let today = AuditKind::SessionEnded {
+            reason: EndReason::AdminTerminated,
+            limit: None,
+            attach_seq: None,
+            ended_at: None,
+            end_source: None,
+        };
+        let doc = bson::to_document(&today).unwrap();
+        assert_eq!(
+            doc,
+            bson::doc! { "kind": "session_ended", "reason": "admin_terminated" }
+        );
+        let older: AuditKind = bson::from_document(bson::doc! {
+            "kind": "session_ended", "reason": "idle_timeout", "limit": "max_duration",
+        })
+        .unwrap();
+        match older {
+            AuditKind::SessionEnded {
+                reason: EndReason::IdleTimeout,
+                limit: Some(l),
+                attach_seq: None,
+                ended_at: None,
+                end_source: None,
+            } => assert_eq!(l, "max_duration"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A fenced, inferred end carries its number, its date and its source
+    /// through BSON (the sink and the listing) and JSON (the listing's
+    /// answer); an older build's reader skips the three fields.
+    #[test]
+    fn a_fenced_inferred_end_round_trips_and_an_older_reader_skips_it() {
+        let at = bson::DateTime::from_millis(1_762_700_000_000);
+        let ev = AuditKind::SessionEnded {
+            reason: EndReason::AgentDisconnect,
+            limit: None,
+            attach_seq: Some(2),
+            ended_at: Some(at),
+            end_source: Some(EndSource::Registration),
+        };
+        let doc = bson::to_document(&ev).unwrap();
+        assert_eq!(doc.get_str("end_source").unwrap(), "registration");
+        assert_eq!(doc.get_datetime("ended_at").unwrap(), &at);
+        match bson::from_document::<AuditKind>(doc.clone()).unwrap() {
+            AuditKind::SessionEnded {
+                attach_seq: Some(2),
+                ended_at: Some(back),
+                end_source: Some(EndSource::Registration),
+                ..
+            } => assert_eq!(back, at),
+            other => panic!("{other:?}"),
+        }
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["kind"], "session_ended");
+        assert_eq!(json["attach_seq"], 2);
+        assert_eq!(json["end_source"], "registration");
+
+        // The shape a build before FR-138 has: it reads the reason and skips
+        // the rest (no `deny_unknown_fields` on the variant).
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Older {
+            SessionEnded {
+                reason: EndReason,
+                #[serde(default)]
+                limit: Option<String>,
+            },
+        }
+        match bson::from_document::<Older>(doc).unwrap() {
+            Older::SessionEnded { reason, limit } => {
+                assert_eq!(reason, EndReason::AgentDisconnect);
+                assert_eq!(limit, None);
+            }
+        }
+    }
+}
+
+// FR-133 P2e — the refusals a person reads (`roomler ssh` and the web app
+// print `message()`, the external-access dialog shows its reason) name the
+// device's daemon, never an "agent". "agent session" is FR-90's name for a
+// kind of session, an identity, and stays. At the end of the file so no
+// anchor above moves.
+#[cfg(test)]
+mod deny_reasons_say_device_not_agent {
+    use super::*;
+
+    #[test]
+    fn the_reworded_reasons_read_as_written() {
+        assert_eq!(
+            ExternalRcDenyReason::DeviceUnsupported.message(),
+            "this device's daemon is too old for external access — it cannot tell the person \
+             at the machine that the controller is from outside the organization"
+        );
+        assert_eq!(
+            SshDenyReason::Unsupported.message(),
+            "this device's daemon does not support roomler SSH (needs a build with the \
+             ssh-server feature)"
+        );
+        assert!(
+            SshDenyReason::GrantExpiredOnArrival
+                .message()
+                .ends_with("; fix that clock, or update its daemon to 0.4.202 or later"),
+            "{}",
+            SshDenyReason::GrantExpiredOnArrival.message()
+        );
+        assert_eq!(
+            SshDenyReason::TargetTooOld.message(),
+            "this device's daemon cannot hold an agent session to one command (needs a build \
+             that advertises ssh-one-command)"
+        );
+        // `crates/tests` (ssh_grant_ack_tests, ssh_service_tests) match these words.
+        assert!(
+            SshDenyReason::Unsupported
+                .message()
+                .contains("does not support roomler SSH")
+        );
+    }
+
+    #[test]
+    fn no_reason_calls_the_daemon_an_agent() {
+        let ssh = [
+            SshDenyReason::OrgDisabled,
+            SshDenyReason::NoPermission,
+            SshDenyReason::DeviceDisabled,
+            SshDenyReason::CallerNotAllowed,
+            SshDenyReason::OriginNotAllowed,
+            SshDenyReason::Unsupported,
+            SshDenyReason::Offline,
+            SshDenyReason::NoOverlayAddress,
+            SshDenyReason::RateLimited,
+            SshDenyReason::BadPublicKey,
+            SshDenyReason::AgentDisabled,
+            SshDenyReason::GrantExpiredOnArrival,
+            SshDenyReason::GrantRefused,
+            SshDenyReason::GrantUnconfirmed,
+            SshDenyReason::ClaimRefused,
+            SshDenyReason::TicketRefused,
+            SshDenyReason::SessionNotAllowed,
+            SshDenyReason::TargetTooOld,
+        ]
+        .map(SshDenyReason::message);
+        let external = ExternalRcDenyReason::ALL.iter().map(|r| r.message());
+        // "agent" as a word, the P4 guard's rule (`scripts/says-roomlerd.cjs`):
+        // a permission's name (`MANAGE_AGENTS`) is one word of its own, and
+        // FR-90's "agent session" is an identity.
+        for text in ssh.into_iter().chain(external) {
+            let rest = text.replace("agent session", "");
+            let says_agent = rest
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w.eq_ignore_ascii_case("agent") || w.eq_ignore_ascii_case("agents"));
+            assert!(!says_agent, "{text:?} says agent");
+        }
+    }
+}
+
+/// FR-163 P2 — the `ssh-revoke` verb. At the end of the file so no anchor
+/// above moves.
+#[cfg(test)]
+mod fr163_ssh_revoke_tests {
+    use super::*;
+
+    fn caps(rpc: &[&str]) -> AgentCaps {
+        AgentCaps {
+            rpc: rpc.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `ssh` is a prefix of `ssh-revoke`, and the two say different things:
+    /// `ssh` that the device runs an SSH server, `ssh-revoke` that it ends a
+    /// grant's sessions when the server names the grant. The server sends
+    /// `rc:ssh.revoke` only where the second holds, so neither reads as the
+    /// other, and `ssh-revoke` does not read as `ssh-consent` either.
+    #[test]
+    fn ssh_does_not_imply_ssh_revoke() {
+        assert_eq!(RpcCap::SshRevoke.wire(), "ssh-revoke");
+        assert_eq!(RpcCap::from_wire("ssh-revoke"), Some(RpcCap::SshRevoke));
+        assert!(!RETIRED_RPC_VERBS.contains(&"ssh-revoke"));
+
+        let ssh = caps(&["ssh"]);
+        assert!(ssh.has_rpc(RpcCap::Ssh));
+        assert!(
+            !ssh.has_rpc(RpcCap::SshRevoke),
+            "`ssh` must not read as ssh-revoke"
+        );
+        let other_ssh_verbs = caps(&["ssh", "ssh-consent", "ssh-grant-ack", "ssh-system"]);
+        assert!(
+            !other_ssh_verbs.has_rpc(RpcCap::SshRevoke),
+            "no other ssh verb reads as ssh-revoke"
+        );
+
+        let revoke = caps(&["ssh-revoke"]);
+        assert!(revoke.has_rpc(RpcCap::SshRevoke));
+        assert!(
+            !revoke.has_rpc(RpcCap::Ssh),
+            "`ssh-revoke` must not read as ssh"
+        );
+        assert!(
+            !revoke.has_rpc(RpcCap::SshConsent),
+            "`ssh-revoke` must not read as ssh-consent"
+        );
+
+        for near in [
+            "ssh-revok",
+            "ssh-revoke ",
+            "ssh-revokes",
+            "SSH-REVOKE",
+            "revoke",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::SshRevoke),
+                "{near:?} must not read as ssh-revoke"
+            );
+        }
+        let both = caps(&["ssh", "ssh-revoke"]);
+        assert!(both.has_rpc(RpcCap::Ssh) && both.has_rpc(RpcCap::SshRevoke));
+    }
+
+    /// `tunnel-flow-end` matches no other verb, and no other verb matches it:
+    /// the server sends `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` only where
+    /// it holds, and it says nothing a device's other words say.
+    #[test]
+    fn tunnel_flow_end_matches_no_other_verb() {
+        assert_eq!(RpcCap::TunnelFlowEnd.wire(), "tunnel-flow-end");
+        assert_eq!(
+            RpcCap::from_wire("tunnel-flow-end"),
+            Some(RpcCap::TunnelFlowEnd)
+        );
+        assert!(!RETIRED_RPC_VERBS.contains(&"tunnel-flow-end"));
+
+        let end = caps(&["tunnel-flow-end"]);
+        for other in RpcCap::ALL {
+            if other == RpcCap::TunnelFlowEnd {
+                continue;
+            }
+            assert!(
+                !end.has_rpc(other),
+                "`tunnel-flow-end` must not read as {}",
+                other.wire()
+            );
+            assert!(
+                !caps(&[other.wire()]).has_rpc(RpcCap::TunnelFlowEnd),
+                "`{}` must not read as tunnel-flow-end",
+                other.wire()
+            );
+        }
+        for near in [
+            "tunnel-flow",
+            "tunnel-flow-end ",
+            "tunnel-flow-ends",
+            "TUNNEL-FLOW-END",
+            "flow-end",
+            "tunnel",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::TunnelFlowEnd),
+                "{near:?} must not read as tunnel-flow-end"
+            );
+        }
+        assert!(end.has_rpc(RpcCap::TunnelFlowEnd));
     }
 }

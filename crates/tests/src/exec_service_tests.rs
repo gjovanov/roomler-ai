@@ -1300,3 +1300,266 @@ async fn an_anchoring_token_needs_manage_agents() {
         .unwrap();
     assert_eq!(resp.status(), 403);
 }
+
+// ---------------------------------------------------------------------------
+// #4676 — a command's result reaches its caller from its target: from the
+// target's own connection, and from its SYSTEM service's result route.
+// ---------------------------------------------------------------------------
+
+/// The device's `rc:rpc.result` for the command `request_id`: it ran, and
+/// printed `stdout`.
+async fn answer_with(ws: &mut AgentWs, request_id: &str, stdout: &str) {
+    ws.send(Message::Text(
+        json!({
+            "t": "rc:rpc.result", "request_id": request_id,
+            "exit_code": 0, "stdout": stdout, "duration_ms": 4,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+}
+
+/// Two devices of one org, with a command in flight to each. Each device
+/// answers its own command on its own connection, and each caller gets the
+/// output of the device its command went to. A caller whose device has not
+/// answered yet keeps waiting.
+#[tokio::test]
+async fn each_commands_result_reaches_its_caller_from_its_targets_connection() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rpcconn").await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    let (a_id, a_token) = enroll_os(&app, &seeded, "m-rpc-conn-a", "HOST-A", "linux").await;
+    let (b_id, b_token) = enroll_os(&app, &seeded, "m-rpc-conn-b", "HOST-B", "linux").await;
+    let mut a_ws = connect_agent_os(&app, &a_token, "HOST-A", "linux", &["exec"]).await;
+    let mut b_ws = connect_agent_os(&app, &b_token, "HOST-B", "linux", &["exec"]).await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    set_device_policy(&app, &seeded, &a_id).await;
+    set_device_policy(&app, &seeded, &b_id).await;
+
+    let a_exec = spawn_exec(&app, &seeded, &a_id, "hostname");
+    let a_frame = read_until(&mut a_ws, "rc:rpc.exec")
+        .await
+        .expect("A is sent its command");
+    let a_request = a_frame["request_id"].as_str().unwrap().to_string();
+    let b_exec = spawn_exec(&app, &seeded, &b_id, "hostname");
+    let b_frame = read_until(&mut b_ws, "rc:rpc.exec")
+        .await
+        .expect("B is sent its command");
+    let b_request = b_frame["request_id"].as_str().unwrap().to_string();
+
+    answer_with(&mut b_ws, &b_request, "HOST-B\n").await;
+    let b_out = tokio::time::timeout(Duration::from_secs(10), b_exec)
+        .await
+        .expect("B's answer should resolve B's caller")
+        .unwrap();
+    assert_eq!(b_out["error"], Value::Null, "{b_out}");
+    assert_eq!(b_out["stdout"], json!("HOST-B\n"), "{b_out}");
+    assert!(!a_exec.is_finished(), "A's caller waits for A's answer");
+
+    answer_with(&mut a_ws, &a_request, "HOST-A\n").await;
+    let a_out = tokio::time::timeout(Duration::from_secs(10), a_exec)
+        .await
+        .expect("A's answer should resolve A's caller")
+        .unwrap();
+    assert_eq!(a_out["error"], Value::Null, "{a_out}");
+    assert_eq!(a_out["stdout"], json!("HOST-A\n"), "{a_out}");
+}
+
+/// The result route on the caller's pod hands the service's result straight
+/// to the caller, as the answer of the device the command went to
+/// (`delivered_here`), and the caller gets the service's output.
+#[tokio::test]
+async fn a_commands_result_reaches_its_caller_from_its_targets_service_route() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rpcsvc").await;
+    let (agent_id, agent_token) = enroll_windows(&app, &seeded, "m-rpc-svc", "HOST-C").await;
+    let mut ws = connect_agent(&app, &agent_token, "HOST-C", &["exec", "exec-system"]).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    set_device_policy(&app, &seeded, &agent_id).await;
+    let service = anchor(&app, &seeded, &agent_id, "HOST-C").await;
+
+    let exec = spawn_exec(&app, &seeded, &agent_id, "hostname");
+    let frame = read_until(&mut ws, "rc:rpc.exec")
+        .await
+        .expect("the worker should be told to ring its service");
+    assert_eq!(frame["via_service"], json!(true), "{frame}");
+    let request_id = frame["request_id"].as_str().unwrap().to_string();
+    assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+
+    let posted = post_result(
+        &app,
+        &service,
+        &request_id,
+        json!({ "exit_code": 0, "stdout": "HOST-C\r\n", "ran_as": "system" }),
+    )
+    .await;
+    assert_eq!(posted.status(), 200);
+    let body: Value = posted.json().await.unwrap();
+    assert_eq!(
+        body["delivered_here"],
+        json!(true),
+        "the caller waits on this pod, for the device its command went to"
+    );
+
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("the service's result should resolve the caller")
+        .unwrap();
+    assert_eq!(out["error"], Value::Null, "{out}");
+    assert_eq!(out["exit_code"], json!(0), "{out}");
+    assert!(out["stdout"].as_str().unwrap().contains("HOST-C"), "{out}");
+}
+
+/// How many callers `app` has parked again on a command its device's SYSTEM
+/// service claimed (`ExecAccessPasses::parked_again`).
+fn parked_again(app: &TestApp) -> u64 {
+    app.state
+        .fleet()
+        .exec_access_passes
+        .parked_again
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits, within 10 s, until `app` has parked callers again `n` times in all.
+async fn parked_again_reaches(app: &TestApp, n: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while parked_again(app) < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "within 10 s, the caller is parked again on the row the service claimed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// FR-163 P2 — a command the device's SYSTEM service claimed, whose worker
+/// answered first (the doorbell went unanswered), ends with its caller's
+/// access. The member is removed once their call is parked again on the row:
+/// they are answered within FR-163's bound that access to the device ended,
+/// and the device is told to cancel the command.
+#[tokio::test]
+async fn a_claimed_command_whose_worker_gave_up_still_ends_with_its_callers_access() {
+    use crate::access_ends_with_membership_tests::{hold_role, remove, role_with};
+    use roomler_ai_db::models::role::permissions;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2claimed").await;
+    let role = role_with(&app, &seeded, "runner", permissions::EXEC_DEVICE).await;
+    hold_role(&app, &seeded, &role, &seeded.member, true).await;
+    let (agent_id, agent_token) = enroll_windows(&app, &seeded, "m-fr163-cl", "HOST-E").await;
+    let mut ws = connect_agent(&app, &agent_token, "HOST-E", &["exec", "exec-system"]).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    set_device_policy(&app, &seeded, &agent_id).await;
+    let service = anchor(&app, &seeded, &agent_id, "HOST-E").await;
+
+    let req = app
+        .auth_post(
+            &format!("/api/tenant/{}/agent/{}/exec", seeded.tenant_id, agent_id),
+            &seeded.member.access_token,
+        )
+        .json(&json!({ "command": "whoami", "timeout_ms": 20_000 }));
+    let exec = tokio::spawn(async move {
+        let resp = req.send().await.unwrap();
+        assert!(resp.status().is_success(), "exec: {:?}", resp.status());
+        resp.json::<Value>().await.unwrap()
+    });
+    let frame = read_until(&mut ws, "rc:rpc.exec").await.expect("frame");
+    let request_id = frame["request_id"].as_str().unwrap().to_string();
+    assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+    let parked = parked_again(&app);
+    worker_answers(
+        &mut ws,
+        &request_id,
+        "the service did not answer the doorbell",
+    )
+    .await;
+    parked_again_reaches(&app, parked + 1).await;
+    assert!(
+        !exec.is_finished(),
+        "the service runs it: the caller waits on the row"
+    );
+
+    remove(&app, &seeded, &seeded.member).await;
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("the caller is answered within FR-163's bound")
+        .unwrap();
+    assert_eq!(out["error"], json!("access to this device ended"), "{out}");
+    let cancel = read_until(&mut ws, "rc:rpc.cancel")
+        .await
+        .expect("the device is told to cancel the command");
+    assert_eq!(cancel["request_id"], json!(request_id), "{cancel}");
+}
+
+/// FR-163 P2 — a caller waiting on a row the device's SYSTEM service claimed
+/// is parked again once at most. The worker answers a second time after the
+/// caller was parked again: the caller is not parked again and is not
+/// answered by it, and the service's result, posted next, answers the caller
+/// with the row's outcome.
+#[tokio::test]
+async fn a_caller_waiting_on_a_claimed_row_is_parked_again_once() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2once").await;
+    let (agent_id, agent_token) = enroll_windows(&app, &seeded, "m-fr163-once", "HOST-O").await;
+    let mut ws = connect_agent(&app, &agent_token, "HOST-O", &["exec", "exec-system"]).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    set_device_policy(&app, &seeded, &agent_id).await;
+    let service = anchor(&app, &seeded, &agent_id, "HOST-O").await;
+
+    let exec = spawn_exec(&app, &seeded, &agent_id, "hostname");
+    let frame = read_until(&mut ws, "rc:rpc.exec").await.expect("frame");
+    let request_id = frame["request_id"].as_str().unwrap().to_string();
+    assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+    let parked = parked_again(&app);
+    worker_answers(
+        &mut ws,
+        &request_id,
+        "the service did not answer the doorbell",
+    )
+    .await;
+    parked_again_reaches(&app, parked + 1).await;
+
+    worker_answers(
+        &mut ws,
+        &request_id,
+        "the service did not answer the doorbell",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        parked_again(&app),
+        parked + 1,
+        "a second worker answer does not park the caller again"
+    );
+    assert!(
+        !exec.is_finished(),
+        "a second worker answer does not answer the caller"
+    );
+
+    let posted = post_result(
+        &app,
+        &service,
+        &request_id,
+        json!({ "exit_code": 0, "stdout": "HOST-O\r\n", "ran_as": "system" }),
+    )
+    .await;
+    assert_eq!(posted.status(), 200);
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("the service's result should resolve the caller")
+        .unwrap();
+    assert_eq!(out["error"], Value::Null, "{out}");
+    assert_eq!(out["exit_code"], json!(0), "{out}");
+    assert!(out["stdout"].as_str().unwrap().contains("HOST-O"), "{out}");
+    assert_eq!(
+        parked_again(&app),
+        parked + 1,
+        "the caller was parked again once in all"
+    );
+}

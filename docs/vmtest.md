@@ -73,8 +73,14 @@ Windows, macOS has no Intel asset, and a headless tart VM has no Aqua session.
 
 🔑 **Two product findings the matrix surfaced on day one**, both silent
 matrix-killers wearing an overlay bug's clothes: the test org was on the **Free
-plan's 3-device cap**, so every enroll past the anchor plus two orphans got
-`403 Device limit reached`; and **per-user overlay is not netstack-configured out
+plan's device cap**, then 3 devices, so every enroll past the anchor plus two
+orphans got `403 Device limit reached`. The Free plan's cap is 100 since
+[FR-115](fr/FR-115-pricing-reshape.md)
+([#2565](https://github.com/gjovanov/roomler-ai/pull/2565), 2026-10-20):
+`max_devices` in the plan table (`crates/db/src/models/tenant.rs:560`), held by
+its test (`:733-735`) and listed in
+[plans-and-limits.md](plans-and-limits.md#1-where-the-numbers-live), so a test
+org meets it only at 100 devices. And **per-user overlay is not netstack-configured out
 of the box on either OS** — an unprivileged daemon cannot create a WireGuard TUN,
 so `overlay_mode=tun` never gets an address until `ROOMLERD_OVERLAY_NETSTACK_SOCKS`
 is set (the per-user cells now exercise the "no OS privileges required"
@@ -210,8 +216,10 @@ copied run directory in seconds.
 - ⚠️ **Windows guests**: `$ErrorActionPreference='Stop'` turns native stderr
   (all of `roomlerd`'s logging) into a terminating error; the SSH readiness probe
   must be `echo`, not `true` (absent in PowerShell); a `.ps1` must be ASCII; a
-  cloned Win11 guest boots **~3 h ahead of UTC**, which makes a fresh 10-minute
-  enrollment token look already expired — resync `w32time` first.
+  cloned Win11 guest boots **~3 h ahead of UTC**. A wizard older than #3523 refuses a
+  fresh 10-minute enrollment token there as already expired; from #3523 the wizard judges
+  the token on the server's clock and only warns. Resync `w32time` first anyway (other
+  things follow the device's clock, #3528), unless the cell tests the clock skew itself.
 - ⚠️ **macOS**: `tart stop` loses writes made in the running VM (shut down from
   inside); the vmnet resolver times out (DNS is pinned in the golden); `roomler
   exec` splits space-containing argv (use `roomler ssh`, ship scripts as base64);

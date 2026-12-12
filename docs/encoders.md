@@ -143,7 +143,7 @@ plus `probe_ms` and `probe_cached`.
 | AV1, AMF, VideoToolbox and Media Foundation are never asked for 4:4:4 | `av1_nvenc` hard-errors on it and every other AV1 backend lists 4:2:0 only; AMF has no 4:4:4 surface; VideoToolbox HEVC has only Main / Main10 / Main42210; `*_mf` takes NV12 — locked by a test against the vocabulary |
 
 What the fleet advertised on 0.4.88 (server records, 2026-09-08; the D3D12 and
-Vulkan cells are FR-78's; the arm64 row is FR-122's, on 0.4.189):
+Vulkan cells are FR-78's; the two arm64 rows are FR-122's, on 0.4.189 and 0.4.208):
 
 | Host | Cells | Probe |
 |---|---|---|
@@ -155,9 +155,134 @@ Vulkan cells are FR-78's; the arm64 row is FR-122's, on 0.4.189):
 | the WSL sibling (RTX through WSL's libcuda) | `h264/openh264` · `hevc/nvenc` 4:2:0+4:4:4 · `av1/nvenc` · `h264/nvenc` 4:2:0+4:4:4 · `vp9/libvpx` — its four software Vulkan ICDs open and refuse | 5.9 s |
 | mars (no GPU, Linux) | `h264/openh264` · `vp9/libvpx` | 0.5 s |
 | a rented DGX Spark (NVIDIA GB10, arm64 Linux, driver 580; 2026-10-30) | `h264/openh264` · `hevc/nvenc` 4:2:0+4:4:4 · `av1/nvenc` · `h264/nvenc` 4:2:0+4:4:4 · `vp9/libvpx` — sessions proven on `h264/nvenc` 4:4:4 and `av1/nvenc` | 3.0 s |
+| an AWS g5g (NVIDIA T4G, arm64 Linux, driver 595; 2026-11-10, on 0.4.208) | `h264/openh264` · `hevc/nvenc` 4:2:0+4:4:4 · `hevc/vulkan` · `h264/nvenc` 4:2:0+4:4:4 · `h264/vulkan` · `vp9/libvpx` — no AV1: the T4G has no AV1 encoder, and `av1_vulkan` is on the denylist. Sessions proven on `hevc/nvenc` and on `h264/nvenc`, each in 4:2:0 and in 4:4:4; the two Vulkan cells opened and no session ran on them | 2.9 s (18.9 s on the box's first start, 16.3 s of it opening `hevc_vulkan`) |
 
 The probe's cost grew with the device walk (the dev box 4.3 → 6.1 s, WSL 2.5 →
 5.9 s); the cache pays it once per build, driver and hardware.
+
+## The cell table: the hello's encoder fields from one table (FR-135 R9)
+
+Every cell the agent can advertise is one row of `CELLS`
+(`agents/roomlerd/src/encode/cell_table.rs:574`): codec × backend × chroma, 36 rows, in
+the order the probe opens them. A host's probe adds an overlay of proof, and `derive`
+(`cell_table.rs:982`) writes from the two the six fields a probe answers: `hw_encoders`,
+`codecs`, `transports`, `vp9_chroma`, `hevc_chroma` and `video_cells`.
+
+**It drives nothing.** `compute_caps_with` (`agents/roomlerd/src/encode/caps.rs:4017`)
+makes every open it made before and records what it found in `ProbeFindings`
+(`cell_table.rs:624`). `assemble` (`caps.rs:4608`) writes the real hello from that, with
+the pushes the probe used to make inline, in the same order and on the same conditions.
+The table derives beside it, and `shadow` (`caps.rs:4428`, `cell_table.rs:1286`) compares
+the two once per process and touches nothing. **The evidence is the gate**, which proves the
+two byte-identical on every host class below. The shadow's warning is not evidence: on a real
+probe it runs in the caps-probe child, whose stdout the daemon reads only for its report line
+(`caps.rs:1789`) and whose own log is not a service log, so the warning reaches no uploaded
+log. On a cached probe the daemon's only shadow is its driver-free `compute_caps(false,
+false)` (`caps.rs:3295`), which agrees by construction. No `cell table:` line in
+`agent_logs` therefore says nothing about a host. That is FR-70 M3a's pattern without its
+count. Readers move onto the rows in
+R10 ([FR-135 §6.5](fr/FR-135-one-rc-media-pipeline.md#65-encoder-and-codec-choice-one-source-of-truth)).
+
+```mermaid
+flowchart LR
+    subgraph child["probe child: compute_caps_with"]
+        OP["every open, unchanged"] --> PF["ProbeFindings<br/>what opened, MF's verdicts,<br/>qsv_hw, ALLOW_SW_HEAVY, VP9_CHROMA"]
+    end
+    PF --> AS["caps::assemble"]
+    AS --> HELLO["rc:agent.hello, unchanged"]
+    PF --> PR["proofs: a CellProof per row"]
+    CELLS["CELLS: 36 rows"] --> DV["derive"]
+    PR --> DV
+    DV -. "shadow: compared once, in the probe child" .-> AS
+    DV --> DIV["divergences: FR-135 §5.7's Dv rows"]
+    FIX["tests/fixtures/cell-table.hellos.json<br/>17 hosts"] --> GATE["the gate"]
+    AS --> GATE
+    DV --> GATE
+```
+
+| Column | What it holds | Where the code holds it |
+|---|---|---|
+| `id` | the cell's stable name in the denylist's spelling: `hevc_qsv:yuv420`, `hevc_d3d12va:yuv420`, `h264_mf:yuv420`, `vp9_libvpx:yuv444`, and `h264_openh264:yuv420`, which no list names yet | the cascade tables, `cells::MF_*`, `cells::LIBVPX_VP9` |
+| `codec`, `backend`, `ffmpeg_name`, `chroma` | the cell | `models::VideoBackend::from_ffmpeg_name` |
+| `family` | `mf`, `openh264`, `ffmpeg`, `libvpx` | `bench::BuildCaps`'s build line |
+| `paths` | `Dc`, `Rtp`, `Recording` | `open_for_codec`: H.264 through MF then OpenH264, HEVC through FFmpeg's cascade then MF, AV1 through MF alone; the recorder's FFmpeg H.264 then OpenH264; the DataChannel pumps |
+| `input_forms` | `Cpu` everywhere; `D3d11` on QSV's and NVENC's 4:2:0 (Windows); `IoSurface` on VideoToolbox's 4:2:0 HEVC and H.264 | `gpu_input::gpu_cell`, `vt_input::gpu_cell` |
+| `rate_move` | `InPlace { idr }`, `Rebuild`, `RebuildOrInPlace` (QSV under `encoder_inplace_rate`) | `resolve_rate_mode`, `reconfig_forces_idr_for`, libvpx's `EncoderCaps` |
+| `rate_factor_pct` | the DataChannel pump's maxrate factor, codec × chroma | `codec_rate_factor_pct` × `chroma_rate_factor_pct`, as `rate_plan` multiplies them |
+| `describes` | `Full`, `Partial` (libvpx: matrix and range), `Unwritten`, `Unread` | the reads in FR-130's P1 and P3 |
+| `factors` | the feature, the platforms whose release carries it, a driver floor, a drop-in | the vendored FFmpeg jobs' `--enable-encoder` lists, the NVENC floor, `RADV_PERFTEST` |
+| `hw` | `Hardware`, `Software`, `ByProbe` (Media Foundation), `ByBuild` (QSV: the oneVPL build) | `assemble`, `qsv_is_hardware_by_construction` |
+| `legacy` | how the pre-FR-77 fields spell the row, with every way they differ from its truth: `in_codecs`, `transport`, `hevc_chroma` (P7: 4:4:4 for `hevc_nvenc` alone), `label_on_enumeration` (MF H.264), `hw_from_qsv_build` (FFmpeg's VP9) | `assemble` |
+
+Left out, because nothing in the code holds them yet: the spec's `max_tier`, and in
+`CellProof` the frame counts, the decode check, the GPU and shared-device proofs, the VUI
+reorder read, the last fault and the build id. A fact a row carries that nobody has
+measured says so (`Describes::Unread`, `idr: None`).
+
+### The gate
+
+The composition baseline's pattern: recorded hellos in
+`agents/roomlerd/tests/fixtures/cell-table.hellos.json`, one per host class, read by
+`agents/roomlerd/src/encode/cell_table/tests.rs`.
+
+| Check | Test | Fails on |
+|---|---|---|
+| The agent's assembly writes each recorded hello; so do the `base` and `444` children through `candidates_444` and `merge_444`; the table derives it byte for byte; the divergences are the recorded ones | `the_table_derives_every_recorded_hello_byte_for_byte` (`tests.rs:135`) | any change to what a recorded probe makes the hello say, by either path |
+| The gate can fail | `one_changed_row_fails_the_gate` (`tests.rs:202`) | a row's `hw`, transport, `codecs` entry, P7 column or MF rule, a row removed, two rows swapped: each must be a mismatch on the hosts that carry it |
+| Each column is the code's | `the_ffmpeg_rows_are_the_cascade_tables_in_their_order`, `the_444_rows_are_the_names_the_probe_asks_for_444`, `the_platform_column_is_the_vendored_ffmpeg_builds`, `the_gpu_forms_are_the_cells_that_take_gpu_frames`, `the_rate_factor_column_is_the_rate_plans`, `dv20_…` on an FFmpeg build | a cascade name, a 4:4:4 name, a vendored encoder, a GPU form, a factor or a rate move the table does not hold |
+| The fixtures are the wire's | `probed_fields_serialise_as_the_hello_does`, `every_fixture_proof_is_a_row_of_its_platform` | a field spelt or skipped otherwise than `AgentCaps`; a proof with no row, off its platform, or on its own denylist |
+| The shadow | `the_shadow_says_once_and_leaves_the_hello_alone`, `the_shadow_takes_a_host_outside_the_table` | a second warn line, a changed hello, or a panic on a host the table has never seen |
+
+**Re-record only when a change is intended**, and say why in the commit message:
+`CELL_TABLE_UPDATE=1 cargo test -p roomlerd --lib encode::cell_table`. Each fixture's
+`probe` is written by hand from the record its `source` names; `hello` and
+`divergences` are recorded from the agent's own code.
+
+| Fixture | Host class | From |
+|---|---|---|
+| `windows-nvenc-dgpu` | RTX dGPU beside an AMD iGPU | the dev-box row above, less the two Vulkan cells denied since; MF as FR-130 P1 read it there |
+| `windows-qsv-office-desktop` | Intel iGPU, QSV HEVC, no AV1 | modelled on FR-135 §5.1's QSV rows |
+| `windows-qsv-meteor-lake-laptop` | Intel Meteor Lake, AV1 on QSV, HEVC on D3D12 | the CORPLAP-3 row above |
+| `windows-amf-apu` | AMD APU alone | modelled on the dev box's AMD half |
+| `windows-guest-no-gpu` | Basic Render guest, software only | FR-135 §5.1's MF H.264 software row |
+| `windows-ffmpeg-opted-out` | `ROOMLERD_USE_FFMPEG=0`, MF HEVC on hardware | modelled |
+| `windows-allow-sw-heavy` | the office desktop with `ROOMLERD_ALLOW_SW_HEAVY=1` | modelled |
+| `windows-qsv-444-asked` | the office desktop with `encoder_cells_deny = none` | modelled: no host has opened these 4:4:4 forms |
+| `linux-amd-vaapi-vulkan`, `linux-amd-vaapi` | AMD Raphael with and without `RADV_PERFTEST` | the two AMD rows above |
+| `linux-vp9-only` | no GPU: libvpx and OpenH264 | the GPU-less Linux row above |
+| `linux-nvenc-wsl` | NVENC through WSL's libcuda | the WSL row above |
+| `linux-arm64-nvenc` | NVIDIA GB10, a build with no QSV | the arm64 row above |
+| `linux-arm64-vaapi` | arm64 VAAPI | modelled: VAAPI on arm64 ships unproven |
+| `macos-videotoolbox` | M-series MacBook | the MacBook row above |
+| `headless-no-hardware-probe` | the driver-free answer | `compute_caps(false, false)` |
+| `signalling-only-build` | no encoder backend, a Noop host | the no-feature build |
+
+### What the table reads as a divergence today
+
+FR-135 §5.7's rows, against the table. `divergences` (`cell_table.rs:1062`) reads the
+per-host ones on every fixture, and the gate holds them to the recorded list. The rest are
+tests that read the code against a column.
+
+| Dv | Read as | Where it shows |
+|---|---|---|
+| Dv1 | a DataChannel pick reads the `codecs` union, not its transport: `data-channel-h264` bound to AV1 | `dv1_a_datachannel_pick_reads_the_union_not_the_transport` |
+| Dv2 | `codecs` lists AV1 from an FFmpeg cell that no RTP opener reaches | NVENC hosts (dev box, WSL, arm64), the Meteor Lake laptop |
+| Dv3 | the RTP track's codec is patched by rule: a VP8 placeholder no row carries, a refusal by name | `dv3_the_rtp_track_is_patched_not_derived` |
+| Dv4 | `mf-h264-hw` over a software cell (read on the dev box's own probe too, master built with `media-hw`), `mf-h265-hw` over software HEVC, `hevc_chroma` silent on a QSV winner's 4:4:4 | dev box, AMD APU, guest; `allow-sw-heavy`; `qsv-444-asked` |
+| Dv6 | the VP9 cell's `hw` is the QSV build flag: `vp9_vaapi` reads software on a build with no QSV; the VP9 probe stops at its first opener | `linux-arm64-vaapi`; no recorded host reaches the second |
+| Dv7 | Media Foundation's HEVC cell with no DataChannel transport behind it | `windows-ffmpeg-opted-out` |
+| Dv10 | OpenH264's cell from the build alone, nothing opened; a label from an enumeration whose activation failed | every host with OpenH264 |
+| Dv11 | a denylist entry no gate reads: `h264_openh264:yuv420` changes nothing on the wire | `dv11_a_row_no_gate_reads` |
+| Dv12 | a GPU input form whose proof never reaches the wire | QSV and NVENC on Windows, VideoToolbox |
+| Dv13 | the fps verdict cache keys a class by encoder name: `hevc_nvenc`'s three cells share one verdict | `dv13_the_fps_class_key_cannot_tell_a_cell_from_its_other_forms` |
+| Dv15 | H.264's rows span three paths, each with its own order, plus MF's own cascade inside one row | `dv15_h264_is_four_cascades` |
+| Dv16 | none since #3245: the RTP track binds H.264 first, as the table's RTP column does; the DataChannel rank stays best-of | `dv16_the_rtp_track_binds_h264_first_as_the_table_does` |
+| Dv19 | a cell whose colour is described in part, not at all or unread, under one host-wide `color-described` | every host |
+| Dv20 | `resolve_rate_mode` decides from substrings of the name; the column holds the same answer | `dv20_the_rate_move_column_is_what_resolve_rate_mode_says` (FFmpeg builds) |
+| Dv5, Dv8, Dv9 | not here: the viewer's rank, picker and `legacyCells` | R13 |
+| Dv14 | not here: `encoder_preference` filters at a session's open | R10 |
+| Dv17 | not here: a supervised Mac's worker probe never reaches the root | no source yet |
+| Dv18 | in part: a learned deny's fault rides `unavailable["encoder-cells"]` since #3271; a per-row last open has no source | R10 |
 
 ## The cell resolution — from the matrix to a session
 
@@ -168,15 +293,24 @@ fail. Everything the viewer knows about cells goes through ONE derivation,
 `ui/src/composables/videoCells.ts` — the codec picker and the admin codec chips
 read the same functions.
 
+⚠️ **Since FR-135 R13** the picker's verdicts and connect's pick come from one rank
+over these cells and one table of what the browser decodes (`rankRows`,
+`ui/src/composables/videoCells.ts:916`), described in
+[remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
+The diagram and the auto-rank below are the rank before it (`cellAvailability` and its
+probes, `pickAutoTransport`), which `roomler-rc-rank-legacy=1` brings back for one
+browser until R13's second PR deletes them. The stored choice (#3651) below is read
+by both.
+
 A stored pick is held to the device again at connect, because the picker only greys
 what a person is about to choose. A choice also becomes this browser's default for
 every other device, and a per-device override outlives an agent losing a cell. The
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
-and telling nobody (`agents/roomlerd/src/signaling.rs:3583`), and the viewer ignores
+and telling nobody (`agents/roomlerd/src/signaling.rs:5253`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:10002`). The session reads connected, with a
+(`ui/src/composables/useRemoteControl.ts:10809`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
-watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:437`)
+watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:474`)
 runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
 its own fallback to the RTP track, which is safe only because that pick also forces
 `preferredCodec: 'h264'`. HEVC, AV1 and VP9 carry no codec, so their RTP track would
@@ -220,6 +354,93 @@ with the other chroma form of the same codec (`FfmpegDcCodec::pipeline_label`:
 pipeline really runs, so a rejected 4:4:4 open that fell back to 4:2:0 is never
 mistaken for the cell that was asked for.
 
+### The stored choice: one value per pair (#3651)
+
+The two dropdowns are two axes, and the page stores one flat value for them, from
+one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2482`). The
+type `RcCodecChoice` and the per-device allow-list both derive from it. Every pair the
+picker offers has a value of its own there, so a pair keeps its chroma through
+storage and a reload, except on AV1, which has one chroma in a session.
+`choiceFromPicker` and `pickerFromChoice` (`ui/src/composables/videoCells.ts:184`,
+`:204`) map the axes to the value and back. Their switches, and
+`codecChoiceToSettings`'s, have no `default`, so a codec or a value added to its list
+without a case fails the type check. The unit test asserts the round trip as a
+property over `PICKER_CODECS` × `PICKER_CHROMAS`
+(`ui/src/__tests__/composables/videoCells.spec.ts`).
+
+⚠️ Until #3651, HEVC and H.264 had no 4:2:0 value. "Standard (4:2:0)" was stored as
+plain `hevc` / `h264`, which follows the Priority dial: the dropdown snapped back to
+"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3906`), a pair that can
+do 4:4:4 opened in 4:4:4. A plain `hevc` / `h264` stored before still means chroma
+Auto and still follows the dial.
+
+```mermaid
+flowchart LR
+    PK["the two dropdowns<br/>codec × colour detail"] -->|choiceFromPicker| CH["one stored value<br/>from RC_CODEC_CHOICES"]
+    CH -->|"at connect"| PD["per device<br/>roomler-rc-codec.v1:agent-id"]
+    CH -->|codecChoiceToSettings| ST["four refs, also the per-browser default<br/>transport · chroma · preferred codec · render path"]
+    PD -->|"the next connect"| ST
+    ST -->|settingsToCodecChoice| SH["the value shown"]
+    SH -->|pickerFromChoice| PK
+    ST -->|"connect: resolveChroma(chroma, dial, pairCan444)"| RQ["rc:session.request<br/>preferred_transport · chroma_pref"]
+```
+
+| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3975`) | What the request carries |
+|---|---|---|---|
+| HEVC × Auto | `hevc` | `data-channel-hevc` · `auto` | `chroma_pref: yuv444` on Sharper when both ends do HEVC 4:4:4, else none (4:2:0) |
+| HEVC × Standard (4:2:0) | `hevc-420` | `data-channel-hevc` · `yuv420` | no `chroma_pref` (4:2:0), whatever the dial: the request HEVC × Auto sends on Balanced |
+| HEVC × Crisp text (4:4:4) | `hevc-444` | `data-channel-hevc` · `yuv444` | `chroma_pref: yuv444` when both ends do it, else none |
+| H.264 × Auto | `h264` | `data-channel-h264` · `auto` | as HEVC × Auto, with H.264 High 4:4:4 (software decode here) |
+| H.264 × Standard (4:2:0) | `h264-420` | `data-channel-h264` · `yuv420` | no `chroma_pref`: the 4:2:0 cell, which the browser decodes in hardware |
+| H.264 × Crisp text (4:4:4) | `h264-444` | `data-channel-h264` · `yuv444` | `chroma_pref: yuv444` when both ends do it |
+| VP9 × Auto / 4:2:0 / 4:4:4 | `vp9` / `vp9-420` / `vp9-444` | `data-channel-vp9-444` · `auto` / `yuv420` / `yuv444` | Auto follows the dial; an explicit chroma is sent as `chroma_pref` |
+| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the auto rank; an explicit chroma pins it (`pickAutoTransport`, `useRemoteControl.ts:3781`) |
+| AV1 × any | `av1` | `data-channel-av1` · `auto` | none: AV1 has one chroma in a session |
+
+With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3050`), `h264` and
+`h264-420` take the RTP track and `<video>` (`webrtc` · `auto` / `yuv420`). That track
+is 4:2:0 only, so both send the same request. `h264-444` ignores the flag, because the
+RTP track cannot carry 4:4:4.
+
+A choice that cannot run on the device keeps its chroma through the fallback:
+`hevc-420` on a device without HEVC runs the auto rank pinned to 4:2:0
+(`transportForSession`, `ui/src/composables/videoCells.ts:474`), software HEVC decode
+falls back to VP9 4:2:0, and H.264 without its data channel takes the RTP track.
+
+Two stores hold the choice:
+
+| Store | What it holds | Written | Read |
+|---|---|---|---|
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2529`; `persistCodecChoice`, `:2513`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2501`; `applyCodecChoiceSettings`, `:8609`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8581`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4056`), which reads an explicit chroma back on every transport that can carry it |
+
+The transport key's reader, `readStoredVideoTransport`
+(`ui/src/composables/useRemoteControl.ts:3161`), checks the stored value against the one
+list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3118`).
+The type `RcVideoTransport` derives from that list, as `RcCodecChoice` derives from
+`RC_CODEC_CHOICES`, so a transport added to the list is read back after a reload with
+no second edit. A value not in the list, or a page whose storage the browser refuses,
+reads as `auto`. The unit test round-trips every transport, and every choice with and
+without the H.264 RTP mapping, through a reload
+(`ui/src/__tests__/composables/useRemoteControl.videoTransport.spec.ts`).
+
+⚠️ **Until #4101 the reader dropped `data-channel-h264`.** It kept a hand-kept copy of
+the list, and every H.264 per-browser default (`h264`, `h264-444`, `h264-420`) read back
+as transport `auto` on a device with no override of its own: the chroma, a key of its
+own, survived, and the codec did not. #4101 stores nothing new. A stored
+`data-channel-h264` is the value every H.264 pick has written, and it now reads as
+itself, so after the upgrade such a device opens on H.264 instead of the auto rank. The
+key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3132`),
+because a new key would reset every stored pick.
+
+A page from before #3651 that reads what a newer page stored (a tab in a session does
+not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
+read as no override there and stay stored. The per-browser keys hold only values that
+page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
+reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12131` for HEVC, `:12027` for H.264),
+and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
+from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
+
 ## The probe lifecycle
 
 A capability probe is untrusted third-party code by definition — vendor drivers
@@ -248,8 +469,8 @@ flowchart TD
     T -- "died / hung" --> H2["the 4:2:0 matrix, and the log names<br/>the last open — the entry for encoder_cells_deny"]
     G --> P
     H2 --> P
-    P{candidates_gpu:<br/>zero_copy on? the QSV, NVENC and VideoToolbox<br/>4:2:0 cells the GPU input covers,<br/>minus both denylists}
-    P -- "none: the switch is off, or no such cell" --> W
+    P{candidates_gpu:<br/>zero_copy on, or unset and the cell listed?<br/>the QSV, NVENC and VideoToolbox<br/>4:2:0 cells the GPU input covers,<br/>minus both denylists}
+    P -- "none: the switch is off, unset with no cell listed,<br/>or no such cell" --> W
     P -- some --> U["child 3 — PHASE=gpu<br/>ROOMLERD_CAPS_GPU_NAMES=…<br/>each GPU-input form opened on a device of its<br/>frames' adapter, two GPU frames encoded<br/>(VideoToolbox: IOSurface frames until a packet)"]
     U -- ROOMLER_CAPS_GPU --> V[gpu_input: the forms<br/>a session may open]
     U -- "died / hung" --> V2["no GPU-input form, and the log names<br/>the last open — the entry for zero_copy_deny"]
@@ -289,8 +510,9 @@ VideoToolbox's (FR-118 P5) needs no device: the child feeds it IOSurfaces it
 makes itself until a packet comes out. A
 session opens that form only for an encoder the child proved
 (`input_reason=unproven` otherwise), so a driver that faults on it takes down a
-child, never the daemon. With `zero_copy` off there are no candidates and no
-third child. The proven names (`gpu_input`) ride the cache with the caps; they
+child, never the daemon. With `zero_copy` off, or unset while the default list
+names none of the host's cells (FR-132 P2, [below](#the-default-list-fr-132-p2):
+the list ships empty), there are no candidates and no third child. The proven names (`gpu_input`) ride the cache with the caps; they
 are not a wire capability.
 
 Why a cache (P3a): the matrix probe costs 4–6 s on a Windows host with two GPUs,
@@ -364,6 +586,295 @@ Implementation notes that keep the child honest:
 - `ROOMLERD_HW_AUTO=0` and `ROOMLERD_ENCODER=software` do **not** skip the probe.
   Those select an encoder; the probe enumerates what to *advertise*.
 
+### The `gpu-cross` phase: one frame across two adapters (FR-135 R17)
+
+On a host where one adapter drives the panel and NVENC sits on another (neo16: a Radeon
+owns the panel, an RTX 5090 encodes), a SYSTEM session's GPU frames are on the panel's
+adapter. NVENC refuses them there (`input_reason=adapter_mismatch`), and the session falls to
+the CPU path. R17 copies the frame across with D3D12
+([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#system-on-an-amd-panel--nvidia-the-cross-adapter-copy-d5--b)).
+Its PR 1 builds the proof and nothing a session sends: a fourth child phase, `gpu-cross`,
+which takes ONE frame the duplication hands out and proves two forms on it, each compared
+byte for byte with D3D11's `CopyResource` and `Map` of the same frame.
+
+| Form | Proven when |
+|---|---|
+| `copy_readback` | the panel adapter's COPY queue reads the frame back to a READBACK buffer unchanged |
+| `cross_adapter:<cell>`, one per NVENC cell | the frame crosses a cross-adapter heap to a landing texture on the NVIDIA adapter unchanged, and that cell takes landed frames as its GPU input and encodes two |
+
+The cells are those whose GPU-input form the `gpu` phase proved
+(`proven_nvenc`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:475`), because the
+route hands an encoder GPU frames. That phase proves a cell only where `zero_copy` admits it,
+and FR-132's default list ships empty, so on a host with the switch unset the child carries
+the frame to no cell and proves `copy_readback` alone. The state then reads `proven` with no
+`cross_adapter` entry, and the first session after a cell is proven asks again. The frame
+stays in the child's memory, is compared there, and is never stored or sent.
+
+```mermaid
+sequenceDiagram
+    participant S as consented session (SYSTEM worker)
+    participant T as trigger thread
+    participant C as gpu-cross child
+    participant F as gpu-cross.json
+    S->>T: cross_adapter or copy_readback on, no legacy entry for either
+    Note over S: the session goes on, it never waits
+    loop once a second, until Default (a wait is not a try)
+        T->>T: WTS lock state, then the input desktop's name
+        T-->>S: gpu_cross = waiting:desktop:..., once a reason
+    end
+    loop on Default, up to 10 reads of the key, a second apart
+        T-->>S: gpu_cross = waiting:pair:..., once a reason
+    end
+    Note over T: no key after the tenth read: could_not_try:pair:..., no child, nothing counted
+    loop while another session's child runs
+        T-->>S: gpu_cross = waiting:child:another session's child is running
+    end
+    T->>F: the key for this boot: needs a run?
+    alt the verdict holds
+        T->>S: rc:media-plan gpu_cross = cached:...
+    else no verdict under this key
+        T->>S: gpu_cross = running
+        T->>C: caps-probe, ROOMLERD_CAPS_PHASE=gpu-cross
+        C->>C: desktop, pair, duplicate, reference, readback, carry, encode:cell
+        C-->>T: ROOMLER_CAPS_CROSS: lines, then done
+        T->>F: fold, written atomically
+        T->>S: gpu_cross = proven, refused:..., could_not_try:..., killed
+    end
+    opt the session ends first
+        S->>T: the session's end
+        T->>C: killed: stopped, nothing cached, nothing counted
+    end
+```
+
+**The child's steps** (`prove`, `agents/roomlerd/src/system_context/gpu_cross.rs:160`). Each
+is announced as `ROOMLER_CAPS_PROGRESS:gpu-cross:<step>` before it runs, so a death names it.
+
+| Step | What | A failure |
+|---|---|---|
+| (before) | binds `WinSta0` and the input desktop, which must be `Default`; enumerates the adapters | `could_not_try:desktop:…`, never counted, when the desktop is not `Default`, or refuses a process that is not SYSTEM; `could_not_try:bind:…`, counted, when the bind failed any other way (`Unbound::could_not_try`, `agents/roomlerd/src/encode/gpu_cross.rs:285`); `could_not_try:pair:…` |
+| `duplicate` | a D3D11 device on the panel's adapter (the DXGI-direct arm's rule, `find_primary_output`), `DuplicateOutput`, one BGRA8 frame within 5 s | `could_not_try:duplicate:<HRESULT> (<call>)` |
+| `reference` | D3D11's copy and `Map` of that frame. It must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:315`) | `could_not_try:reference:…`, a frame of one colour's included: `a uniform frame proves nothing` |
+| `readback` | `copy_readback`: the panel's COPY queue waits on the D3D11 context's fence, copies to a READBACK buffer, and the rows are compared without their padding | `copy_readback` refused, naming the D3D12 step (`panel_device`, `surface_open`, `fence_late`, `bytes`, …) |
+| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:674`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
+| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:770`) | that cell's `cross_adapter` refused |
+
+**`carry` is the session's route** (R17 PR 3): the same `d3d12::Route` and `Landed::land`, a
+landing texture from a pool made by the session's `landing_maker` on the device the `gpu`
+phase proved NVENC on, and that device's `released` signal at the take (`carry`,
+`agents/roomlerd/src/system_context/gpu_cross.rs:674`). So the proof covers the code a session's
+frames take ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
+
+**A copy that may still run is kept until the child exits.** After a fence refused or late
+(`fence`, `fence_late`), the readback's copy or `carry`'s may still run on the GPU, and D3D12
+leaves the lifetime of what a copy uses to the application: freed under a running copy, it can
+fault the device. So the child keeps those objects until it exits, a deliberate leak in a
+process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:317`),
+and nothing more goes on that device: after the readback's, `carry` does not run, and each cell
+takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:305`).
+Whether the copy was submitted is the refusal's own bit (`Refusal::in_flight`,
+`agents/roomlerd/src/system_context/d3d12.rs:201`): `fence_late`, or a `fence` at `done`'s signal
+or its wait, skips `carry`; a `fence` refused before the submission (the D3D11 signal, the queue's
+wait on it) leaves the device idle, and `carry` runs, as after any other refusal.
+
+**D3D12 is resolved at run time.** `d3d12.dll` is loaded by name from System32 only
+(`LOAD_LIBRARY_SEARCH_SYSTEM32`), the first time a device is asked for
+(`load_runtime`, `agents/roomlerd/src/system_context/d3d12.rs:245`), so the import
+table gains no `d3d12.dll` and a copy planted beside the binary is never the one loaded. The
+child loads it, and so does a SYSTEM worker whose session has `copy_readback` on and proven
+for the panel's adapter, at the first native frame its readback reads (`Path::build`,
+`agents/roomlerd/src/system_context/copy_readback.rs:549`,
+[remote-control.md](remote-control.md#the-system-arms-readback-through-the-copy-queue-fr-135-r17)).
+So does one whose session `cross_adapter` claims, at the first frame its route carries once
+proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:615`,
+[remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
+The worker reads the key through DXGI alone, so a session with neither switch on, or without
+its proof, never loads it, and the daemon never does.
+
+**The key** (`CrossKey`, `agents/roomlerd/src/encode/gpu_cross.rs:222`). Stable ids only, never a
+LUID: Windows assigns those at each boot.
+
+| Key part | What it is | Why |
+|---|---|---|
+| **pair** | the PCI vendor, device and subsystem ids and the user-mode driver's version (`a.b.c.d`) of the adapter that owns the panel, and of the first NVIDIA adapter when that is another (`pair_at`, `agents/roomlerd/src/encode/gpu_cross.rs:199`) | the proof is about those two drivers; a reboot that moves every LUID keeps the verdict, and a driver update asks again |
+| **build** | `caps-cache.json`'s: the crate version and the executable's length and mtime | the D3D12 calls, FFmpeg and NVENC's open ship in the binary |
+| **os** | `CurrentBuildNumber.UBR` | DXGI and the D3D12 runtime ship with Windows |
+
+Unlike `caps-cache.json`'s key it holds neither the knobs nor an age: a proof does not lapse
+with time, and the switches that pick a session's form are read by the session. The file is
+`gpu-cross.json`, beside `caps-cache.json`, written atomically (a temporary file, then a
+rename), so two workers that overlap at a session switch cannot tear it.
+
+**What a run leaves** (`fold`, `agents/roomlerd/src/encode/gpu_cross.rs:634`):
+
+| The child | Cached under the key |
+|---|---|
+| ran to its end | every form it printed; a form it left out is refused |
+| died of a fault (`is_fault`'s list, the planted fault's `0xC0000409` included), or ran out of time (`Hung`, a cut-off pipe, one that would not die) | the forms it printed; every other form refused at the step it was in: `fault (<status>) at carry`, `timeout at readback` |
+| could not try (a desktop it could not bind, no hardware adapter owns the panel, another pair than the key's, no duplication, no frame, not BGRA8, a frame of one colour) | a count: the third caches `could_not_try:<step>:<why>` until the key changes (`COULD_NOT_TRY_BEFORE_CACHED`, `agents/roomlerd/src/encode/gpu_cross.rs:108`) |
+| could not try because the input desktop is not `Default`, or refuses a process that is not SYSTEM | nothing, and no count: a wait is not a try |
+| was never started, because the worker found no pair in ten reads of the key (the session shows `could_not_try:pair:<why>`) | nothing, and no count: there is no key to count under |
+| died any other way (an EDR's terminate, an OOM kill) | a count: the third caches every form it left `refused: killed` |
+| was killed by us because its session ended first | nothing, and no count (`stopped`) |
+| never started | nothing, and no count |
+| would not die when killed | as a timeout above. At its hang it takes nothing from Media Foundation, unlike a first probe's child: it ran beside a live session, and no session waits on it. It still counts as stuck (`stuck_children`) until it dies, as every probe child does, so no `gpu-cross` child starts while one is, and a [#3280 ladder](#a-host-that-ran-out-of-time-gets-another-try) that is climbing reads it as it reads any stuck child: it waits, and once no session is live it holds Media Foundation back |
+
+The two counts are kept apart, a key change sets both back to 0, and so does a decided
+verdict. Without them a host whose duplication never opens, or whose EDR kills the child,
+would start a child at every consented session, the pattern such products escalate on.
+
+**When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:133`).
+In the SYSTEM worker, at a consented session's start
+(`agents/roomlerd/src/peer.rs:1725`, right after the session's
+`rc:media-plan` starts), and only:
+
+- when the session's `cross_adapter` or `copy_readback` is on, from the device's
+  `rc_media_canary`, and a pushed `rc_media_legacy` names neither
+  (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:50`);
+- on a thread of its own, which the session never waits for;
+- on `Default`. Once a second it reads the console's lock as every part of the agent reads it
+  (`lock_state::console_lock`, FR-164: the session the device shows, its own state through WTS first,
+  the input desktop's name only where WTS cannot answer), then the input desktop's name
+  (`OpenInputDesktop` with `GENERIC_READ`, then its name and `CloseDesktop`, nothing bound), and
+  waits while either says otherwise or neither can read the lock (`console_on_default`,
+  `agents/roomlerd/src/system_context/gpu_cross.rs:432`).
+  WTS is there because, until the session's capture attaches the worker to `WinSta0`, the
+  worker's own station is the service's, whose `Default` reads unlocked whatever the console
+  shows (`lock_state.rs`, FR-34 P3b). While it waits the session shows
+  `waiting:desktop:<why>`, once, and again only when the reason changes. If the session ends
+  while it waits, nothing happens;
+- there, it reads the key up to ten times, a second apart (`KEY_TRIES`,
+  `agents/roomlerd/src/encode/gpu_cross/trigger.rs:81`), and shows
+  `waiting:pair:<why>` while a read fails. That comes before the claim, so a session whose
+  adapters do not read holds no other back. The read that finds them is logged with its try
+  (`gpu-cross: the key read`). After the tenth failure the session shows
+  `could_not_try:pair:<why>` and runs no child, and nothing is counted: there is no key to count
+  under;
+- one child at a time per worker process. A session that starts during another's run waits for
+  it (`waiting:child:another session's child is running`), then reads the verdict it left. Two
+  workers that overlap at a session switch can each run one, and the file's atomic write keeps
+  it whole;
+- only when no verdict holds for this boot's key (`needs_run`, `agents/roomlerd/src/encode/gpu_cross.rs:757`):
+  none yet, another key, a stand-in's, or an NVENC cell the `gpu` phase has proven since.
+  One child at most per session.
+
+The child is the probe's own: the same signed binary as `caps-probe`, under the SYSTEM
+worker's token, in the console session, with a first probe's bounds (60 s, then 10 s to die)
+and the job tie, through the same spawn and wait as every phase
+(`child_command`, `agents/roomlerd/src/encode/caps.rs:1487`). The cells it is handed go
+through the learned deny list first, and the spawn hands the child that list, as every process
+that opens encoders must read it (`cells_to_prove`,
+`agents/roomlerd/src/encode/gpu_cross.rs:340`). What the session
+shows is in [remote-control.md §5.1h](remote-control.md#the-cross-adapter-proof-fr-135-r17).
+
+**The planted fault and the diagnostic.** `roomlerd gpu-cross-smoke` runs the parent's real
+path by hand (`smoke`, `agents/roomlerd/src/encode/caps/cross.rs:221`): the same spawn,
+bounds, job tie and fold, and it prints the key, the child's lines, the fold and the file it
+would write.
+
+| Flag | Default | What |
+|---|---|---|
+| `--source` | `duplicate` | `stand-in` proves on a texture of the child's own, shared as the duplication's is: the pipeline, never a verdict (a stand-in's file reads as none) |
+| `--fault <step>` | none | the child aborts as it starts that step: `0xC0000409` on Windows, a fault by `is_fault`'s list. The child's inputs travel as ONE variable, `ROOMLERD_CAPS_CROSS_INPUT` (JSON: the cells, the source, the fault), which the parent builds from the cells and these flags, and the child reads once. Every spawn removes the one it inherits, and the daemon's trigger builds it with no fault and no source, so a service whose environment carries one plants nothing |
+| `--cells` | `av1_nvenc,h264_nvenc,hevc_nvenc` | the NVENC cells to carry the frame to, or `none`. The child reads `zero_copy` from its environment alone here, not from the device's config (below), so without `ROOMLERD_ZERO_COPY=1` in the diagnostic's environment each cell opens on CPU frames and is refused (`it opened on CPU frames (default_off)`), a cell a session never carries to (above); with it, the run proves the form |
+| `--write <path>` | nothing written | where to write the verdict file; never the daemon's own directory, which only a session writes: the folder of its `gpu-cross.json`, or the service's data root, `roomler` below the machine's `ProgramData` as `appdirs` names it, never a variable. On Windows, with FR-145's switch on (it is on unless `ROOMLERD_MACHINE_TREE_HELD`, or `ROOMLER_NODE_MACHINE_TREE_HELD` where the first is not set, holds `0`, `false`, `no` or `off`, in any case: [the kill switch](fr/FR-145-machine-tree-by-handle.md#the-kill-switch)), a path under `ProgramData` is refused too: a file there is written only through a hold of the process, and the diagnostic takes none |
+
+**`zero_copy` when the diagnostic runs by hand.** Set `ROOMLERD_ZERO_COPY=1` in the
+diagnostic's own environment to prove a `cross_adapter` form, even on a device whose config
+turns `zero_copy` on. The diagnostic loads no config (its dispatch,
+`agents/roomlerd/src/app.rs:2158-2168`), unlike `encoder-smoke`, `capture-smoke` and
+`input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
+`agents/roomlerd/src/app.rs:7561`). A child gets the config's switches only from the fallbacks
+its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
+this child gets none and reads only the environment it inherits from the diagnostic. Without the
+variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
+`agents/roomlerd/src/capture/mod.rs:200-207`; `DEFAULT_CELLS` is empty, `:158`), so every
+`cross_adapter` form is refused as `default_off`, while `copy_readback` still proves.
+
+The service's own runs are not affected. Its SYSTEM worker starts as `run`
+(`agents/roomlerd/src/win_service/mod.rs:664-670`), which registers its config's fallbacks at
+start (`agents/roomlerd/src/app.rs:4336-4344`), and the session-start trigger spawns its child
+through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
+variable still winning (`agents/roomlerd/src/encode/caps.rs:1498`). Read on neo16 on 0.4.244:
+without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
+proved `copy_readback`; with it, every form proved, as the service's own run had (#4812).
+
+### The device is online while its first probe runs (#3439)
+
+Until #3439, `signaling::run` awaited the whole first probe before its connect loop (#2551 put
+it there, with the pump gated off), so the control WS opened only after the first answer. On
+#3439's loaded guest, a 4-vCPU Windows 11 VM with 8 High-priority spinners for 150 s, a start
+that missed the cache stayed offline until the load ended: the WS opened 11 ms after
+`caps probe: child reported`, 101–139 s in. Every start that misses the cache pays it, the first
+start of every new build included, which is the start an update ends with.
+
+Now the probe has a thread of its own ([`start_probing`](../agents/roomlerd/src/encode/caps.rs#L2550)),
+and the start waits [`FIRST_ANSWER_WAIT`](../agents/roomlerd/src/encode/caps.rs#L249), 10 s, for its
+first answer. Every healthy host the field has read probed in 0.05–6.8 s (the `probe_ms` reads in
+this file), so its hello still carries the whole answer. Past the wait, the loop connects with the
+interim answer:
+
+```mermaid
+sequenceDiagram
+    participant R as signaling::run
+    participant P as roomlerd-caps-probe thread
+    participant C as probe children
+    participant S as server
+    participant V as viewer
+    R->>P: start_probing
+    P->>C: base, then 444 and gpu, bounds as below
+    Note over R: waits 10 s at most, the pump gated off
+    R->>S: hello with the interim answer, encoder-cells says probing
+    Note over S: the row is online: exec, SSH, tunnels and the overlay work
+    V->>S: rc:session.request
+    S->>R: rc:request
+    Note over R: held in its connection: no answer yet
+    C-->>P: the first answer
+    P->>R: the generation moves, and news wakes every connection
+    R->>S: heartbeat at once, with the answer
+    R->>S: the held request, handled with what is left of its window
+```
+
+| | Before the first answer | Once it lands |
+|---|---|---|
+| The device's row | online, with the interim answer: the cells that need no driver and no encoder open (OpenH264's), no DataChannel transport, `unavailable["encoder-cells"]` code `probing` | the answer, at once rather than within a beat |
+| `rc:request` | held in its connection ([`held_requests`](../agents/roomlerd/src/held_requests.rs)) | handled, its consent windows less the wait, rounded up to whole seconds |
+| A held request whose window runs out | dropped unanswered, and the hub's own consent timer ends it (`ConsentTimeout`) | — |
+| `rc:terminate` for a held request | drops it | — |
+| A connection that drops | its held requests go with it, and the hub pushes a pending request again to the next one | — |
+| exec, SSH, tunnels, the overlay | work: the hello carries every verb | work |
+| The companion's encoding card (LocalAPI `EncoderCaps`; on a Linux system install over the person socket, since #3831) | `not_probed` | the cells |
+
+Why a request waits rather than being served from the interim answer: no driver code runs in the
+daemon until a child has opened that cell, and a session opens Media Foundation in the daemon
+whatever the caps say (`open_default`). Served early, a host whose driver faults there would crash
+on every start with a viewer that reconnects by itself, before its probe could finish: #2551's
+crash loop in a new place. Why not refused: on a host that is only slow, the answer lands inside
+the window, and the session starts a few seconds late.
+
+⚠️ **Nothing the signalling loop reads of the caps may wait for the probe.** It reads
+[`answer_now`](../agents/roomlerd/src/encode/caps.rs#L235), the answer in force or the
+interim one, at the hello, the heartbeat, a request and an offer. A `detect()` there blocks a runtime
+thread on the probe's lock while it runs, and a select loop blocked inside an arm is a pump stall
+that the watchdog ends at 90 s.
+
+⚠️ **The first answer moves the generation too**, once it is stored
+([`detect`](../agents/roomlerd/src/encode/caps.rs#L2535)), and a watch on it
+([`news`](../agents/roomlerd/src/encode/caps.rs#L222)) wakes every connection, whose heartbeat
+then re-announces. Before, only a later try's answer moved it, so a row that said hello with the
+interim answer would have kept it.
+
+**A starved child is not reported as a driver hang.** At a child's bound the parent reads the
+host's idle CPU since the spawn and the child's own CPU time
+([`host_cpu`](../agents/roomlerd/src/encode/host_cpu.rs): `GetSystemTimes` and `GetProcessTimes`
+on Windows, `/proc/stat` and `/proc/<pid>/stat` on Linux), and the host's again over the kill
+wait. With under 5 % idle, and a child that had under a tenth of its bound in CPU, the log says the
+child was most likely starved, with the numbers (`host_idle`, `host_idle_while_dying`,
+`child_cpu_ms`). Otherwise it keeps the driver's wording, with the numbers. On #3439's guest every
+killed child did die, 9–26 s after its kill, with the load still on: a process that is not
+scheduled cannot finish dying either. Nothing the probe decides changes: the bounds, the Media
+Foundation deny and the retry stay as they are. A spawn that took over a second says so
+(`spawn_ms`), so a field read can tell process creation itself from what came before it.
+
 ### A dead child costs the cell it died in
 
 `base` is still one process, and three vendor faults have now landed in it: Intel's
@@ -372,7 +883,7 @@ last one cost a Radeon laptop its RTX 5090's three NVENC cells and all four
 DataChannel transports for 4 h 22 min, and the viewer looked healthy throughout.
 So `base` announces every open (`ROOMLER_CAPS_PROGRESS:<name>:<chroma>`, and
 `ROOMLER_CAPS_PROGRESS:-` once it has ended, its teardown included), and the
-parent runs it again ([`run_base`](../agents/roomlerd/src/encode/caps.rs#L769)).
+parent runs it again ([`run_base`](../agents/roomlerd/src/encode/caps.rs#L954)).
 
 ```mermaid
 sequenceDiagram
@@ -406,7 +917,7 @@ instead of falling to the RTP track, and answers like any host with no hardware
 encoder. It is a child and not an open in the daemon because this is a host whose probes
 have been dying. Only if that child dies as well is the answer the driver-free caps.
 
-A **fault's status** ([`is_fault`](../agents/roomlerd/src/encode/caps.rs#L391)) is
+A **fault's status** ([`is_fault`](../agents/roomlerd/src/encode/caps.rs#L576)) is
 what a driver leaves when it faults, and not what someone else leaves when they end
 the process. On Windows that is a short list of exception codes a thread raises on
 itself: access violation, illegal instruction, the arithmetic traps, stack overflow,
@@ -454,10 +965,12 @@ bounded at 70 s: the 60 s timeout, then 10 s for the kill to land and its stdout
 (`KILL_WAIT`). The worst case is therefore 90 s plus one child, 160 s against 60 s before;
 with the 4:4:4 and GPU children, 300 s against 180 s. Giving up adds the software child and
 takes those two away, so that path tops out at 230 s. It needs a host whose children each
-take a minute. The probe runs before the worker connects (#2551), with the watchdog's pump
-gated off, so this is time the device is offline, and only on a cache miss. Nothing reads
-that time as a hang: the pump is gated off, a service manager watches for an exit and not
-for a hello, and the crash-loop detector counts unclean exits. Measured on the dev box
+take a minute. The start waits for the probe 10 s at most, with the watchdog's pump gated
+off ([above](#the-device-is-online-while-its-first-probe-runs-3439)), so past that this is time
+the device is online without its hardware and a session waits, and only on a cache miss.
+Nothing reads that time as a hang: the pump is gated off for the wait, the probe runs on its
+own thread, a service manager watches for an exit and not for a hello, and the crash-loop
+detector counts unclean exits. Measured on the dev box
 with AMD's real fault (a debug build, run by hand from Git Bash): two deaths and a report
 in 7.2–7.8 s, against 3.4–3.8 s for the same probe with the cell denied from the start. A
 hung child (suspended, standing in for a driver) cost 63 s, and two of them, which is
@@ -472,7 +985,7 @@ acts on the host. A child stuck in a kernel call does not die until that call re
 a GPU driver hung in a kernel wait is the way to get there. Its stdout stays open while it
 or anything it started holds the write end, and that can outlive a child that exited
 cleanly, which `TIMEOUT` never bounded. So
-[`wait_for_child`](../agents/roomlerd/src/encode/caps.rs#L1670) waits for neither past the
+[`wait_for_child`](../agents/roomlerd/src/encode/caps.rs#L1944) waits for neither past the
 bound above and keeps what arrived by then, and the log says at WARN when it stopped reading
 before the pipe ended (`Run::cut_off`). The child stays behind, on a thread that reaps it if
 the call ever returns, and the log says so at ERROR. At most 4 can stay behind per start
@@ -489,12 +1002,12 @@ something holds its pipe is a unit test with a real process on each OS.
   point.
 - **A child that would not die**, in any phase, a `base` child that reported first included
   (#3280), also takes `h264_mf`, `hevc_mf` and `av1_mf` with it
-  ([`media_foundation_denies`](../agents/roomlerd/src/encode/caps.rs#L480)). `encode::open_default` runs Media
+  ([`media_foundation_denies`](../agents/roomlerd/src/encode/caps.rs#L665)). `encode::open_default` runs Media
   Foundation's cascade in the daemon whatever the caps say, on a wait with no bound, so a
   session on that host would run the same vendor's code in-process. With `h264` chosen it
   takes OpenH264 instead. With `av1` chosen it gets no video until #3279 lands: `av1_mf` is
   denied, an FFmpeg AV1 cell that opened still puts `av1` in `codecs`,
-  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L4782) puts it first, and
+  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5205) puts it first, and
   `MfEncoder::new_av1` refuses. A report that came before the stuck child stops offering those
   cells, so the hello does not promise what a session is refused. Only a kill that landed
   within its bound keeps Media Foundation: a later kill on a thrashing host reads as "would
@@ -503,7 +1016,7 @@ something holds its pipe is a unit test with a real process on each OS.
   the last minute, and the answer in force stops offering them then.
 - **A `444` or `gpu` child** costs those forms and names no cell. Only a fault's death counts
   as an answer about the host, and stays cached as it always was
-  ([`PhaseGaps::note`](../agents/roomlerd/src/encode/caps.rs#L974)). Anything else keeps the answer out of the cache
+  ([`PhaseGaps::note`](../agents/roomlerd/src/encode/caps.rs#L1159)). Anything else keeps the answer out of the cache
   (`why_not_cached`), so the next start asks again: a hang, an answer lost to the bound, an OOM
   kill, an EDR's terminate, a child that could not start. An answer it printed stands however
   it ended afterwards, as `base`'s does. A host where the form really hangs pays that child's
@@ -515,15 +1028,18 @@ something holds its pipe is a unit test with a real process on each OS.
 
 ### A host that ran out of time gets another try
 
-The first probe blocks the device, so its bounds cannot grow: a higher bound is a longer
-offline start for a host with a real hang. A host that is merely slow can still hit them (one
+The first probe holds every session until it answers
+([#3439](#the-device-is-online-while-its-first-probe-runs-3439)), so its bounds cannot grow: a
+higher bound is a longer wait for a session on a host with a real hang. A host that is merely
+slow can still hit them (one
 thrashing at boot, an EDR scanning a driver DLL on its first load), and it then loses what that
 child would have said until the next start, which on a server can be months away. So a first
 answer that ran short of time arms one thread that tries again by itself, with more time and
 no restart, never blocking the start or a live session
-([`arm_retry`](../agents/roomlerd/src/encode/caps.rs#L3395), #3280). A cache hit or a complete answer arms nothing, so a
-healthy host runs none of this. `signaling::run` is what arms it, once per process however
-many organizations it serves, and `roomlerd caps` never does.
+([`arm_retry`](../agents/roomlerd/src/encode/caps.rs#L3783), #3280). A cache hit or a complete answer arms nothing, so a
+healthy host runs none of this. The first probe's own thread arms it once the first answer
+exists (`start_probing`, #3439), once per process however many organizations it serves, and
+`roomlerd caps` never does.
 
 ```mermaid
 sequenceDiagram
@@ -532,8 +1048,9 @@ sequenceDiagram
     participant C as probe child
     participant S as server
     W->>C: first probe, base, 60 s
+    W->>S: hello at 10 s, the interim answer, encoder-cells says probing
     C--xW: hung with no cell to blame, twice
-    W->>S: hello, no hardware, encoder-cells says probe-short
+    W->>S: heartbeat at once, no hardware, encoder-cells says probe-short
     W->>T: arm_retry
     Note over T: a minute with nothing live
     T->>C: try 1, base, 2 min
@@ -543,7 +1060,7 @@ sequenceDiagram
     W->>S: next heartbeat carries the new caps, same connection
 ```
 
-**What counts as out of time** ([`Shortfall`](../agents/roomlerd/src/encode/caps.rs#L929)):
+**What counts as out of time** ([`Shortfall`](../agents/roomlerd/src/encode/caps.rs#L1114)):
 
 | How the probe ended | Reads as | A try? |
 |---|---|---|
@@ -558,20 +1075,20 @@ sequenceDiagram
 | A `444` or `gpu` child hung or was cut off | out of time: short by those forms | **yes** |
 | A child that would not die | out of time: short by the Media Foundation cells, whatever else it left | **yes** |
 
-**The table** ([`LADDER`](../agents/roomlerd/src/encode/caps.rs#L2946)). Each try is a whole probe, `base` and then `444`
+**The table** ([`LADDER`](../agents/roomlerd/src/encode/caps.rs#L3334)). Each try is a whole probe, `base` and then `444`
 and `gpu`, because its answer has to stand alone. A later try has an answer in force to fall
 back on, so it runs no software child.
 
 | Try | Waits after the last one ended | Child bound | Read and kill wait | `base` budget |
 |---|---|---|---|---|
-| first probe | at start, blocking | 60 s | 10 s | 90 s |
+| first probe | at start: the start waits 10 s for it, a session all of it | 60 s | 10 s | 90 s |
 | 1 | 1 min | 2 min | 20 s | 3 min |
 | 2 | 10 min | 4 min | 40 s | 6 min |
 | 3 | 1 h | 8 min | 80 s | 12 min |
 | 4 | 6 h | 8 min | 80 s | 12 min |
 | 5 | 24 h | 8 min | 80 s | 12 min |
 
-**What stops it** ([`weigh`](../agents/roomlerd/src/encode/caps.rs#L3059), [`climb`](../agents/roomlerd/src/encode/caps.rs#L3097)): an answer with no
+**What stops it** ([`weigh`](../agents/roomlerd/src/encode/caps.rs#L3447), [`climb`](../agents/roomlerd/src/encode/caps.rs#L3485)): an answer with no
 shortfall, which is the normal end; a try that ends short for a reason other than time; the
 same named cell running out of time again, which is the signature of a real hang, and another
 try could hold the GPU for minutes on a host someone may be using; the end of the table; the
@@ -585,16 +1102,16 @@ cut off, twice, which is denied as a death and not for want of time.
 
 **Never stacked, and a learned deny holds.** A child that would not die is counted until the
 call it is stuck in returns, and no try starts while one is, so the table's clock stops
-([`quiet`](../agents/roomlerd/src/encode/caps.rs#L2988)). One that never comes back means no more tries, which is right:
+([`quiet`](../agents/roomlerd/src/encode/caps.rs#L3376)). One that never comes back means no more tries, which is right:
 the driver has not recovered. A try whose own child would not die starts no more children, because
 they could only pile onto the same driver; a first probe has no answer to fall back on, so it goes
 on. Each try hands its children their own list
-([`list_for_a_try`](../agents/roomlerd/src/encode/caps.rs#L2995)): everything learned except what is there only for want of
+([`list_for_a_try`](../agents/roomlerd/src/encode/caps.rs#L3383)): everything learned except what is there only for want of
 time. A fault's deny and a double kill's stay on it. It goes to the child directly, so the
 daemon's list never relaxes while a cell is being tested, and a session keeps honouring the list
 in force. A fault a try confirms joins the daemon's list before that try's next child starts,
 whatever becomes of its answer. The answer in force stops offering that form at the same moment and
-says why, and every row hears of it within a beat ([`withdraw_refused`](../agents/roomlerd/src/encode/caps.rs#L3233)), because a session asking in
+says why, and every row hears of it within a beat ([`withdraw_refused`](../agents/roomlerd/src/encode/caps.rs#L3621)), because a session asking in
 the rest of the probe would otherwise pick a codec its open is refused, and an RTP track binds to
 its codec first. The form a cell opens first takes the cell with it, as the next answer would:
 4:2:0 for an FFmpeg cell, whose 4:4:4 is the `444` child's question, and 4:4:4 for libvpx, whose
@@ -617,7 +1134,7 @@ nothing has produced a stuck child in the field.
   a minute of a session asking, and the clock stops for that too.
   Whatever held it back, a try then owes a minute with nothing going on (`after_a_look`), however
   long ago that session asked: it may only just have ended, and its viewer may be reloading the page.
-- **A session stops a try.** [`session_asked`](../agents/roomlerd/src/encode/caps.rs#L2971) runs when `rc:session.request`
+- **A session stops a try.** [`session_asked`](../agents/roomlerd/src/encode/caps.rs#L3359) runs when `rc:session.request`
   arrives, before the consent prompt and ahead of the delegation to a Mac's GUI worker, which is
   earlier than the registry can say: a session enters that only after its peer is built and its
   pump has started. It runs again at the session's offer, because a consent wait can outlast the
@@ -628,15 +1145,16 @@ nothing has produced a stuck child in the field.
   rebuild its encoder under another.
 - **A stuck child does not take Media Foundation from under one.** A first probe's child that would
   not die costs those cells at once, with nothing live to touch. A try's waits until no session is
-  live and none has asked in the last minute ([`hold_media_foundation_back`](../agents/roomlerd/src/encode/caps.rs#L3275)): a live session's encoder
+  live and none has asked in the last minute ([`hold_media_foundation_back`](../agents/roomlerd/src/encode/caps.rs#L3663)): a live session's encoder
   may rebuild at the next change of size, one that just asked may have picked such a cell and be
   about to open it, and a refusal there is no video, where the open has so far been fine beside that
   child. It is a level, so a child that came back first costs nothing. When the cells go, the answer
   in force stops offering them, as for a fault. A session starting beside a live one, or within that
   minute, can still open them.
-- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L4803)). A session picks its codec and transport
+- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5226)). A session picks its codec and transport
   at its request, before consent, and a person can take longer than that minute (`prompt_then_email`
-  waits minutes). So its offer reads both against `detect()`: what has gone is picked again by the
+  waits minutes). So its offer reads both against the answer in force (`answer_now`, which never
+  waits for a probe, #3439): what has gone is picked again by the
   request's own rules, and a pick still offered stays, even beside a better one that has appeared
   since. On the RTP track "still offered" means its opener can open it, and a session that just lost
   its DataChannel picks again (`session_codec`, below). A track bound to a codec its open is refused carries no video, and a DataChannel pump with no
@@ -656,7 +1174,7 @@ try when it asks, and a try can start a minute later while it is live. That need
 probe ran out of a minute, on a probe that takes about 120 ms there. The GUI worker climbs too, on
 its own answer and for its own sessions; that answer is not on the wire.
 
-**What adopting changes** ([`adopt`](../agents/roomlerd/src/encode/caps.rs#L3350)). An answer is adopted when it keeps every
+**What adopting changes** ([`adopt`](../agents/roomlerd/src/encode/caps.rs#L3738)). An answer is adopted when it keeps every
 form in force, with hardware still hardware, and has no shortfall or has more forms. So a try
 cannot take a form from a host: what a fault costs has already left the answer in force. A try that
 loses to the answer in force is dropped. It moves the fields a cache hit takes
@@ -667,12 +1185,25 @@ wins. The config-derived words stay as they are. The GPU-input lists are an `RwL
 `OnceLock` for this: a first answer installs even an empty list, so a later one could never have got
 in.
 
-**How it reaches the server and the viewer.** The heartbeat re-announces when something changed
-(FR-43 P2c), and the server replaces the row's blob. A generation counter joins that comparison, per
-connection, so every organization's row gets it within a beat, with no wire change. A reconnect's
-hello reads the answer in force. A viewer sees the new matrix at its next page load or 5-minute
-status read. A session starting from an older page still gets the new answer for its codec pick,
-because the agent picks from `detect()`, and a live session is not renegotiated.
+**How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
+(#3992). One function reads every word a connection announces, the answer's generation first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9084)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9151)). The hello carries the first
+snapshot, and that is what the connection has announced until a beat reads one that differs
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9238)) and re-announces (FR-43 P2c);
+the server replaces the row's blob. Only the hello makes that first value, so the comparison
+starts from nothing else. The generation is part of that comparison, per connection, with no
+wire change, and since #3439 a watch on it wakes every connection, so every organization's row
+gets it at once rather than within a beat. A supervised Mac's screen worker wakes the connections
+that hold its delegation host the same way: its caps, the person's floor or its leaving, once
+stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
+The hello subscribes to it before it reads its words
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9215)), so a word said in between
+is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
+nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
+viewer sees the new matrix at its next page load or 5-minute status read. A session
+starting from an older page still gets the new answer for its codec pick, because the agent picks
+from the answer in force, and a live session is not renegotiated.
 
 **The cache's rules do not change.** A try's answer goes through `why_not_cached` like a first
 probe's, with the key read when the try started, so a short answer is never frozen, and a complete
@@ -696,7 +1227,8 @@ denied. `roomlerd caps` prints `learned_deny:`. The hello carries it in
 `scripts/fr97-caps-census.sh` counts it. With no cell to name and an answer short of time, the
 same key says code `probe-short`, so a host with no hardware says why instead of looking like it
 has none. The word goes when a later try answers, and once the table is done with no answer it says
-that the next start is what is left. No viewer asks for that key, so the person at the viewer is
+that the next start is what is left. A row that came online before its first answer says code
+`probing` (#3439) until that answer replaces it. No viewer asks for that key, so the person at the viewer is
 still told nothing.
 
 ## Selection at session time
@@ -737,6 +1269,16 @@ Key properties:
   (`encode::open`). An MF cascade that ends with nothing goes to OpenH264, not to
   the codec table, so a hardware cell the probe found through FFmpeg does not
   serve this track. FFmpeg's H.264 serves the data channel.
+- **`encoder-smoke` asserts what was asked; a session settles for what opens**
+  (#3652). A session's track takes whatever its cascade ends on: OpenH264 under
+  `hardware` off Windows, the software MFT on a Windows host with no GPU. The
+  smoke maps its flags to one cell and passes only when what opened is what was
+  asked, by the L1 bench's verdict
+  ([testing.md](testing.md#the-plain-smoke-and-the-sweep-judge-by-the-same-verdict)).
+  `--encoder hardware` passes only on a hardware encoder; where the track has
+  no Media Foundation and FFmpeg is on, it opens the data channel's H.264
+  cascade, the hardware H.264 a session gets there. `--name h264_mf` asserts
+  Media Foundation on either MFT, as the release lane's Windows smoke does.
 - **Probe, don't trust**: every candidate encoder must actually open (and, for
   the MF path, encode a frame) before it is selected — the same trial the
   startup probe runs at 480×270, so the browser is never offered a codec the
@@ -837,7 +1379,7 @@ auto-downscale has run. A 5120×1440 screen codes at 3840×1080 at most.
 | Hardware | Behaviour |
 |---|---|
 | NVIDIA RTX 5090 (Blackwell) | `ActivateObject` returns `0x8000FFFF` for the MF H.264/HEVC/AV1 MFTs — FFmpeg NVENC works, MF does not; the cascade lands there. AV1 has no MF alternative and is filtered from caps by the probe |
-| Intel Iris Xe | MF HW MFT is async-only; the async-unlock path handles it. FFmpeg QSV (`hevc_qsv`, `vp9_qsv`, `av1_qsv`, `h264_qsv`) proven in the field; the **packed 4:4:4 (VUYX) open kills the media runtime** (`0xc0000005`, 0.4.84) — `hevc_qsv:yuv444` and `vp9_qsv:yuv444` stay denied until a driver survives it |
+| Intel Iris Xe | MF HW MFT is async-only and stays async after the unlock, so the MF cascade skips it (no async pipeline is built) and falls through to Microsoft's software MFT; under Auto, OpenH264 replaces that (#3257). FFmpeg QSV (`hevc_qsv`, `vp9_qsv`, `av1_qsv`, `h264_qsv`) proven in the field; the **packed 4:4:4 (VUYX) open kills the media runtime** (`0xc0000005`, 0.4.84) — `hevc_qsv:yuv444` and `vp9_qsv:yuv444` stay denied until a driver survives it |
 | AMD Raphael iGPU (VCN 3.1, `radeonsi`) | H.264 + HEVC encode through VAAPI, 4:2:0; **no VP9 or AV1 encode** — `No usable encoding entrypoint found for profile …` is the driver saying so, and the cascade falls through; the unfed-encoder flush above was found here |
 | NVIDIA idle P-states | First seconds of a session encode at ~20 ms/frame until clocks ramp — `gpu_clock.rs` pins graphics clocks via NVML for exactly the session's lifetime. ⚠️ **Above 60 fps an encoder-only load still lets the driver drop to P5, and the memory clock with it** (neo16, RTX 5090 laptop: 810 of 14 001 MHz, NVENC 4.5 → 8.5 ms a frame). FR-119 P2b-16 locks the memory clock too, and engages by itself for an NVENC session above 60 (the default; `ROOMLERD_GPU_CLOCK_PIN=0` turns it off). An SCM worker runs as the person, so it leases the pin from the SYSTEM host (`win_service::gpu_pin_relay`) |
 | NVIDIA GPUs with several NVENC engines | One engine encodes a frame whole: at 2560×1600 4:4:4 HEVC that is 7–8 ms on an RTX 5090 laptop GPU, too slow for a 120 fps period with the conversion in front of it. Above 60 fps, `hevc_nvenc` and `av1_nvenc` open with `split_encode_mode=forced`, which splits each picture into horizontal strips, one per engine, encoded as slices of one picture (FR-119 P2b-10, `throughput_options`). Measured there: 7.05 ms whole, 4.47 ms in the driver's two strips, 3.45 ms in three, at the same size and PSNR. It is a tier of its own above the low-latency one, so a driver that refuses it keeps `delay=0`. `h264_nvenc` has no such mode. Knob `nvenc_split` (`auto` · `off` · 2–4); an explicit count applies only on a GPU with that many engines, and encodes the frame whole otherwise |
@@ -872,11 +1414,12 @@ own, and only a restart freed them.
 
 `rc:session.stats` carries neither the transport nor the encoder, so how far the RTP path reaches,
 and how it behaves, can only be read from `agent_logs`. `scripts/rtp-reach-read.cjs` does that, bounded
-by construction, with no exec on any host:
+by construction, with no exec on any host. Its client runs outside the database's container, so
+its memory never counts against mongod's limit
+([production-mongo-reads.md](production-mongo-reads.md)):
 
 ```bash
-roomler ssh mars -- 'kubectl -n roomler-ai exec -i mongodb-0 -- mongosh --nodb --quiet' \
-  < scripts/rtp-reach-read.cjs | grep -o 'OUT .*'
+scripts/prod-mongo-read.sh --mars --yes scripts/rtp-reach-read.cjs | grep -o 'OUT .*'
 ```
 
 ```mermaid
@@ -1061,7 +1604,9 @@ the denylist, and the raw dump of a healthy build decodes as-is.
 The input path is a third dimension of a cell, beside codec × backend and
 chroma: an encoder takes its frames from CPU memory, as every cell did until
 FR-118, or as textures on the capture's own GPU. The GPU form is **off by
-default** (`zero_copy`), and three families take it so far, all at 4:2:0:
+default** (`zero_copy`; unset reads a built-in default list of cells, which
+ships empty: [the default list](#the-default-list-fr-132-p2)), and three
+families take it so far, all at 4:2:0:
 
 - **QSV** (`hevc_qsv`, `av1_qsv`, `h264_qsv`) on the SystemContext DXGI arm, which is the arm every QSV host in
   the fleet captures through.
@@ -1098,7 +1643,7 @@ flowchart LR
 
 | Piece | What it is | Where |
 |---|---|---|
-| the switch | `zero_copy` (`ROOMLERD_ZERO_COPY`), default off; a restart applies it. On a supervised Mac the root's value is handed to the GUI worker, which captures and encodes | `capture::zero_copy_enabled` |
+| the switch | `zero_copy` (`ROOMLERD_ZERO_COPY`), read three ways since FR-132 P2: `on` = every proven cell, `off` = none, unset = the cells on the built-in default list, which ships empty ([below](#the-default-list-fr-132-p2)); a restart applies it. On a supervised Mac the root's value is handed to the GUI worker, which captures and encodes | `capture::zero_copy`, `capture::zero_copy_admits` (an encoder's open), `capture::zero_copy_capture` (a capture's open) |
 | the denylist | `zero_copy_deny`, entries `name:gpu` (`none` = empty), read by the probe and at every encoder open; handed to a supervised Mac's GUI worker as the switch is. Pushable through remote config with `MANAGE_AGENTS` alone, the fleet's kill switch for a GPU-input cell ([FR-132](fr/FR-132-zero-copy-by-default.md) P1, [`remote-config.md`](remote-config.md) §6); the switch itself is not pushable | `encode::ffmpeg::gpu_hint::denied` |
 | the GPU frame | `FrameData::Gpu`: a BGRA texture on the capture's device. On macOS, `FrameData::IoSurface`: the display stream's surface, its use count held until the last clone goes. A consumer that needs bytes reads either back, once | `agents/roomlerd/src/capture/gpu_frame.rs`, `agents/roomlerd/src/capture/iosurface_frame.rs` |
 | the capture's adapter | the DXGI arm: the primary output's. WGC: the adapter of the first proven GPU-input cell's vendor, in the order every cascade opens backends (NVENC, QSV, AMF); with none proven, the default adapter. macOS: none, an IOSurface is not bound to a device | `capture::gpu_frame::capture_adapter` |
@@ -1110,11 +1655,12 @@ The session reports which form it opened and why, on the heartbeat as
 
 | `input_reason` | Meaning |
 |---|---|
-| `switch_off` | `zero_copy` is off |
+| `switch_off` | `zero_copy` is off: set, to anything but `on` |
+| `default_off` | `zero_copy` is unset and this cell is not on the built-in default list (FR-132 P2): not on by default yet, which `switch_off` never means. An unset host read `switch_off` before the release that carries P2 |
 | `cpu_frames` | the capture delivered frames in memory: another arm, an FP16 desktop, a rotated output, a fallback. Never on a Mac: VideoToolbox's GPU form takes a frame in memory too, with one copy |
 | `no_gpu_cell` | this encoder or chroma takes no GPU frames yet |
 | `denied` | `zero_copy_deny` names it |
-| `unproven` | the probe's `gpu` child did not prove this form on this host |
+| `unproven` | the probe's `gpu` child did not prove this form on this host. On a device the SYSTEM arm's route across adapters lands its frames on (FR-135 R17), also when the `gpu-cross` child did not prove this cell's `cross_adapter` under the key that device carries: the warn line's `detail` reads `cross_adapter:<why>`, and the encoder reads that device's frames back for its life ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)) |
 | `adapter_mismatch` | the capture's device is on an adapter this backend cannot encode from: no QSV behind it, or not NVIDIA's for NVENC |
 | `open_failed` | the GPU form failed to open, and the CPU form took over |
 
@@ -1179,6 +1725,12 @@ The session reports which form it opened and why, on the heartbeat as
   for 0.3–0.6 ms at the median, with no frame lost and no CPU spent. So that is
   the adapter P3 uses, and NVENC takes the frame on its own GPU
   ([FR-118 §5.6](fr/FR-118-gpu-resident-frames.md#56-p3--the-wgc-arm-hands-nvenc-its-frames-as-built-2026-10-28)).
+- **The SYSTEM arm across adapters** (FR-135 R17). A SYSTEM worker captures by
+  DXGI duplication, whose frames are on the panel's adapter, and runs no WGC. On a
+  host whose panel adapter has no GPU-input cell beside a proven NVENC cell,
+  `cross_adapter` lands each frame on NVENC's device through both adapters' D3D12
+  COPY queues, where the `gpu-cross` proof passed
+  ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 - **One vendor per capture.** WGC's adapter is chosen once, from the proven
   forms, because a capture opens before the session's encoder exists. On a host
   with both NVENC and QSV, a codec NVENC lacks opens on QSV on the other adapter
@@ -1202,6 +1754,66 @@ The session reports which form it opened and why, on the heartbeat as
   stay on CPU frames until one needs them — and VAAPI (Linux), deferred with its
   measurement: its conversion and upload are 1.2 ms of a 4.1 ms encode stage, on
   the one 1600×900 virtual desktop that runs it (FR-118 open decision 6).
+
+### The default list (FR-132 P2)
+
+`zero_copy` reads three ways, as its config key already did (`kind: "tribool"`),
+so that a cell can be on by default without a host setting anything
+([FR-132 §3c](fr/FR-132-zero-copy-by-default.md#3c-a-default-per-cell-p2)):
+
+| `zero_copy` | A GPU-input open (the probe's candidates, a session's encoder) | A capture, at its open | A CPU-frame session reports |
+|---|---|---|---|
+| `on` (`1`, `true`, `yes`, `on`) | every cell the probe proved, as FR-118 built it | GPU frames | the gate that refused it |
+| unset (absent, or blank) | only a cell on the built-in default list | GPU frames only when a proven cell of the backend its frames go to is listed | `default_off` for an unlisted cell |
+| `off` (any other value) | none | CPU frames | `switch_off` |
+
+```mermaid
+flowchart TD
+  A["a GPU-input open:<br/>the probe's candidates, a session's encoder"] --> B{zero_copy}
+  B -->|off| C[CPU frames: switch_off]
+  B -->|unset| D{"the cell on<br/>DEFAULT_CELLS?"}
+  D -->|no| F[CPU frames: default_off]
+  D -->|yes| E
+  B -->|on| E{"a GPU frame, a GPU cell,<br/>not in zero_copy_deny, proven,<br/>a pool on its adapter?"}
+  E -->|no| G["CPU frames: cpu_frames, no_gpu_cell, denied,<br/>unproven, adapter_mismatch, open_failed"]
+  E -->|yes| H[GPU frames]
+```
+
+- **The list ships empty** (`capture::DEFAULT_CELLS`), so an unset host takes CPU
+  frames exactly as an `off` host does: the same capture, the same input form,
+  the same cell, the same bytes. Only the reason differs. Tests pin that at both
+  entry points, the probe's candidates (`the_gpu_phase_tries_only_what_a_session_may_open`)
+  and a session's open
+  (`with_the_list_empty_an_unset_switch_opens_as_off_and_reads_default_off`), and
+  for the capture (`unset_the_capture_delivers_gpu_frames_only_for_a_listed_cell`).
+  Their twins with cells on a test's own list are AC4's other cells:
+  `unset_the_gpu_phase_tries_the_listed_cells_and_no_other` and
+  `with_a_list_an_unset_switch_opens_a_listed_cell_as_on_does`.
+- **A listed cell is held to everything a cell turned on by hand is held to.**
+  The probe's `gpu` child proves it first, `zero_copy_deny` wins over the list,
+  and the adapter rule applies. The list replaces the switch's gate and nothing
+  after it.
+- **The capture decides at its open, before the session's cell is known.** With
+  the switch unset it delivers GPU frames only when a proven GPU-input cell of
+  the backend its frames go to is on the list. On Windows that backend is the
+  first one, in the cascades' order (NVENC, QSV, AMF), with a proven cell: the
+  one WGC opens its device for (`gpu_frame::preferred_cells`), and the DXGI arm
+  reads the same rule. On macOS it is VideoToolbox. An encoder on an unlisted
+  cell then reads such a frame back through `Frame::cpu()`, the bytes the CPU
+  path reads, and reports `default_off`. A listed cell of another backend reads
+  `cpu_frames` while none of that first backend's cells is listed.
+- **A fleet read counts both reasons.** Until the release that carries P2 an
+  unset host read `switch_off`; from it an unset host reads `default_off`, and
+  only a host set to `off` reads `switch_off`. A week that spans that release
+  (FR-132 §3d's canary and fleet weeks, or a read like AC1's) counts `switch_off`
+  and `default_off` together as "the switch kept this session off GPU input".
+- **Each flip is recorded here**, in the release that puts a cell on the list:
+  FR-132 P3–P5, each after a clean canary week of that cell's own. `hevc_qsv`
+  and `h264_qsv` stay off the list until FR-132's decision 9 says otherwise.
+
+| Since | `DEFAULT_CELLS` | Why |
+|---|---|---|
+| FR-132 P2 | empty | the three-valued reading and `default_off` ship first; no cell has had its canary week |
 
 ## Colour: one conversion, and the description that names it (FR-130)
 
@@ -1236,14 +1848,14 @@ colour-manages by primaries and transfer (FR-130 §2.5).
 
 | Family | Where it is written | What the bitstream carries (read on neo16 in P1, and in the field in P3) |
 |---|---|---|
-| FFmpeg, every backend | the codec context's four fields in `build_encoder` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1918`), before the open, for every cell, rebuild, probe, recording and GPU form | NVENC, D3D12 and Vulkan: set S exactly (H.264, HEVC and AV1; NVENC 4:4:4 too). QSV (AV1, H.264) and VideoToolbox (HEVC, H.264): set S, as Chrome's decoder reads it in the field when it is told nothing. `hevc_amf`: S's values, with the matrix under code 5 (BT.470 BG, the same coefficients). `h264_amf`: matrix 2 (unspecified), AMD's runtime's choice. `vp9_qsv`, `vp9_vaapi`: nothing, because FFmpeg 9.0.1 cannot tag VP9 there. VAAPI: not yet read |
+| FFmpeg, every backend | the codec context's four fields in `build_encoder` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1929`), before the open, for every cell, rebuild, probe, recording and GPU form | NVENC, D3D12 and Vulkan: set S exactly (H.264, HEVC and AV1; NVENC 4:4:4 too). QSV (AV1, H.264) and VideoToolbox (HEVC, H.264): set S, as Chrome's decoder reads it in the field when it is told nothing. `hevc_amf`: S's values, with the matrix under code 5 (BT.470 BG, the same coefficients). `h264_amf`: matrix 2 (unspecified), AMD's runtime's choice. `vp9_qsv`, `vp9_vaapi`: nothing, because FFmpeg 9.0.1 cannot tag VP9 there. VAAPI: not yet read |
 | Media Foundation | `MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_NOMINAL_RANGE`, `MF_MT_VIDEO_PRIMARIES` and `MF_MT_TRANSFER_FUNCTION` on both media types (`agents/roomlerd/src/encode/mf/sync_pipeline.rs:619`), and again on the renegotiated output type | Microsoft's H.264 and HEVC encoders ignore the attributes and write no description. NVIDIA's and AMD's MF encoders did not open on neo16, so they are unread |
 | openh264, live | the SPS VUI (`agents/roomlerd/src/encode/openh264_backend.rs:116`) | set S |
-| libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:454`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
+| libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:534`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
 | openh264, recording | its own VUI and the MP4 `colr` box, unchanged since FR-85 | SMPTE 170M at limited range |
 
 A vendor runtime that refuses the description opens the encoder without it rather than failing the open.
-While the switch is on, the hello says `color-described` (`agents/roomlerd/src/encode/caps.rs:3611`).
+While the switch is on, the hello says `color-described` (`agents/roomlerd/src/encode/caps.rs:4001`).
 
 **Which lever reaches which path:**
 
@@ -1283,15 +1895,18 @@ source's CSS values.
 | `caps_cache` | `ROOMLERD_CAPS_CACHE` | on | the probe cache (read and write) |
 | `caps_learn_deny` | `ROOMLERD_CAPS_LEARN_DENY` | on | a dead `base` child costs the cell it died in ([above](#a-dead-child-costs-the-cell-it-died-in)); off = one child, and its death means no hardware. A change is a knob change, so the next start re-probes. Not pushable through remote config |
 | `caps_probe_retry` | `ROOMLERD_CAPS_PROBE_RETRY` | on | a first answer short of time gets more tries by itself, with no restart ([above](#a-host-that-ran-out-of-time-gets-another-try)); off = no try, so it stands until the next start, and the word `probe-short` is not said. That is all it turns off: a stuck child's Media Foundation deny and the `444` and `gpu` answers that stand however their child ended answer to `caps_learn_deny`. Read at the start and again before each try. Not pushable through remote config |
-| `zero_copy` | `ROOMLERD_ZERO_COPY` | off | GPU-resident frames: the SystemContext DXGI arm and the WGC arm keep frames on the GPU, and a proven QSV or NVENC cell takes them (an RTP pump's SystemContext capture stays on the CPU path, because it waits: [remote-control.md §5.1g](remote-control.md#51g-the-capture-waits-3272)); on macOS the display stream's IOSurfaces go to a proven VideoToolbox cell ([above](#gpu-resident-frames-the-input-path-fr-118)). On a supervised Mac the root's value is handed to the GUI worker at spawn (`WORKER_ENV_FORWARD`, from FR-118 P5) |
+| `zero_copy` | `ROOMLERD_ZERO_COPY` | unset: the built-in default list, empty, so off | `on` = every proven cell, `off` = none, unset = the cells on the built-in default list (FR-132 P2, [the default list](#the-default-list-fr-132-p2)). GPU-resident frames: the SystemContext DXGI arm and the WGC arm keep frames on the GPU, and a proven QSV or NVENC cell takes them (an RTP pump's SystemContext capture stays on the CPU path, because it waits: [remote-control.md §5.1g](remote-control.md#51g-the-capture-waits-3272)); on macOS the display stream's IOSurfaces go to a proven VideoToolbox cell ([above](#gpu-resident-frames-the-input-path-fr-118)). On a supervised Mac the root's value is handed to the GUI worker at spawn (`WORKER_ENV_FORWARD`, from FR-118 P5) |
 | `zero_copy_deny` | `ROOMLERD_ZERO_COPY_DENY` | unset | `name:gpu` GPU-input forms never opened, by the probe or a session; `none` = deny nothing. Handed to a supervised Mac's GUI worker as `zero_copy` is. Pushable through remote config (`MANAGE_AGENTS`), `needs_restart`, passed on unread like the other denylists; a blank push clears it (FR-132 P1, [remote-config.md](remote-config.md)). `zero_copy` itself is not pushable |
 | `color_description` | `ROOMLERD_COLOR_DESCRIPTION` | on | every encoder writes the colour description its input was converted with (BT.601 matrix, BT.709 primaries, sRGB transfer, limited range: `encode::color_desc::DESCRIPTION`, [FR-130](fr/FR-130-colours-decode-true.md)), and the hello says `color-described`; `false` writes the undescribed stream of earlier agents. Read at every encoder open, so a restart applies it; the probe and recorder children, a hand-run `roomlerd record`, `encoder-smoke` and the recording editor's `media export` follow it (the export reads the config file only where the person running it can read it), and a supervised Mac's GUI worker gets the root's value (`WORKER_ENV_FORWARD`). Pushable through remote config (`MANAGE_AGENTS`), `needs_restart`: a push of `off` or `on` sets it, and a blank one clears it back to on (FR-130 P1b, [remote-config.md](remote-config.md)). Not every encoder can carry it: `vp9_qsv` and `vp9_vaapi` (FFmpeg writes none), Microsoft's MF encoders (they ignore the attributes), and `h264_amf`'s matrix (AMD's H.264 runtime writes 2) |
+| `qsv_rate_mode` | `ROOMLERD_QSV_RATE_MODE` | `cbr` | FR-148 P2: `qvbr` opens an HEVC or H.264 QSV session encoder off constant bitrate, at QVBR with its target at 0.9 × the cap ([below](#qsv-off-constant-bitrate-fr-148-p2)). A driver that refuses it opens at `cbr`, and the log says so. `vp9_qsv`, `av1_qsv` and recordings stay at `cbr`. Read at every encoder open, so a restart applies a change in the config; the probe child follows it. This device only: not pushable through remote config (FR-132 decision 1) |
 | `vaapi_device` | `ROOMLERD_VAAPI_DEVICE` | unset | pin the render node; unset = `/dev/dri/renderD128`…`135` in order |
 | `d3d12_adapter` | `ROOMLERD_D3D12_ADAPTER` | unset | pin the DXGI adapter index for D3D12 video encode (Windows); unset = adapters `0`…`3` in order |
 | `vulkan_device` | `ROOMLERD_VULKAN_DEVICE` | unset | pin the Vulkan physical device by index or name; unset = the loader's default |
 | `rate_factor_{h264,hevc,vp9}_444` | `ROOMLERD_RATE_FACTOR_<CODEC>_444` | 150 | the 4:4:4 ceiling factor (%), 50–400 |
 | — | `ROOMLERD_HW_AUTO=0` | — | `auto` becomes software-first |
 | — | `ROOMLERD_RTP_CAPTURE_WAIT=0` | — | a kill switch, not a setting: the RTP pump's capture no longer waits or floors an empty, its GDI arm no longer holds to the target, and its open no longer waits for a taken seat ([remote-control.md §5.1g](remote-control.md#51g-the-capture-waits-3272)). Read once per pump, environment only. It cannot bring back the reopen #3272 removed |
+| `rc_media_canary` holding `capture_wait` | — | unset: off | FR-135 R4a, temporary: the two DataChannel pumps wait in the capture as the RTP pump does, and no longer sleep on an empty ([remote-control.md §5.1g](remote-control.md#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)). This device only and live at the next session. A Mac and a session on GPU frames (`zero_copy`) keep their sleeps. A pushed `rc_media_legacy` holding `capture_wait` sends a session back. It goes with [#3275](https://github.com/gjovanov/roomler-ai/issues/3275)'s delete |
+| `rc_media_canary` holding `capture_wait,capture_stage` | — | unset: off | FR-135 R4b, temporary: the FFmpeg DataChannel pump's capture runs on a thread of its own, and the pump encodes the newest frame it hands over ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)). This device only and live at the next session. `capture_stage` without `capture_wait` is refused. A session that keeps its sleeps under `capture_wait` never enters the stage. A pushed `rc_media_legacy` holding either name sends a session back. It goes with [#4769](https://github.com/gjovanov/roomler-ai/issues/4769)'s delete |
 | — | `ROOMLERD_MF_SHUTDOWN=0` | — | a kill switch, not a setting: Media Foundation encoders are released without being ended, which [leaks their threads](#ending-a-media-foundation-encoder) |
 | — | `ROOMLERD_USE_FFMPEG=0` | — | no FFmpeg backends at all |
 | — | `ROOMLERD_DC_H264=0` | — | no H.264-over-DataChannel advertisement (its cells are then not probed either) |
@@ -1368,8 +1983,8 @@ What a rate move costs decided the shape of the rate-control code: nine of its
 heuristics exist only to ration that cost
 ([FR-62](fr/FR-62-encoder-rate-changes-without-an-idr.md)). The pump hands every
 AIMD target to `FfmpegEncoder::set_bitrate`
-(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3006`), which snaps it to the
-ladder first (`encode/aimd.rs:297` — 100 k … 25 M, `coarsen_bitrate` at `:317`)
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3027`), which snaps it to the
+ladder first (`encode/aimd.rs:507` — 100 k … 25 M, `coarsen_bitrate` at `:527`)
 and returns when the rung is the one already running. Only a rung crossing reaches
 the backend's arm, resolved once at open by `resolve_rate_mode` (`encoder.rs:869`).
 
@@ -1379,8 +1994,8 @@ flowchart TD
     C -->|"same rung as the running maxrate"| N["no-op"]
     C -->|"rung crossed"| M{"RateReconfig<br/>resolved at open"}
     M -->|"NVENC: InPlaceVbr"| V["write rc_max_rate + rc_buffer_size<br/>FFmpeg reconfigures on the next send_frame<br/>0.004 ms, no IDR with patch 0001"]
-    M -->|"QSV with the flag ON: InPlaceCbr"| Q["write bit_rate + rc_max_rate + rc_buffer_size<br/>MFXVideoENCODE_Reset answers −14 on Iris Xe<br/>the encoder is unusable after it"]
-    M -->|"QSV flag OFF, AMF, VideoToolbox, VAAPI, D3D12, Vulkan: Rebuild"| R["reopen at the new maxrate<br/>a fresh IDR plus the open's cost"]
+    M -->|"QSV with the flag ON: InPlaceCbr"| Q["write bit_rate + rc_max_rate + rc_buffer_size<br/>MFXVideoENCODE_Reset answers −14 on Iris Xe<br/>the encoder is unusable after it<br/>after a QVBR open the Reset keeps QVBR"]
+    M -->|"QSV flag OFF, AMF, VideoToolbox, VAAPI, D3D12, Vulkan: Rebuild"| R["reopen at the new maxrate<br/>a fresh IDR plus the open's cost<br/>QSV under qsv_rate_mode qvbr reopens at QVBR"]
     R -->|"bg_rebuild on a direct path, bg_rebuild_constrained on a relay"| S["off-thread swap, adopted at quiet on a relay<br/>counted as swaps"]
     R -->|"inline"| I["blocks the pump for the open<br/>counted as rebuilds"]
 ```
@@ -1397,12 +2012,18 @@ Measured with the sweep described below (20 rate changes 6 M → 200 k → 6 M a
 | `hevc_amf` (Radeon 610M) | rebuild | **20/20** | **41–55 ms** | **0.4.187, 2026-10-29** — the 0.4.187 harness filed every one as periodic (below); the corrected harness reads `total_rate_idr: 20`, `pass: false` |
 | `hevc_d3d12va`, `hevc_vulkan` (the dev box) | rebuild | 20/20 | 42–77 ms | FR-78 P2 |
 | `*_vaapi` | rebuild, by construction | — | unmeasured | — |
-| `hevc_videotoolbox` | rebuild | unmeasured | unmeasured | A3's open decision: patch 0002, or a rebuild at settle |
+| `hevc_videotoolbox` (Apple M5 Pro) | rebuild | **20/20** | **8–12 ms** | **0.4.201, 2026-11-05**; patch 0002 would remove the IDR (A3's open decision) |
 
 So the two rebuild families are not one: QSV's rebuild is a multi-second stall at
-the rates a slow link runs, while AMF, D3D12 and Vulkan rebuild in 40–80 ms and pay
-only the IDR. The rationing a backend needs follows from its row, which is why A4
+the rates a slow link runs, while VideoToolbox (8–12 ms), AMF, D3D12 and Vulkan
+(40–80 ms) rebuild fast and pay only the IDR. The rationing a backend needs follows from its row, which is why A4
 retires heuristics per backend rather than deleting them.
+
+In the field `av1_nvenc` moves the same way. A relayed CORPLAP-2 session on 0.4.201
+crossed 13 rungs in place, down to 550 k and back up to 3 M, with `rebuilds=0`, and
+none of the moves brought an IDR of its own (FR-62 AC2/AC3, 2026-11-05). Patch 0001
+is in `nvenc.c`'s `reconfig_encoder`, which `h264_nvenc`, `hevc_nvenc` and
+`av1_nvenc` share.
 
 ⚠️ **Above the ladder the controller moves nothing.** The top rung is 25 Mbps. A
 direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climbed
@@ -1410,7 +2031,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10031-10064`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10574-10607`):
 
 | Field | Meaning |
 |---|---|
@@ -1419,14 +2040,16 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `rebuilds` | synchronous reopens, the inline arm |
 | `swaps` | background-rebuilt encoders adopted. Read it beside the two above: on a direct QSV session every rate move lands here and only here (FR-65) |
 | `dims_swaps` | reopens for a resolution change (FR-70 M2) |
-| `idr_count` | every keyframe the encoder emitted, including one per frame while the DC is not open yet (`dc_unopen_drops`; a relayed session on 2026-10-31 started at 18), so baseline it at the first heartbeat. To isolate the rate-caused ones, read it per window against `dims_swaps`, the session's `keyframe_requests` (on `rc:session.stats`; `PLI/FIR → forcing keyframe`, `peer.rs:843`, is the RTP path's line) and `frames_dropped_backpressure`, because a drop burst adds a resync IDR of its own (FR-62 AC3's read) |
+| `idr_count` | every keyframe the encoder emitted, including one per frame while the DC is not open yet (`dc_unopen_drops`; a relayed session on 2026-10-31 started at 18), so baseline it at the first heartbeat. To isolate the rate-caused ones, read it per window against `dims_swaps`, the session's `keyframe_requests` (on `rc:session.stats`; `PLI/FIR → forcing keyframe`, `peer.rs:865`, is the RTP path's line) and `frames_dropped_backpressure`, because each shed asks a key frame of its own, at the shed (the chain rule, FR-148 P4b-6 step 6f; FR-62 AC3's read) |
+| `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:6326`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7106`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
 roomlerd encoder-smoke --reconfigure-sweep --name hevc_amf --codec hevc --json   # a backend the cascade outranks
+roomlerd encoder-smoke --reconfigure-sweep --name hevc_videotoolbox --codec hevc --json   # a Mac, as root
 ```
 
 Per rung it prints `set_ms`, `rate_idr`, `periodic_idr`, `mean_bytes`, the
@@ -1435,18 +2058,20 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:6587`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7367`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:6616`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7396`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst
   (≤ 2×): a quality-driven backend sits under its cap on compressible content, so the
   RTX read printed `pass: false` on a 0.985 ratio deviation with 0/20 IDRs and a
   0.004 ms apply. The JSON names the basis (`"basis":"idr+apply"` or
-  `"idr+apply+tracking"`).
+  `"idr+apply+tracking"`). ⚠️ With `qsv_rate_mode = qvbr` QSV is quality-driven too,
+  and the sweep still gates it on the ratio, so its `pass` says nothing then: read
+  `rate_idr` and `set_ms` ([QSV off constant bitrate](#qsv-off-constant-bitrate-fr-148-p2)).
 
 **The patch and its gate.** `.github/ffmpeg-patches/0001-nvenc-no-idr-on-bitrate-reconfig.patch`
 drops `resetEncoder = forceIDR = 1` from `nvenc.c`'s bitrate-only reconfigure.
@@ -1461,9 +2086,10 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 
 | Switch | Default | What it does | Retires when |
 |---|---|---|---|
-| `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:342`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:355`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
+| `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:365`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:378`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
+| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3480`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
 
 **Open**: QSV's `mfxExtEncoderResetOption` (patch 0004, an FFmpeg-level change),
 VideoToolbox's A0 on a Mac, and A4's per-backend retirements — NVENC can shed its
@@ -1472,6 +2098,223 @@ rationing, QSV keeps `coarsen_bitrate`, and AMF, D3D12 and Vulkan keep it for th
 Every rate-control switch, with the evidence that retires it and the phase that
 deletes it, is in the registry:
 [`rate-control.md` § Kill switches](rate-control.md#kill-switches-and-when-each-retires--the-registry-fr-62-ac4).
+
+### QSV off constant bitrate (FR-148 P2)
+
+Every QSV open hands FFmpeg `bit_rate` = `maxrate` = the cap (`build_encoder`,
+`encoder.rs:1891-1896`), and FFmpeg 9.0.1's `select_rc_mode` reads that equality as
+constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every frame to
+`maxrate ÷ fps ÷ 8` bytes, a keepalive of a still screen as much as a frame of motion,
+and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
+measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
+keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10061`), so
+a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
+
+`qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
+equality. `QsvRateOpen` (`encoder.rs:3453`) decides it once per open inside
+`build_encoder`, so every open that function makes is decided the same way: a session's
+first open (`new_with_dispatch_opts`, `encoder.rs:1676`), the probe's, the
+make-before-break rebuild (`open_rebuilt`, `:2613`), the rate, resolution and GPU-device
+reopens (`reopen`, `:2656`), the `vp9_qsv` probe (`:1431`) and a recording's.
+
+```mermaid
+flowchart TD
+    O["a QSV open in build_encoder<br/>QsvRateOpen::plan reads qsv_rate_mode"] -->|"cbr, unset or anything else"| T["today's open, no line of its own<br/>bit_rate = maxrate = the cap<br/>select_rc_mode: CBR"]
+    O -->|"qvbr, but vp9_qsv, av1_qsv or a recording"| K["today's open<br/>one info line says why"]
+    O -->|"qvbr, hevc_qsv or h264_qsv, live"| Q["tier 1 once, at bit_rate = 0.9 × the cap<br/>maxrate = the cap, global_quality kept<br/>select_rc_mode: QVBR"]
+    Q -->|"opens"| A["info: opened at QVBR"]
+    Q -->|"refused, or no context"| F["warn with the error<br/>today's tier 1, then today's ladder<br/>not asked again in this process"]
+```
+
+What FFmpeg makes of the two opens, read from its source (n9.0.1, the pin on every
+platform). None of it is measured yet:
+
+| | Today (`cbr`) | `qvbr` |
+|---|---|---|
+| The context | `bit_rate` = `rc_max_rate` = the cap, `global_quality` = the CQ | `bit_rate` = 0.9 × the cap, `rc_max_rate` = the cap, `global_quality` = the CQ |
+| `select_rc_mode` | CBR, the first branch with a bit rate (`qsvenc.c:628-631`) | QVBR (`:641-643`): ICQ and AVBR both need no `rc_max_rate` (`:623-626`, `:633-639`) |
+| `init_video_param` | `TargetKbps`, `MaxKbps`, `BufferSizeInKB`, `InitialDelayInKB`, `BRCParamMultiplier` | the same fields, plus `QVBRQuality` = the CQ clipped to 0–51 (`:913-921`) |
+| Look-ahead, `mbbrc`, `extbrc`, `low_delay_brc` | unset | unset |
+| An in-place rate move (`encoder_inplace_rate`) | `update_bitrate` resets the BRC with the new fields (`:2410-2441`) | the same, and the method is not chosen again: the session stays QVBR, with the target written at the cap |
+
+Which opens move:
+
+| Open | With `qvbr` | Why |
+|---|---|---|
+| `hevc_qsv`, `h264_qsv`: 4:2:0 or 4:4:4, CPU or GPU input, either `low_power` | QVBR first | the case P2 is for |
+| `vp9_qsv` | today's | FFmpeg 9.0.1 attaches no coding-option buffer to VP9 (`qsvenc.c:964-965`), so `QVBRQuality` would never reach the runtime |
+| `av1_qsv` | today's | Intel's AV1 encoder fails a keyframe over its budget mid-session and hangs the driver (rc.443). A refusal there would come after the open, where no fallback reaches, and no QSV AV1 host has measured it |
+| A recording (`gop_override`) | today's | FR-85's rate control stays |
+| Tiers 0, 2 and 3 | today's | the QVBR attempt is tier 1's alone, so a refusal costs one open and never a lower tier |
+
+**The fallback.** One open at QVBR, with tier 1's whole option dict, at the colour the
+ladder is on. If FFmpeg refuses it (`ENOSYS` when the runtime's `MFXVideoENCODE_Query`
+refuses a parameter, `qsvenc.c:1287-1292`) or the context fails before it, tier 1 runs
+exactly as today, with today's ladder and colour fallback after it, and one warning
+carries the error. The refusal is remembered for the process (`QvbrKey`: the encoder,
+its chroma, its `low_power`), so a host that refuses pays one extra open, once. The
+memory does not know the cause: a QVBR open that fails over another of tier 1's
+options, or over the colour description, ends QVBR for that key in this process too.
+The next line tells them apart. The two opens differ only in `bit_rate`, so if tier
+1's `ffmpeg encoder opened with quality + low-latency options` follows the warning,
+QVBR alone was refused; `ffmpeg open rejected the low-latency knobs` means tier 1
+fails on this host anyway. Only tier 1 asks: with both QSV low-latency knobs emptied
+(`ROOMLERD_FFMPEG_QSV_ASYNC_DEPTH` and `ROOMLERD_FFMPEG_QSV_FORCED_IDR` set empty, the
+escape hatch for a driver that refuses them) there is no tier 1, so no open asks and
+no `FR-148` line is written.
+A warning from the runtime is no refusal: FFmpeg opens on it (`:675-698`, `:1820-1826`),
+so a runtime that quietly runs another mode shows only in the bytes. The probe child
+reads the same switch (a config fallback reaches it as an environment variable) and
+opens the same way, so the probe and a session agree about the cell. The caps cache
+hashes the knob, so a change re-probes. ⚠️ A QVBR open that kills the probe child costs
+the cell, as any death in an open does, until the switch is off again.
+
+**The log.** With the switch off, nothing new. With it on, one line per QSV open,
+beside tier 1's own (none without a tier 1, above):
+
+| Line | Level | When |
+|---|---|---|
+| `FR-148: the QSV encoder opened at QVBR, its target under its cap` (`bit_rate_bps`, `maxrate_bps`) | info | QVBR opened |
+| `FR-148: the QSV encoder did not open at QVBR, so it opens as today, at constant bitrate` (`error`) | warn | the first refusal in the process |
+| `FR-148: this QSV encoder refused QVBR earlier in this process, so it opens at constant bitrate` | info | every later open of that encoder, chroma and `low_power` |
+| `FR-148: the QSV rate switch asks for QVBR, and this open stays at constant bitrate` (`why`) | info | `vp9_qsv`, `av1_qsv`, a recording |
+
+**Turning it on for one device.** The person at the device runs `roomler config set
+qsv_rate_mode qvbr`, then `roomler restart`; on a Windows machine-wide install the
+signed-in user may, with no elevation ([installation.md](installation.md)). The
+daemon's start line `config-backed env fallbacks registered` then lists
+`QSV_RATE_MODE`. `roomler config set qsv_rate_mode cbr` and a restart undo it.
+Remote config cannot set it.
+
+**The read** (FR-148 AC13). On a still screen, two FFmpeg DC heartbeats apart:
+Δ`bytes_written` ÷ Δ`frames_sent` is the bytes a frame, and `keepalive_bytes` ÷
+`frames_keepalive` the same for one window's keepalives. At constant bitrate both are
+`maxrate_bps` ÷ `target_fps` ÷ 8, about 10.6 KB at 2.55 Mbit/s and 30 fps (FR-148
+measured 10,638 bytes). At QVBR they should fall well under it. The still screen's rate
+in kbit/s is Δ`bytes_written` × 8 ÷ `window_ms`; AC13 asks under 300. Whether Iris Xe's
+runtime takes QVBR on `low_power=1`, and what a still frame then costs, is owed that
+read on silicon.
+
+### After a hold: what each FFmpeg encoder spends (FR-148 O18)
+
+Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
+([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
+that gate before they capture: the FFmpeg pump re-polls it every 2 ms
+(`agents/roomlerd/src/peer.rs:8361-8451`) and captures after it (`:8506`), and its
+encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2357-2362`), so
+a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
+VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
+carried 826, 500 and 411 kB against 389 kB for a second on time. That is why that pump
+charges libvpx each frame's gap less the time its gate held it, never less than the
+interval (`agents/roomlerd/src/encode/charge.rs:82`,
+[rate-control.md](rate-control.md#b4g-a-frame-is-charged-its-gap-less-the-time-the-gate-held-it-d51)).
+That charge does not reach the FFmpeg pump, so O18 asked what its encoders do with the
+same gap.
+
+**Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
+(`encoder.rs:4891-5303`) opens each encoder as a relayed session does (`new_preferred`
+with `constrained`, as `FfmpegDcCodec::open` does at
+`agents/roomlerd/src/peer.rs:5646-5649`; `hevc_nvenc`
+4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
+seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
+and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
+frame with a window of fresh noise on every frame, so the cap binds. On the dev box (RTX
+5090 Laptop + Radeon 610M, the vendored FFmpeg 9.0.1) every frame of the `hold` arm came
+out the size it is in the `interval` arm, on every encoder in every row: the gap moves
+no byte, so whatever these encoders budget by, it is not the pts. Each row ran twice,
+with the same bytes. The FFmpeg 9.0.1 command line, with the options the pump opens with
+and no roomler code, reads the same, and both vendors hand the gap back in their
+packets' pts (ffprobe reads 2.966667 s, then 3.500000 s), so it reached them. As a
+control, libvpx-vp9 at one-pass CBR on the same command line moves every frame after the
+gap and spends 1.95 times the on-time second in the first second after it.
+
+| Encoder | Row | On time (B) | The three seconds after (B) | `x_on_time` | Verdict | Command line, R1: on time → first second after |
+|---|---|---|---|---|---|---|
+| `h264_nvenc` | R1 | 418,021 | 417,646 · 418,270 · 418,125 | 1.00 | holds | 431,016 → 430,917, 1.00, holds |
+| `hevc_nvenc` | R1 | 412,461 | 390,402 · 390,657 · 390,650 | 0.95 | holds | 388,615 → 388,335, 1.00, holds |
+| `hevc_nvenc` 4:4:4 | R1 | 389,360 | 391,447 · 391,774 · 391,883 | 1.01 | holds | 406,452 → 406,644, 1.00, holds |
+| `av1_nvenc` | R1 | 434,611 | 409,449 · 400,553 · 399,497 | 0.94 | holds | 443,490 → 416,886, 0.94, holds |
+| `h264_amf` | R1 | 430,823 | 430,525 · 431,071 · 430,820 | 1.00 | holds | 439,653 → 439,547, 1.00, holds |
+| `hevc_amf` | R1 | 398,764 | 398,559 · 399,214 · 398,555 | 1.00 | holds | 417,465 → 416,510, 1.00, holds |
+| `av1_amf` | R1 | | | | not opened: AMF has no AV1 encoder on the 610M (`Encoder not found` at the open) | |
+| `h264_nvenc` | R2 | 267,792 | 274,652 · 270,910 · 277,934 | 1.03 | holds | |
+| `hevc_nvenc` | R2 | 275,044 | 274,207 · 275,857 · 267,706 | 1.00 | holds | |
+| `hevc_nvenc` 4:4:4 | R2 | 283,741 | 270,763 · 283,997 · 272,409 | 0.95 | holds | |
+| `av1_nvenc` | R2 | 270,979 | 261,999 · 262,196 · 261,690 | 0.97 | holds | |
+| `h264_amf` | R2 | 240,393 | 240,186 · 240,202 · 240,383 | 1.00 | holds | |
+| `hevc_amf` | R2 | 265,302 | 269,356 · 268,812 · 268,088 | 1.02 | holds | |
+| `hevc_nvenc` | R3 | 278,274 | 276,607 · 232,755 · 273,138 | 0.99 | holds | |
+| `hevc_amf` | R3 | 223,827 | 215,075 · 215,890 · 216,758 | 0.96 | holds | |
+| libvpx-vp9, the control | R1 | | | | | 370,816 → 721,384, 1.95, grants |
+
+R1 is 640×360 at 30 fps and 3 Mbit/s (a cap of 375,000 B a second) with a 200×120 noise
+window; R2 is 1280×720 at 30 fps and 2 Mbit/s (250,000 B) with a 400×240 window; R3 is R2
+at 60 fps. The hold is 500 ms in every row. `x_on_time` is the first second after the hold
+over the on-time second, and the verdicts take the libvpx cell's thresholds: `grants` at
+1.25 or more, `holds` at 1.10 or less. An `x` under 1 is the encoder settling, not the
+hold: the `interval` arm reads the same figure. The command line's noise is lavfi's, not
+the cell's, so its bytes differ from the cell's; its verdict and its two arms compare.
+
+What each encoder opened with, read back from its context and private options after the
+open:
+
+| | NVENC | AMF |
+|---|---|---|
+| Options (`encoder_options`, `encoder.rs:313-382`, `:438-452`) | `rc=vbr`, `cq=22` (H.264: 20), `preset=p4`, `tune=ll`, `rc-lookahead=0`, `bf=0`, `forced-idr=1`, `maxrate` the cap, `bufsize` 2×, `delay=0`; `profile=rext` for 4:4:4 | `rc=vbr_latency`, `qp_i` = `qp_p` = 22 (H.264: 20), `maxrate` the cap, `bufsize` 2×, `query_timeout=1` |
+| The context | `bit_rate` 0, `rc_max_rate` the cap, `rc_buffer_size` **0**, `framerate` fps/1, `time_base` 1/1000000, `gop` 64800, no B-frames | `bit_rate` = `rc_max_rate` = the cap, `rc_buffer_size` 2× the cap, initial occupancy ¾ of it; the same frame rate, time base and GOP |
+| HRD buffer | none from FFmpeg: its `cq` block zeroes `bit_rate` and the VBV after `bufsize` is mapped ([FR-31](fr/FR-31-opening-keyframe-budget.md), read in n8.1). 9.0.1 does the same: the command line writes `CPB properties: bitrate max/min/avg: 3000000/0/0 buffer size: 0` | 2× the cap |
+| Latency | a packet on every call from the first | the first packet one call late, then one a call |
+
+⚠️ `query_timeout` is not an option of FFmpeg 9.0.1's AMF encoders: `ffmpeg -h
+encoder=hevc_amf` lists none, and the cell reads it back as absent. The open goes through
+without it, and AMF runs at its default `async_depth` of 16; the latency above is what
+that gives.
+
+**What it leaves open.** `av1_amf` (no AV1 encoder on the 610M), QSV at QVBR, VAAPI,
+VideoToolbox, D3D12 and Vulkan are not measured here, and the cell refuses those families
+by name; QSV at constant bitrate sizes every frame by its configured rate (above). It is
+one host with one driver a vendor, fed CPU frames (`--features ffmpeg-encoder` alone). A
+`full-hw` session can hand the same encoder GPU-resident frames
+([FR-118](#gpu-resident-frames-the-input-path-fr-118)) with the same rate-control
+options, and that path is not measured here. Rows not measured here stay under O18's
+ruling.
+
+**Running it.** From an x64 Native Tools prompt (`vcvars64`), with the vendored FFmpeg
+staged under `C:\ffmpeg-pin`
+([FR-77 P0](#building-the-ffmpeg-backend-locally-on-windows-fr-77-p0)) and
+`LIBCLANG_PATH` set to your LLVM's `bin`:
+
+```bat
+@echo off
+set "PKG_CONFIG_PATH=C:\ffmpeg-pin\installed\x64-windows-static-md\lib\pkgconfig;C:\ffmpeg-pin\libvpx\lib\pkgconfig"
+set "PKG_CONFIG_ALLOW_SYSTEM_LIBS=1"
+set "PATH=C:\ffmpeg-pin\bin;%PATH%"
+set "CMAKE_POLICY_VERSION_MINIMUM=3.5"
+set "CARGO_BUILD_JOBS=2"
+rem o18_ runs R1, R2 and R3 in turn; o18_r2 runs one row.
+cargo test -p roomlerd --lib --features ffmpeg-encoder -- --ignored o18_ --nocapture --test-threads=1 --skip clipboard::
+```
+
+Each row is its own test (`o18_r1_640x360_at_30_fps_and_3_mbit`,
+`o18_r2_1280x720_at_30_fps_and_2_mbit`, `o18_r3_1280x720_at_60_fps_hevc`), and the cell
+reads no environment. Every row holds 500 ms, with a 200×120 noise window at 640×360
+scaled with the frame; R1 and R2 take every NVENC and AMF name and `hevc_nvenc` in 4:4:4
+too, R3 only `hevc_nvenc` and `hevc_amf`. Each encoder prints an `O18 open` line (the
+options, the context, the private options), an `O18 name=` line per arm, and a `summary`
+line whose `same_frames` counts the frames the two arms agree on. The command-line check,
+for `hevc_nvenc` (`hevc_amf`: `-rc vbr_latency -qp_i 22 -qp_p 22 -maxrate 3000000
+-bufsize 6000000 -b:v 3000000 -bf 0`; the `interval` arm drops `+gte(N,90)*0.5/TB`):
+
+```sh
+ffmpeg -f lavfi -i "color=c=0x282828:s=640x360:r=30[bg];color=c=0x808080:s=200x120:r=30,noise=alls=100:allf=t+u[n];[bg][n]overlay=220:120:shortest=1,format=nv12,setpts='N/30/TB+gte(N,90)*0.5/TB'[out0]" \
+  -frames:v 180 -c:v hevc_nvenc -rc vbr -cq 22 -preset p4 -tune ll -rc-lookahead 0 -bf 0 -forced-idr 1 \
+  -maxrate 3000000 -bufsize 6000000 -delay 0 -b:v 0 -g 64800 -fps_mode passthrough -enc_time_base 1:1000000 hold.nut
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,size -of csv=p=0 hold.nut
+```
+
+`-r` is left out: FFmpeg 9.0.1 refuses it beside `-fps_mode passthrough`, and the encoder
+takes the graph's 30 fps.
 
 ## Software encoders: the clock and 60 fps (FR-112)
 
@@ -1504,26 +2347,26 @@ flowchart LR
     C["encode/clock.rs:<br/>uclamp_min 1024 on the encoding<br/>and capture threads"] -. the clock .-> E
 ```
 
-- **The encoder asks for its clock** (P1, `encode/clock.rs:83`). On Linux the encoder thread, OpenH264's worker
+- **The encoder asks for its clock** (P1, `encode/clock.rs:96`). On Linux the encoder thread, OpenH264's worker
   and the DRM capture worker each set their own utilisation clamp (`sched_setattr`, `SCHED_FLAG_UTIL_CLAMP_MIN`,
   `uclamp_min` 1024, `encode/clock.rs:50`), keeping their policy and priority. A clamp counts only while the
   thread is runnable, and threads it starts afterwards inherit it: libvpx's workers, and Mesa's shader-cache
   thread from the capture worker's EGL. Kill switch: `ROOMLERD_ENCODER_CLOCK=0`.
   - ⚠️ **Not the async runtime.** Clamping every daemon thread was measured and added nothing (56.3 fps either
     way), and a clamped runtime would clock up every timer the daemon wakes for, with no session open.
-  - macOS and Windows have requests of their own, opt-in until each is measured on its own hardware
+  - macOS and Windows have requests of their own, and each OS's default follows its own hardware's numbers
     ([below](#the-clock-on-macos-and-windows-fr-112-p3)).
 - **Software paths target 60, paced to what they sustain** (P2). `SoftwarePace` (`encode/encode_pressure.rs:242`)
   runs FR-1's `FpsPace` over its own encode EWMA. It is its own EWMA so that `ROOMLERD_ENCODE_PRESSURE=0`, the
   hardware path's switch, cannot turn the software pace off as a side effect. The pace is never below 30
-  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:845`), so a host that cannot sustain 30 runs exactly as it did before.
+  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:885`), so a host that cannot sustain 30 runs exactly as it did before.
   The RTP pump starts at 60 under the tier (`target_fps_with_tier`, `peer.rs:123`). The auto-fps-cap that drops
   a software encoder to 30 applies only where the tier is off: Windows and macOS by default, where the WGC
   readback it was written for lives.
-  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:829`). On a host whose clock was
-    never the limit, 60 frames cost twice the CPU of 30, and an attended desktop pays for it, so Windows and
-    macOS opt in with `ROOMLERD_SW_FPS_60=1` until the operator decides it per OS on P3's numbers
-    ([below](#what-the-numbers-recommend)). `ROOMLERD_SW_FPS_60=0` gives back 30 everywhere.
+  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:869`). On a host whose clock was
+    never the limit, 60 frames cost twice the CPU of 30, and an attended desktop pays for it. So on P3's numbers
+    the operator kept the tier off on Windows and macOS until a live read
+    ([below](#what-the-numbers-recommend)): `ROOMLERD_SW_FPS_60=1` opts in, `=0` gives back 30 everywhere.
   - ⚠️ **A step up waits for headroom** (P2d, `SW_PACE_UP_MARGIN_FPS`, `encode/encode_pressure.rs:255`).
     `FpsPace` was meant to hold an engaged pace until the estimate moved a full step, but it compared two 5-fps
     steps, which always differ by at least a whole step, so on 0.4.142 a pace on a step boundary moved every
@@ -1532,25 +2375,30 @@ flowchart LR
     found it, window for window. The hardware pace keeps margin 0 until it is measured on hardware
     ([#2432](https://github.com/gjovanov/roomler-ai/issues/2432)).
 - **The bitrate base follows the rate the pump runs at**, by √(fps/30) (`bitrate_base_for_fps`,
-  `encode/mod.rs:814`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
+  `encode/mod.rs:854`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
   measured.
 
 ### The clock on macOS and Windows (FR-112 P3)
 
-Linux's clamp has no counterpart elsewhere, so each OS has a request of its own. Both are measured, and both still ask
-for nothing unless `ROOMLERD_ENCODER_CLOCK=1` (`DEFAULT_ON`, `encode/clock.rs:56`): each default, and the 60 fps tier's,
-is the operator's decision on these numbers ([#2430](https://github.com/gjovanov/roomler-ai/issues/2430)). **On a
-hybrid Windows laptop the request doubles H.264's speed, for 9–35 % more energy a frame. On a desktop it helps a
-little. On a Mac it changes nothing.**
+Linux's clamp has no counterpart elsewhere, so each OS has a request of its own. Both are measured, and each default
+follows its numbers (`DEFAULT_ON`, `encode/clock.rs:56`), the operator's decision on them
+([#2430](https://github.com/gjovanov/roomler-ai/issues/2430)): on Windows a software encoder's thread asks, and on
+macOS nothing does. **On a hybrid Windows laptop the request doubles H.264's speed, for 9–35 % more energy a frame. On a
+desktop it helps a little. On a Mac it changes nothing.** A hardware encoder's thread stays out on both
+(`HARDWARE_DEFAULT_ON`, `encode/clock.rs:63`): [its numbers](#windows-a-hardware-encoders-thread-stays-out) don't earn
+it. `ROOMLERD_ENCODER_CLOCK=0` never asks, and `=1` asks on every thread that can.
 
 ```mermaid
 flowchart LR
     T["a thread that encodes<br/>or captures starts"] --> S{"ROOMLERD_ENCODER_CLOCK"}
     S -->|"0"| N["asks for nothing"]
     S -->|"1"| A["asks the OS"]
-    S -->|"unset"| D{"DEFAULT_ON:<br/>measured on this OS?"}
+    S -->|"unset"| D{"did this OS gain?"}
     D -->|"Linux"| A
-    D -->|"macOS, Windows"| N
+    D -->|"macOS"| N
+    D -->|"Windows"| E{"what encodes<br/>on this thread?"}
+    E -->|"a software encoder"| A
+    E -->|"a hardware encoder"| N
     A --> L["Linux: uclamp_min 1024"]
     A --> M["macOS: QOS_CLASS_USER_INTERACTIVE"]
     A --> W["Windows: out of power throttling"]
@@ -1558,10 +2406,10 @@ flowchart LR
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| The request | `uclamp_min` 1024 | the QoS class `QOS_CLASS_USER_INTERACTIVE`, `pthread_set_qos_class_self_np` (`encode/clock.rs:218`) | Microsoft's "HighQoS": `SetThreadInformation(ThreadPowerThrottling)`, `ControlMask` execution speed, `StateMask` 0 (`encode/clock.rs:276`) |
-| Who asks | the encoder thread, OpenH264's worker, the DRM capture worker | the encoder thread, OpenH264's worker, the capture worker (`capture/scrap_backend.rs:154`) | the encoder thread, OpenH264's worker |
+| The request | `uclamp_min` 1024 | the QoS class `QOS_CLASS_USER_INTERACTIVE`, `pthread_set_qos_class_self_np` (`encode/clock.rs:254`) | Microsoft's "HighQoS": `SetThreadInformation(ThreadPowerThrottling)`, `ControlMask` execution speed, `StateMask` 0 (`encode/clock.rs:312`) |
+| Who asks | the encoder thread, OpenH264's worker, the DRM capture worker | the encoder thread, OpenH264's worker, the capture worker (`capture/scrap_backend.rs:156`) | a software encoder's thread (libvpx's encoder thread, OpenH264's worker); **not** a hardware encoder's thread, unless `=1`; **never** Media Foundation's worker (`encode/mf/mod.rs:199`) |
 | Threads it starts | inherit it | **do not** | **do not** |
-| `ROOMLERD_ENCODER_CLOCK` unset | asks | does not ask | does not ask |
+| `ROOMLERD_ENCODER_CLOCK` unset | asks | does not ask | a software encoder's thread asks, a hardware encoder's does not |
 | The bench's `clock=` | `clamped` | `qos-user-interactive` | `unthrottled` |
 | A refusal | no `CONFIG_UCLAMP_TASK`, or a cgroup limit | `EPERM`, only for a thread that left the QoS system through `pthread_setschedparam`, which the daemon never calls | logged with its `GetLastError` |
 
@@ -1597,9 +2445,9 @@ flowchart LR
   at 30 fps, 600 at 60). A hybrid laptop's process runs at full speed for 3–4 seconds and at half speed after, so a
   short arm misses it, and a row that starts late in its process reads twice as slow for that reason alone.
 
-  `ROOMLERD_ENCODER_CLOCK=1` in front of the same two lines gives the other arm (on Windows,
-  `$env:ROOMLERD_ENCODER_CLOCK='1'` first). Each is a one-shot process, so no daemon restarts, and a release carries
-  both arms, so no test binary has to reach the host. Through `roomler exec` on a Mac, call
+  `ROOMLERD_ENCODER_CLOCK=0` or `=1` in front of the same two lines picks the arm, whatever the OS's default (on
+  Windows, `$env:ROOMLERD_ENCODER_CLOCK='0'` first). Each is a one-shot process, so no daemon restarts, and a release
+  carries both arms, so no test binary has to reach the host. Through `roomler exec` on a Mac, call
   `/usr/local/bin/roomlerd`: exec's `PATH` does not hold it.
 
   Two reads that need no build. On a Mac, `/usr/bin/time -l` in front of the command reports cycles, and cycles ÷
@@ -1618,8 +2466,8 @@ not do it.
 flowchart LR
     S["a process with no window starts"] --> F["first 3–4 s:<br/>full speed"]
     F --> R{"ROOMLERD_ENCODER_CLOCK"}
-    R -->|"=1"| H["full speed stays<br/>1080p H.264: 6.5 ms"]
-    R -->|"=0, the default"| L["half speed, at any cadence<br/>1080p H.264: 14.2 ms"]
+    R -->|"=1, the default"| H["full speed stays<br/>1080p H.264: 6.5 ms"]
+    R -->|"=0"| L["half speed, at any cadence<br/>1080p H.264: 14.2 ms"]
 ```
 
 | Laptop, H.264 1920×1080 | `=0`, ms p50 · p95 | `=1`, ms p50 · p95 |
@@ -1661,19 +2509,60 @@ kind of core, at about half the clock, so this is Linux's trap and not Windows'.
 
 Here the trap costs about 3 ms of latency and no frames: every 1080p row fits its period.
 
+#### Windows: a hardware encoder's thread stays out
+
+A default reaches every thread that asks, so the hardware encoders were measured before Windows' default moved: 0.4.197's
+`encoder-smoke --encoder hardware --bench`, `=0` against `=1`, one process per row, 10 s arms at 1920×1080, on the same two
+hosts. **Those hosts reach QSV only. NVENC, AMF, D3D12 and Vulkan are unmeasured.** The rule was set before the first
+run: a hardware cell whose p50 or p95 rises, on a sign test at p ≤ 0.08, by at least 5 %, and by more than half the
+rounds' own spread, keeps the default off every hardware encoder's thread.
+
+| Host, what opened | 30 fps cadence, ms p50 · p95, `=0` → `=1` | 60 fps cadence |
+|---|---|---|
+| Laptop, `h264_qsv` | 10.54 · 11.13 → **10.02 · 10.55** | 10.48 · 11.05 → **9.52 · 10.11** |
+| Laptop, `hevc_qsv` | 10.88 · 11.76 → **10.25 · 11.04** | 10.79 · 11.43 → **9.82 · 10.52** |
+| Laptop, `av1_qsv` | 10.22 · 11.10 → **9.56 · 10.41** | 10.13 · 10.75 → **9.15 · 9.86** |
+| Laptop, `vp9_qsv` | 22.88 · 26.30 → 22.32 · 25.98 | 22.87 · 25.18 → 22.32 · 24.77 |
+| Laptop, `mf-h264` software, the control | 11.33 · 11.84 → 11.29 · 11.78 | 11.27 · 11.76 → 11.21 · 11.73 |
+| Desktop, `h264_qsv` | 5.90 · 7.98 → 6.03 · 8.08 | 5.63 · 7.25 → 5.68 · 7.41 |
+| Desktop, `hevc_qsv` | 5.70 · 6.70 → 5.83 · **7.31** | 5.46 · 6.48 → 5.50 · **7.11** |
+| Desktop, `vp9_qsv` | 8.96 · 10.16 → 9.12 · 10.48 | 8.79 · 9.88 → 8.87 · 10.23 |
+| Desktop, `mf-h264` software, the control | 5.21 · 7.13 → 5.28 · **10.73** | 5.19 · 6.19 → 5.38 · 7.22 |
+
+- **`hevc_qsv`'s p95 rose 9–10 % on the desktop**, in all 12 pairs, against 1–3 % between rounds. That trips the rule, so
+  a hardware encoder's thread keeps its old default (`EncoderOps::HARDWARE`, `encode/thread.rs:116`). `=1` still asks,
+  which is how another backend gets its own read.
+- **What that gives up is small.** A frame's work is on the GPU, so the laptop's `h264_qsv`, `hevc_qsv` and `av1_qsv` gain
+  5–10 %, about 1 ms, and `vp9_qsv` 2 %. A software encoder doubled on the same host.
+- ⚠️ **The control moved too, and the cause wasn't found.** `rtp:h264` opens Microsoft's software MFT on both hosts, and
+  Media Foundation's worker never asks, so the request can't reach that encoder. Its p95 still rises in all 6 rounds on
+  the desktop at 30 fps. So the rise isn't the encoder's own work, and arm order doesn't explain it. A session's hardware
+  encoder thread hands frames off the same way the bench's does, so the control doesn't excuse `hevc_qsv`.
+- ⚠️ **Media Foundation's worker looks caught by the trap above, and nothing asks for it.** On the laptop the software
+  MFT took 5.24 ms p50 over a process's first 30 frames and 11.3 ms over a 10 s arm, at either setting of the switch. The
+  desktop reads 5.6 and 5.2 ms. The first figure is one short run, so this is a lead and not a measurement.
+- ⚠️ **Frames a second and watts don't speak for the encoder here.** The bench renders its scene on the asking thread, so
+  `=1` speeds up the harness on every row: the laptop's control goes from 30.8 to 47.4 frames a second at a 60 target with
+  its encode time flat. Set against that control, round by round, the laptop's hardware cells show no consistent change
+  in energy a frame (0.82–1.12 times the control's ratio, five pairs each), and the desktop's rise 5–7 % at 30 fps and
+  1 % at 60.
+
 #### What the numbers recommend
 
 | | Windows | macOS |
 |---|---|---|
-| `ROOMLERD_ENCODER_CLOCK` | **on**: twice the encoder on a hybrid laptop, almost free on a desktop | **off**: it changes nothing |
+| `ROOMLERD_ENCODER_CLOCK`, a software encoder | **on**: twice the encoder on a hybrid laptop, almost free on a desktop | **off**: it changes nothing |
+| `ROOMLERD_ENCODER_CLOCK`, a hardware encoder | **off**: 5–10 % on a laptop's QSV, `hevc_qsv`'s p95 up 9–10 % on a desktop, every other backend unmeasured | **off** |
 | `ROOMLERD_SW_FPS_60` | off until a live read; the laptop reaches 60 at 1080p only with the request | off until a live read |
 | 60 fps against 30, package watts | 1.5–2× | 2.7–3×, because the clock rises with the rate (H.264: 38 % → 46 % of a core, but 1.78× the cycles) |
 
-Nothing has flipped: `DEFAULT_ON` is still Linux only, and these are the bench's numbers on one host of each kind.
+The operator took these on 2026-11-02, leaving the hardware row to the arm above. They are the bench's numbers on one
+host of each kind, and a live session can still move them: `ROOMLERD_ENCODER_CLOCK=0` gives back the old behaviour
+without a release.
 
 - **What is owed:** a live session on the laptop, which is also the proof that a session's encoder thread drops the
-  way a bench process does; a laptop on battery; a hardware encoder's thread, because FFmpeg's hardware encoders can
-  run on the same `encode::thread`, so a flip reaches them; and other machines. Every run is in
+  way a bench process does; a laptop on battery; other machines; every hardware backend but QSV; and Media Foundation's
+  worker, which would need an A/B on a build where it asks, and no release has one. Every run is in
   [FR-112 §9](fr/FR-112-software-encoding-at-60-fps.md#9-field-verification-log).
 
 ### OpenH264's runtime settings (FR-112 P2b)
@@ -1741,8 +2630,9 @@ run `cargo clippy … --all-targets -- -D warnings` under WSL before pushing it.
 
 The browser probes per-codec **software and hardware** decode support and exposes
 the render paths documented in [ui.md](ui.md#the-remote-desktop-viewer-useremotecontrolts):
-classic `<video>`, WebCodecs-over-RTP (`RTCRtpScriptTransform`), and the DC worker
-paths (`rc-webcodecs-worker`, `rc-hevc-worker`, `rc-vp9-444-worker`). Per-hop
+classic `<video>`, WebCodecs-over-RTP (`RTCRtpScriptTransform`, decoded in
+`rc-webcodecs-worker`), and the data-channel path, one worker for every codec there
+(`rc-dc-worker`; `rc-hevc-worker` and `rc-vp9-444-worker` until FR-135 R3). Per-hop
 timings (forward / decode / paint) are instrumented by `rc-hop-stats` and shown in
 the opt-in diagnostics HUD. Decoder stats flow back to the agent and close the
 rate-control loop.
@@ -1784,6 +2674,64 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   The cap holds the notch frames at q 64; the steady scroll still refines to
   q 0 inside the budget and idle stays lossless. Env
   `ROOMLERD_VP9_DIRECT_MAX_Q` (63 = pre-P3).
+- **#3472 — a frame fed again carries its own time.** libvpx's one-pass CBR
+  reads its frame rate off the gaps between timestamps and grants each encode
+  `target ÷ that rate`. The VP9 4:4:4 data-channel pump's idle keepalive
+  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4189`): the same
+  `Arc<Frame>`, so the same `monotonic_us`. That repeated pts added no time
+  and still took a grant, so a damage-gated screen spent about twice its
+  target: 2.0–2.4× in the field, 1.76× at 800×600 and 2.05× at 1920×1080
+  offline. `encode_sync` now stamps a frame whose pts is not after the last
+  one with the last pts plus the time since the last encode (`refed_pts`,
+  `agents/roomlerd/src/encode/charge.rs:52`). Offline the keepalive then
+  costs what a frame with a pts of its own costs: 1.00× of the target at
+  800×600 and 0.99× at 1920×1080, where a capture is coded at q 253 rather
+  than borrowing its way to q 221. No pixels are copied. Pinned by
+  `issue3472_repeated_pts_keepalives_hold_the_target`.
+- **FR-148 P4b-6 step 6d — two temporal layers, when a switch asks.** The VP9
+  4:4:4 data-channel pump's lanes own a switch, `Layering`
+  (`agents/roomlerd/src/encode/layering.rs:27`, shared by its clones, off when
+  made; `media_deadline::Pump::layering`,
+  `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
+  encoder it builds (`Vp9Encoder::with_layering`,
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:4965`), so a rebuilt
+  encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
+  frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
+  `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:932`): it refreshes no reference slot and
+  stores no probabilities, and its packet is `EncodedPacket::discardable`
+  (`agents/roomlerd/src/encode/mod.rs:1301`). A forced key frame takes the TL0
+  slot and restarts the pattern, so no key frame is discardable, and a change of
+  the switch lands on a key frame (D5, `libvpx.rs:809`). Error resilience goes
+  on with the layering and off with it (`set_error_resilient`, `libvpx.rs:424`),
+  because the slots are not the only link: a VP9 frame that is not error
+  resilient takes motion-vector candidates from the frame decoded just before
+  it, which for a TL0 frame is the TL1 frame a decoder that drops TL1 never
+  saw. Without it the motion clip (text scrolling under a dragged window) decoded
+  TL0 alone differently from frame 2 on and was refused as corrupt at frame 4,
+  though libvpx's own `VPX_FRAME_IS_DROPPABLE` marked every TL1 frame; with it
+  every TL0 frame decodes byte for byte the same with TL1 dropped, in both
+  chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2745`). The
+  pump's `video-bytes` record sets bit 1 on a discardable packet
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5405`), and
+  its four shed arms ask a key frame only when a frame they shed is referenced
+  (`layering.rs:274`; `peer.rs:5350`, `:5356`, `:5385`, `:5438`). The layers
+  cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
+  unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
+  dragged window alone and up to 4.33× on a full-frame pan; error resilience
+  on an unlayered stream costs 1.14–3.43× by itself (`fr148_6d_layer_cost`,
+  `libvpx.rs:3080`). Since step 6e only the lane's layering verdict turns the
+  switch on, under `video_deadline=on`, where the path loses or queues; the
+  encoder tells the switch whether it runs CBR, whether libvpx refused error
+  resilience (its cached config then keeps the value libvpx holds, so a later
+  rate change carries no refused value), and what each packet cost, for the
+  verdict's facts and its line
+  ([rate-control.md](rate-control.md#the-layering-verdict-fr-148-p4b-6-step-6e--the-vp9-pump-layers-where-the-path-loses-or-queues)).
+  A build that is not CBR turns the switch off as it takes it, and a refusal
+  turns it off at the refusal, before the next frame, as a new follower and a
+  viewer that stops declaring `lanes` do where they are stored
+  ([rate-control.md](rate-control.md#a-blocking-fact-turns-layering-off-where-it-is-stored)).
+  Until the verdict turns the switch on, every frame is TL0 and nothing is
+  marked.
 
 Bindgen (`vp9-444-bindgen` feature) generates bindings against system headers on
 Linux/macOS; Windows links the vendored prebuilt libvpx.

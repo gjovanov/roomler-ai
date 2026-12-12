@@ -1,5 +1,5 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
+// Roomler patch (#4549): upstream imports `Ipv4Addr`, `Ipv6Addr` and `FromStr`
+// here for the three binds that `AgentConfig::server_socket_bind` now names.
 use std::sync::Arc;
 
 use util::vnet::net::*;
@@ -20,6 +20,30 @@ use crate::util::*;
 
 const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Roomler patch (FR-148 P4 step 2): the relay gather has ended, whatever its
+/// URLs did: no relay off the mesh is still coming from it
+/// (`AgentInternal::holds_mesh_route`).
+struct RelaysSettled(Arc<AgentInternal>);
+
+impl Drop for RelaysSettled {
+    fn drop(&mut self) {
+        self.0.real_turns_pending.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Roomler patch (FR-148 P4 step 2): one allocation on a TURN server off the
+/// mesh has ended, with a relay or without.
+struct RealTurnSettled(Arc<AgentInternal>);
+
+impl Drop for RealTurnSettled {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .real_turns_pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+}
+
 /// Roomler patch (media dodges the overlay): type-preference slot for host
 /// candidates whose interface IP sits inside the Roomler overlay ranges.
 /// Chosen BELOW server-reflexive (100) and ABOVE relay (0), so ICE prefers a
@@ -35,7 +59,7 @@ const OVERLAY_HOST_TYPE_PREFERENCE: u32 = 90;
 /// "no override — compute the RFC 8445 value") for non-overlay interfaces.
 /// Escape hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream
 /// behaviour for every interface.
-fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 {
+pub(crate) fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 {
     if std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0") {
         return 0;
     }
@@ -43,6 +67,61 @@ fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 
         return 0;
     }
     (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+}
+
+/// Roomler patch (FR-148 P4): local preference of a relay candidate allocated
+/// over TCP or TLS while the carrier rank is set, so TURN over UDP (65535)
+/// ranks above TURN over TLS on this agent's leg. Without the rank both are
+/// 65535: every relay candidate is made with network `udp`.
+const RANK_TCP_RELAY_LOCAL_PREFERENCE: u32 = 32767;
+
+/// Roomler patch (FR-148 P4): the priority override of a host candidate on
+/// `ip` (0 = compute the RFC 8445 value). Ranked last when the carrier rank
+/// names `ip`; otherwise exactly [`overlay_host_priority_override`].
+pub(crate) fn host_priority(rank: Option<&CarrierRank>, ip: &std::net::IpAddr, component: u16) -> u32 {
+    match rank {
+        Some(rank) if rank.ranks_last(*ip) => ranked_last_priority(component),
+        _ => overlay_host_priority_override(ip, component),
+    }
+}
+
+/// Roomler patch (FR-148 P4): the priority override of a server-reflexive
+/// candidate whose mapped address is `mapped`. A STUN answer that crossed the
+/// mesh maps to this machine's mesh address, and nothing else lowers it: as a
+/// server-reflexive candidate it would rank above the mesh host itself.
+pub(crate) fn srflx_priority(rank: Option<&CarrierRank>, mapped: &std::net::IpAddr, component: u16) -> u32 {
+    match rank {
+        Some(rank) if rank.ranks_last(*mapped) => ranked_last_priority(component),
+        _ => 0,
+    }
+}
+
+/// Roomler patch (FR-148 P4): the priority override of a relay candidate
+/// relayed at `relayed` by the TURN server at `turn_host` (an IP literal, or a
+/// name that never matches). Ranked last when either is on the mesh: the
+/// viewer's own relay is reached over the mesh. Otherwise a relay allocated over
+/// TCP or TLS ranks below one allocated over UDP.
+pub(crate) fn relay_priority(
+    rank: Option<&CarrierRank>,
+    relayed: &std::net::IpAddr,
+    turn_host: &str,
+    over_tcp: bool,
+    component: u16,
+) -> u32 {
+    let Some(rank) = rank else {
+        return 0;
+    };
+    let server = turn_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>();
+    if rank.ranks_last(*relayed) || server.is_ok_and(|server| rank.ranks_last(server)) {
+        ranked_last_priority(component)
+    } else if over_tcp {
+        (1 << 8) * RANK_TCP_RELAY_LOCAL_PREFERENCE + (256 - u32::from(component))
+    } else {
+        0
+    }
 }
 
 /// The Roomler overlay addresses: CGNAT 100.64.0.0/10 (v4) and the mesh ULA
@@ -150,8 +229,12 @@ impl Agent {
                     let w = wg.worker();
                     tokio::spawn(async move {
                         let _d = w;
+                        let agent_internal = Arc::clone(&local_params.agent_internal);
 
                         Self::gather_candidates_local(local_params).await;
+                        // Roomler patch (FR-148 P4 step 2): the host gather
+                        // made the session's mesh sibling, or did not.
+                        agent_internal.settle_sibling(SIBLING_HOST).await;
                     });
                 }
                 CandidateType::ServerReflexive => {
@@ -211,6 +294,9 @@ impl Agent {
 
         // Block until all STUN and TURN URLs have been gathered (or timed out)
         wg.wait().await;
+        // Roomler patch (FR-148 P4 step 2): the TURN server on the mesh made
+        // the session's mesh sibling, or did not.
+        params.agent_internal.settle_sibling(SIBLING_TURN).await;
 
         Self::set_gathering_state(
             &params.chan_candidate_tx,
@@ -367,7 +453,11 @@ impl Agent {
                         port,
                         component: COMPONENT_RTP,
                         conn: Some(conn),
-                        priority: overlay_host_priority_override(&ip, COMPONENT_RTP),
+                        priority: host_priority(
+                            (*agent_internal.carrier_rank).as_ref(),
+                            &ip,
+                            COMPONENT_RTP,
+                        ),
                         ..CandidateBaseConfig::default()
                     },
                     ..CandidateHostConfig::default()
@@ -501,7 +591,11 @@ impl Agent {
                     port,
                     conn: Some(conn.clone()),
                     component: COMPONENT_RTP,
-                    priority: overlay_host_priority_override(&candidate_ip, COMPONENT_RTP),
+                    priority: host_priority(
+                        (*agent_internal.carrier_rank).as_ref(),
+                        &candidate_ip,
+                        COMPONENT_RTP,
+                    ),
                     ..Default::default()
                 },
                 tcp_type: TcpType::Unspecified,
@@ -546,11 +640,11 @@ impl Agent {
                     &net2,
                     port_max,
                     port_min,
-                    if network_type.is_ipv4() {
-                        SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
-                    } else {
-                        SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
-                    },
+                    // Roomler patch (#4549): upstream's 0.0.0.0 or [::] unless
+                    // a test's config says loopback.
+                    agent_internal2
+                        .server_socket_bind
+                        .addr(network_type.is_ipv4()),
                 )
                 .await
                 {
@@ -597,6 +691,11 @@ impl Agent {
                         port: laddr.port(),
                         component: COMPONENT_RTP,
                         conn: Some(conn),
+                        priority: srflx_priority(
+                            (*agent_internal2.carrier_rank).as_ref(),
+                            &mapped_ip,
+                            COMPONENT_RTP,
+                        ),
                         ..CandidateBaseConfig::default()
                     },
                     rel_addr: laddr.ip().to_string(),
@@ -706,11 +805,9 @@ impl Agent {
                         &net2,
                         port_max,
                         port_min,
-                        if is_ipv4 {
-                            SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
-                        } else {
-                            SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
-                        },
+                        // Roomler patch (#4549): upstream's 0.0.0.0 or [::]
+                        // unless a test's config says loopback.
+                        agent_internal2.server_socket_bind.addr(is_ipv4),
                     )
                     .await
                     {
@@ -751,6 +848,11 @@ impl Agent {
                             port,
                             component: COMPONENT_RTP,
                             conn: Some(conn),
+                            priority: srflx_priority(
+                                (*agent_internal2.carrier_rank).as_ref(),
+                                &ip,
+                                COMPONENT_RTP,
+                            ),
                             ..CandidateBaseConfig::default()
                         },
                         rel_addr: laddr.ip().to_string(),
@@ -803,6 +905,9 @@ impl Agent {
         net: Arc<Net>,
         agent_internal: Arc<AgentInternal>,
     ) {
+        // Roomler patch (FR-148 P4 step 2): however this gather ends, the
+        // route rank's hold learns that no relay is still coming from it.
+        let _settled = RelaysSettled(Arc::clone(&agent_internal));
         let wg = WaitGroup::new();
 
         for url in urls {
@@ -829,10 +934,19 @@ impl Agent {
             let network = NetworkType::Udp4.to_string();
             let net2 = Arc::clone(&net);
             let agent_internal2 = Arc::clone(&agent_internal);
+            // Roomler patch (FR-148 P4 step 2): an allocation the route rank's
+            // hold waits for (`AgentInternal::real_turns_pending`).
+            let real_turn = (*agent_internal.carrier_rank)
+                .as_ref()
+                .is_some_and(|rank| {
+                    rank.route_engaged().is_some() && rank.turn_off_the_mesh(&url.host)
+                })
+                .then(|| RealTurnSettled(Arc::clone(&agent_internal)));
 
             let w = wg.worker();
             tokio::spawn(async move {
                 let _d = w;
+                let _real_turn = real_turn;
 
                 let turn_server_addr = format!("{}:{}", url.host, url.port);
 
@@ -850,7 +964,10 @@ impl Agent {
                     u16,
                 ) = match (transport_proto, transport_scheme) {
                     (ProtoType::Udp, SchemeType::Turn) => {
-                        let loc_conn = match net2.bind(SocketAddr::from_str("0.0.0.0:0")?).await {
+                        // Roomler patch (#4549): upstream's 0.0.0.0 unless a
+                        // test's config says loopback.
+                        let bind = agent_internal2.server_socket_bind.addr(true);
+                        let loc_conn = match net2.bind(bind).await {
                             Ok(c) => c,
                             Err(err) => {
                                 log::warn!(
@@ -998,6 +1115,13 @@ impl Agent {
                         port: raddr.port(),
                         component: COMPONENT_RTP,
                         conn: Some(Arc::clone(&relay_conn)),
+                        priority: relay_priority(
+                            (*agent_internal2.carrier_rank).as_ref(),
+                            &raddr.ip(),
+                            &turn_host_for_sni,
+                            transport_proto == ProtoType::Tcp,
+                            COMPONENT_RTP,
+                        ),
                         ..CandidateBaseConfig::default()
                     },
                     rel_addr,
@@ -1007,7 +1131,13 @@ impl Agent {
 
                 let candidate: Arc<dyn Candidate + Send + Sync> =
                     match relay_config.new_candidate_relay() {
-                        Ok(candidate) => Arc::new(candidate),
+                        Ok(mut candidate) => {
+                            // roomler (FR-148 P0): what carries this allocation, for
+                            // the agent's carrier line. Both arms of the match above
+                            // that allocate come here, each with its URL's pair.
+                            candidate.relay_transport = Some((transport_proto, transport_scheme));
+                            Arc::new(candidate)
+                        }
                         Err(err) => {
                             let _ = relay_conn.close().await;
                             let _ = client.close().await;
@@ -1089,5 +1219,99 @@ mod overlay_priority_tests {
         std::env::set_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE", "0");
         assert_eq!(overlay_host_priority_override(&overlay_v4, COMPONENT_RTP), 0);
         std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+    }
+}
+
+/// Roomler patch (#4549): where the server-reflexive and relay gathers bind
+/// their sockets.
+#[cfg(test)]
+mod server_socket_bind_tests {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use stun::message::{Message, Setter, BINDING_SUCCESS};
+    use stun::xoraddr::XorMappedAddress;
+
+    use super::*;
+    use crate::mdns::MulticastDnsMode;
+
+    /// An agent left at its defaults, as every deployed one is, binds these
+    /// sockets where upstream did: the literals upstream wrote at the three
+    /// binds, `0.0.0.0:0` and `[::]:0`.
+    #[test]
+    fn the_default_binds_upstreams_unspecified_addresses() {
+        let default = AgentConfig::default().server_socket_bind;
+        assert_eq!(default, ServerSocketBind::Unspecified);
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(default.addr(true), at("0.0.0.0:0"));
+        assert_eq!(default.addr(false), at("[::]:0"));
+        assert_eq!(ServerSocketBind::Loopback.addr(true), at("127.0.0.1:0"));
+        assert_eq!(ServerSocketBind::Loopback.addr(false), at("[::1]:0"));
+    }
+
+    /// An agent configured with `Loopback` asks a STUN server on loopback
+    /// from a socket bound there, and gets its server-reflexive candidate,
+    /// whose related address is that socket's: `127.0.0.1`.
+    #[tokio::test]
+    async fn a_loopback_config_asks_its_stun_server_from_loopback() {
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse_url(&format!("stun:{}", stun.local_addr().unwrap())).unwrap();
+        // A STUN server that answers each binding request with its source.
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = stun.recv_from(&mut buf).await {
+                let mut request = Message::new();
+                request.raw = buf[..n].to_vec();
+                if request.decode().is_err() {
+                    continue;
+                }
+                let mut answer = Message::new();
+                // The setters are not `Send`: built and dropped before the send.
+                let built = {
+                    let setters: Vec<Box<dyn Setter>> = vec![
+                        Box::new(request),
+                        Box::new(BINDING_SUCCESS),
+                        Box::new(XorMappedAddress {
+                            ip: from.ip(),
+                            port: from.port(),
+                        }),
+                    ];
+                    answer.build(&setters).is_ok()
+                };
+                if built {
+                    let _ = stun.send_to(&answer.raw, from).await;
+                }
+            }
+        });
+
+        let agent = Agent::new(AgentConfig {
+            urls: vec![url],
+            candidate_types: vec![CandidateType::ServerReflexive],
+            network_types: vec![NetworkType::Udp4],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            server_socket_bind: ServerSocketBind::Loopback,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.on_candidate(Box::new(move |c| {
+            if let Some(c) = c {
+                let _ = tx.send(c);
+            }
+            Box::pin(async {})
+        }));
+        agent.gather_candidates().unwrap();
+        let gathered = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        // A closed agent's sockets are freed; a dropped one's are not.
+        agent.close().await.unwrap();
+        server.abort();
+
+        let candidate = gathered
+            .expect("no server-reflexive candidate within 5 s")
+            .expect("the candidate handler went away");
+        assert_eq!(candidate.candidate_type(), CandidateType::ServerReflexive);
+        let related = candidate.related_address().expect("a related address");
+        assert_eq!(related.address, "127.0.0.1", "{related:?}");
     }
 }

@@ -186,6 +186,15 @@ struct State {
     curtain: Option<bool>,
 }
 
+impl super::Slot for State {
+    fn holds(&self) -> bool {
+        self.prompt.is_some()
+    }
+    fn fill(&mut self, view: super::PromptView) {
+        self.prompt = Some(view);
+    }
+}
+
 // ── FR-99: the privacy curtain ─────────────────────────────────────────────
 //
 // One window over the whole virtual desktop, so every monitor is covered,
@@ -405,25 +414,15 @@ impl Inner {
         shown && self.hwnd.lock().unwrap().is_some()
     }
 
-    /// FR-27 — raise the native consent panel. `false` when one is already up
-    /// (see [`State::prompt`]) or the pump never came up.
-    pub(super) fn prompt(&self, view: super::PromptView) -> bool {
-        {
-            let mut s = self.state.lock().unwrap();
-            if s.prompt.is_some() {
-                return false;
-            }
-            s.prompt = Some(view);
-        }
-        if self.hwnd.lock().unwrap().is_none() {
-            // No pump → nothing will ever draw it. Undo, and let the caller
-            // fall through to the companion instead of waiting on a panel
-            // that does not exist.
-            self.state.lock().unwrap().prompt = None;
-            return false;
-        }
+    /// FR-27 — raise the native consent panel. #4164 — busy when one is
+    /// already up (see [`State::prompt`]), no panel when the pump never came
+    /// up or has ended ([`super::panel_takes`]).
+    pub(super) fn prompt(&self, view: super::PromptView) -> Result<(), super::NotShown> {
+        // No pump → nothing will ever draw it: the caller falls through to
+        // the companion instead of waiting on a panel that does not exist.
+        super::panel_takes(|| self.hwnd.lock().unwrap().is_some(), &self.state, view)?;
         self.post_redraw();
-        true
+        Ok(())
     }
 
     pub(super) fn dismiss(&self, session_hex: &str) {
@@ -695,6 +694,15 @@ unsafe fn pump_ptr(hwnd: HWND) -> *mut PumpState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PumpState }
 }
 
+/// #2116 — does the pump's timer run? While a session is up (the badge's reveal,
+/// the curtain), and while the consent panel is up (its countdown ticks on this
+/// timer). A prompt waits BEFORE its session exists, so a timer that ran only
+/// with a session left a lone prompt reading "Expires in 4:59" for as long as
+/// it was on screen.
+fn pump_timer_wanted(has_session: bool, consent_visible: bool) -> bool {
+    has_session || consent_visible
+}
+
 /// True while ≥1 session is active.
 unsafe fn has_session(p: *mut PumpState) -> bool {
     unsafe { !(*p).shared.lock().unwrap().sessions.is_empty() }
@@ -745,7 +753,9 @@ unsafe fn kill_current_session(p: *mut PumpState) {
         if let Some(hex) = hex
             && let Ok(oid) = ObjectId::parse_str(&hex)
         {
-            let _ = (*p).kill_tx.try_send(oid);
+            let _ = (*p)
+                .kill_tx
+                .try_send((oid, crate::rc_sessions::Via::OverlayBadge));
         }
         hide_badge(p);
     }
@@ -1357,7 +1367,11 @@ unsafe extern "system" fn border_wnd_proc(
                     }
                 } else {
                     let _ = ShowWindow(hwnd, SW_HIDE);
-                    let _ = KillTimer(hwnd, TIMER_ID);
+                    if pump_timer_wanted(false, (*p).consent_visible) {
+                        let _ = SetTimer(hwnd, TIMER_ID, TIMER_MS, None);
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_ID);
+                    }
                     hide_badge(p);
                 }
                 LRESULT(0)
@@ -1734,5 +1748,84 @@ unsafe fn draw_text(
         }
         let _ = SelectObject(hdc, prev);
         let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pump_timer_wanted;
+
+    /// #2116 — a consent prompt waits BEFORE its session exists. The panel's
+    /// countdown ticks on the pump's timer, so the timer must run for a lone
+    /// prompt: on 0.4.132 it was killed whenever no session existed, and the
+    /// panel read "Expires in 4:59" for as long as it was up.
+    #[test]
+    fn a_lone_consent_prompt_keeps_the_timer_running() {
+        assert!(pump_timer_wanted(false, true));
+    }
+
+    #[test]
+    fn a_session_keeps_the_timer_running_with_or_without_a_prompt() {
+        assert!(pump_timer_wanted(true, false));
+        assert!(pump_timer_wanted(true, true));
+    }
+
+    /// Nothing on screen to drive: the timer stops, as it always did.
+    #[test]
+    fn no_session_and_no_prompt_stops_the_timer() {
+        assert!(!pump_timer_wanted(false, false));
+    }
+
+    /// #4164 — the Windows panel's refusal says why, on its own state: a
+    /// second question while one is up is busy, and the first stays; a pump
+    /// that has ended is no panel, even holding a question; and a panel
+    /// whose pump never came up is no panel and takes nothing. The pump's
+    /// window is stood in by its flag: nothing is posted to a window here.
+    ///
+    /// Red before #4164: both refusals were `false`, and the caller read a
+    /// busy panel as no panel at all.
+    #[test]
+    fn the_windows_panel_says_busy_for_a_second_question_and_no_panel_with_no_pump() {
+        use super::{Inner, State};
+        use crate::indicator::{NotShown, PromptView, panel_takes};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let question = |id: &str| PromptView {
+            session_hex: id.into(),
+            title: "Command execution request".into(),
+            lead: "Alice wants to run a command on this device.".into(),
+            detail: "uptime".into(),
+            permissions: String::new(),
+            org: String::new(),
+            expires_at: Instant::now() + Duration::from_secs(30),
+        };
+        let state = Mutex::new(State::default());
+        assert_eq!(panel_takes(|| true, &state, question("a")), Ok(()));
+        assert_eq!(
+            panel_takes(|| true, &state, question("b")),
+            Err(NotShown::Busy),
+            "a second question while one is up"
+        );
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .prompt
+                .as_ref()
+                .map(|p| p.session_hex.as_str()),
+            Some("a"),
+            "the first question stays"
+        );
+        assert_eq!(
+            panel_takes(|| false, &state, question("c")),
+            Err(NotShown::NoPanel),
+            "a pump that has ended, holding a question"
+        );
+        let never = Inner::disabled();
+        assert_eq!(never.prompt(question("d")), Err(NotShown::NoPanel));
+        assert!(
+            never.state.lock().unwrap().prompt.is_none(),
+            "a panel with no pump took the question"
+        );
     }
 }

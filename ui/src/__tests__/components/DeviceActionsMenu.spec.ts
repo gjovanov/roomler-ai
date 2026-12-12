@@ -85,12 +85,14 @@ interface MenuProps {
   client?: TunnelClient
   node?: OverlayNode
   networkMounted?: boolean
+  mayReadDiagnostics?: boolean
   updateBlocked?: string
 }
 
+/** Opens the menu as a caller who may read diagnostics, unless told not to. */
 async function openMenu(props: MenuProps) {
   wrapper = mount(DeviceActionsMenu, {
-    props: { tenantId: TID, ...props },
+    props: { tenantId: TID, mayReadDiagnostics: true, ...props },
     global: { plugins: [vuetify, router] },
     attachTo: document.body,
   })
@@ -115,10 +117,10 @@ describe('DeviceActionsMenu', () => {
   it('offers an agent every action, Edit name & tags included', async () => {
     const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, node, networkMounted: true })
     expect(titles(items)).toEqual([
-      'Update now',
+      'Update…',
       'Rotate overlay key…',
       'Crash reports',
-      'Agent logs',
+      'Daemon logs',
       'Device console',
       'Edit name & tags',
       'Add to another organization',
@@ -154,13 +156,21 @@ describe('DeviceActionsMenu', () => {
     expect(titles(items)).not.toContain('Overlay routes')
   })
 
-  it('says why Update now will not take, and greys it', async () => {
+  it('leaves out the crash reports and logs for a caller who may not read them', async () => {
+    const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, mayReadDiagnostics: false })
+    expect(titles(items)).not.toContain('Crash reports')
+    expect(titles(items)).not.toContain('Agent logs')
+    // The rest of the diagnostics group stays: the console has its own gates.
+    expect(titles(items)).toContain('Device console')
+  })
+
+  it('says why Update… will not take, and greys it', async () => {
     const items = await openMenu({
       row: row(),
       agent: { id: 'a' } as Agent,
       updateBlocked: 'auto-update is off on the device',
     })
-    const update = items.find((i) => i.textContent?.includes('Update now'))!
+    const update = items.find((i) => i.textContent?.includes('Update…'))!
     expect(update.textContent).toContain('auto-update is off on the device')
     expect(update.className).toContain('v-list-item--disabled')
   })

@@ -24,11 +24,11 @@
 //!
 //! # First use of the hooks
 //!
-//! Removing an agent releases its overlay lease first — `network`'s, which
-//! fleet cannot call. [`removal::remove_agent_device`] runs the holders
-//! through [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER` and then
-//! deletes the row and kicks the socket; renaming an agent propagates the
-//! MagicDNS label the same way. The host registers its transitional
+//! Removing an agent releases its overlay lease first — `network`'s, which fleet cannot
+//! call. [`removal::remove_agent_device`] runs the holders through
+//! [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER`, deletes the row, tells the holders
+//! once more (`agent_row_removed`, #4674) and kicks the socket; renaming an agent
+//! propagates the MagicDNS label the same way. The host registers its transitional
 //! implementation of those hooks under the `network` id.
 
 use std::sync::Arc;
@@ -52,7 +52,8 @@ use roomler_ai_services::dao::{
     enrollment_key::EnrollmentKeyDao, exec_audit::ExecAuditDao, exec_pending::ExecPendingDao,
     external_principal::ExternalPrincipalDao, external_rc_audit::ExternalRcAuditDao,
     keep_busy_event::KeepBusyEventDao, pairing_audit::PairingAuditDao,
-    setup_diagnostics::SetupDiagnosticsDao,
+    rc_resume_scope::RcResumeScopeDao, setup_diagnostics::SetupDiagnosticsDao,
+    token_rotation_audit::TokenRotationAuditDao,
 };
 use roomler_core::{
     Capabilities, Core, Module, TenantCtx,
@@ -60,6 +61,8 @@ use roomler_core::{
 };
 use tokio::sync::mpsc;
 
+/// FR-163 — what the access ends share, and the end of Fleet RPC calls.
+pub mod access;
 pub mod agent;
 pub mod agent_crash;
 pub mod agent_exec;
@@ -73,22 +76,38 @@ pub mod auth_agent;
 pub mod consent;
 pub mod consent_consumer;
 pub mod ctrl;
+pub mod diagnostics;
 pub mod enroll_key;
 pub mod exec_service;
 pub mod external_access;
+/// FR-155 P1c — every pod's check of the entries it holds against their
+/// rows' generations.
+pub mod generation_check;
+/// FR-22 Part 5 — this server's say on a control socket's hand-over: what a
+/// device that asks is told after its hello.
+pub(crate) mod handover;
 pub mod hub;
 pub mod install_trace;
 pub mod keep_busy;
+pub mod membership;
 pub mod nudge;
 pub mod pairing;
 pub mod pairing_notice;
+/// FR-163 — at most one pass per key at a time, and none lost.
+pub mod pass_queue;
 pub mod presence;
 pub mod releases;
 pub mod remote_config;
 pub mod removal;
+/// FR-138 — the platform admin's resume scope and its route.
+pub mod resume_scope;
+/// FR-155 P1e — the work a token rotation's commit starts.
+pub mod rotation_work;
 pub mod setup_diagnostics;
 pub mod setup_release;
 pub mod socket;
+/// #3517 — how an agent socket ended, for its disconnect line.
+pub(crate) mod socket_end;
 pub mod tenant_hooks;
 pub mod tunnel_release;
 
@@ -148,16 +167,42 @@ pub struct FleetState {
     /// Remote-config decisions (`docs/remote-config.md`): what was ASKED for
     /// on a device, granted or refused — never what the device did.
     pub config_audit: Arc<ConfigAuditDao>,
+    /// FR-155 — every decision of `POST /api/agent/self/rotate`, with the
+    /// caller's address and the generations.
+    pub token_rotation_audit: Arc<TokenRotationAuditDao>,
+    /// FR-155 P1e — the works of rotation commits running on this pod, which
+    /// an answer asked again here waits for (`rotation_work::InFlight`).
+    pub rotations_in_flight: Arc<rotation_work::InFlight>,
+    /// FR-155 P1e — where the integration cells hold the work of a
+    /// rotation's commit (`rotation_work::CommitSeam`). Unheld outside them.
+    #[doc(hidden)]
+    pub rotation_seam: Arc<rotation_work::CommitSeam>,
     /// FR-92 P7 — the permanent keep-busy history: the server's own policy
     /// changes and the devices' reported ons and offs, told apart by
     /// `source`. No TTL (operator, 2026-10-11).
     pub keep_busy_events: Arc<KeepBusyEventDao>,
+    /// FR-138 — the orgs and devices a remote session may outlive its
+    /// device's control socket on: the platform admin's list, read by the hub
+    /// at a device's registration (from P1b). FR-158 P2: it scopes the tunnel
+    /// window too. Nothing reads it while both `rc.session_resume_secs` and
+    /// `rc.tunnel_resume_secs` are 0.
+    pub rc_resume_scope: Arc<RcResumeScopeDao>,
+    /// FR-138 P1b-2 (review 2, N2) — the turn a reading of the scope takes on
+    /// this pod (`resume_scope::reconcile`): one at a time, so the last one
+    /// applies the newest list.
+    pub rc_resume_reconcile: Arc<tokio::sync::Mutex<()>>,
     pub rc_hub: Arc<Hub>,
     /// Phase A-1 — the Redis presence owner-token per locally-registered
     /// agent WS. Written/removed by the agent socket; read by the shutdown
     /// sweep so it can compare-DEL each key (an unconditional DEL could erase
     /// a claim an agent already re-made on the surviving pod mid-roll).
     pub agent_presence_tokens: Arc<DashMap<ObjectId, String>>,
+    /// #4553 — this pod's live tunnel-client sockets, the tunnel client's
+    /// counterpart of `rc_hub` for presence. The `network` module's socket
+    /// takes a seat in it; `agent::derive_tunnel_client_presence` reads it.
+    /// Here, beside the agents', because both device lists read presence
+    /// through fleet, and ONE live registry is what every reader must see.
+    pub tunnel_client_sockets: Arc<agent::TunnelClientSockets>,
     /// P4 — per-tenant `device:presence` batching + member-list cache.
     pub presence_fanout: Arc<presence::PresenceFanout>,
     /// PR-1 rehome — owner-side per-agent nudge pacing (cooldown trio).
@@ -173,6 +218,15 @@ pub struct FleetState {
     /// FR-102 P3c — `growth.internal_networks`, parsed once at boot: a fetch
     /// from inside is counted as `internal` (`install_trace::count_fetch`).
     pub internal_networks: Arc<roomler_core::growth::InternalNetworks>,
+    /// FR-163 P2 — the passes over Fleet RPC calls this pod has finished
+    /// ([`access::ExecAccessPasses`]). The integration tests' counting seam;
+    /// nothing reads it in production.
+    #[doc(hidden)]
+    pub exec_access_passes: Arc<access::ExecAccessPasses>,
+    /// FR-163 P2 — the passes over the org's Fleet RPC calls that a change of
+    /// roles, rights or a device's exec allow-list asks for: one per org at a
+    /// time on this pod ([`access::roles_changed`]).
+    pub exec_org_passes: pass_queue::PassQueue<ObjectId>,
 }
 
 impl std::ops::Deref for FleetState {
@@ -237,6 +291,11 @@ impl Module for FleetState {
             Some(consent_tx),
             core.relay_load.clone(),
         ));
+        // FR-155 P1c — the token rotation, on only while both switches are:
+        // a rotation commits only then.
+        rc_hub.set_token_rotation(
+            settings.rc.agent_token_rotation && settings.rc.token_generation_check,
+        );
         // FR-115 P3b — the hub keeps its sessions' slots: renews this pod's
         // leases every round, and gives a slot back when its session ends.
         // Empty until `rc.session_slots` has a caller claim one.
@@ -287,6 +346,7 @@ impl Module for FleetState {
                 notifications: core.notifications.clone(),
                 ws_storage: core.ws_storage.clone(),
                 redis_pubsub: core.redis_pubsub.clone(),
+                tenants: core.tenants.clone(),
             },
         );
 
@@ -328,15 +388,23 @@ impl Module for FleetState {
             external_rc_audit: Arc::new(ExternalRcAuditDao::new(db)),
             external_principals: Arc::new(ExternalPrincipalDao::new(db)),
             config_audit: Arc::new(ConfigAuditDao::new(db)),
+            token_rotation_audit: Arc::new(TokenRotationAuditDao::new(db)),
+            rotations_in_flight: Arc::default(),
+            rotation_seam: Arc::default(),
             keep_busy_events: Arc::new(KeepBusyEventDao::new(db)),
+            rc_resume_scope: Arc::new(RcResumeScopeDao::new(db)),
+            rc_resume_reconcile: Arc::new(tokio::sync::Mutex::new(())),
             rc_hub,
             agent_presence_tokens: Arc::new(DashMap::new()),
+            tunnel_client_sockets: Arc::new(agent::TunnelClientSockets::default()),
             presence_fanout: Arc::new(presence::PresenceFanout::default()),
             agent_nudge_cooldowns: Arc::new(DashMap::new()),
             agent_nudge_throttle: Arc::new(DashMap::new()),
             exec_rate_limiter: Arc::new(RateLimiter::new()),
             releases_cache,
             internal_networks: Arc::new(internal_networks_from(settings)),
+            exec_access_passes: Arc::new(access::ExecAccessPasses::default()),
+            exec_org_passes: pass_queue::PassQueue::new(pass_queue::PASS_DELAY),
             core,
         };
 
@@ -394,9 +462,21 @@ impl Module for FleetState {
         // a DB-name-scoped Redis NX claim; first tick a full interval out so
         // tests driving `run_presence_sweep` directly stay deterministic).
         presence::spawn_sweeper(state.clone());
+        // FR-138 P1b-2 (review 2, N2) — while the window is on, the resume
+        // scope is read again on the same cadence, so a change whose event
+        // was lost still reaches this pod's devices. Not spawned at window 0.
+        resume_scope::spawn_reconciler(state.clone());
+        // FR-155 P1c, #4704 — on the same cadence, every pod ends the device
+        // sockets whose rows read removed or quarantined, and, while the
+        // rotation is on, an entry below its row's generation.
+        generation_check::spawn(state.clone());
         // C-2/PR-1 — the owner-side idle-agent nudge handler (P7b, from the
         // host): cycles an agent's socket iff every holder reads it idle.
         nudge::register_bus_handler(&state);
+        // FR-163 P2 — the end of Fleet RPC calls a change does not admit:
+        // another pod's request, and this pod's own re-check.
+        access::wire_exec_recheck(&state);
+        access::spawn_exec_recheck(&state);
         Ok(state)
     }
 
@@ -404,10 +484,17 @@ impl Module for FleetState {
         settings.modules.fleet
     }
 
-    /// Fleet's side of the tenant cascade (device revocation on archive).
-    /// Fleet is the CALLER of the agent cascade, never a holder of it.
+    /// Fleet's side of the tenant cascade (device revocation on archive) and
+    /// of the membership cascade (the enrollment keys a person minted end with
+    /// their org membership, `membership`). Fleet is the CALLER of the agent
+    /// cascade, never a holder of it.
     fn hooks(&self) -> roomler_core::Hooks {
-        tenant_hooks::hooks(self)
+        roomler_core::Hooks {
+            membership: Some(Arc::new(membership::FleetMembershipHooks::new(
+                self.clone(),
+            ))),
+            ..tenant_hooks::hooks(self)
+        }
     }
 
     fn capabilities(&self, _tenant: &TenantCtx) -> Capabilities {
@@ -532,6 +619,9 @@ impl Module for FleetState {
             // FR-103 — a device renews its own agent token (a bounded grace
             // past `exp`, the row checked like `AuthAgent`).
             .route("/self/renew", post(agent::self_renew))
+            // FR-155 — a device trades its agent token for one of the next
+            // generation (its own admission path; on by default since P1f).
+            .route("/self/rotate", post(agent::self_rotate))
             // FR-94 — a Windows device's SYSTEM service. The anchor takes an
             // admin-issued enrollment token, and the claim and the result take
             // the service's OWN credential (`AuthAgentService`), never the
@@ -577,7 +667,8 @@ impl Module for FleetState {
         let public_setup = Router::new()
             .route("/latest-release", get(setup_release::setup_latest_release))
             // FR-129 B1-s — the switches a client reads before offering an
-            // install path (`pairing`, the daemon switch per OS, `wizard_pairing`);
+            // install path (`pairing`, the daemon switch per OS, `wizard_pairing`,
+            // FR-141 P3's `wizard_reinstall_guard`, P2's `wizard_macos_one_row`);
             // static, so it wins over `/{platform}` like the others.
             .route("/features", get(setup_release::setup_features))
             .route("/install.sh", get(setup_release::install_script_sh))
@@ -632,14 +723,20 @@ impl Module for FleetState {
             .nest("/setup", public_setup)
             .nest("/releases", releases)
             .nest("/pair", pair)
+            // FR-138 — the resume scope, for platform admins only (the 404
+            // every `/api/admin/*` route gives anyone else).
+            .route(
+                "/admin/rc-resume-scope",
+                get(resume_scope::get_scope).put(resume_scope::put_scope),
+            )
             .with_state(self.clone())
     }
 
-    /// The fourteen collections this module owns. The first eight specs are
-    /// the ones the db crate's plan held before P5a, unchanged;
-    /// `keep_busy_events` (FR-92 P7), `exec_pending` (FR-94),
-    /// `enroll_token_issued` (FR-102 P3), `setup_diagnostics` (FR-102 P3b),
-    /// `device_pairings` and `pairing_audit` (FR-129 A1) were born here.
+    /// The collections this module owns. Among them `keep_busy_events`
+    /// (FR-92 P7), `exec_pending` (FR-94), `enroll_token_issued` (FR-102 P3),
+    /// `setup_diagnostics` (FR-102 P3b), `device_pairings` and
+    /// `pairing_audit` (FR-129 A1) and `rc_resume_scope` (FR-138) were born
+    /// here.
     fn indexes(&self) -> Vec<IndexSet> {
         vec![
             // FR-129 A1 — device pairings. The hash is the poll's lookup and
@@ -830,6 +927,17 @@ impl Module for FleetState {
                     index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
                 ],
             },
+            // FR-155 — the token-rotation decisions, kept as long as the
+            // config changes above.
+            IndexSet {
+                collection: "token_rotation_audit",
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
+                    index(bson::doc! { "agent_id": 1, "at": -1 }),
+                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                ],
+            },
             IndexSet {
                 collection: "agent_logs",
                 pre_ops: Vec::new(),
@@ -853,6 +961,16 @@ impl Module for FleetState {
                     index(bson::doc! { "tenant_id": 1, "at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
                 ],
+            },
+            // FR-138 — the resume scope: one row per target, so the unique
+            // `(kind, id)` keeps a save idempotent (`all` has no id and keys
+            // as null, so there is one at most), and the hub's read at a
+            // device's registration is a lookup on it. No TTL: the platform
+            // admin's list.
+            IndexSet {
+                collection: roomler_ai_services::dao::rc_resume_scope::RC_RESUME_SCOPE,
+                pre_ops: Vec::new(),
+                indexes: vec![index_unique(bson::doc! { "kind": 1, "id": 1 })],
             },
         ]
     }

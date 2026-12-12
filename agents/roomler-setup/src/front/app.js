@@ -44,17 +44,17 @@ const ROLE_COPY = {
   windows: {
     "daemon-system": {
       title: "Be accessed — background service (pre-logon, recommended)",
-      desc: "perMachine install + SystemContext: remote control works on the lock screen, UAC dialogs, and admin apps. Requires admin (UAC prompt).",
+      desc: "Installed for the whole computer as a Windows service, so remote control works on the lock screen, on UAC prompts and in administrator apps too. Needs an administrator's approval (a UAC prompt).",
       label: "Background service (pre-logon)",
     },
     "daemon-machine": {
       title: "Be accessed — attended service",
-      desc: "perMachine install for all users on this PC, without the SystemContext swap. Requires admin (UAC prompt) during install.",
+      desc: "Installed for everyone on this computer. Remote control reaches the desktop of whoever is signed in, not the lock screen or UAC prompts. Needs an administrator's approval (a UAC prompt) to install.",
       label: "Attended service",
     },
     "daemon-user": {
       title: "Be accessed — this user only",
-      desc: "perUser install under my account. No admin password needed.",
+      desc: "Installed for your account only, and runs while you are signed in. No administrator needed.",
       label: "This user only",
     },
   },
@@ -75,9 +75,12 @@ const ROLE_COPY = {
   macos: {
     // FR-129 B2: the per-user half, and — with "Join the overlay network"
     // ticked, the default — the root half beside it, a second device.
+    // FR-141 P2: where the server's one-row form is open on this Mac, the
+    // ticked box makes ONE device instead (descOneRow).
     "daemon-user": {
       title: "Be accessed — this Mac (recommended)",
       desc: "Screen sharing and remote control in your session, and the private network in a root service beside it, so this Mac joins as two devices. Asks for your password once. Untick “Join the overlay network” under Advanced options for screen sharing only.",
+      descOneRow: "Screen sharing, remote control and the private network, all on one device: a root service runs them and shares the screen of your session. Asks for your password once. Untick “Join the overlay network” under Advanced options for screen sharing only.",
       label: "This Mac",
     },
   },
@@ -111,6 +114,8 @@ const state = {
   rootTokenValidating: false,
   installError: null,
   installErrorStep: null, // step scope from the last Error event
+  installSteps: [], // #3590: the checklist's rows, as the last Steps snapshot sent them
+  installErrorChain: [],  // #3432: the failure's causes, outermost first
   installDone: null,   // DoneReport
   installInFlight: false,
   msiSpawned: false,   // relabels Cancel → Force-kill installer
@@ -120,9 +125,6 @@ const state = {
                        // only — deliberately NOT in the persisted
                        // WizardState, so a relaunch re-derives it from the
                        // role instead of replaying a stale click.
-  anchorSkipReason: null, // FR-104: why the anchor step did not anchor
-  restartSkipReason: null, // #3116: why the daemon was not restarted onto
-                       // a reinstall's new enrollment
   systemContextNeedsElevation: false, // #3116: a limited wizard on a device
                        // whose pre-logon service config it cannot write (a
                        // reinstall); from cmd_system_context_needs_elevation
@@ -160,6 +162,8 @@ const state = {
     approverName: null,     // the approver's display name (free text) …
     approverUsername: null, // … and their username (unique); null if older
     rootHalf: false,   // FR-129 B2: started for a Mac's two halves
+    oneRow: false,     // FR-141 P2: the start made this Mac ONE device
+                       // (PairStartView.oneRow, Rust's read, not a guess)
     error: null,       // a start that failed (network, refusal)
     hint: null,        // a poll that failed, shown under the countdown
                        // until the next poll answers
@@ -167,10 +171,6 @@ const state = {
   },
 };
 
-// Checklist rows keyed by event type — replay + live events render
-// idempotently (a repeated type overwrites its row instead of
-// appending a duplicate). JS Map preserves insertion order.
-let installRows = new Map();
 
 // ─── Bootstrap ─────────────────────────────────────────────────────────────
 
@@ -297,8 +297,18 @@ function applyDetectedFeatures() {
       server: a.featuresServer,
       daemonOffered: a.daemonOffered === true,
       answered: a.featuresAnswered !== false,
+      // FR-141 P2: the one-row form on this Mac for that server, and the
+      // note that names this Mac's own road when it is closed (Rust reads
+      // both; an older backend sends neither, which is closed and silent).
+      oneRowOpen: a.oneRowOpen === true,
+      oneRowNote: noteOf(a.oneRowNote),
     };
   }
+}
+
+// FR-141 P2 — a note Rust sent, or null: anything but a non-empty string is none.
+function noteOf(said) {
+  return typeof said === "string" && said !== "" ? said : null;
 }
 
 // FR-129 C — "could not ask" is not "switched off". A clean Linux or macOS
@@ -462,9 +472,10 @@ function roleLabel(role) {
 }
 
 function flavourLabel(flavour) {
-  if (flavour === "peruser") return "perUser";
-  if (flavour === "permachine") return "perMachine";
-  if (flavour === "permachine-system-context") return "perMachine + SystemContext";
+  // #3247: a person's words, on Done's Mode line and the install step's.
+  if (flavour === "peruser") return "for this user only";
+  if (flavour === "permachine") return "for everyone on this computer";
+  if (flavour === "permachine-system-context") return "for the whole computer, as a Windows service";
   // FR-129 B1: the Linux/macOS scopes, as the install trace spells them.
   if (flavour === "per-user") return "per-user";
   if (flavour === "system") return "system (root)";
@@ -506,6 +517,29 @@ function wantsRootHalf() {
     && overlayChecked(state.role, state.overlayChoice) === true;
 }
 
+// FR-141 P2 — is the one-row form open on this Mac, for the Server page's
+// server? Rust read it: the server's switch, this Mac enrolled nowhere, and a
+// release that can make one device (`one_row_form::decide`).
+function oneRowOpen() {
+  const f = state.features;
+  return state.os === "macos" && !!f && f.server === state.server && f.oneRowOpen === true;
+}
+
+// FR-141 P2 — does this install make the Mac ONE device? The daemon card with
+// the box ticked, where the form is open. Mirrors `role::layout`, which
+// cmd_pair_start and cmd_install read again before anything is spent.
+function oneRowForm() {
+  return wantsRootHalf() && oneRowOpen();
+}
+
+// FR-141 P2 — why the form is closed on this Mac, for the Server page's
+// server (an enrolled Mac's own road, or a release too old), or null.
+function oneRowClosedNote() {
+  const f = state.features;
+  if (state.os !== "macos" || !f || f.server !== state.server || f.oneRowOpen === true) return null;
+  return noteOf(f.oneRowNote);
+}
+
 // FR-129 B2 — the root half's device name, as `role::root_half_name` makes it.
 function rootHalfName(device) {
   return `${device}-daemon`;
@@ -525,6 +559,10 @@ function overlayHint(os, role) {
   }
   if (os === "linux" && role === "daemon-user") {
     return "A per-user daemon joins the private network through a userspace stack (a SOCKS5 front on 127.0.0.1); the system service uses a TUN interface instead.";
+  }
+  if (os === "macos" && oneRowOpen()) {
+    // FR-141 P2: one device, the one-row form.
+    return "On this Mac one root service runs the private network beside the screen sharing, so with this ticked the Mac joins as one device. Untick it to install screen sharing only.";
   }
   if (os === "macos") {
     return "On a Mac the private network runs in a second, root service beside yours (it owns the mesh's interface), so with this ticked the Mac joins as two devices — one for the screen, one for the private network — and counts as two on the plan. Untick it to install screen sharing only.";
@@ -586,20 +624,20 @@ function renderWelcome() {
 
   // Daemon detection summary. On Linux and macOS "perUser" is the person's
   // own enrollment and "perMachine" the system (root) daemon's.
-  const perUserWord = unix ? "per-user" : "perUser";
-  const perMachineWord = unix ? "system (root)" : "perMachine";
+  const perUserWord = unix ? "existing per-user install" : "installed for this user only";
+  const perMachineWord = unix ? "existing system (root) install" : "installed for the whole computer";
   if (a.kind === "clean") {
     agentSummary.textContent = unix && !a.supported
       ? "Daemon: no existing install detected."
       : "Daemon: no existing install detected.";
   } else if (a.kind === "peruser") {
-    agentSummary.textContent = `Daemon: existing ${perUserWord} install (version ${a.peruserVersion ?? "unknown"}).`;
+    agentSummary.textContent = `Daemon: ${perUserWord} (version ${a.peruserVersion ?? "unknown"}).`;
   } else if (a.kind === "permachine") {
-    agentSummary.textContent = `Daemon: existing ${perMachineWord} install (version ${a.permachineVersion ?? "unknown"}).`;
+    agentSummary.textContent = `Daemon: ${perMachineWord} (version ${a.permachineVersion ?? "unknown"}).`;
   } else if (a.kind === "ambiguous") {
     agentSummary.textContent = unix
       ? `Daemon: enrolled both per-user and as a system daemon (version ${a.peruserVersion ?? a.permachineVersion ?? "?"}) — two daemons on this machine.`
-      : `Daemon: both flavours installed (perUser ${a.peruserVersion ?? "?"} + perMachine ${a.permachineVersion ?? "?"}).`;
+      : `Daemon: installed twice, for this user only (${a.peruserVersion ?? "?"}) and for the whole computer (${a.permachineVersion ?? "?"}).`;
   }
   ambiguous.hidden = a.kind !== "ambiguous" || unix;
 
@@ -624,16 +662,33 @@ function renderWelcome() {
   const limitText = ROLE_LIMIT_NOTE[a.roleLimit] ?? null;
   limitNote.hidden = limitText === null;
   limitNote.textContent = limitText ?? "";
+  // FR-141 P3 — a Mac that is one row already: its root daemon said so, and
+  // Rust worded it (AgentDetect.oneRowStop). No device install goes on from
+  // here; the tunnel client still can. Pairing start and the install refuse
+  // with the same words, so this note is a courtesy, never the gate itself.
+  const oneRowStop = oneRowStopOf(a);
+  const oneRowNote = document.getElementById("one-row-note");
+  oneRowNote.hidden = oneRowStop === null;
+  oneRowNote.textContent = oneRowStop ?? "";
   const copy = ROLE_COPY[state.os] ?? ROLE_COPY.windows;
+  // FR-141 P2 — the Mac card says what its default (the box ticked) makes:
+  // one device where the one-row form is open; where it is closed for this
+  // Mac, the note under the card names its own road (Rust's words).
+  const oneRow = oneRowOpen();
   document.querySelectorAll("label.role-daemon").forEach((card) => {
     const role = card.dataset.role;
     card.hidden = !offered.has(role);
     const c = copy[role] ?? ROLE_COPY.windows[role];
     if (c) {
       document.getElementById(`role-title-${role}`).textContent = c.title;
-      document.getElementById(`role-desc-${role}`).textContent = c.desc;
+      document.getElementById(`role-desc-${role}`).textContent =
+        oneRow && c.descOneRow ? c.descOneRow : c.desc;
     }
   });
+  const closedNote = oneRowStop === null ? oneRowClosedNote() : null;
+  const formNote = document.getElementById("role-note-daemon-user");
+  formNote.hidden = closedNote === null;
+  formNote.textContent = closedNote ?? "";
   const note = document.getElementById("platform-note");
   note.hidden = a.supported;
   if (!a.supported) {
@@ -672,6 +727,9 @@ function renderWelcome() {
   // the enroll has spent the token.
   const needsElevation = needsElevatedWizard(state.role);
   document.getElementById("elevation-note").hidden = !needsElevation;
+  // #3247 item 11 — the folder outlives the service (`install.ps1 -Uninstall`
+  // leaves it hardened), so its first sentence follows what detection found.
+  document.getElementById("elevation-note-lead").textContent = elevationNoteLead(a.kind);
   // FR-129 C3 — the note's own way out: the button sits inside the note, so
   // it shows exactly when the note does; its line says how the last try went.
   document.getElementById("elevation-relaunch").disabled = state.relaunchBusy;
@@ -679,9 +737,11 @@ function renderWelcome() {
   relaunchStatus.hidden = !state.relaunchNote;
   relaunchStatus.textContent = state.relaunchNote ?? "";
 
-  // Continue button gate.
+  // Continue button gate. FR-141 P3: on a Mac that is one row already, only
+  // the tunnel client goes on.
+  const oneRowHolds = oneRowStop !== null && state.role !== null && state.role !== "tunnel-client";
   const canContinue =
-    state.role !== null && (warning === null || state.roleAck) && !needsElevation;
+    state.role !== null && (warning === null || state.roleAck) && !needsElevation && !oneRowHolds;
   document.getElementById("welcome-continue").disabled = !canContinue;
 
   // FR-102 P3b: the box shows the in-memory state (unticked on every
@@ -698,6 +758,22 @@ function renderWelcome() {
 // reinstall finds. A fresh install still works from a double-click.
 function needsElevatedWizard(role) {
   return role === "daemon-system" && state.systemContextNeedsElevation === true;
+}
+
+// #3247 item 11 — the elevation note's first sentence. The note shows because
+// the folder refuses this wizard, and the folder can outlive the service, so
+// "already has the background service" is said only when detection found one.
+function elevationNoteLead(kind) {
+  return kind === "permachine" || kind === "ambiguous"
+    ? "This device already has the background service, and its settings are in a folder only administrators may open."
+    : "An earlier background service left its settings on this device, in a folder only administrators may open.";
+}
+
+// FR-141 P3 — the one-row stop Rust sent, or null: anything but a non-empty
+// string (an older backend sends nothing) is no stop.
+function oneRowStopOf(agent) {
+  const said = agent?.oneRowStop;
+  return typeof said === "string" && said !== "" ? said : null;
 }
 
 // FR-129 C1 — may `role` be preselected on this page? A role the SPA knows,
@@ -768,13 +844,13 @@ function crossFlavourWarning(agentDetect, flavour) {
   const wantsPerMachine = flavour.startsWith("permachine");
   const wantsPerUser = flavour === "peruser";
   if (agentDetect.kind === "peruser" && wantsPerMachine) {
-    return "Switching from perUser → perMachine. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
+    return "Switching from an install for this user only to one for the whole computer. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
   }
   if (agentDetect.kind === "permachine" && wantsPerUser) {
-    return "Switching from perMachine → perUser. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
+    return "Switching from an install for the whole computer to one for this user only. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
   }
   if (agentDetect.kind === "ambiguous") {
-    return "Both perUser and perMachine installs detected. The MSI's cleanup custom action will remove the one not selected.";
+    return "Roomler is installed twice here, for this user only and for the whole computer. The install removes the one you did not pick.";
   }
   return null;
 }
@@ -846,7 +922,14 @@ async function refreshFeatures() {
     view = { daemonOffered: false, answered: false };
   }
   if (server !== state.server) return;
-  state.features = { server, daemonOffered: view.daemonOffered === true, answered: view.answered !== false };
+  state.features = {
+    server,
+    daemonOffered: view.daemonOffered === true,
+    answered: view.answered !== false,
+    // FR-141 P2: the one-row form on this Mac, for this server.
+    oneRowOpen: view.oneRowOpen === true,
+    oneRowNote: noteOf(view.oneRowNote),
+  };
   renderServer();
 }
 
@@ -971,20 +1054,24 @@ async function validateToken() {
   const t = state.token.trim();
   if (!t) {
     state.tokenView = null;
+    state.tokenValidating = false;
     renderToken();
     return;
   }
   state.tokenValidating = true;
   renderToken();
+  let view;
   try {
-    state.tokenView = await invoke("cmd_validate_token", { token: t, role: state.role });
-    state.tokenView.error = null;
+    // #3523: judged on the configured server's clock, which may take a request.
+    view = await invoke("cmd_validate_token", { token: t, role: state.role, server: state.server });
+    view.error = null;
   } catch (err) {
-    state.tokenView = { error: String(err) };
-  } finally {
-    state.tokenValidating = false;
-    renderToken();
+    view = { error: String(err) };
   }
+  if (state.token.trim() !== t) return; // a newer paste is being judged
+  state.tokenView = view;
+  state.tokenValidating = false;
+  renderToken();
 }
 
 // FR-129 B2 — the same unverified peek for the second token. A stale answer
@@ -1001,7 +1088,7 @@ async function validateRootToken() {
   renderToken();
   let view;
   try {
-    view = await invoke("cmd_validate_token", { token: t, role: state.role });
+    view = await invoke("cmd_validate_token", { token: t, role: state.role, server: state.server });
     view.error = null;
   } catch (err) {
     view = { error: String(err) };
@@ -1020,7 +1107,7 @@ function rootTokenProblem() {
   if (!t) return "The private network is a second device: paste a second token for it.";
   if (state.rootTokenValidating || !state.rootTokenView) return "Checking the second token…";
   if (state.rootTokenView.error) return "Could not parse the second token as a JWT — copy the whole token.";
-  if (state.rootTokenView.appearsExpired) return "The second token has already expired. Mint a new one.";
+  if (state.rootTokenView.expiry === "expired") return "The second token has already expired. Mint a new one.";
   if (t === state.token.trim()) return "That is the first token again: each token enrolls one device, so the private network needs a different one.";
   return null;
 }
@@ -1031,7 +1118,9 @@ function renderToken() {
 
   // The paste path's role-specific hint (the whole page's lead before
   // FR-129; now the line under "I already have a token").
-  const rootHalf = wantsRootHalf();
+  // FR-141 P2: a one-row Mac takes ONE token, root's (rule 3): the second
+  // field is two rows' alone.
+  const rootHalf = wantsRootHalf() && !oneRowForm();
   // FR-129 C1: the dashboard's own names (Devices → Enroll → Device or
   // Tunnel client); the daemon is never called an agent here.
   document.getElementById("paste-lead").textContent = state.role === "tunnel-client"
@@ -1044,15 +1133,20 @@ function renderToken() {
   document.getElementById("root-token-wrap").hidden = !rootHalf;
   const rootStatus = document.getElementById("root-token-status");
   const rootProblem = rootHalf ? rootTokenProblem() : null;
+  // #3523: expired by this computer's clock alone is a warning, not a problem.
+  const rootClock = rootHalf && !rootProblem ? clockWarning(state.rootTokenView) : null;
   rootStatus.hidden = !rootHalf || (!rootProblem && !state.rootTokenView);
-  rootStatus.className = rootProblem && state.rootToken.trim() ? "warning" : "muted";
+  rootStatus.className = (rootProblem && state.rootToken.trim()) || rootClock ? "warning" : "muted";
   rootStatus.textContent = rootProblem
     ?? `Second token: ${state.rootTokenView?.tokenType ?? "enrollment"}, expires ${
-      state.rootTokenView?.expiresAtUnix ? formatExpiry(state.rootTokenView.expiresAtUnix) : "(no exp)"}.`;
+      state.rootTokenView?.expiresAtUnix
+        ? formatExpiry(state.rootTokenView.expiresAtUnix, state.rootTokenView.clockOffsetSecs)
+        : "(no exp)"}.${rootClock ? ` ${rootClock}` : ""}`;
 
   const info = document.getElementById("token-info");
   const warnAudience = document.getElementById("token-warn-audience");
   const warnExpired = document.getElementById("token-warn-expired");
+  const warnClock = document.getElementById("token-warn-clock");
   const warnParse = document.getElementById("token-warn-parse");
   const continueBtn = document.getElementById("token-continue");
 
@@ -1060,6 +1154,7 @@ function renderToken() {
   info.hidden = true;
   warnAudience.hidden = true;
   warnExpired.hidden = true;
+  warnClock.hidden = true;
   warnParse.hidden = true;
   continueBtn.disabled = true;
 
@@ -1076,7 +1171,7 @@ function renderToken() {
   document.getElementById("token-type").textContent =
     view.tokenType ?? view.audience ?? "(none)";
   document.getElementById("token-expiry").textContent =
-    view.expiresAtUnix ? formatExpiry(view.expiresAtUnix) : "(no exp)";
+    view.expiresAtUnix ? formatExpiry(view.expiresAtUnix, view.clockOffsetSecs) : "(no exp)";
   // FR-104 — say up front that a second administrator prompt is coming.
   document.getElementById("token-anchor-yes").hidden = view.willAnchor !== true;
   document.getElementById("token-anchor-no").hidden = view.willAnchor !== false;
@@ -1089,22 +1184,48 @@ function renderToken() {
       view.tokenType ?? view.audience ?? "(none)";
     return;
   }
-  if (view.appearsExpired) {
+  if (view.expiry === "expired") {
     warnExpired.hidden = false;
     return;
   }
+  // #3523: expired by this computer's clock alone warns and never blocks; the
+  // server checks the token when the device enrolls.
+  const clockWords = clockWarning(view);
+  warnClock.textContent = clockWords ?? "";
+  warnClock.hidden = clockWords === null;
   // FR-129 B2: with the root half, its own token must be fit to go too.
   continueBtn.disabled = rootHalf && rootProblem !== null;
 }
 
-function formatExpiry(unix) {
+// #3523: `offsetSecs` is this computer's clock minus the server's, when the
+// wizard read the server's; "in N min" and "N min ago" then count on the
+// server's clock.
+function formatExpiry(unix, offsetSecs) {
   const date = new Date(unix * 1000);
-  const now = new Date();
+  const now = typeof offsetSecs === "number" ? Date.now() - offsetSecs * 1000 : Date.now();
   const minutes = Math.round((date - now) / 60000);
   const stamp = date.toLocaleString();
   if (minutes < 0) return `${stamp} (${-minutes} min ago)`;
   if (minutes < 60) return `${stamp} (in ${minutes} min)`;
   return stamp;
+}
+
+// #3523 — the words for a token expired by this computer's clock alone, or
+// null. The server's clock is the one that counts.
+function clockWarning(view) {
+  if (!view || view.expiry !== "deviceClockOnly") return null;
+  const gap = typeof view.clockOffsetSecs === "number"
+    ? `this computer's clock is ${formatOffset(view.clockOffsetSecs)} ahead of the server's`
+    : "the server's clock could not be read to compare";
+  return `By this computer's clock the token has expired, but ${gap}. The token may still be good: the server checks it when the device enrolls, so you can continue.`;
+}
+
+function formatOffset(secs) {
+  const minutes = Math.round(Math.abs(secs) / 60);
+  if (minutes < 1) return "less than a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const rest = minutes % 60;
+  return rest ? `${Math.floor(minutes / 60)} h ${rest} min` : `${Math.floor(minutes / 60)} h`;
 }
 
 // ─── Step 3, FR-129 A3: pairing from the browser ───────────────────────────
@@ -1159,11 +1280,13 @@ async function startPairing() {
   p.approverName = null;
   p.approverUsername = null;
   p.opened = false;
+  p.oneRow = false;
   renderToken();
 
   const gen = p.gen;
   // FR-129 B2: a Mac adding the root half asks for both halves at once —
-  // one approval, two tokens.
+  // one approval, two tokens. FR-141 P2: unless Rust finds the one-row form
+  // open, when the same box makes one device from one token (view.oneRow).
   p.rootHalf = wantsRootHalf();
   let view;
   try {
@@ -1198,6 +1321,7 @@ async function startPairing() {
     return;
   }
   p.phase = "waiting";
+  p.oneRow = view.oneRow === true;
   p.userCode = view.userCode;
   p.uri = view.verificationUri;
   p.expiresAt = Date.now() + Math.max(0, view.expiresIn) * 1000;
@@ -1235,6 +1359,7 @@ async function cancelPairing() {
   p.hint = null;
   p.opened = false;
   p.rootHalf = false;
+  p.oneRow = false;
   try {
     await invoke("cmd_pair_cancel");
   } catch (err) {
@@ -1380,7 +1505,7 @@ function pairDisplayUri(uri) {
   return (uri ?? "").replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
 
-// «Goran Jovanov» (@gjovanov) — or «Goran Jovanov» from an older server.
+// «Display Name» (@username) — or «Display Name» from an older server.
 function pairApproverLabel(p) {
   const name = `«${p.approverName || "an administrator"}»`;
   return p.approverUsername ? `${name} (@${p.approverUsername})` : name;
@@ -1398,7 +1523,7 @@ function renderPairing() {
   document.getElementById("pair-card").hidden = !available;
 
   document.getElementById("token-lead").textContent = available
-    ? "Approve this device from your browser — nothing to copy. Or paste a token you already have."
+    ? "Approve this device from your browser with a short code. Or paste a token you already have."
     : "This server does not offer pairing from the browser. Paste a fresh enrollment token.";
   const paste = document.getElementById("paste-wrap");
   document.getElementById("paste-summary").textContent = available
@@ -1433,12 +1558,15 @@ function renderPairing() {
     // unique, so the person can tell their admin and their org from ones
     // merely named like them. An older server sends no identifiers, and the
     // wording then falls back to the names alone.
-    // FR-129 B2: and what joins — a Mac's two devices.
+    // FR-129 B2: and what joins — a Mac's two devices. FR-141 P2: or its
+    // one, as the pairing holds it.
     document.getElementById("pair-approved-text").textContent =
       `Approved by ${pairApproverLabel(p)} to join ${pairOrgLabel(p)}.` +
-      (p.rootHalf
-        ? ` This Mac joins as two devices: “${state.device}” for the screen and “${rootHalfName(state.device)}” for the private network.`
-        : "");
+      (p.oneRow
+        ? ` This Mac joins as one device, “${state.device}”, with its private network.`
+        : p.rootHalf
+          ? ` This Mac joins as two devices: “${state.device}” for the screen and “${rootHalfName(state.device)}” for the private network.`
+          : "");
   }
 
   document.getElementById("pair-ended").hidden = p.phase !== "ended";
@@ -1458,56 +1586,7 @@ function renderPairStatus() {
 
 // ─── Step 4: Install ───────────────────────────────────────────────────────
 
-const STEP_LABELS = {
-  Started: "Install started",
-  PreflightStarted: "Pre-flight checks",
-  PreflightOk: "Pre-flight: detected install",
-  PreflightWarning: "Pre-flight warning",
-  AssetResolving: "Resolving download URL",
-  AssetResolved: "Download URL resolved",
-  DownloadStarted: "Downloading",
-  DownloadVerified: "Download verified (SHA256)",
-  MsiSpawned: "Running MSI installer",
-  MsiCompleted: "MSI installer finished",
-  ExtractStarted: "Extracting archive",
-  ExtractDone: "Archive extracted",
-  IntegrationStarted: "Wiring up PATH",
-  IntegrationDone: "PATH integration finished",
-  EnrollStarted: "Enrolling with Roomler",
-  EnrollOk: "Enrolled",
-  AnchorStarted: "Anchoring for SYSTEM exec (administrator prompt)",
-  AnchorOk: "Anchored for SYSTEM exec",
-  AnchorSkipped: "Not anchored",
-  // #3116 (Windows reinstall): the daemon onto the new enrollment.
-  DaemonRestartStarted: "Restarting the Roomler service onto the new enrollment",
-  DaemonRestartOk: "The Roomler service runs the new enrollment",
-  DaemonRestartSkipped: "The Roomler service was not restarted",
-  // FR-129 B1 (Linux/macOS): the install.sh halves.
-  ScriptHalfStarted: "Running the install steps",
-  ScriptHalfDone: "Install steps finished",
-  ElevationCancelled: "Cancelled at the administrator prompt",
-  ElevationUnavailable: "No administrator prompt — run the command below",
-  Done: "Done",
-  Error: "Error",
-  SystemContextError: "SystemContext step failed",
-};
-
-// FR-129 B1 — the halves' rows are keyed by half, so the privileged and the
-// user half each keep a row; the lines they print go to the output panel.
-const SCRIPT_HALF_WORDS = {
-  privileged: "Installing the package (administrator prompt)",
-  user: "Starting the service in your session",
-};
-const SCRIPT_TOOL_WORDS = {
-  pkexec: "the system's password prompt",
-  osascript: "the macOS administrator prompt",
-  terminal: "a terminal you run the command in",
-  sh: "as you",
-};
 const SCRIPT_LINES_SHOWN = 14;
-// FR-129 B2 — the `EnrollOk` kind of a Mac's root half
-// (`orchestrator_unix::ROOT_HALF_PRINCIPAL_KIND`).
-const ROOT_HALF_KIND = "agent_root_half";
 
 function wireInstall() {
   document.getElementById("install-cancel").addEventListener("click", async () => {
@@ -1562,7 +1641,8 @@ function wireInstall() {
   document.getElementById("install-back-to-welcome").addEventListener("click", async () => {
     state.installError = null;
     state.installErrorStep = null;
-    installRows = new Map();
+    state.installErrorChain = [];
+    state.installSteps = [];
     // FR-129: a failed paired install's token is dropped with the pairing —
     // the next pass through the Join step starts clean.
     if (state.installMode === "paired") await cancelPairing();
@@ -1572,16 +1652,16 @@ function wireInstall() {
 }
 
 async function runInstall() {
-  installRows = new Map();
+  state.installSteps = [];
   state.installError = null;
   state.installErrorStep = null;
+  state.installErrorChain = [];
   state.installDone = null;
   state.installInFlight = true;
   state.msiSpawned = false;
   state.totalBytes = 0;
   state.scriptLines = [];
   state.elevation = null;
-  state.restartSkipReason = null;
   document.getElementById("install-systemcontext-error").hidden = true;
   document.getElementById("force-kill-confirm").hidden = true;
   await gotoStep("install");
@@ -1592,9 +1672,16 @@ async function runInstall() {
   // FR-129: a paired install names the org it was approved into.
   const paired = state.installMode === "paired";
   const into = paired && state.pair.orgName ? ` into ${pairOrgLabel(state.pair)}` : "";
-  // FR-129 B2: and a Mac's private network, as its own device.
+  // FR-129 B2: and a Mac's private network, as its own device. FR-141 P2: or
+  // as one device with it — the pairing's layout on the paired path, else the
+  // form this page showed, which Rust holds the install to (`oneRow` below).
   const rootHalf = wantsRootHalf();
-  const beside = rootHalf ? `, and its private network as “${rootHalfName(state.device)}”` : "";
+  const oneRow = rootHalf && (paired ? state.pair.oneRow === true : oneRowForm());
+  const beside = !rootHalf
+    ? ""
+    : oneRow
+      ? ", one device with its private network"
+      : `, and its private network as “${rootHalfName(state.device)}”`;
   document.getElementById("install-summary").textContent =
     `Installing the ${what} from ${state.server} as “${state.device}”${beside}${into}.`;
   renderInstall();
@@ -1619,15 +1706,19 @@ async function runInstall() {
   //    with the one the pairing delivered (usePaired) and forgets it on
   //    success; a failure keeps it for Retry. FR-129 B2: a pasted install
   //    that adds the macOS root half sends that half's own token too.
+  //    FR-141 P2: a one-row Mac sends its one token alone, and the form this
+  //    page showed: Rust refuses, before anything is spent, an install whose
+  //    fresh read would make the Mac otherwise.
   try {
     const report = await invoke("cmd_install", {
       role: state.role,
       server: state.server,
       token: paired ? "" : state.token,
-      rootToken: !paired && rootHalf ? state.rootToken : null,
+      rootToken: !paired && rootHalf && !oneRow ? state.rootToken : null,
       deviceName: state.device,
       advanced: gatherAdvanced(),
       usePaired: paired,
+      oneRow: !paired && rootHalf ? oneRow : null,
       onEvent: channel,
     });
     console.log("[runInstall] cmd_install returned:", report);
@@ -1659,7 +1750,10 @@ async function runInstall() {
     );
   } catch (err) {
     console.error("[runInstall] cmd_install threw:", err);
-    state.installError = String(err);
+    // #3432 — the install's failure: its step, its words and every cause.
+    state.installError = err?.words ?? String(err);
+    state.installErrorChain = Array.isArray(err?.chain) ? err.chain : [];
+    if (err?.step) state.installErrorStep = err.step;
     state.installInFlight = false;
     renderInstall();
   }
@@ -1686,10 +1780,13 @@ function handleProgress(event, live) {
     return;
   }
 
-  // A (live) Started marks the beginning of a fresh pipeline run —
-  // clear any rows a stale replay painted.
-  if (type === "Started" && live) {
-    installRows = new Map();
+  // #3590: the checklist is the wizard's. Each Steps snapshot holds every
+  // row (a stale replay's too: the next run's first snapshot replaces it),
+  // and the page draws the last one and nothing else.
+  if (type === "Steps") {
+    state.installSteps = Array.isArray(data.rows) ? data.rows : [];
+    renderInstall();
+    return;
   }
 
   if (type === "AssetResolved" || type === "DownloadStarted") {
@@ -1698,15 +1795,6 @@ function handleProgress(event, live) {
 
   if (type === "MsiSpawned") {
     state.msiSpawned = true;
-  }
-
-  // FR-104 — kept for the Done page's note.
-  if (type === "AnchorSkipped") {
-    state.anchorSkipReason = data.reason ?? null;
-  }
-  // #3116 — likewise.
-  if (type === "DaemonRestartSkipped") {
-    state.restartSkipReason = data.reason ?? null;
   }
 
   // FR-129 B1 — a line a half printed: the output panel, not a row.
@@ -1723,20 +1811,13 @@ function handleProgress(event, live) {
   if (type === "ScriptHalfDone" || type === "Error" || type === "Done") {
     state.elevation = null;
   }
-  // Each half keeps its own row (the type alone would merge them).
-  if (type === "ScriptHalfStarted" || type === "ScriptHalfDone") {
-    installRows.delete(type === "ScriptHalfStarted" ? `ScriptHalfDone:${data.half}` : `ScriptHalfStarted:${data.half}`);
-    installRows.set(`${type}:${data.half}`, { type, data });
-    renderInstall();
-    return;
-  }
 
   if (type === "SystemContextError") {
     const stageLabel = {
-      env_var_write: "Writing the service env-var failed",
+      env_var_write: "Saving the service's lock-screen setting failed",
       service_restart: "Restarting the service failed",
-      unknown: "SystemContext step failed",
-    }[data.stage] ?? `SystemContext (${data.stage}) failed`;
+      unknown: "Turning on lock-screen access failed",
+    }[data.stage] ?? `Turning on lock-screen access (${data.stage}) failed`;
     document.getElementById("systemcontext-error-stage").textContent = stageLabel;
     document.getElementById("systemcontext-error-message").textContent = data.message ?? "";
     document.getElementById("systemcontext-error-hint").textContent = data.hint ?? "";
@@ -1747,32 +1828,40 @@ function handleProgress(event, live) {
     state.installErrorStep = data.step ?? null;
   }
 
-  // Idempotent checklist row keyed by event type — FR-129 B2: a Mac's root
-  // half enrolls as a device of its own and keeps its own row.
-  const key = type === "EnrollOk" && data.principalKind === ROOT_HALF_KIND ? "EnrollOk:root" : type;
-  installRows.set(key, { type, data });
+  // The panels this event moves; the rows come in Steps.
   renderInstall();
 }
+
+// #3590: a row's look, by its state on the wire.
+const ROW_CLASS = {
+  pending: "pending",
+  running: "running",
+  done: "ok",
+  failed: "error",
+  not_reached: "not-reached",
+  warning: "warning",
+};
 
 function renderInstall() {
   const list = document.getElementById("install-checklist");
   list.innerHTML = "";
-  for (const event of installRows.values()) {
+  for (const row of state.installSteps) {
     const li = document.createElement("li");
-    li.className = checklistClass(event);
+    li.className = ROW_CLASS[row.state] ?? "pending";
     const icon = document.createElement("span");
     icon.className = "icon";
     li.appendChild(icon);
     const label = document.createElement("span");
-    label.textContent = checklistLabel(event);
+    label.textContent = row.detail ? `${row.label}: ${row.detail}` : row.label;
     li.appendChild(label);
     list.appendChild(li);
   }
 
-  // Progress bar visible only while a download is active.
-  const downloadStarted = installRows.has("DownloadStarted");
-  const downloadVerified = installRows.has("DownloadVerified");
-  document.getElementById("install-progress").hidden = !(downloadStarted && !downloadVerified);
+  // The bar shows while the installer's download runs (the companion's is a
+  // step of its own), and never past a failure.
+  const download = state.installSteps.find((row) => row.step === "download");
+  document.getElementById("install-progress").hidden =
+    download?.state !== "running" || !!state.installError;
 
   // FR-129 B1: the halves' output, and the terminal fallback.
   renderScriptOutput();
@@ -1792,9 +1881,22 @@ function renderInstall() {
   const errorEl = document.getElementById("install-error");
   if (state.installError) {
     errorEl.hidden = false;
+    // #3432: the failed step in a person's words, from its row (the wire
+    // names it `resolve`, `download`, …).
+    const failedRow = state.installSteps.find((row) => row.step === state.installErrorStep);
     document.getElementById("install-error-title").textContent =
-      state.installErrorStep ? `Install failed at: ${state.installErrorStep}` : "Install failed";
+      failedRow ? `Install failed at: ${failedRow.label}` : "Install failed";
     document.getElementById("install-error-message").textContent = state.installError;
+    const chain = state.installErrorChain ?? [];
+    const chainEl = document.getElementById("install-error-chain");
+    chainEl.replaceChildren(
+      ...chain.map((cause) => {
+        const li = document.createElement("li");
+        li.textContent = cause;
+        return li;
+      }),
+    );
+    document.getElementById("install-error-details").hidden = chain.length === 0;
     cancelBtn.hidden = true;
   } else {
     errorEl.hidden = true;
@@ -1815,87 +1917,12 @@ function renderScriptOutput() {
   pre.scrollTop = pre.scrollHeight;
 }
 
-function checklistClass(event) {
-  const t = event.type;
-  const d = event.data ?? {};
-  if (t === "Error" || t === "SystemContextError" || t === "ElevationCancelled") return "error";
-  if (t === "ScriptHalfDone" && d.code !== 0) return "error";
-  if (
-    t === "PreflightWarning" || t === "AnchorSkipped" || t === "ElevationUnavailable" ||
-    t === "DaemonRestartSkipped"
-  ) {
-    return "warning";
-  }
-  if (
-    t === "Done" || t === "EnrollOk" || t === "AnchorOk" || t === "DaemonRestartOk" || t === "MsiCompleted" ||
-    t === "ExtractDone" || t === "IntegrationDone" || t === "ScriptHalfDone" ||
-    t === "DownloadVerified" || t === "PreflightOk" || t === "AssetResolved"
-  ) {
-    return "ok";
-  }
-  return "running";
-}
-
-function checklistLabel(event) {
-  const t = event.type;
-  const d = event.data ?? {};
-  const base = STEP_LABELS[t] ?? t;
-  if (t === "ScriptHalfStarted") {
-    return `${SCRIPT_HALF_WORDS[d.half] ?? base} — ${SCRIPT_TOOL_WORDS[d.tool] ?? d.tool}`;
-  }
-  if (t === "ScriptHalfDone") {
-    const what = SCRIPT_HALF_WORDS[d.half] ?? base;
-    return d.code === 0 ? `${what}: done` : `${what}: failed (exit ${d.code})`;
-  }
-  if (t === "ElevationUnavailable") return `${base}: ${d.reason}`;
-  if (t === "PreflightOk") return `Pre-flight: detected ${d.existing}`;
-  if (t === "PreflightWarning") return `${base}: ${d.message}`;
-  if (t === "AssetResolving") return `Resolving download URL (${d.artifact})`;
-  if (t === "AssetResolved") return `Resolved ${releaseLabel(d.tag)} (${(d.sizeBytes / 1_000_000).toFixed(1)} MB)`;
-  if (t === "MsiSpawned") return `Running MSI installer (PID ${d.pid})`;
-  if (t === "MsiCompleted") return `MSI installer finished (exit ${d.code}, ${d.decoded})`;
-  if (t === "ExtractDone") return `Extracted. Binary at ${d.tunnelBinary}`;
-  if (t === "IntegrationDone")
-    return `Integration: PATH ${d.pathUpdated ? "updated" : "unchanged"}; shortcut ${d.shortcutCreated ? "created" : "skipped"}`;
-  if (t === "EnrollOk" && d.principalKind === ROOT_HALF_KIND) {
-    return `Enrolled the private network's root half (device ${d.principalId})`;
-  }
-  if (t === "EnrollOk") return `Enrolled (${principalKindLabel(d.principalKind)} ${d.principalId})`;
-  if (t === "AnchorSkipped") return `Not anchored: ${d.reason}`;
-  if (t === "DaemonRestartOk" && d.pid) return `${base} (PID ${d.pid})`;
-  if (t === "DaemonRestartSkipped") return `${base}: ${d.reason}`;
-  if (t === "Error") return `Error at ${d.step}: ${d.message}`;
-  if (t === "SystemContextError") {
-    const stageLabel = {
-      env_var_write: "Writing service env-var",
-      service_restart: "Restarting service",
-      unknown: "SystemContext step",
-    }[d.stage] ?? `SystemContext (${d.stage})`;
-    return `${stageLabel} failed: ${d.message}${d.hint ? " — " + d.hint : ""}`;
-  }
-  return base;
-}
-
 // FR-129 C1 — what a person reads for a release: the product and its
 // version, never the release tag (`agent-v0.4.188`), which stays a wire
 // value — the updater, the proxies and the DoneReport all key on it.
 function releaseVersion(tag) {
   const m = /^(?:agent|tunnel|setup)-v(.+)$/.exec(tag ?? "");
   return m ? m[1] : (tag ?? "");
-}
-
-function releaseLabel(tag) {
-  const version = releaseVersion(tag) || "(unknown version)";
-  if (/^agent-v/.test(tag ?? "")) return `roomlerd ${version}`;
-  if (/^tunnel-v/.test(tag ?? "")) return `the roomler CLI ${version}`;
-  return version;
-}
-
-// FR-129 C1 — the EnrollOk kind for a person (the wire keeps `agent`).
-function principalKindLabel(kind) {
-  if (kind === "agent") return "device";
-  if (kind === "tunnel_client") return "tunnel client";
-  return kind ?? "";
 }
 
 // ─── Step 5: Done ──────────────────────────────────────────────────────────
@@ -1928,7 +1955,10 @@ function renderDone() {
   } else {
     lead = "The Roomler daemon is installed and enrolled.";
     // FR-129 B2: a Mac's private network, as the second device it is.
-    if (done.rootHalf) {
+    // FR-141 P2: or a Mac made one device, its root service enrolled alone.
+    if (done.oneRow === true) {
+      lead += " This Mac joined as one device, with its private network, run by one root service.";
+    } else if (done.rootHalf) {
       lead += ` Its private network runs in the root half beside it, enrolled as its own device, “${done.rootHalf.name}”.`;
     }
     if (cliIncluded) lead += " The roomler CLI came with it (managed by the daemon's updater).";
@@ -1943,25 +1973,28 @@ function renderDone() {
   }
   document.getElementById("done-lead").textContent = lead;
 
-  // FR-104 — the anchor step ran and did not anchor: the manual command,
-  // with a placeholder where a fresh token goes (the one pasted here is
-  // spent, and is never shown again).
+  // #3590: every warning the install raised, readable here too, and only
+  // here: the anchor's and the restart's reasons are warnings like the rest.
+  const warnings = Array.isArray(done.warnings) ? done.warnings : [];
+  document.getElementById("done-warnings-list").replaceChildren(
+    ...warnings.map((words) => {
+      const li = document.createElement("li");
+      li.textContent = words;
+      return li;
+    }),
+  );
+  document.getElementById("done-warnings").hidden = warnings.length === 0;
+
+  // FR-104 — the anchor step ran and did not anchor (why is in the warnings
+  // above): the manual command, with a placeholder where a fresh token goes
+  // (the one pasted here is spent, and is never shown again).
   const anchorFailed = !isTunnel && done.anchored === false;
   document.getElementById("done-anchor-note").hidden = !anchorFailed;
   if (anchorFailed) {
-    document.getElementById("done-anchor-reason").textContent = state.anchorSkipReason ?? "";
     const server = (state.server || "https://roomler.ai").replace(/\/+$/, "");
     document.getElementById("done-anchor-command").textContent =
       `roomlerd anchor create --server ${server} --token <fresh token> ` +
       `--device ${done.principalId ?? "<device id>"}`;
-  }
-
-  // #3116 — a reinstall's daemon that was not restarted onto the new
-  // enrollment: it takes it at its next start, and the reason says how.
-  const restartSkipped = !isTunnel && !!state.restartSkipReason;
-  document.getElementById("done-restart-note").hidden = !restartSkipped;
-  if (restartSkipped) {
-    document.getElementById("done-restart-reason").textContent = state.restartSkipReason;
   }
 
   document.getElementById("done-principal-label").textContent =

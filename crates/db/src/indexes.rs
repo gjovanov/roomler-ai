@@ -364,6 +364,15 @@ pub fn index_plan(multi_block: bool) -> IndexPlan {
         ],
     ));
 
+    // FR-162 — one document per pod, process and hour: how many sockets each
+    // role's identities held at most (`roomler_core::ws::budget_record`).
+    // Counts only, and already hourly, so it is kept as long as the hourly
+    // rollups are. `ts` is the hour's start: the expiry and every read.
+    sets.push(set(
+        "stats_sockets",
+        vec![index_ttl(bson::doc! { "ts": 1 }, 90 * 24 * 60 * 60)],
+    ));
+
     // Presence transition ledger (online|stale|offline), appended after the
     // `agents.last_presence` CAS — exactly-once across pods by construction.
     // Long TTL: transitions are rare and the 1-year uptime strips need them.
@@ -598,20 +607,6 @@ pub fn index_unique_sparse(keys: bson::Document) -> IndexModel {
     IndexModel::builder()
         .keys(keys)
         .options(IndexOptions::builder().unique(true).sparse(true).build())
-        .build()
-}
-
-/// An index of only the documents matching `filter`: a lookup by a field
-/// most rows never hold (FR-90 P4-4-2: a session's proposals in the map's
-/// history) costs nothing for the rest.
-pub fn index_partial(keys: bson::Document, filter: bson::Document) -> IndexModel {
-    IndexModel::builder()
-        .keys(keys)
-        .options(
-            IndexOptions::builder()
-                .partial_filter_expression(filter)
-                .build(),
-        )
         .build()
 }
 

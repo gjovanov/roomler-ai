@@ -25,9 +25,9 @@
  * handlers raise a snackbar. A diagnostic must never become the incident.
  *
  * ⚠️ Timing metadata only. The `msg` is the same per-step line the console
- * prints (mark names and millisecond deltas) and `fields` carries ids,
- * booleans and numbers. No URL, no token, no message text, no hostname —
- * the record is about WHEN, never about WHAT.
+ * prints (mark names and millisecond deltas) and `fields` carries ids (the
+ * page's build id among them, #3582), booleans and numbers. No URL, no token,
+ * no message text, no hostname — the record is about WHEN, never about WHAT.
  *
  * ⚠️ Rate-capped below the API's per-IP governor (60 req/min). One attempt
  * produces one POST, never a retry, and a flapping ladder that abandons an
@@ -42,6 +42,7 @@ import {
   type RcConnectMark,
   type RcConnectTiming,
 } from './rcConnectTiming'
+import { isBuildId, pageBuildId } from '@/utils/buildId'
 
 /** How the attempt ended. `abandoned` = the phase bound fired
  *  (`signalingTimeoutFor`); `closed` = the operator hung up, the view
@@ -69,11 +70,79 @@ export interface RcConnectUploadContext {
    *  "the server refused" from "nobody answered", which look identical in
    *  the marks (both stop at the same missing step). */
   errorCode?: string | null
+  /** #3582 — the build this page runs (`utils/buildId.ts`). The uploader
+   *  fills it from the page's shell when the caller does not. */
+  build?: string | null
+  /** FR-135 R13 (v3) — who painted the attempt's first frame; `null` when
+   *  nothing did. */
+  paintedBy?: RcPaintedBy | null
+  /** FR-135 R13 (v3) — the row the attempt ran: `dc:<codec>:<chroma>` or
+   *  `rtp:h264`; `null` before the request went out. */
+  pick?: string | null
+  /** FR-135 R13 (v3) — which rank picked it. */
+  rank?: RcRankArm | null
+  /** FR-135 R13 (v3) — this browser's twelve decode answers (`decodeAnswers`). */
+  decodes?: string | null
+  /** FR-135 R13 (v3) — the browser family (`uaFamily`), and nothing finer. */
+  ua?: RcUaFamily | null
+  /** FR-135 R13 (v3) — a phone or a tablet (`mobileBrowser`). */
+  mobile?: boolean | null
+}
+
+/** FR-135 R13 — what painted the first frame: the data-channel decode worker,
+ *  the `<video>` element, or the RTP transform worker
+ *  (`rc-webcodecs-worker.ts`). The transform's share is the number its
+ *  retirement waits on (design §5). */
+export type RcPaintedBy = 'dc' | 'video' | 'transform'
+/** FR-135 R13 — `one` is R13's rank; `legacy` is the rank before it, under
+ *  `roomler-rc-rank-legacy=1`. */
+export type RcRankArm = 'one' | 'legacy'
+/** FR-135 R13 — the browser family. The record never carries the user-agent
+ *  string, a version or a device model (35's ruling on Q7). */
+export type RcUaFamily = 'chromium' | 'firefox' | 'webkit' | 'other'
+
+const PAINTED_BY: readonly string[] = ['dc', 'video', 'transform']
+const RANK_ARMS: readonly string[] = ['one', 'legacy']
+const UA_FAMILIES: readonly string[] = ['chromium', 'firefox', 'webkit', 'other']
+const PICK = /^(dc:(h264|hevc|av1|vp9):(yuv420|yuv444)|rtp:h264)$/
+const DECODE_ANSWERS = /^[YNU]{12}$/
+
+/** The browser family of a user-agent string, by its engine. Every browser on
+ *  iOS and iPadOS is WebKit whatever it calls itself, and its decode answers
+ *  are WebKit's. Pure. */
+export function uaFamily(ua: string): RcUaFamily {
+  if (/\b(iPhone|iPad|iPod)\b/.test(ua)) return 'webkit'
+  if (/\bFirefox\//.test(ua)) return 'firefox'
+  if (/\b(Chrome|Chromium|CriOS|Edg|EdgA|EdgiOS|OPR|SamsungBrowser)\//.test(ua)) return 'chromium'
+  if (/\bAppleWebKit\//.test(ua)) return 'webkit'
+  return 'other'
+}
+
+/** A phone or a tablet. True when the user agent names one (`Mobi`, Android,
+ *  iPhone, iPad, iPod); when the browser's own platform hint is Android or iOS
+ *  (`navigator.userAgentData.platform`: Chrome on an Android tablet reports
+ *  `mobile` false, and in desktop mode its user agent is Linux's); or when a
+ *  Mac's user agent comes with more than one touch point (iPadOS Safari sends
+ *  the Mac's user agent by default, and no Mac has a touch screen). Otherwise
+ *  the browser's own hint, `navigator.userAgentData.mobile` (Chromium). Only
+ *  the boolean reaches the record. Pure. */
+export function mobileBrowser(
+  ua: string,
+  uaDataMobile?: boolean | null,
+  uaDataPlatform?: string | null,
+  maxTouchPoints?: number | null,
+): boolean {
+  if (/Mobi|Android|iPhone|iPad|iPod/.test(ua)) return true
+  if (uaDataPlatform === 'Android' || uaDataPlatform === 'iOS') return true
+  if (/Macintosh/.test(ua) && typeof maxTouchPoints === 'number' && maxTouchPoints > 1) return true
+  return uaDataMobile === true
 }
 
 export const RC_CONNECT_LOG_TARGET = 'rc.connect'
-/** Bump when `fields` changes shape, so a miner can tell records apart. */
-export const RC_CONNECT_RECORD_VERSION = 1
+/** Bump when `fields` changes shape, so a miner can tell records apart.
+ *  2 (#3582): `build`. 3 (FR-135 R13): `painted_by`, `pick`, `rank`,
+ *  `decodes`, `ua` and `mobile`. */
+export const RC_CONNECT_RECORD_VERSION = 3
 export const RC_CONNECT_UPLOAD_PATH = '/api/log/browser'
 /** Well under the governor's 60/min per IP, and above anything the ladder
  *  can legitimately produce (its fastest steady state is one attempt per
@@ -109,6 +178,25 @@ export interface RcConnectRecordFields {
   agent_id: string | null
   agent_org_id?: string
   error_code?: string
+  /** #3582 — the build the page that connected runs, so a field read can tell
+   *  a stale viewer from a bug directly; absent where the page has none (the
+   *  dev server, a shell built before #3582). Compare with `/version.json`. */
+  build?: string
+  /** 3 — who painted the first frame (`dc`, `video` or `transform`); absent
+   *  when nothing did. A `<video>` session has no first-frame mark, so its
+   *  `video` rides the record that closes its attempt. */
+  painted_by?: RcPaintedBy
+  /** 3 — the row the attempt ran: `dc:<codec>:<chroma>` or `rtp:h264`. */
+  pick?: string
+  /** 3 — `one` (R13's rank) or `legacy` (`roomler-rc-rank-legacy=1`). */
+  rank?: RcRankArm
+  /** 3 — this browser's twelve decode answers, W1-W7, M1-M4, then R: each
+   *  `Y`, `N` or `U`. */
+  decodes?: string
+  /** 3 — the browser family; never the user-agent string or a version. */
+  ua?: RcUaFamily
+  /** 3 — a phone or a tablet. */
+  mobile?: boolean
   /** Absolute ms from the attempt's start, in wait order; an unreached mark
    *  is ABSENT, never zero. The per-step deltas are in `msg`. */
   marks: Partial<Record<RcConnectMark, number>>
@@ -169,6 +257,15 @@ export function buildConnectTimingUpload(
   const agentOrg = hexOrNull(ctx.agentOrgId)
   if (agentOrg && agentOrg !== tenantId) fields.agent_org_id = agentOrg
   if (ctx.errorCode) fields.error_code = ERROR_CODE.test(ctx.errorCode) ? ctx.errorCode : 'other'
+  // Hex by shape, like the ids: nothing else can ride in this slot.
+  if (isBuildId(ctx.build)) fields.build = ctx.build
+  // FR-135 R13 (v3): each by shape too, so no free text can ride in.
+  if (ctx.paintedBy && PAINTED_BY.includes(ctx.paintedBy)) fields.painted_by = ctx.paintedBy
+  if (ctx.pick && PICK.test(ctx.pick)) fields.pick = ctx.pick
+  if (ctx.rank && RANK_ARMS.includes(ctx.rank)) fields.rank = ctx.rank
+  if (ctx.decodes && DECODE_ANSWERS.test(ctx.decodes)) fields.decodes = ctx.decodes
+  if (ctx.ua && UA_FAMILIES.includes(ctx.ua)) fields.ua = ctx.ua
+  if (typeof ctx.mobile === 'boolean') fields.mobile = ctx.mobile
   const line: RcConnectLogLine = {
     ts: { $date: { $numberLong: String(Math.round(nowMs)) } },
     // An attempt that painted is information; one that did not is a warning
@@ -200,6 +297,8 @@ export interface RcConnectUploaderDeps {
   fetch?: (input: string, init: RequestInit) => Promise<unknown>
   now?: () => number
   maxPerMinute?: number
+  /** #3582 — the page's build. Defaults to the shell's, read once here. */
+  build?: string | null
 }
 
 /**
@@ -217,6 +316,8 @@ export function createConnectTimingUploader(
 ): RcConnectTimingUploader {
   const now = deps.now ?? (() => Date.now())
   const maxPerMinute = deps.maxPerMinute ?? RC_CONNECT_UPLOAD_MAX_PER_MIN
+  // A page's build never changes under it: the shell is read once.
+  const build = deps.build !== undefined ? deps.build : pageBuildId()
   const sentAt: number[] = []
   let sent = 0
 
@@ -235,7 +336,7 @@ export function createConnectTimingUploader(
     send(t, ctx) {
       try {
         const nowMs = now()
-        const body = buildConnectTimingUpload(t, ctx, nowMs)
+        const body = buildConnectTimingUpload(t, { ...ctx, build: ctx.build ?? build }, nowMs)
         if (!body) return
         if (!underCap(nowMs)) return
         const init: RequestInit = {

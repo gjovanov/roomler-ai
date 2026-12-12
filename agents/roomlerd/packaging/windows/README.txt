@@ -61,16 +61,20 @@ Autostart on logon (registered automatically since 0.1.54)
 ----------------------------------------------------------
 The MSI registers the auto-start hook automatically on install + on
 every upgrade. After running the MSI you should already have a
-Scheduled Task called `Roomler` with the resilience XML (battery-defeat,
-single-instance belt). It runs roomlerdw.exe, a launcher with no window
-that starts roomlerd.exe, so no terminal opens on your desktop; the
-daemon's output, its errors included, is in its rolling log file. Confirm
-with:
+Scheduled Task of your account's own, `Roomler-<SID>`, with the
+resilience XML (battery-defeat, single-instance belt). <SID> is your
+account's SID, which `whoami /user` prints, so each account on one
+machine has a task of its own. An install from before this release has
+`Roomler` until its next update moves it. The task runs roomlerdw.exe,
+a launcher with no window that starts roomlerd.exe, so no terminal
+opens on your desktop; the daemon's output, its errors included, is in
+its rolling log file. Confirm with:
 
-    schtasks /Query /TN Roomler
+    & $roomlerd service status      # "Auto-start: installed"
+    schtasks /Query /TN Roomler-<SID> /FO LIST
 
 If you ever need to manage the hook manually (e.g. after restoring a
-backup or recovering from the rare Win11 ACL-locked-task scenario):
+backup, or to repair a task an elevated install left, below):
 
     & $roomlerd service install     # register / re-register
     & $roomlerd service uninstall   # tear down
@@ -78,23 +82,35 @@ backup or recovering from the rare Win11 ACL-locked-task scenario):
 
 Earlier versions (0.1.49 and below) used a simpler `schtasks /Create
 /SC ONLOGON` registration without the resilience settings — those
-upgrade automatically once the new MSI lands. If your existing task
-has an ACL tightened so even the owner can't overwrite it (rare
-Win11 quirk), the MSI's RegisterAutostart custom action will silently
-skip (Return="ignore" so install completes), and the operator can
-delete the locked task from an elevated PowerShell once with:
+upgrade automatically once the new MSI lands.
 
-    schtasks /Delete /TN Roomler /F
+Before FR-150, a task registered from an elevated prompt (the MSI or
+the wizard run as administrator, for instance) was owned by
+Administrators, and its own account could only read it. So the
+account's updates could not register it again: the MSI's
+RegisterAutostart failed (Return="ignore", so the install completed)
+and the daemon stayed down until the next sign-in. Each task now names
+a security descriptor of its account's own, so a new task stays that
+account's to replace, whichever prompt registered it. A task left like
+that before keeps its old descriptor until it is registered again from
+an elevated prompt, once, as the account whose task it is:
 
-then re-run `service install` from a normal shell.
+    & $roomlerd service install     # in an elevated prompt
+
+That deletes the task and registers it again, and deletes that
+account's legacy `Roomler` task too. Until then `service status` and
+the daemon's log name the task, and each update leaves a task named
+`Roomler start-<SID>` that starts the daemon one, three and ten minutes
+later and deletes itself within the hour. Setting `ROOMLERD_TASK_SD=0`
+in the environment of `service install` registers the task as before.
 
 Auto-update
 -----------
-On every start and every 6 hours, roomlerd checks GitHub Releases
-for a newer version. If one is available, it downloads the MSI and
-spawns `msiexec` to install it, then exits so the installer can
-overwrite the binary. The Scheduled Task registered by
-`service install` relaunches the new version on the next login.
+On every start and every 4 hours, roomlerd checks roomler.ai's release
+feed (GitHub as the fallback) for a newer version. If one is available,
+it downloads the MSI and spawns `msiexec` to install it, then exits so
+the installer can overwrite the binary. The Scheduled Task registered
+by `service install` relaunches the new version on the next login.
 
 Disable for air-gapped deployments with:
 

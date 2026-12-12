@@ -106,6 +106,16 @@ pub fn register(session: ObjectId, control_dc: ControlDc) -> Registration {
     Registration(id)
 }
 
+/// #3671 — every live session and its control channel, as registered now.
+pub fn sessions() -> Vec<(ObjectId, ControlDc)> {
+    registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect()
+}
+
 /// How many sessions would be told right now.
 pub fn live() -> usize {
     registry().lock().unwrap_or_else(|p| p.into_inner()).len()
@@ -209,6 +219,13 @@ impl Drop for ControlRegistration {
 /// FIRST and the flag read after, so a sleep announced in between is seen
 /// either here or by [`will_sleep`]'s sweep, never by neither.
 pub fn register_control() -> (ControlRegistration, tokio::sync::mpsc::Receiver<Goodbye>) {
+    register_control_on(asleep())
+}
+
+/// [`register_control`], with the sleep read from `asleep`.
+fn register_control_on(
+    asleep: &Announcement,
+) -> (ControlRegistration, tokio::sync::mpsc::Receiver<Goodbye>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -216,7 +233,7 @@ pub fn register_control() -> (ControlRegistration, tokio::sync::mpsc::Receiver<G
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(id, tx.clone());
-    if announced_at().is_some() {
+    if announced_at(asleep).is_some() {
         let (sent, _) = tokio::sync::oneshot::channel();
         let _ = tx.try_send(Goodbye {
             power: crate::power::brief_now(),
@@ -292,9 +309,20 @@ async fn goodbye_all(power: PowerBrief) -> usize {
 /// When this computer announced its sleep: `Some` from the OS's warning to
 /// the wake or the cancel. Read through [`announced_at`], which also ends it
 /// at [`HOLD_MAX`].
-fn asleep() -> &'static tokio::sync::watch::Sender<Option<Instant>> {
-    static ASLEEP: OnceLock<tokio::sync::watch::Sender<Option<Instant>>> = OnceLock::new();
-    ASLEEP.get_or_init(|| tokio::sync::watch::Sender::new(None))
+type Announcement = tokio::sync::watch::Sender<Option<Instant>>;
+
+/// The process's announcement: the OS hooks write it ([`will_sleep`],
+/// [`woke`]), and every control connection and every reconnect reads it
+/// ([`register_control`], [`hold_while_asleep`]).
+///
+/// #4743 — a unit test announces its sleep on an [`Announcement`] of its own,
+/// never on this one. Every signalling loop a lib test runs in process reads
+/// this one: a loop whose dial came inside a test's sleep was held, and one
+/// whose connection came up inside it said goodbye and closed it, under the
+/// test that started the loop.
+fn asleep() -> &'static Announcement {
+    static ASLEEP: OnceLock<Announcement> = OnceLock::new();
+    ASLEEP.get_or_init(|| Announcement::new(None))
 }
 
 /// The longest an announced sleep holds the reconnects: for a sleep that
@@ -307,9 +335,9 @@ fn asleep() -> &'static tokio::sync::watch::Sender<Option<Instant>> {
 /// goodbye at once, and the device would drop off again with every dial.
 const HOLD_MAX: Duration = Duration::from_secs(60);
 
-/// The moment of the sleep announced and not yet over.
-fn announced_at() -> Option<Instant> {
-    let at = *asleep().borrow();
+/// The moment of the sleep `asleep` announced and not yet over.
+fn announced_at(asleep: &Announcement) -> Option<Instant> {
+    let at = *asleep.borrow();
     at.filter(|t| t.elapsed() < HOLD_MAX)
 }
 
@@ -317,14 +345,14 @@ fn announced_at() -> Option<Instant> {
 /// for the wake or the cancel, and at most until [`HOLD_MAX`] after the
 /// announcement. Returns at once in every other case, which is nearly always.
 pub async fn hold_while_asleep() {
-    hold_for(HOLD_MAX).await;
+    hold_for(asleep(), HOLD_MAX).await;
 }
 
-async fn hold_for(max: Duration) {
+async fn hold_for(asleep: &Announcement, max: Duration) {
     // Subscribed BEFORE the read: a wake between the two is still seen by
     // `wait_for`, which checks the value it starts from.
-    let mut rx = asleep().subscribe();
-    let Some(at) = announced_at() else {
+    let mut rx = asleep.subscribe();
+    let Some(at) = announced_at(asleep) else {
         return;
     };
     let left = max.saturating_sub(at.elapsed());
@@ -915,10 +943,6 @@ mod mac {
 mod tests {
     use super::*;
 
-    /// One test at a time touches the process-wide sleep announcement. An
-    /// async lock, because it is held across the tests' awaits.
-    static ANNOUNCEMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// FR-93 P5h — the inhibitor is held exactly while it is wanted: taken
     /// with the first reason, let go with the last, and nothing in between.
     /// Never taken while a sleep is under way: logind refuses it then.
@@ -1033,23 +1057,24 @@ mod tests {
     /// announced sleep: a dial already under way when the OS spoke.
     #[tokio::test]
     async fn a_connection_that_comes_up_inside_the_sleep_is_told_at_once() {
-        let _one = ANNOUNCEMENT.lock().await;
-        woke();
+        // #4743 — a sleep of the test's own, never the process's (`asleep`).
+        let asleep = Announcement::new(None);
         let listed = |id: u64| controls().lock().unwrap().contains_key(&id);
-        let (awake, mut rx) = register_control();
+        let (awake, mut rx) = register_control_on(&asleep);
         assert!(listed(awake.0));
         assert!(rx.try_recv().is_err(), "awake: nothing to say");
         let id = awake.0;
         drop(awake);
         assert!(!listed(id), "gone with its connection");
 
-        asleep().send_replace(Some(Instant::now()));
-        let (_late, mut rx) = register_control();
+        asleep.send_replace(Some(Instant::now()));
+        let (_late, mut rx) = register_control_on(&asleep);
         let g = rx.try_recv().expect("inside the window: told at once");
         assert_eq!(g.power.policy, crate::power::brief_now().policy);
 
-        woke();
-        let (_after, mut rx) = register_control();
+        // The wake.
+        asleep.send_replace(None);
+        let (_after, mut rx) = register_control_on(&asleep);
         assert!(rx.try_recv().is_err(), "after the wake: nothing to say");
     }
 
@@ -1059,35 +1084,44 @@ mod tests {
     /// off again with every dial.
     #[tokio::test]
     async fn the_reconnect_waits_for_the_wake_and_never_past_its_bound() {
-        let _one = ANNOUNCEMENT.lock().await;
-        woke();
+        // #4743 — a sleep of the test's own, never the process's (`asleep`).
+        let asleep = Announcement::new(None);
         // Awake: no wait at all.
-        tokio::time::timeout(Duration::from_millis(50), hold_for(Duration::from_secs(5)))
-            .await
-            .expect("awake: no hold");
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            hold_for(&asleep, Duration::from_secs(5)),
+        )
+        .await
+        .expect("awake: no hold");
 
         // Announced: held until the wake.
-        asleep().send_replace(Some(Instant::now()));
-        let held = tokio::spawn(hold_for(Duration::from_secs(30)));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!held.is_finished(), "held while asleep");
-        woke();
+        asleep.send_replace(Some(Instant::now()));
+        let held = hold_for(&asleep, Duration::from_secs(30));
+        tokio::pin!(held);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut held)
+                .await
+                .is_err(),
+            "held while asleep"
+        );
+        asleep.send_replace(None);
         tokio::time::timeout(Duration::from_secs(2), held)
             .await
-            .expect("the wake ends the hold")
-            .unwrap();
+            .expect("the wake ends the hold");
 
         // Announced and never woken: held only up to the bound.
-        asleep().send_replace(Some(Instant::now()));
-        tokio::time::timeout(Duration::from_secs(2), hold_for(Duration::from_millis(100)))
-            .await
-            .expect("the bound ends the hold");
+        asleep.send_replace(Some(Instant::now()));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            hold_for(&asleep, Duration::from_millis(100)),
+        )
+        .await
+        .expect("the bound ends the hold");
 
         // An announcement past HOLD_MAX is over.
-        asleep().send_replace(Instant::now().checked_sub(HOLD_MAX + Duration::from_secs(1)));
-        assert!(announced_at().is_none());
-        let (_conn, mut rx) = register_control();
+        asleep.send_replace(Instant::now().checked_sub(HOLD_MAX + Duration::from_secs(1)));
+        assert!(announced_at(&asleep).is_none());
+        let (_conn, mut rx) = register_control_on(&asleep);
         assert!(rx.try_recv().is_err(), "a stale announcement tells nobody");
-        woke();
     }
 }

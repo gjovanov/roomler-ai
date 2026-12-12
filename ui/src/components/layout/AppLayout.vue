@@ -124,32 +124,6 @@
           :title="$t('nav.dashboard')"
           exact
         />
-        <!-- FR-90 — agent sessions; only where the server runs `hive`, which
-             is switched off unless an operator turns it on (the capability
-             gate fails CLOSED for it). -->
-        <v-list-item
-          v-if="caps.has('hive') && hiveServed"
-          :to="`/tenant/${tenantId}/sessions`"
-          prepend-icon="mdi-robot-outline"
-          :title="$t('nav.agentSessions')"
-          data-testid="nav-agent-sessions"
-        />
-        <v-list-item
-          v-if="caps.has('hive') && hiveServed"
-          :to="`/tenant/${tenantId}/memory`"
-          prepend-icon="mdi-brain"
-          :title="$t('nav.agentMemory')"
-          data-testid="nav-agent-memory"
-        />
-        <!-- FR-90 P2h-2 — where sessions are copied: only where the server
-             copies them at all (`hive.replicaset`, off by default). -->
-        <v-list-item
-          v-if="caps.has('hive') && hiveServed && hiveCopied"
-          :to="`/tenant/${tenantId}/copies`"
-          prepend-icon="mdi-content-copy"
-          :title="$t('nav.agentCopies')"
-          data-testid="nav-agent-copies"
-        />
         <!-- Devices-first (2026-08-26): the flat Devices item became a
              collapsible group listing the fleet's AGENTS (a tap lands in the
              remote view; tunnel clients have none, so they live only on the
@@ -646,8 +620,24 @@
       </template>
     </v-app-bar>
 
+    <!-- FR-162 P2 — the pod ended this page's seat, and the page waits for its
+         person: it dials again when it is shown again or Reconnect is pressed.
+         It stands in for the two banners below, whose "Reconnecting..." would
+         not be true here, and it has no close: its button is the way back. -->
     <v-alert
-      v-if="wsStore.status === 'connecting'"
+      v-if="wsStore.parked"
+      type="info"
+      density="compact"
+      variant="tonal"
+      class="ws-status-banner"
+    >
+      This account has more pages open than the server keeps connected, so this page is paused.
+      <template #append>
+        <v-btn size="small" variant="text" @click="wsStore.resume()">Reconnect</v-btn>
+      </template>
+    </v-alert>
+    <v-alert
+      v-else-if="wsStore.status === 'connecting'"
       type="warning"
       density="compact"
       variant="tonal"
@@ -673,6 +663,11 @@
       <keyed-router-view />
     </v-main>
 
+    <!-- #3563 — the call's sound: every remote participant, whatever the
+         call page's layout renders, and while the mini view stands in for
+         it. Here, not on the call page: this layout is the parent of both. -->
+    <call-audio />
+
     <!-- FR-12 P2 — one mount point for spotlight tours. It lives here rather
          than in each page because a tour is STARTED from somewhere else (the
          Tutorial, via `?tour=`), and a component cannot mount itself into a
@@ -696,8 +691,8 @@
             />
             <v-text-field
               v-model="orgSlug"
-              label="Slug"
-              hint="URL-friendly identifier, globally unique"
+              label="Short name"
+              hint="Lowercase letters, digits and dashes, used in links. Unique on this server."
               :rules="[rules.required, rules.slug]"
               @update:model-value="orgSlugTouched = true"
             />
@@ -744,22 +739,23 @@ import {
 import { useRoomStore, type Room } from '@/stores/rooms'
 import { useAgentStore } from '@/stores/agents'
 import { useCappedSearchList } from '@/composables/useCappedSearchList'
-import { api, ApiError } from '@/api/client'
+import { api, ApiError, uploadsInProgress } from '@/api/client'
 import { useNotificationStore } from '@/stores/notification'
 import { useOrgBadgesStore } from '@/stores/orgBadges'
 import { useConferenceStore } from '@/stores/conference'
 import { useCallControls } from '@/composables/useCallControls'
 import { useWsStore } from '@/stores/ws'
 import { useCapabilitiesStore } from '@/stores/capabilities'
-import { useHiveStore } from '@/stores/hive'
 import { useMessageStore } from '@/stores/messages'
 import NotificationPanel from '@/components/layout/NotificationPanel.vue'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import MiniConference from '@/components/conference/MiniConference.vue'
+import CallAudio from '@/components/conference/CallAudio.vue'
 import SearchDialog from '@/components/layout/SearchDialog.vue'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
+import { bindStaleBuildWatch } from '@/utils/staleBuildWatch'
 import {
   hasSeenTour,
   markTourSeen,
@@ -788,6 +784,17 @@ const wsStore = useWsStore()
 // server has answered.
 const caps = useCapabilitiesStore()
 const route = useRoute()
+// #3582 — the shell owns the socket and sees the call: every (re)connect is a
+// moment to compare builds, and a call is a reason never to reload
+// (utils/staleBuildWatch.ts). The call page counts whatever `isInCall` says:
+// it leaves and rejoins on a pod roll (`handleMediaRoomClosed`) and stays
+// after a call ends, and a reload there asks "Reload site?" mid-call.
+const unbindStaleBuildWatch = bindStaleBuildWatch({
+  wsStatus: () => wsStore.status,
+  meetingLive: () => conferenceStore.isInCall || route.name === 'room-call',
+  uploading: () => uploadsInProgress() > 0,
+})
+onUnmounted(unbindStaleBuildWatch)
 // FR-12 P2 — `?tour=<id>` starts a spotlight tour on arrival. The param is
 // stripped immediately: a tour is a one-time nudge, and leaving it in the URL
 // would replay on every refresh and follow a shared link to someone who never
@@ -1000,19 +1007,6 @@ const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
 
-// FR-90 P1g — agent sessions may serve some organizations and not others:
-// their pages show only where the server says they do.
-const hive = useHiveStore()
-const hiveServed = computed(() => hive.served[tenantId.value] === true)
-const hiveCopied = computed(() => hive.copied[tenantId.value] === true)
-watch(
-  [tenantId, () => caps.has('hive')],
-  ([tid, on]) => {
-    if (tid && on) void hive.checkServed(tid)
-  },
-  { immediate: true },
-)
-
 // Route → store sync: keep tenantStore.current on the org the URL names —
 // on a deep link and a reload too, where the param never changes and the org
 // list lands after mount (useRouteTenantSync says why that mattered).
@@ -1036,7 +1030,12 @@ watch(
     // initial fetch): reload the sidebar's rooms + unread badges for the
     // new org; the old switcher left them showing the previous org.
     if (tid && prevTid !== undefined && prevTid !== tid && caps.has('chat')) {
-      void roomStore.fetchRooms(tid).then(() => roomStore.fetchAllUnreadCounts(tid))
+      // #4257 — the count runs over this org's rooms only (the store checks),
+      // and a failed fetch leaves nothing to count.
+      void roomStore
+        .fetchRooms(tid)
+        .then(() => roomStore.fetchAllUnreadCounts(tid))
+        .catch(() => {})
     }
   },
   { immediate: true },
@@ -1108,7 +1107,9 @@ async function maybeAutoOpenTour() {
   try {
     await Promise.all([
       agentStore.fetchAgents(tid),
-      roomStore.rooms.length || !caps.has('chat') ? Promise.resolve() : roomStore.fetchRooms(tid),
+      // #4257 — this org's rooms, once they have landed: a list that holds
+      // another org's rooms is not empty, and a fetch in flight is waited for.
+      !caps.has('chat') ? Promise.resolve() : roomStore.ensureRooms(tid),
     ])
   } catch {
     return
@@ -1200,7 +1201,7 @@ async function handleCreateOrg() {
     // tenants.slug is globally unique, and a taken slug is the only 409 here.
     showCreateOrgError(
       e instanceof ApiError && e.status === 409
-        ? 'That slug is already taken — pick another'
+        ? 'That short name is already taken — pick another'
         : msg,
     )
   } finally {
@@ -1229,7 +1230,12 @@ async function onWsReconnected() {
   // FR-69 P9 — rooms, unread counts and messages are the chat module's; a
   // server without it has nothing to refetch (and would answer 404).
   if (!caps.has('chat')) return
-  await roomStore.fetchRooms(tenantId.value)
+  // #4257 — a failed fetch ends here, as it did, without an unhandled rejection.
+  try {
+    await roomStore.fetchRooms(tenantId.value)
+  } catch {
+    return
+  }
   roomStore.fetchAllUnreadCounts(tenantId.value)
   const messageStore = useMessageStore()
   if (messageStore.currentRoomId) {
@@ -1247,8 +1253,13 @@ onMounted(async () => {
   // Fetch rooms and unread counts for current tenant — the chat module's;
   // skipped where the server does not mount it (FR-69 P9).
   if (tenantId.value && caps.has('chat')) {
-    await roomStore.fetchRooms(tenantId.value)
-    roomStore.fetchAllUnreadCounts(tenantId.value)
+    // #4257 — a failed fetch leaves nothing to count, and no unhandled rejection.
+    try {
+      await roomStore.fetchRooms(tenantId.value)
+      roomStore.fetchAllUnreadCounts(tenantId.value)
+    } catch {
+      /* the next change of org or reconnect asks again */
+    }
   }
 })
 

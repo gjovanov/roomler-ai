@@ -11,7 +11,12 @@
 # answers again.
 #
 # Needs ONE operator-created secret: `DEPLOY_REPO_TOKEN`, a fine-grained PAT
-# scoped to the private deploy repository with Contents: read and write. It
+# scoped to the private deploy repository with Contents: read and write. Its
+# RESOURCE OWNER must be the owner of the deploy repository: a fine-grained
+# token reaches only the repositories of the one owner it was minted for. So
+# when both repositories moved to the `roomler` organisation (2026-12-08), the
+# token of the personal account stopped reaching the deploy repo, and the clone
+# below fails until a token is minted with the organisation as its owner. It
 # lives on the `release` ENVIRONMENT (next to the signing credentials), so
 # the job declares that environment — an environment secret is invisible to
 # a job that does not. Without it the job prints the exact bump it would
@@ -32,7 +37,7 @@ on:
       deploy_repo:
         description: 'Deploy repository (owner/name)'
         type: string
-        default: 'gjovanov/roomler-ai-deploy'
+        default: 'roomler/roomler-ai-deploy'
 
 permissions:
   contents: read
@@ -40,7 +45,17 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  # The package the image had until the repository moved to an organisation
+  # (2026-12-08). GHCR keeps a package with its owner, so the organisation's
+  # package is a NEW one: the tags built since the move exist only in IMAGE,
+  # and the tags from before only here. It is named for as long as one of
+  # those may still be rolled back to.
+  LEGACY_IMAGE: ghcr.io/gjovanov/roomler-ai
   KUSTOMIZATION: k8s/overlays/prod/kustomization.yaml
+  # FR-28 — the DaemonSet that holds the image on every node a roomler2 pod can
+  # land on. Its file in the deploy repo is the switch: no file, no pre-pull.
+  PREPULL: k8s/overlays/prod/daemonset-roomler2-prepull.yaml
+  PREPULL_WAIT_S: 30
 
 jobs:
   promote:
@@ -60,11 +75,38 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER}"
+          PKG="${GITHUB_REPOSITORY#*/}"
+          # A person's packages are listed under /users/<name> and an
+          # organisation's under /orgs/<name>, and GitHub answers 404 on the other
+          # one. Asked, never assumed: this repository moved from a person to an
+          # organisation on 2026-12-08, and the path that had worked since FR-73
+          # answered 404 from that minute.
+          case "$(gh api "/users/${OWNER}" --jq .type 2>/dev/null || true)" in
+            Organization) SCOPE=orgs ;;
+            User)         SCOPE=users ;;
+            *) echo "::error::cannot read whether ${OWNER} is a person or an organisation, so not which path lists its packages"; exit 1 ;;
+          esac
+          # Nothing in this job logs in to the registry, and neither does a node
+          # of the cluster: its pull secret is for another registry. So a package
+          # that is private answers this job the way it will answer the roll.
+          # A package STARTS private, when its first image is pushed, and only its
+          # owner can change that, in the browser. The registry refuses a private
+          # or missing package already at the anonymous token (403), and without
+          # this question the lines below would call the tag "missing".
+          WHY=""
+          CODE="$(curl -sS -o /dev/null -m 20 -w '%{http_code}' "https://ghcr.io/token?service=ghcr.io&scope=repository:${IMAGE#ghcr.io/}:pull" || true)"
+          case "$CODE" in
+            200) ;;
+            401|403) WHY=" ${IMAGE} cannot be pulled without a login (the registry answers ${CODE} to a token request): the package is private, or it does not exist yet. Make it public once at https://github.com/${SCOPE}/${OWNER}/packages/container/${PKG}/settings (Change visibility), then run this again." ;;
+            *) WHY=" The registry did not say whether ${IMAGE} can be pulled without a login (HTTP ${CODE})." ;;
+          esac
           TAG='${{ inputs.tag }}'
           if [ -z "$TAG" ]; then
             # `hosted` is a moving pointer; find the dated tag with the same digest.
-            D="$(docker buildx imagetools inspect "${IMAGE}:hosted" --format '{{ .Manifest.Digest }}')"
-            TAG="$(gh api --paginate "/users/${GITHUB_REPOSITORY_OWNER}/packages/container/${GITHUB_REPOSITORY#*/}/versions" \
+            D="$(docker buildx imagetools inspect "${IMAGE}:hosted" --format '{{ .Manifest.Digest }}')" \
+              || { echo "::error::cannot read ${IMAGE}:hosted.${WHY}"; exit 1; }
+            TAG="$(gh api --paginate "/${SCOPE}/${OWNER}/packages/container/${PKG}/versions" \
                   --jq ".[] | select(.name == \"$D\") | .metadata.container.tags[] | select(startswith(\"hosted-2\"))" | head -1)"
             [ -n "$TAG" ] || { echo "::error::could not map the hosted pointer ($D) to a dated tag"; exit 1; }
             echo "hosted -> $TAG ($D)"
@@ -73,9 +115,22 @@ jobs:
             hosted-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*) ;;
             *) echo "::error::'$TAG' is not a hosted-<YYYYMMDD>-<sha7> tag — this workflow only promotes the hosted lane's images"; exit 1 ;;
           esac
-          docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null \
-            || { echo "::error::${IMAGE}:${TAG} does not exist in the package"; exit 1; }
+          # Which package holds the tag. A tag built since the move is in IMAGE.
+          # A tag from before it is only in LEGACY_IMAGE, and naming one is a roll
+          # BACK across the move. The deploy repo's `newName` follows this answer,
+          # in the step below.
+          if docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null 2>&1; then
+            FROM="$IMAGE"
+          elif [ "$LEGACY_IMAGE" != "$IMAGE" ] && docker buildx imagetools inspect "${LEGACY_IMAGE}:${TAG}" >/dev/null 2>&1; then
+            FROM="$LEGACY_IMAGE"
+            echo "::notice::${TAG} is a tag from before the repository moved: it is rolled from ${LEGACY_IMAGE}"
+          else
+            docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null || true
+            echo "::error::${TAG} is neither in ${IMAGE} nor in ${LEGACY_IMAGE}.${WHY}"
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image=$FROM" >> "$GITHUB_OUTPUT"
 
       # FR-87 P7 (#1776) — IndexNow: Bing, Yandex, Seznam, Naver and the other
       # engines that share api.indexnow.org (not Google: Search Console covers
@@ -105,17 +160,22 @@ jobs:
         env:
           DEPLOY_REPO_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
+          # The package that holds TAG: IMAGE, or LEGACY_IMAGE for a tag from
+          # before the move.
+          FROM: ${{ steps.tag.outputs.image }}
           DEPLOY_REPO: ${{ inputs.deploy_repo }}
         run: |
           set -euo pipefail
+          [ -n "${FROM:-}" ] || { echo "::error::the tag was resolved without the package that holds it — not bumping"; exit 1; }
           if [ -z "${DEPLOY_REPO_TOKEN:-}" ]; then
             echo "::warning title=DEPLOY_REPO_TOKEN is not set::No bump made. Run on any machine with the deploy repo:"
-            echo "    sed -i 's|newTag:.*|newTag: ${TAG}|' ${KUSTOMIZATION} && git commit -am 'chore(k8s): bump roomler-ai to ${TAG}' && git push"
+            # Both lines, always: the name and the tag move in ONE commit (see below).
+            echo "    sed -i -e 's|newName:.*|newName: ${FROM}|' -e 's|newTag:.*|newTag: ${TAG}|' ${KUSTOMIZATION} && git commit -am 'chore(k8s): bump roomler-ai to ${TAG}' && git push"
             echo "bumped=no" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git clone --depth 1 "https://x-access-token:${DEPLOY_REPO_TOKEN}@github.com/${DEPLOY_REPO}.git" deploy \
-            || { echo "::error::could not clone ${DEPLOY_REPO} with DEPLOY_REPO_TOKEN — the token cannot READ the deploy repo (wrong repo scope, or expired)"; exit 1; }
+            || { echo "::error::could not clone ${DEPLOY_REPO} with DEPLOY_REPO_TOKEN — the token cannot READ the deploy repo (wrong repo scope, expired, or minted for another owner than ${DEPLOY_REPO%%/*}: a fine-grained token reaches only its own resource owner's repositories)"; exit 1; }
           cd deploy
           git config user.name  'roomler-promote[bot]'
           git config user.email 'promote@roomler.ai'
@@ -134,25 +194,74 @@ jobs:
             exit 1
           fi
           echo "  write access to ${DEPLOY_REPO} confirmed (dry-run push accepted by the server)"
-          # The registry switch is FR-73 P2's commit, made once by hand. Until
-          # it is there, a hosted-* tag would point the cluster at the OLD
-          # registry, which has no such tag: refuse rather than roll a 404.
-          if ! grep -qE "^\s*newName:\s*${IMAGE}\s*$" "$KUSTOMIZATION"; then
-            echo "::error::${KUSTOMIZATION} does not name ${IMAGE} (newName) — the cluster has not been switched to GHCR (FR-73 P2); not bumping"
-            grep -nE 'newName|newTag' "$KUSTOMIZATION" || true
-            exit 1
-          fi
+          # Which image the deploy repo rolls from now. Two names pass: this
+          # repository's own package, and the one the image had before the move.
+          # Anything else is the registry from before FR-73 P2 (its switch to
+          # GHCR was that phase's commit, made once by hand), or a second
+          # `newName` this job does not know: refuse rather than roll a 404.
+          NAMED="$(sed -nE 's/^\s*newName:\s*(\S+)\s*$/\1/p' "$KUSTOMIZATION")"
+          case "$NAMED" in
+            "$IMAGE"|"$LEGACY_IMAGE") ;;
+            *)
+              echo "::error::${KUSTOMIZATION} names neither ${IMAGE} nor ${LEGACY_IMAGE} as its one newName — the cluster has not been switched to GHCR (FR-73 P2), or the file holds more than one image; not bumping"
+              grep -nE 'newName|newTag' "$KUSTOMIZATION" || true
+              exit 1 ;;
+          esac
           OLD="$(grep -oE '^\s*newTag:\s*\S+' "$KUSTOMIZATION" | awk '{print $2}')"
-          if [ "$OLD" = "$TAG" ]; then
+          if [ "$OLD" = "$TAG" ] && [ "$NAMED" = "$FROM" ]; then
             echo "already at $TAG — nothing to do"
             echo "bumped=no" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # FR-28 — the image first, then the roll. This commit moves only the
+          # DaemonSet, so no app pod is touched, and a replacement pod then starts
+          # without pulling: 3–4 s off each wave on the roll read live on 2026-10-31.
+          # Nothing here can hold a roll back. This runner cannot see the cluster, so
+          # the wait is fixed, and a pull that fails or outlasts it leaves today's
+          # roll, whose pods pull for themselves. ArgoCD sync waves would wait for the
+          # pull exactly, and would also park every sync on a node that is down.
+          PREPULLED=none
+          if [ -f "$PREPULL" ]; then
+            sed -i "s|^\(\s*image:\).*|\1 ${FROM}:${TAG}|" "$PREPULL"
+            if git diff --quiet; then
+              PREPULLED=already
+            else
+              git commit -qam "chore(k8s): pre-pull ${TAG} on the roomler2 nodes — promoted by ${GITHUB_ACTOR} via FR-28"
+              if git push -q; then
+                PREPULLED=pushed
+                echo "  pre-pull of ${TAG} pushed; the roll follows in ${PREPULL_WAIT_S} s"
+                sleep "$PREPULL_WAIT_S"
+              else
+                PREPULLED=failed
+                echo "::warning title=Pre-pull not pushed::The roll goes ahead, and its pods pull for themselves."
+                git reset -q --hard HEAD~1
+              fi
+              git pull -q --rebase
+            fi
+          fi
+          echo "prepull=$PREPULLED" >> "$GITHUB_OUTPUT"
           sed -i "s|^\(\s*newTag:\).*|\1 ${TAG}|" "$KUSTOMIZATION"
-          git commit -am "chore(k8s): bump roomler-ai to ${TAG} (was ${OLD}) — promoted by ${GITHUB_ACTOR} via FR-73"
+          # ⚠️ `newName` moves in the SAME commit as `newTag`, and only to the
+          # package that holds the tag. The tags built since the move exist only
+          # in IMAGE and the tags from before only in LEGACY_IMAGE, so either
+          # half alone points the cluster at an image that does not exist: one
+          # pod in ImagePullBackOff, under maxUnavailable 1. The first promote
+          # after the move is where this happens, and a roll back across the
+          # move is where it happens the other way round.
+          RENAMED=no
+          MSG="chore(k8s): bump roomler-ai to ${TAG} (was ${OLD}) — promoted by ${GITHUB_ACTOR} via FR-73"
+          if [ "$NAMED" != "$FROM" ]; then
+            sed -i "s|^\(\s*newName:\).*|\1 ${FROM}|" "$KUSTOMIZATION"
+            RENAMED=yes
+            echo "  newName moves in the same commit: ${NAMED} -> ${FROM}"
+            git commit -a -m "$MSG" -m "newName: ${NAMED} -> ${FROM}, in the same commit as the tag: ${TAG} is in that package."
+          else
+            git commit -a -m "$MSG"
+          fi
           git push
           echo "bumped=yes" >> "$GITHUB_OUTPUT"
           echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          echo "renamed=$RENAMED" >> "$GITHUB_OUTPUT"
           echo "  ${OLD} -> ${TAG}"
 
       # ArgoCD rolls one pod at a time (maxSurge 0 / maxUnavailable 1). The
@@ -197,18 +306,25 @@ jobs:
         # command substitution (it ran the old tag as a command).
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          FROM: ${{ steps.tag.outputs.image }}
           BUMPED: ${{ steps.bump.outputs.bumped || 'no' }}
           OLD: ${{ steps.bump.outputs.old }}
+          RENAMED: ${{ steps.bump.outputs.renamed || 'no' }}
+          PREPULLED: ${{ steps.bump.outputs.prepull || 'none' }}
         run: |
           was=""
           if [ -n "$OLD" ]; then was=" (was \`$OLD\`)"; fi
+          moved=""
+          if [ "$RENAMED" = yes ]; then moved=" (\`newName\` switched to it in the same commit)"; fi
           {
             echo "## promote"
             echo
             echo "| | |"
             echo "|---|---|"
             echo "| tag | \`$TAG\` |"
+            echo "| image | \`$FROM\`$moved |"
             echo "| bumped | $BUMPED$was |"
+            echo "| pre-pull | $PREPULLED |"
             echo
             echo "Field-verify from the fleet now: pods on the new image, online-agent count, an RC session, an overlay pair, a tunnel forward."
           } >> "$GITHUB_STEP_SUMMARY"

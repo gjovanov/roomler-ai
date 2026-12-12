@@ -36,12 +36,16 @@ use roomlerd::recording::remote::{self, Companion, SessionCtx};
 use roomlerd::recording::sidecar::{Initiator, Sidecar};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+
+mod dc_stage;
 
 /// One recorder and one gate set per process: one test at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -67,6 +71,22 @@ struct Setup {
 fn setup() -> &'static Setup {
     static SETUP: OnceLock<Setup> = OnceLock::new();
     SETUP.get_or_init(|| {
+        // #3443 — with `RUST_LOG` set, the device side's own lines (the
+        // handler, the grace, the recorder supervisor) go to stderr, so a
+        // failed run keeps how its recording ended. Without it the binary
+        // has no subscriber: what it checks is the wire. The lines are plain:
+        // stderr here is a test's output, never coloured (#3938).
+        if std::env::var_os("RUST_LOG").is_some() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a test's own stderr under RUST_LOG, never coloured (root clippy.toml, #3938)"
+            )]
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let out = dir.path().join("Recordings");
         let unattended = dir.path().join("Unattended");
@@ -199,6 +219,26 @@ fn a_question_whose_session_dropped_is_withdrawn() -> Result<()> {
 }
 
 #[test]
+fn an_answer_the_moment_the_question_appears_is_taken() -> Result<()> {
+    rt().block_on(an_answer_the_moment_the_question_appears_is_taken_cell())
+}
+
+#[test]
+fn a_question_whose_session_ended_as_it_went_up_is_withdrawn() -> Result<()> {
+    rt().block_on(a_question_whose_session_ended_as_it_went_up_is_withdrawn_cell())
+}
+
+#[test]
+fn an_allow_whose_session_then_ended_starts_nothing() -> Result<()> {
+    rt().block_on(an_allow_whose_session_then_ended_starts_nothing_cell())
+}
+
+#[test]
+fn a_recorder_whose_session_ended_as_it_launched_stops() -> Result<()> {
+    rt().block_on(a_recorder_whose_session_ended_as_it_launched_stops_cell())
+}
+
+#[test]
 fn the_hosts_disconnect_stops_the_recording() -> Result<()> {
     rt().block_on(the_hosts_disconnect_stops_the_recording_cell())
 }
@@ -216,6 +256,46 @@ fn the_grace_never_stops_another_recording() -> Result<()> {
 #[test]
 fn a_reoffer_on_the_same_session_keeps_its_banner() -> Result<()> {
     rt().block_on(a_reoffer_on_the_same_session_keeps_its_banner_cell())
+}
+
+#[test]
+fn a_reoffer_while_the_recorder_launches_keeps_the_recording() -> Result<()> {
+    rt().block_on(a_reoffer_while_the_recorder_launches_keeps_the_recording_cell())
+}
+
+#[test]
+fn a_recording_that_ends_as_its_session_ends_is_reported_once() -> Result<()> {
+    rt().block_on(a_recording_that_ends_as_its_session_ends_is_reported_once_cell())
+}
+
+#[test]
+fn a_reoffer_that_cannot_carry_the_recording_ends_it() -> Result<()> {
+    rt().block_on(a_reoffer_that_cannot_carry_the_recording_ends_it_cell())
+}
+
+#[test]
+fn a_recorder_whose_channel_went_as_it_launched_stops() -> Result<()> {
+    rt().block_on(a_recorder_whose_channel_went_as_it_launched_stops_cell())
+}
+
+#[test]
+fn a_reoffer_and_the_sessions_end_in_one_launch_stop_it() -> Result<()> {
+    rt().block_on(a_reoffer_and_the_sessions_end_in_one_launch_stop_it_cell())
+}
+
+#[test]
+fn the_hosts_disconnect_stops_a_recording_the_grace_holds() -> Result<()> {
+    rt().block_on(held_by_the_grace(Then::HostDisconnects))
+}
+
+#[test]
+fn a_recording_whose_channel_ended_waits_for_its_controller() -> Result<()> {
+    rt().block_on(held_by_the_grace(Then::ControllerComesBack))
+}
+
+#[test]
+fn the_hosts_disconnect_never_stops_another_recording() -> Result<()> {
+    rt().block_on(the_hosts_disconnect_never_stops_another_recording_cell())
 }
 
 /// The owner's two gates, as a local `ConfigSet` would set them.
@@ -245,7 +325,7 @@ struct Device {
 }
 
 impl Device {
-    fn new() -> (Self, mpsc::Receiver<ObjectId>) {
+    fn new() -> (Self, mpsc::Receiver<roomlerd::rc_sessions::KillOrder>) {
         let registry = RcSessionRegistry::new();
         let (kill_tx, kill_rx) = mpsc::channel(4);
         let indicator = ViewerIndicator::disabled().with_registry(kill_tx, registry.clone());
@@ -270,6 +350,9 @@ struct Opts {
     companion: bool,
     /// P3d — a companion that is up and waited for, on this clock.
     timed: Option<(Duration, Duration)>,
+    /// A companion that has to be started: up only this long after it is
+    /// asked, each time.
+    starting: Option<Duration>,
     /// The session is on the banner (the registry) at all.
     listed: bool,
     /// P3b-3 — the device this session is on (a fresh one when `None`).
@@ -288,6 +371,7 @@ impl Default for Opts {
             prompt_window: None,
             companion: true,
             timed: None,
+            starting: None,
             listed: true,
             device: None,
             controller: None,
@@ -309,7 +393,7 @@ struct Rig {
     session_id: ObjectId,
     controller_user_id: ObjectId,
     pcs: (Arc<RTCPeerConnection>, Arc<RTCPeerConnection>),
-    _kill_rx: Option<mpsc::Receiver<ObjectId>>,
+    _kill_rx: Option<mpsc::Receiver<roomlerd::rc_sessions::KillOrder>>,
 }
 
 impl Rig {
@@ -443,11 +527,98 @@ impl Rig {
         let _ = self.pcs.0.close().await;
         Ok(())
     }
+
+    /// P3b-3 — the signalling loop replaces this session's peer, as a
+    /// re-offer for a session it has a peer for does (`ServerMsg::SdpOffer`),
+    /// then closes the old peer, and the session goes on, so nothing hides it
+    /// from the banner. `carries`: the new peer carries the recording (RECORD
+    /// and a record context), and the loop says so first (#3451). A re-offer
+    /// is built from the session's own setup (#4690), so it carries both
+    /// exactly when the session does (#3468); the hub forwards one offer per
+    /// session. A cell that passes `true` gives the new channel a full record
+    /// context itself.
+    async fn reoffer(&self, carries: bool) {
+        if carries {
+            remote::peer_replaced(self.session_id);
+        }
+        let _ = self.pcs.1.close().await;
+        let _ = self.pcs.0.close().await;
+    }
 }
 
+/// One session: set up, listed on the banner and attached.
 async fn rig(opts: Opts) -> Result<Rig> {
+    Ok(connect(opts).await?.attach())
+}
+
+/// #3443 — a session whose peer pair is up and whose `record` channel is open
+/// on both ends, not yet listed on the banner and with no handler on its
+/// channel: [`Pending::attach`] does both. A cell that never attaches one
+/// closes it ([`Pending::close`]).
+///
+/// The listing and the attach come after the channel's open, where a device
+/// lists a session before its peer is set up and attaches the handler as the
+/// channel arrives. No cell can tell the two apart: nothing reads the
+/// session's banner entry, or sends on its channel, until it is attached.
+struct Pending {
+    rig: Rig,
+    ctx: SessionCtx,
+    agent_dc: Arc<RTCDataChannel>,
+    granted: bool,
+    listed: bool,
+}
+
+impl Pending {
+    /// List the session on the banner and attach the device's handler.
+    fn attach(self) -> Rig {
+        let Pending {
+            rig,
+            ctx,
+            agent_dc,
+            granted,
+            listed,
+        } = self;
+        if listed {
+            rig.indicator.show_session_full(
+                rig.session_id,
+                "Tester".into(),
+                "VIEW | RECORD".into(),
+                String::new(),
+            );
+        }
+        // The attach-time gate, as `peer.rs` runs it.
+        if granted {
+            remote::attach(agent_dc, ctx);
+        } else {
+            remote::attach_refusing(agent_dc, rig.session_id, "not_granted");
+        }
+        rig
+    }
+
+    /// A session set up and then not needed. ⚠️ A WebRTC peer must be
+    /// closed: dropping it frees none of its sockets.
+    async fn close(self) {
+        let _ = self.rig.pcs.1.close().await;
+        let _ = self.rig.pcs.0.close().await;
+    }
+}
+
+/// #3443 — the controller's next session, set up now and attached later. A
+/// cell that picks up a dropped recording calls this BEFORE the drop (or the
+/// re-offer) and attaches the session after it, so only the status crosses
+/// the drop: how long the setup takes, seconds on a loaded host, is never
+/// counted against the grace. [`next_session_delay`] falsifies that by hand.
+async fn next_session(opts: Opts) -> Result<Pending> {
+    tokio::time::sleep(next_session_delay()).await;
+    connect(opts).await
+}
+
+/// One session's peer pair, set up until its `record` channel is open on both
+/// ends.
+async fn connect(opts: Opts) -> Result<Pending> {
     let s = setup();
     let (browser_pc, agent_pc) = mk_pc_pair().await?;
+    let stages = dc_stage::Stages::watch(&browser_pc, &agent_pc);
     let session_id = opts.session_id.unwrap_or_default();
     // `ObjectId`'s default is a fresh one: a new user unless the test names one.
     let controller_user_id = opts.controller.unwrap_or_default();
@@ -470,14 +641,6 @@ async fn rig(opts: Opts) -> Result<Rig> {
     };
     let registry = device.registry.clone();
     let indicator = device.indicator.clone();
-    if opts.listed {
-        indicator.show_session_full(
-            session_id,
-            "Tester".into(),
-            "VIEW | RECORD".into(),
-            String::new(),
-        );
-    }
     let (activity_tx, activity_rx) = mpsc::channel(64);
     let ctx = SessionCtx {
         session_id,
@@ -488,9 +651,10 @@ async fn rig(opts: Opts) -> Result<Rig> {
         consent: broker.clone(),
         indicator: indicator.clone(),
         outbound: activity_tx,
-        companion: match opts.timed {
-            Some((poll, ceiling)) => Companion::Timed { poll, ceiling },
-            None => Companion::Fixed(opts.companion),
+        companion: match (opts.timed, opts.starting) {
+            (Some((poll, ceiling)), _) => Companion::Timed { poll, ceiling },
+            (None, Some(after)) => Companion::Starting(after),
+            (None, None) => Companion::Fixed(opts.companion),
         },
     };
 
@@ -523,16 +687,9 @@ async fn rig(opts: Opts) -> Result<Rig> {
             }
         })
     }));
-    exchange(&browser_pc, &agent_pc).await?;
-    let agent_dc = tokio::time::timeout(Duration::from_secs(30), agent_dc_rx)
-        .await
-        .map_err(|_| anyhow!("agent on_data_channel timed out"))??;
-    // The attach-time gate, as `peer.rs` runs it.
-    if opts.granted {
-        remote::attach(agent_dc, ctx);
-    } else {
-        remote::attach_refusing(agent_dc, session_id, "not_granted");
-    }
+    exchange(&browser_pc, &agent_pc, &stages).await?;
+    let agent_dc =
+        dc_stage::agent_channel(agent_dc_rx, &stages, &browser_dc, Duration::from_secs(30)).await?;
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let open_tx = Arc::new(Mutex::new(Some(open_tx)));
     browser_dc.on_open(Box::new(move || {
@@ -547,28 +704,44 @@ async fn rig(opts: Opts) -> Result<Rig> {
     if browser_dc.ready_state()
         != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
     {
-        tokio::time::timeout(Duration::from_secs(10), open_rx)
-            .await
-            .map_err(|_| anyhow!("record DC open timed out"))??;
+        match tokio::time::timeout(Duration::from_secs(10), open_rx).await {
+            Ok(opened) => opened?,
+            Err(_) => {
+                return Err(stages
+                    .timed_out("record DC open timed out", &browser_dc)
+                    .await);
+            }
+        }
     }
-    Ok(Rig {
-        dc: browser_dc,
-        strings: strings_rx,
-        bytes: bytes_rx,
-        activity: activity_rx,
-        registry,
-        indicator,
-        broker,
-        session_id,
-        controller_user_id,
-        pcs: (browser_pc, agent_pc),
-        _kill_rx: kill_rx,
+    Ok(Pending {
+        rig: Rig {
+            dc: browser_dc,
+            strings: strings_rx,
+            bytes: bytes_rx,
+            activity: activity_rx,
+            registry,
+            indicator,
+            broker,
+            session_id,
+            controller_user_id,
+            pcs: (browser_pc, agent_pc),
+            _kill_rx: kill_rx,
+        },
+        ctx,
+        agent_dc,
+        granted: opts.granted,
+        listed: opts.listed,
     })
 }
 
 /// Offer/answer with every candidate in the SDP (no trickle); see
-/// `privacy_dc.rs`'s `exchange` for the race that trickling lost.
-async fn exchange(browser_pc: &RTCPeerConnection, agent_pc: &RTCPeerConnection) -> Result<()> {
+/// `privacy_dc.rs`'s `exchange` for the race that trickling lost. Each step
+/// goes on `stages`' timeline (#3078).
+async fn exchange(
+    browser_pc: &RTCPeerConnection,
+    agent_pc: &RTCPeerConnection,
+    stages: &dc_stage::Stages,
+) -> Result<()> {
     let offer = browser_pc.create_offer(None).await?;
     let mut gathered = browser_pc.gathering_complete_promise().await;
     browser_pc.set_local_description(offer).await?;
@@ -577,7 +750,9 @@ async fn exchange(browser_pc: &RTCPeerConnection, agent_pc: &RTCPeerConnection) 
         .local_description()
         .await
         .ok_or_else(|| anyhow!("no local offer"))?;
+    stages.gathered("offer", &offer);
     agent_pc.set_remote_description(offer).await?;
+    stages.mark("the agent has the offer");
     let answer = agent_pc.create_answer(None).await?;
     let mut gathered = agent_pc.gathering_complete_promise().await;
     agent_pc.set_local_description(answer).await?;
@@ -586,7 +761,9 @@ async fn exchange(browser_pc: &RTCPeerConnection, agent_pc: &RTCPeerConnection) 
         .local_description()
         .await
         .ok_or_else(|| anyhow!("no local answer"))?;
+    stages.gathered("answer", &answer);
     browser_pc.set_remote_description(answer).await?;
+    stages.mark("the browser has the answer");
     Ok(())
 }
 
@@ -594,7 +771,15 @@ async fn mk_pc_pair() -> Result<(Arc<RTCPeerConnection>, Arc<RTCPeerConnection>)
     let api = || -> Result<_> {
         let mut me = MediaEngine::default();
         me.register_default_codecs()?;
-        Ok(APIBuilder::new().with_media_engine(me).build())
+        // #4500: host candidates on loopback only, and no mDNS socket. Left
+        // at its defaults, a peer gathers on every address the host has
+        // (#4598).
+        let mut setting = SettingEngine::default();
+        confine_to_loopback(&mut setting);
+        Ok(APIBuilder::new()
+            .with_media_engine(me)
+            .with_setting_engine(setting)
+            .build())
     };
     let cfg = RTCConfiguration {
         ice_servers: vec![],
@@ -607,7 +792,7 @@ async fn mk_pc_pair() -> Result<(Arc<RTCPeerConnection>, Arc<RTCPeerConnection>)
 
 /// The prompt standing for this session: its marker's id and body.
 async fn standing_prompt(r: &Rig) -> Result<(String, Value)> {
-    let dir = r.broker.sentinel_dir().to_path_buf();
+    let dir = r.broker.sentinel_dir().unwrap().to_path_buf();
     for _ in 0..100 {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -641,6 +826,65 @@ async fn answer(r: &Rig, id: &str, allow: bool) {
 
 const START: Duration = Duration::from_secs(25);
 const STOP: Duration = Duration::from_secs(30);
+
+/// #3443 — the cells that pick up a dropped recording set the controller's
+/// next session up this much later: nothing, unless
+/// `ROOMLERD_TEST_NEXT_SESSION_DELAY_MS` says how long. That falsifies them
+/// by hand: at `15000`, past [`GRACE`] and the grace-poll cells' 15 s look,
+/// a cell that set its next session up after the drop would fail with `idle`
+/// and an empty id, while these pass, because they set it up before.
+fn next_session_delay() -> Duration {
+    std::env::var("ROOMLERD_TEST_NEXT_SESSION_DELAY_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// #3443 — the controller's next session asks for the status, `dropped`
+/// being the moment its previous session dropped (or its peer was
+/// replaced): the answer, and what a failed check prints with it ([`why`]).
+async fn status_since(r: &mut Rig, dropped: tokio::time::Instant) -> Result<(Value, String)> {
+    let asked = dropped.elapsed();
+    r.send(json!({"t": "rc:record.status"})).await?;
+    let v = r
+        .state(START)
+        .await
+        .with_context(|| why(asked, dropped.elapsed()))?;
+    Ok((v, why(asked, dropped.elapsed())))
+}
+
+/// #3443 — what a pick-up cell knows when an answer is not the one it
+/// expects: when the status was asked and answered, counted from the drop,
+/// the grace, and the recorder's last stop. The grace's own stop is
+/// `session_ended`, with the status asked past the grace. Any other reason
+/// is a recorder that ended by itself, which is a question about the
+/// recorder and not about the cell.
+fn why(asked: Duration, answered: Duration) -> String {
+    format!(
+        "the status was asked {asked:?} and answered {answered:?} after the drop \
+         (or the re-offer), the grace is {GRACE:?}; {}",
+        last_stop()
+    )
+}
+
+/// #3443 — whether the recorder records, and how its last recording ended:
+/// the reason and the detail.
+fn last_stop() -> String {
+    let st = setup().manager.state();
+    let last = match &st.last {
+        Some(l) => format!(
+            "{} ({})",
+            l.reason,
+            l.detail.as_deref().unwrap_or("no detail")
+        ),
+        None => "none".into(),
+    };
+    format!(
+        "the recorder {}, its last stop: {last}",
+        if st.active { "records" } else { "is idle" }
+    )
+}
 
 /// Nothing starts without the owner's gate; each refusal says why, reaches
 /// the server as a claim, and leaves no file and no banner behind.
@@ -1315,6 +1559,10 @@ async fn a_dropped_session_is_picked_up_by_its_controller_cell() -> Result<()> {
     let name = v["name"].as_str().expect("a file name").to_string();
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
+    // #3443 — the controller's next session is set up before the drop and
+    // attached after it, so only its status crosses the drop.
+    let b = next_session(on_device()).await?;
+    let dropped = tokio::time::Instant::now();
     a.drop_session().await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
@@ -1331,13 +1579,12 @@ async fn a_dropped_session_is_picked_up_by_its_controller_cell() -> Result<()> {
     );
 
     // The controller is back, on a new session.
-    let mut b = rig(on_device()).await?;
-    b.send(json!({"t": "rc:record.status"})).await?;
-    let v = b.state(START).await?;
+    let mut b = b.attach();
+    let (v, why) = status_since(&mut b, dropped).await?;
     assert_eq!(
         (v["state"].as_str(), v["id"].as_str(), v["name"].as_str()),
         (Some("recording"), Some("r1"), Some(name.as_str())),
-        "the same recording must answer to the controller's new session: {v}"
+        "the same recording must answer to the controller's new session: {v}; {why}"
     );
     let banner = device.registry.list();
     assert!(
@@ -1345,7 +1592,7 @@ async fn a_dropped_session_is_picked_up_by_its_controller_cell() -> Result<()> {
             && banner[0].session_id == b.session_id.to_hex()
             && banner[0].recording
             && !banner[0].reconnecting,
-        "the new session's banner must say it, and the old one be gone: {banner:?}"
+        "the new session's banner must say it, and the old one be gone: {banner:?}; {why}"
     );
 
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1408,23 +1655,31 @@ async fn only_its_own_controller_picks_up_a_dropped_recording_cell() -> Result<(
     assert_eq!(v["state"], "recording", "{v}");
     let name = v["name"].as_str().unwrap().to_string();
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    a.drop_session().await?;
-
-    let mut c = rig(Opts {
+    // #3443 — the other controller's session is set up before the drop and
+    // attached after it, so only its status crosses the drop.
+    let c = next_session(Opts {
         device: Some(device.clone()),
         ..Default::default()
     })
     .await?;
+    let dropped = tokio::time::Instant::now();
+    a.drop_session().await?;
+    // The drop is seen (the channel watch looks every 500 ms) before the
+    // other controller asks, so it asks about a recording the grace holds.
+    // This wait was the other session's setup before; without it, `idle`
+    // would also be the answer for a recording still live on its session.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    let mut c = c.attach();
     assert_ne!(c.controller_user_id, a.controller_user_id);
-    c.send(json!({"t": "rc:record.status"})).await?;
-    let v = c.state(START).await?;
+    let (v, why) = status_since(&mut c, dropped).await?;
     assert_eq!(
         v["state"], "idle",
-        "another controller picked up someone else's recording: {v}"
+        "another controller picked up someone else's recording: {v}; {why}"
     );
     assert!(
         s.manager.state().active,
-        "asking for the status must not end it"
+        "asking for the status must not end it: {why}"
     );
     assert!(
         device
@@ -1432,7 +1687,7 @@ async fn only_its_own_controller_picks_up_a_dropped_recording_cell() -> Result<(
             .list()
             .iter()
             .any(|e| e.session_id == a.session_id.to_hex() && e.reconnecting),
-        "the dropped recording's banner went"
+        "the dropped recording's banner went: {why}"
     );
     assert!(
         c.reports().is_empty(),
@@ -1569,7 +1824,7 @@ async fn a_host_at_its_login_screen_is_refused_by_name_and_never_asked_cell() ->
             detail.contains("screen") && detail.contains("record"),
             "the refusal carries no words: {v}"
         );
-        let asked = std::fs::read_dir(r.broker.sentinel_dir())
+        let asked = std::fs::read_dir(r.broker.sentinel_dir().unwrap())
             .map(|rd| {
                 rd.flatten()
                     .any(|e| e.path().extension().is_some_and(|x| x == "pending"))
@@ -1710,7 +1965,7 @@ async fn a_question_whose_session_dropped_is_withdrawn_cell() -> Result<()> {
             .await?;
         assert_eq!(r.state(START).await?["state"], "pending_consent");
         let (prompt_id, _) = standing_prompt(&r).await?;
-        let marker = r.broker.pending_path(&prompt_id);
+        let marker = r.broker.pending_path(&prompt_id).unwrap();
         assert!(marker.exists(), "round {round}: no question on the screen");
 
         r.drop_session().await?;
@@ -1738,6 +1993,305 @@ async fn a_question_whose_session_dropped_is_withdrawn_cell() -> Result<()> {
     assert!(
         !s.manager.state().active,
         "a recording started for a session that is gone"
+    );
+    Ok(())
+}
+
+/// How long [`Companion::Starting`] takes in the cells below: the time a
+/// question stands on the screen while the companion is still being started.
+/// Long enough for the test to act inside it with room to spare under load.
+const COMPANION_STARTS: Duration = Duration::from_secs(2);
+
+/// #3433 — the question takes an answer from the moment it is on the screen.
+/// It was shown first and armed after, and in between the device may wait
+/// for a companion it had to start (up to its 3 s budget): an answer then was
+/// refused, "no active prompt". With no companion to wait for, an answer sent
+/// the moment the marker appeared was refused in 90 of 200 rounds under load.
+async fn an_answer_the_moment_the_question_appears_is_taken_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let mut r = rig(Opts {
+        prompt_window: Some(Duration::from_secs(20)),
+        starting: Some(COMPANION_STARTS),
+        ..Default::default()
+    })
+    .await?;
+    r.send(json!({"t": "rc:record.start", "id": "c1"})).await?;
+    assert_eq!(r.state(START).await?["state"], "pending_consent");
+    let (prompt_id, _) = standing_prompt(&r).await?;
+    // Once, the moment it appears, as a click on a panel is: never retried.
+    assert!(
+        r.broker.record_decision(&prompt_id, false),
+        "an answer to the question on the screen was refused"
+    );
+    let v = r.state(START).await?;
+    assert_eq!(
+        (v["state"].as_str(), v["reason"].as_str()),
+        (Some("refused"), Some("consent_denied")),
+        "{v}"
+    );
+    Ok(())
+}
+
+/// #3433 — a session that ends while its question is still going up takes the
+/// question with it, and the host can answer it neither then nor after. The
+/// question was shown before it was registered with its session: an end in
+/// that time (a companion being started, a notification posted) found nothing
+/// to withdraw, a session ends once, and the question stood for its whole
+/// window with an Allow in it taken.
+///
+/// Ended by the signalling loop's word with its channel still open, as when
+/// the peer's close overran its budget, so nothing else can see the end. And
+/// answered at once, while the companion is still starting: a withdrawn
+/// question stood on the books until its prompt next ran, and the device runs
+/// it only once everything that shows it is up.
+async fn a_question_whose_session_ended_as_it_went_up_is_withdrawn_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let mut r = rig(Opts {
+        prompt_window: Some(Duration::from_secs(20)),
+        starting: Some(COMPANION_STARTS),
+        ..Default::default()
+    })
+    .await?;
+    r.send(json!({"t": "rc:record.start", "id": "w1"})).await?;
+    assert_eq!(r.state(START).await?["state"], "pending_consent");
+    let (prompt_id, _) = standing_prompt(&r).await?;
+    let marker = r.broker.pending_path(&prompt_id).unwrap();
+
+    remote::session_ended(r.session_id);
+    assert!(
+        !r.broker.record_decision(&prompt_id, true),
+        "the host could answer for a session that had ended"
+    );
+    let ended_at = tokio::time::Instant::now();
+    while marker.exists() && ended_at.elapsed() < COMPANION_STARTS + Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !marker.exists(),
+        "the question stayed on the host's screen after its session ended"
+    );
+    assert!(
+        !r.broker.record_decision(&prompt_id, true),
+        "the host could still answer for a session that had ended"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let kinds: Vec<_> = r.reports().into_iter().map(|(k, _, _)| k).collect();
+    assert!(
+        !kinds.contains(&RecordingActivityKind::PromptGranted)
+            && !kinds.contains(&RecordingActivityKind::Started),
+        "{kinds:?}"
+    );
+    assert!(
+        !s.manager.state().active,
+        "a recording started for a session that had ended"
+    );
+    r.drop_session().await
+}
+
+/// #3433 — an Allow given while the session was alive starts nothing once the
+/// session has ended. After the answer the device still raises its banner,
+/// which can mean starting the companion, and its last look before launching
+/// the recorder was at the channel alone: a session the signalling loop ended
+/// with its channel still open (a close that overran its budget) was recorded
+/// all the same.
+async fn an_allow_whose_session_then_ended_starts_nothing_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let before = mp4s(&s.out);
+    let mut r = rig(Opts {
+        prompt_window: Some(Duration::from_secs(20)),
+        starting: Some(COMPANION_STARTS),
+        ..Default::default()
+    })
+    .await?;
+    r.send(json!({"t": "rc:record.start", "id": "a1"})).await?;
+    assert_eq!(r.state(START).await?["state"], "pending_consent");
+    let (prompt_id, _) = standing_prompt(&r).await?;
+    assert!(
+        eventually(COMPANION_STARTS + Duration::from_secs(5), || r
+            .broker
+            .record_decision(&prompt_id, true))
+        .await,
+        "the broker never took the Allow"
+    );
+    // Granted, and the banner going up: the companion is being started again.
+    let mut kinds: Vec<_> = reports_until(&mut r, RecordingActivityKind::PromptGranted, START)
+        .await
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        kinds.contains(&RecordingActivityKind::PromptGranted),
+        "{kinds:?}"
+    );
+    remote::session_ended(r.session_id);
+
+    // A recorder takes its time to launch; nothing comes when nothing starts,
+    // so this waits out the whole ceiling then.
+    kinds.extend(
+        reports_until(
+            &mut r,
+            RecordingActivityKind::Started,
+            COMPANION_STARTS + Duration::from_secs(10),
+        )
+        .await
+        .into_iter()
+        .map(|(k, _)| k),
+    );
+    let recorded = s.manager.state().active;
+    // Whatever happened, the next cell starts from an idle recorder and no
+    // stray file.
+    idle(s).await;
+    for f in mp4s(&s.out).into_iter().filter(|f| !before.contains(f)) {
+        let _ = std::fs::remove_file(Sidecar::path_for(&f));
+        let _ = std::fs::remove_file(&f);
+    }
+    assert!(
+        !recorded && !kinds.contains(&RecordingActivityKind::Started),
+        "a recording started for a session that had ended: {kinds:?}"
+    );
+    r.drop_session().await
+}
+
+/// #3433 — a recorder whose session ends while it launches stops at once,
+/// `session_ended`, reported once on its own session: nobody is left to record
+/// for. The session's end found nothing recording yet, and the start did not
+/// look again once its recorder ran: the recording went into the re-attach
+/// grace, and the controller's next session picked it up (red: `recording`
+/// there).
+///
+/// Ended by the signalling loop's word with the channel still open, as a close
+/// that overran its budget leaves it, once the recorder is spawned and before
+/// it records.
+async fn a_recorder_whose_session_ended_as_it_launched_stops_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let before = mp4s(&s.out);
+    let (device, _kill) = Device::new();
+    let user = ObjectId::new();
+    let on_device = || Opts {
+        device: Some(device.clone()),
+        controller: Some(user),
+        ..Default::default()
+    };
+    let mut a = rig(on_device()).await?;
+    a.send(json!({"t": "rc:record.start", "id": "e1"})).await?;
+    // Spawned, not recording yet: the supervisor names the controller from
+    // the launch, and says `active` only once the recorder has started.
+    let deadline = tokio::time::Instant::now() + START;
+    let launching = loop {
+        let st = s.manager.state();
+        if st.active || tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        if st.remote_controller.is_some() {
+            break true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let in_the_launch = launching && {
+        remote::session_ended(a.session_id);
+        a.indicator.hide_session(a.session_id.to_hex());
+        !s.manager.state().active
+    };
+    let mut seen = Vec::new();
+    let mut picked = Value::Null;
+    let mut ran_for = Duration::ZERO;
+    let mut b_kinds = Vec::new();
+    if in_the_launch {
+        seen.push(a.state(START).await?);
+        // Timed on its own: setting up the next session can take a while
+        // under load, and that is not the recorder's.
+        let started = tokio::time::Instant::now();
+        let stopped = tokio::spawn(async move {
+            while s.manager.state().active && started.elapsed() < STOP {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            started.elapsed()
+        });
+        // The controller comes back within the grace.
+        let mut b = rig(on_device()).await?;
+        b.send(json!({"t": "rc:record.status"})).await?;
+        picked = b.state(START).await?;
+        ran_for = stopped.await?;
+        if let Ok(v) = a.until_not_recording(Duration::from_secs(5)).await {
+            seen.push(v);
+        }
+        b_kinds = b.reports().into_iter().map(|(k, _, _)| k).collect();
+        b.drop_session().await?;
+    }
+    let st = s.manager.state();
+    let a_kinds = reports_until(
+        &mut a,
+        RecordingActivityKind::Stopped,
+        Duration::from_secs(5),
+    )
+    .await;
+    // Whatever happened, the next cell starts from an idle recorder and no
+    // stray file.
+    idle(s).await;
+    for f in mp4s(&s.out).into_iter().filter(|f| !before.contains(f)) {
+        let _ = std::fs::remove_file(Sidecar::path_for(&f));
+        let _ = std::fs::remove_file(&f);
+    }
+    a.drop_session().await?;
+    assert!(
+        launching,
+        "the recorder was never seen launching: this cell proves nothing"
+    );
+    assert!(
+        in_the_launch,
+        "the recorder started before the session's end was in: this cell proves nothing"
+    );
+    assert_eq!(
+        picked["state"], "idle",
+        "the controller's next session picked up a recording made for a session that had ended: {picked}"
+    );
+    assert!(b_kinds.is_empty(), "{b_kinds:?}");
+    assert!(
+        !st.active && ran_for < GRACE,
+        "the recorder ran on {ran_for:?} after it started for a session that had ended"
+    );
+    assert_eq!(
+        st.last.as_ref().map(|l| l.reason.as_str()),
+        Some("session_ended")
+    );
+    let states: Vec<_> = seen
+        .iter()
+        .map(|v| (v["state"].as_str(), v["reason"].as_str()))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            (Some("recording"), None),
+            (Some("stopped"), Some("session_ended"))
+        ]
+    );
+    assert_eq!(
+        a_kinds,
+        vec![
+            (RecordingActivityKind::Started, None),
+            (RecordingActivityKind::Stopped, Some("session_ended".into())),
+        ]
+    );
+    assert!(
+        eventually(Duration::from_secs(3), || device
+            .registry
+            .list()
+            .iter()
+            .all(|e| !e.recording))
+        .await,
+        "the banner outlived the recording"
     );
     Ok(())
 }
@@ -1869,17 +2423,20 @@ async fn a_session_the_loop_ends_is_detached_though_its_channel_stays_open_cell(
     let name = v["name"].as_str().expect("a file name").to_string();
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
+    // #3443 — the controller's next session is set up before the session
+    // ends and attached after, so only its status crosses the end.
+    let b = next_session(on_device()).await?;
     // The loop ends the session; its peer is never closed.
+    let dropped = tokio::time::Instant::now();
     remote::session_ended(a.session_id);
     a.indicator.hide_session(a.session_id.to_hex());
 
-    let mut b = rig(on_device()).await?;
-    b.send(json!({"t": "rc:record.status"})).await?;
-    let v = b.state(START).await?;
+    let mut b = b.attach();
+    let (v, why) = status_since(&mut b, dropped).await?;
     assert_eq!(
         (v["state"].as_str(), v["id"].as_str(), v["name"].as_str()),
         (Some("recording"), Some("l1"), Some(name.as_str())),
-        "a session the loop ended kept its recording: {v}"
+        "a session the loop ended kept its recording: {v}; {why}"
     );
     b.send(json!({"t": "rc:record.stop", "id": "l1"})).await?;
     let v = b.until_not_recording(STOP).await?;
@@ -1933,22 +2490,29 @@ async fn the_grace_never_stops_another_recording_cell() -> Result<()> {
         assert_eq!(v["state"], "recording", "{v}");
         let name_a = v["name"].as_str().unwrap().to_string();
         tokio::time::sleep(Duration::from_millis(1000)).await;
-        a.drop_session().await?;
+        // #3443 — the other controller's session is set up before the drop
+        // and attached after the host's Stop, so only its start crosses the
+        // drop. `dropped` is taken before the drop: it counts more, not less.
+        let c = next_session(on_device()).await?;
         let dropped = tokio::time::Instant::now();
+        a.drop_session().await?;
         // The drop is seen (≤ 500 ms) and the grace's first look passes.
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
         // The host stops it, and another controller starts a recording.
         let _ = s.manager.stop().await;
         assert!(!s.manager.state().active, "the host's Stop did not stop it");
-        let mut c = rig(on_device()).await?;
+        let mut c = c.attach();
         c.send(json!({"t": "rc:record.start", "id": "n2"})).await?;
         let v = c.state(START).await?;
         assert_eq!(v["state"], "recording", "{v}");
         let name_c = v["name"].as_str().unwrap().to_string();
+        let began = dropped.elapsed();
         assert!(
-            dropped.elapsed() < poll - Duration::from_secs(1),
-            "the second recording began after the grace looked again: this cell proves nothing"
+            began < poll - Duration::from_secs(1),
+            "the second recording began {began:?} after the drop, after the grace looked \
+             again (every {poll:?}): this cell proves nothing; {}",
+            last_stop()
         );
 
         // Past A's grace and the grace's next look.
@@ -1996,6 +2560,98 @@ async fn the_grace_never_stops_another_recording_cell() -> Result<()> {
     outcome
 }
 
+/// §10 — a host Disconnect stops ITS session's recording only. A detached
+/// recording ends by itself (the host's Stop), another controller starts
+/// one, and then the person at the device ends the first session, before
+/// the grace looks again: the other controller's recording goes on, and the
+/// first one's ending is reported once, on its own session (red when the
+/// Disconnect stops "whatever is recording": it stops the other controller's
+/// recording `host_stopped`).
+async fn the_hosts_disconnect_never_stops_another_recording_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    // A long pause between the grace's looks: the Disconnect lands inside it,
+    // while the grace still holds the first session's recording.
+    let poll = Duration::from_secs(15);
+    s.manager.set_grace_poll(poll);
+    let outcome = async {
+        let (device, _kill) = Device::new();
+        let on_device = || Opts {
+            device: Some(device.clone()),
+            ..Default::default()
+        };
+        let mut a = rig(on_device()).await?;
+        a.send(json!({"t": "rc:record.start", "id": "n1"})).await?;
+        let v = a.state(START).await?;
+        assert_eq!(v["state"], "recording", "{v}");
+        let name_a = v["name"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // #3443 — the other controller's session is set up before the drop
+        // and attached after the host's Stop, so only its start crosses the
+        // drop. `dropped` is taken before the drop: it counts more, not less.
+        let c = next_session(on_device()).await?;
+        let dropped = tokio::time::Instant::now();
+        a.drop_session().await?;
+        // The drop is seen (≤ 500 ms) and the grace's first look passes.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // The host stops it, and another controller starts a recording.
+        let _ = s.manager.stop().await;
+        assert!(!s.manager.state().active, "the host's Stop did not stop it");
+        let mut c = c.attach();
+        c.send(json!({"t": "rc:record.start", "id": "n2"})).await?;
+        let v = c.state(START).await?;
+        assert_eq!(v["state"], "recording", "{v}");
+        let name_c = v["name"].as_str().unwrap().to_string();
+
+        // The person at the device ends the first session.
+        remote::host_ended(a.session_id);
+        let disconnected = dropped.elapsed();
+        assert!(
+            disconnected < poll - Duration::from_secs(1),
+            "the Disconnect came {disconnected:?} after the drop, after the grace looked \
+             again (every {poll:?}): this cell proves nothing; {}",
+            last_stop()
+        );
+        // The first session's ending is reported after whatever the
+        // Disconnect stops, so by then that has happened.
+        let a_kinds = reports_until(
+            &mut a,
+            RecordingActivityKind::Stopped,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            s.manager
+                .active_remote()
+                .is_some_and(|r| r.session_id == c.session_id),
+            "the host's Disconnect stopped another controller's recording: {:?}",
+            s.manager.state().last.map(|l| l.reason)
+        );
+        assert_eq!(
+            a_kinds,
+            vec![
+                (RecordingActivityKind::Started, None),
+                (RecordingActivityKind::Stopped, Some("host_stopped".into())),
+            ]
+        );
+        c.send(json!({"t": "rc:record.stop", "id": "n2"})).await?;
+        let v = c.until_not_recording(STOP).await?;
+        assert_eq!(v["reason"], "requested", "{v}");
+        for n in [&name_a, &name_c] {
+            let file = s.out.join(n);
+            let _ = std::fs::remove_file(Sidecar::path_for(&file));
+            let _ = std::fs::remove_file(&file);
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    s.manager.set_grace_poll(GRACE_POLL);
+    outcome
+}
+
 /// P3b-3 — a re-offer on the SAME session id (its old peer replaced; the
 /// session goes on): the recording carries on under the new peer, and its
 /// banner keeps saying so (red when the pick-up takes "the old banner"
@@ -2022,19 +2678,21 @@ async fn a_reoffer_on_the_same_session_keeps_its_banner_cell() -> Result<()> {
     let name = v["name"].as_str().unwrap().to_string();
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
-    // The loop replaces the peer. No `hide_session`: the session goes on.
-    let _ = a.pcs.1.close().await;
-    let _ = a.pcs.0.close().await;
+    // #3443 — the new peer is set up before the old one goes, as a re-offer
+    // builds it in production too, and attached after: the re-offer's word
+    // reaches only the old peer's handler, and only the status crosses the
+    // re-offer. The session is listed already.
+    let b = next_session(same(false)).await?;
+    let dropped = tokio::time::Instant::now();
+    a.reoffer(true).await;
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
-    // The session is listed already.
-    let mut b = rig(same(false)).await?;
-    b.send(json!({"t": "rc:record.status"})).await?;
-    let v = b.state(START).await?;
+    let mut b = b.attach();
+    let (v, why) = status_since(&mut b, dropped).await?;
     assert_eq!(
         (v["state"].as_str(), v["id"].as_str()),
         (Some("recording"), Some("s1")),
-        "{v}"
+        "{v}; {why}"
     );
     let banner = device.registry.list();
     assert!(
@@ -2042,7 +2700,7 @@ async fn a_reoffer_on_the_same_session_keeps_its_banner_cell() -> Result<()> {
             && banner[0].session_id == session.to_hex()
             && banner[0].recording
             && !banner[0].reconnecting,
-        "the re-offer took the banner down while it records: {banner:?}"
+        "the re-offer took the banner down while it records: {banner:?}; {why}"
     );
     b.send(json!({"t": "rc:record.stop", "id": "s1"})).await?;
     let v = b.until_not_recording(STOP).await?;
@@ -2050,6 +2708,464 @@ async fn a_reoffer_on_the_same_session_keeps_its_banner_cell() -> Result<()> {
     let file = s.out.join(&name);
     let _ = std::fs::remove_file(Sidecar::path_for(&file));
     let _ = std::fs::remove_file(&file);
+    Ok(())
+}
+
+/// #3451 — a re-offer while the recorder launches is not the session's end.
+/// The session goes on under its new peer, so its recording carries on, and
+/// the new peer's channel picks it up (red: the start read the old channel's
+/// end as the session's, stopped the recording `session_ended`, and the new
+/// channel found nothing to pick up).
+///
+/// The new channel opens once the start has returned, the order a new peer's
+/// setup takes beside a launch of about a second.
+async fn a_reoffer_while_the_recorder_launches_keeps_the_recording_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let before = mp4s(&s.out);
+    let (device, _kill) = Device::new();
+    let user = ObjectId::new();
+    let session = ObjectId::new();
+    let same = |listed| Opts {
+        device: Some(device.clone()),
+        controller: Some(user),
+        session_id: Some(session),
+        listed,
+        ..Default::default()
+    };
+    let mut a = rig(same(true)).await?;
+    // #3443 — the new peer is set up before the start, because the launch
+    // window is about a second and a setup can take longer, and attached once
+    // the start has returned: only the status crosses the re-offer.
+    let b = next_session(same(false)).await?;
+    a.send(json!({"t": "rc:record.start", "id": "o1"})).await?;
+    // Spawned, not recording yet, as in the L3 cell.
+    let deadline = tokio::time::Instant::now() + START;
+    let launching = loop {
+        let st = s.manager.state();
+        if st.active || tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        if st.remote_controller.is_some() {
+            break true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let dropped = tokio::time::Instant::now();
+    let in_the_launch = launching && {
+        a.reoffer(true).await;
+        !s.manager.state().active
+    };
+    let mut a_kinds = Vec::new();
+    let mut picked = Value::Null;
+    let mut why = String::new();
+    let mut ended = Value::Null;
+    let mut b_kinds = Vec::new();
+    if in_the_launch {
+        // The start has returned (its `Started`), and its look at the
+        // session with it.
+        a_kinds = reports_until(&mut a, RecordingActivityKind::Started, START).await;
+        let mut b = b.attach();
+        (picked, why) = status_since(&mut b, dropped).await?;
+        if (picked["state"].as_str(), picked["id"].as_str()) == (Some("recording"), Some("o1")) {
+            b.send(json!({"t": "rc:record.stop", "id": "o1"})).await?;
+            ended = b.until_not_recording(STOP).await?;
+        }
+        b_kinds = reports_until(
+            &mut b,
+            RecordingActivityKind::Stopped,
+            Duration::from_secs(5),
+        )
+        .await;
+        b.drop_session().await?;
+    } else {
+        b.close().await;
+    }
+    let st = s.manager.state();
+    a_kinds.extend(a.reports().into_iter().map(|(k, why, _)| (k, why)));
+    // Whatever happened, the next cell starts from an idle recorder and no
+    // stray file.
+    idle(s).await;
+    for f in mp4s(&s.out).into_iter().filter(|f| !before.contains(f)) {
+        let _ = std::fs::remove_file(Sidecar::path_for(&f));
+        let _ = std::fs::remove_file(&f);
+    }
+    a.drop_session().await?;
+    assert!(
+        launching,
+        "the recorder was never seen launching: this cell proves nothing"
+    );
+    assert!(
+        in_the_launch,
+        "the recorder started before the re-offer was in: this cell proves nothing"
+    );
+    assert_eq!(
+        (picked["state"].as_str(), picked["id"].as_str()),
+        (Some("recording"), Some("o1")),
+        "a re-offer while the recorder launched stopped the recording: {picked}; {why}"
+    );
+    assert_eq!(ended["reason"], "requested", "{ended}");
+    assert_eq!(
+        st.last.as_ref().map(|l| l.reason.as_str()),
+        Some("requested")
+    );
+    assert_eq!(a_kinds, vec![(RecordingActivityKind::Started, None)]);
+    assert_eq!(
+        b_kinds,
+        vec![
+            (RecordingActivityKind::Reattached, None),
+            (RecordingActivityKind::Stopped, Some("requested".into())),
+        ]
+    );
+    assert!(
+        eventually(Duration::from_secs(3), || device
+            .registry
+            .list()
+            .iter()
+            .all(|e| !e.recording))
+        .await,
+        "the banner outlived the recording"
+    );
+    Ok(())
+}
+
+/// #3447 — a recording whose session ends, and which then ends itself before
+/// that session's follower looks again (here the host's Stop, the moment
+/// after the loop ended the session), is reported once. The session's end
+/// put it into the grace, but its follower never handed it on: the follower
+/// reports the ending, and the grace says nothing (red when both speak: two
+/// `stopped` on one session, its banner taken down twice).
+async fn a_recording_that_ends_as_its_session_ends_is_reported_once_cell() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let before = mp4s(&s.out);
+    let (device, _kill) = Device::new();
+    let mut a = rig(Opts {
+        device: Some(device.clone()),
+        ..Default::default()
+    })
+    .await?;
+    a.send(json!({"t": "rc:record.start", "id": "e1"})).await?;
+    let v = a.state(START).await?;
+    // The follower starts as this state goes out, and looks once a second.
+    let started = tokio::time::Instant::now();
+    // Just past one of its looks, the loop ends the session and the host
+    // stops the recording, both before its next look.
+    tokio::time::sleep_until(started + Duration::from_millis(1150)).await;
+    remote::session_ended(a.session_id);
+    let _ = s.manager.stop().await;
+    let stopped = started.elapsed();
+    let st = s.manager.state();
+    // The follower's next look and the grace's, each within a second.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let kinds: Vec<_> = a
+        .reports()
+        .into_iter()
+        .map(|(k, why, _)| (k, why))
+        .collect();
+    let banner_down = eventually(Duration::from_secs(3), || {
+        device.registry.list().iter().all(|e| !e.recording)
+    })
+    .await;
+    // Whatever happened, the next cell starts from an idle recorder and no
+    // stray file.
+    idle(s).await;
+    for f in mp4s(&s.out).into_iter().filter(|f| !before.contains(f)) {
+        let _ = std::fs::remove_file(Sidecar::path_for(&f));
+        let _ = std::fs::remove_file(&f);
+    }
+    a.drop_session().await?;
+    assert_eq!(v["state"], "recording", "{v}");
+    assert!(!st.active, "the host's Stop did not stop it");
+    assert_eq!(
+        st.last.as_ref().map(|l| l.reason.as_str()),
+        Some("host_stopped")
+    );
+    assert_eq!(
+        kinds,
+        vec![
+            (RecordingActivityKind::Started, None),
+            (RecordingActivityKind::Stopped, Some("host_stopped".into())),
+        ],
+        "the ending was not reported once (the session ended and the recording \
+         stopped {stopped:?} after the start)"
+    );
+    assert!(banner_down, "the banner outlived the recording");
+    Ok(())
+}
+
+/// #3468, from review — a re-offer whose new peer cannot carry the recording
+/// ends it. The hub forwards one offer per session (`admit_offer`), so only an
+/// older or hostile server sends a second one, and the peer the loop builds
+/// from it gets the default grant, without RECORD, and no record context:
+/// nothing on it can pick the recording up. Its old channel's end is then the
+/// session's end for the recording, as for any channel gone during the launch:
+/// the start stops it `session_ended`, and the controller's next session finds
+/// nothing (red when the old channel's end reads as a replacement: the
+/// recording waits in the grace, the host's Disconnect reaches only the old,
+/// ended handler, and the next session picks it up).
+async fn a_reoffer_that_cannot_carry_the_recording_ends_it_cell() -> Result<()> {
+    ended_in_the_launch(InTheLaunch::ReofferWithoutIt).await
+}
+
+/// #3468, from review — the channel half of the start's last look: a channel
+/// gone while the recorder launches, with nothing behind it (the network
+/// dropped, no word from the loop), stops the recording `session_ended`, as the
+/// loop's word does in the L3 cell (red with the look cut to the loop's word:
+/// the recording waits in the grace and the next session picks it up).
+async fn a_recorder_whose_channel_went_as_it_launched_stops_cell() -> Result<()> {
+    ended_in_the_launch(InTheLaunch::ChannelGone).await
+}
+
+/// #3468, from review — a re-offer that would carry the recording, and the
+/// session's end in the same launch: the end wins, and the recording stops
+/// `session_ended` (red when the replacement hides the loop's word).
+async fn a_reoffer_and_the_sessions_end_in_one_launch_stop_it_cell() -> Result<()> {
+    ended_in_the_launch(InTheLaunch::ReofferThenEnd).await
+}
+
+/// What ends a session while its recorder launches, in the cells above.
+#[derive(Clone, Copy)]
+enum InTheLaunch {
+    /// A second offer: the old peer replaced by one with no RECORD.
+    ReofferWithoutIt,
+    /// The channel goes, and the loop says nothing.
+    ChannelGone,
+    /// A re-offer that would carry the recording, then the loop's word.
+    ReofferThenEnd,
+}
+
+/// The recorder caught in its launch (as in the L3 cell), `end` there, then
+/// the host's Disconnect and the controller's next session: it finds nothing,
+/// and the recording stopped `session_ended`, reported once on its session.
+async fn ended_in_the_launch(end: InTheLaunch) -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let before = mp4s(&s.out);
+    let (device, _kill) = Device::new();
+    let user = ObjectId::new();
+    let on_device = || Opts {
+        device: Some(device.clone()),
+        controller: Some(user),
+        ..Default::default()
+    };
+    let mut a = rig(on_device()).await?;
+    a.send(json!({"t": "rc:record.start", "id": "h1"})).await?;
+    // Spawned, not recording yet, as in the L3 cell.
+    let deadline = tokio::time::Instant::now() + START;
+    let launching = loop {
+        let st = s.manager.state();
+        if st.active || tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        if st.remote_controller.is_some() {
+            break true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let in_the_launch = launching && {
+        match end {
+            InTheLaunch::ReofferWithoutIt => a.reoffer(false).await,
+            InTheLaunch::ChannelGone => {
+                let _ = a.pcs.1.close().await;
+                let _ = a.pcs.0.close().await;
+            }
+            InTheLaunch::ReofferThenEnd => {
+                a.reoffer(true).await;
+                remote::session_ended(a.session_id);
+            }
+        }
+        !s.manager.state().active
+    };
+    let mut a_kinds = Vec::new();
+    let mut picked = Value::Null;
+    let mut b_kinds = Vec::new();
+    if in_the_launch {
+        a_kinds = reports_until(&mut a, RecordingActivityKind::Started, START).await;
+        // The old channel's end is seen (its watch looks every 500 ms), so
+        // the host's Disconnect reaches only an ended handler.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // The person at the device sends the controller away.
+        remote::host_ended(a.session_id);
+        a.indicator.hide_session(a.session_id.to_hex());
+        // The controller comes back on a new session.
+        let mut b = rig(on_device()).await?;
+        b.send(json!({"t": "rc:record.status"})).await?;
+        picked = b.state(START).await?;
+        b_kinds = b.reports().into_iter().map(|(k, _, _)| k).collect();
+        b.drop_session().await?;
+    }
+    let deadline = tokio::time::Instant::now() + STOP;
+    while s.manager.state().active && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st = s.manager.state();
+    // `reports` drains: what the first look took is not seen again.
+    if !a_kinds
+        .iter()
+        .any(|(k, _)| *k == RecordingActivityKind::Stopped)
+    {
+        a_kinds.extend(
+            reports_until(
+                &mut a,
+                RecordingActivityKind::Stopped,
+                Duration::from_secs(5),
+            )
+            .await,
+        );
+    }
+    // Whatever happened, the next cell starts from an idle recorder and no
+    // stray file.
+    idle(s).await;
+    for f in mp4s(&s.out).into_iter().filter(|f| !before.contains(f)) {
+        let _ = std::fs::remove_file(Sidecar::path_for(&f));
+        let _ = std::fs::remove_file(&f);
+    }
+    a.drop_session().await?;
+    assert!(
+        launching,
+        "the recorder was never seen launching: this cell proves nothing"
+    );
+    assert!(
+        in_the_launch,
+        "the recorder started before the re-offer was in: this cell proves nothing"
+    );
+    assert_eq!(
+        picked["state"], "idle",
+        "a recording outlived its session's end in the launch, and the host's Disconnect: {picked}"
+    );
+    assert!(b_kinds.is_empty(), "{b_kinds:?}");
+    assert!(!st.active, "the recording ran on");
+    assert_eq!(
+        st.last.as_ref().map(|l| l.reason.as_str()),
+        Some("session_ended")
+    );
+    assert_eq!(
+        a_kinds,
+        vec![
+            (RecordingActivityKind::Started, None),
+            (RecordingActivityKind::Stopped, Some("session_ended".into())),
+        ]
+    );
+    Ok(())
+}
+
+/// What follows, in the two cells above, once the re-attach grace holds a
+/// session's recording.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// §10 — a host Disconnect ends a recording the re-attach grace holds,
+    /// then and there, `host_stopped`: the controller's next session finds
+    /// nothing to pick up, and the ending is reported once, on the session it
+    /// belonged to (red when the grace kept the recording for the next
+    /// session).
+    HostDisconnects,
+    /// The control: with no Disconnect, the controller's next session picks
+    /// the same recording up, so the grace did hold it, and the other cell's
+    /// `idle` is the Disconnect's doing.
+    ControllerComesBack,
+}
+
+/// A recording the re-attach grace holds, then `then`, then the controller's
+/// next session asks for the status.
+async fn held_by_the_grace(then: Then) -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let s = setup();
+    idle(s).await;
+    gates(true, false);
+    let before = mp4s(&s.out);
+    let (device, _kill) = Device::new();
+    let user = ObjectId::new();
+    let on_device = || Opts {
+        device: Some(device.clone()),
+        controller: Some(user),
+        ..Default::default()
+    };
+    let mut a = rig(on_device()).await?;
+    a.send(json!({"t": "rc:record.start", "id": "g1"})).await?;
+    let v = a.state(START).await?;
+    // #3443 — the controller's next session is set up before the channel's
+    // end and attached after it, so only its status crosses the end.
+    let b = next_session(on_device()).await?;
+    let dropped = tokio::time::Instant::now();
+    let _ = a.dc.close().await;
+    // By now the re-attach grace holds the recording and speaks for it (the
+    // follower looks once a second).
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    if then == Then::HostDisconnects {
+        // The person at the device sends the controller away.
+        remote::host_ended(a.session_id);
+        a.indicator.hide_session(a.session_id.to_hex());
+    }
+    // The controller comes back on a new session, within the grace.
+    let mut b = b.attach();
+    let (picked, why) = status_since(&mut b, dropped).await?;
+    let b_kinds: Vec<_> = b.reports().into_iter().map(|(k, _, _)| k).collect();
+    if then == Then::ControllerComesBack && picked["state"] == "recording" {
+        b.send(json!({"t": "rc:record.stop", "id": "g1"})).await?;
+        let _ = b.until_not_recording(STOP).await;
+    }
+    b.drop_session().await?;
+    let deadline = tokio::time::Instant::now() + STOP;
+    while s.manager.state().active && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st = s.manager.state();
+    let mut a_kinds = reports_until(
+        &mut a,
+        RecordingActivityKind::Stopped,
+        Duration::from_secs(5),
+    )
+    .await;
+    // A second speaker would report within a look of the first.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    a_kinds.extend(a.reports().into_iter().map(|(k, why, _)| (k, why)));
+    let banner_down = eventually(Duration::from_secs(3), || {
+        device.registry.list().iter().all(|e| !e.recording)
+    })
+    .await;
+    // Whatever happened, the next cell starts from an idle recorder and no
+    // stray file.
+    idle(s).await;
+    for f in mp4s(&s.out).into_iter().filter(|f| !before.contains(f)) {
+        let _ = std::fs::remove_file(Sidecar::path_for(&f));
+        let _ = std::fs::remove_file(&f);
+    }
+    a.drop_session().await?;
+    assert_eq!(v["state"], "recording", "{v}");
+    if then == Then::ControllerComesBack {
+        assert_eq!(
+            (picked["state"].as_str(), picked["id"].as_str()),
+            (Some("recording"), Some("g1")),
+            "the channel's end never put the recording into the grace: {picked}; {why}"
+        );
+        assert!(!st.active, "the recording ran on");
+        return Ok(());
+    }
+    assert_eq!(
+        picked["state"], "idle",
+        "the host's Disconnect left a recording the grace held, and the controller's next session picked it up: {picked}; {why}"
+    );
+    assert!(b_kinds.is_empty(), "{b_kinds:?}");
+    assert!(!st.active, "the recording ran on");
+    assert_eq!(
+        st.last.as_ref().map(|l| l.reason.as_str()),
+        Some("host_stopped")
+    );
+    assert_eq!(
+        a_kinds,
+        vec![
+            (RecordingActivityKind::Started, None),
+            (RecordingActivityKind::Stopped, Some("host_stopped".into())),
+        ]
+    );
+    assert!(banner_down, "the banner outlived the recording");
     Ok(())
 }
 

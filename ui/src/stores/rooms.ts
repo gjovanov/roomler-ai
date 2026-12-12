@@ -3,6 +3,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from '@/api/client'
+import { alreadyDeleted } from '@/utils/alreadyDeleted'
 import { useWsStore } from './ws'
 
 export interface Room {
@@ -36,7 +37,8 @@ export interface Room {
   /**
    * FR-90 — another module owns what this room means: `{module: 'hive',
    * ref: <session id>}` is an agent session's room. Chat stores it and never
-   * interprets it; the SPA uses it to show the session's transcript.
+   * interprets it. FR-137 parked FR-90, so the SPA opens such a room as a
+   * plain Secret room.
    */
   binding?: { module: string; ref: string }
 }
@@ -66,6 +68,19 @@ export interface FileEntry {
 export const useRoomStore = defineStore('rooms', () => {
   const rooms = ref<Room[]>([])
   const current = ref<Room | null>(null)
+  /** #4332 — which org `current` is of: the org `fetchRoom` asked, or the one
+   *  `setCurrent` was given; null when nobody said. The API's room carries no
+   *  org, and nothing clears `current` on a change of org, so a page that names
+   *  the current room under an org asks this, never `current.tenant_id`. */
+  const currentTenantId = ref<string | null>(null)
+  /** #4395 — the room a page shows now: the chat page or the call page,
+   *  while it is mounted on that room; null on every other page. The unread
+   *  check asks this, never `current`, which keeps naming the last opened
+   *  room after its page is left. Only the page that claimed it releases it
+   *  (`showRoom` hands back the release): the next page's claim can land
+   *  before the previous page unmounts. */
+  const shownRoomId = ref<string | null>(null)
+  let shownBy: symbol | null = null
   const participants = ref<Participant[]>([])
   const loading = ref(false)
   const roomFiles = ref<FileEntry[]>([])
@@ -89,14 +104,60 @@ export const useRoomStore = defineStore('rooms', () => {
   }
 
   // --- Room CRUD ---
-  async function fetchRooms(tenantId: string) {
+  /** #4257 — which org `rooms` describes: the org of the latest list fetch,
+   *  answered or not. A fetch for another org drops the rows first, so one
+   *  org's rooms never show (or fill a picker) under another org's page. */
+  const roomsTenantId = ref<string | null>(null)
+  // Only the latest list fetch writes: the answer for an org asked before it
+  // (the page moved on to another org) is dropped.
+  let listSeq = 0
+  // The latest list fetch failed: `ensureRooms` asks again.
+  let listFailed = false
+  // The latest list fetch. One that a newer fetch superseded settles with it,
+  // not with its own dropped answer: a caller that reads the rooms right
+  // after its await then reads the newest ones. The welcome tour counts them
+  // so (AppLayout), and an empty count could send a new user to the tutorial.
+  let latestFetch: Promise<void> = Promise.resolve()
+
+  function fetchRooms(tenantId: string): Promise<void> {
+    const mySeq = ++listSeq
+    if (roomsTenantId.value !== null && roomsTenantId.value !== tenantId) rooms.value = []
+    roomsTenantId.value = tenantId
+    listFailed = false
     loading.value = true
-    try {
-      rooms.value = await api.get<Room[]>(`/tenant/${tenantId}/room`)
-    } finally {
-      loading.value = false
-    }
+    const run = (async (): Promise<void> => {
+      try {
+        const list = await api.get<Room[]>(`/tenant/${tenantId}/room`)
+        if (mySeq !== listSeq) return latestFetch
+        rooms.value = list
+      } catch (e) {
+        if (mySeq !== listSeq) return latestFetch
+        listFailed = true
+        throw e
+      } finally {
+        if (mySeq === listSeq) loading.value = false
+      }
+    })()
+    latestFetch = run
+    return run
   }
+
+  /** #4257 — the org's rooms for a page that only lists, counts or picks
+   *  them, fetched only when the store does not hold them already: the shell
+   *  loads them on every change of org. A store that holds another org's
+   *  rooms, or whose last fetch failed, fetches. One that holds this org's
+   *  answers with that fetch, as `ensureAgents` does: it settles only once
+   *  the rooms have landed, and fails with it. It replaces a check of an
+   *  empty list, which never reloaded a list holding another org's rooms. */
+  function ensureRooms(tenantId: string): Promise<void> {
+    if (roomsTenantId.value === tenantId && !listFailed) return latestFetch
+    return fetchRooms(tenantId)
+  }
+
+  /** A room created for `tenantId` joins the list only when the list is not
+   *  another org's. */
+  const listIsOf = (tenantId: string) =>
+    roomsTenantId.value === null || roomsTenantId.value === tenantId
 
   /** Server-side sidebar search (`GET /room?q=…&page=…`) — respects
    *  secret-room visibility server-side and returns a bare page of rooms.
@@ -124,7 +185,7 @@ export const useRoomStore = defineStore('rooms', () => {
       delete body.has_media
     }
     const room = await api.post<Room>(`/tenant/${tenantId}/room`, body)
-    rooms.value.push(room)
+    if (listIsOf(tenantId)) rooms.value.push(room)
     return room
   }
 
@@ -133,6 +194,7 @@ export const useRoomStore = defineStore('rooms', () => {
     rooms.value = rooms.value.filter((r) => r.id !== roomId)
     if (current.value?.id === roomId) {
       current.value = null
+      currentTenantId.value = null
     }
     delete unreadCounts.value[roomId]
   }
@@ -147,7 +209,10 @@ export const useRoomStore = defineStore('rooms', () => {
 
   async function fetchRoom(tenantId: string, roomId: string) {
     const room = await api.get<Room>(`/tenant/${tenantId}/room/${roomId}`)
+    // The room and its org land together: until the answer, the previous room
+    // keeps its own org.
     current.value = room
+    currentTenantId.value = tenantId
     return room
   }
 
@@ -157,8 +222,24 @@ export const useRoomStore = defineStore('rooms', () => {
     )
   }
 
-  function setCurrent(room: Room | null) {
+  /** `tenantId` is the org the room is of. Without it the room's org is
+   *  unknown, and a page that names a room of its org does not use it. */
+  function setCurrent(room: Room | null, tenantId?: string) {
     current.value = room
+    currentTenantId.value = room ? (tenantId ?? null) : null
+  }
+
+  /** A page starts showing `roomId` (again, on an in-place room switch). The
+   *  release it returns clears the fact only while it is still this claim. */
+  function showRoom(roomId: string): () => void {
+    const by = Symbol('shown-room')
+    shownRoomId.value = roomId
+    shownBy = by
+    return () => {
+      if (shownBy !== by) return
+      shownRoomId.value = null
+      shownBy = null
+    }
   }
 
   // --- Call operations ---
@@ -177,10 +258,29 @@ export const useRoomStore = defineStore('rooms', () => {
     return cid ? { connection_id: cid } : undefined
   }
 
+  // How long a join waits for the page's socket to be given its id: a moment
+  // after the page loads, longer on a weak network or a socket redialling.
+  const CALL_SOCKET_WAIT_MS = 10_000
+
+  /**
+   * The id of this page's socket, which the call session is scoped to,
+   * waiting for it up to `CALL_SOCKET_WAIT_MS`. A join sent without one opened
+   * a session no leave from the page could close, because the leave names its
+   * connection: the person stayed listed, and a call they were alone in never
+   * ended (#3416). A call cannot run without the socket, so past the bound
+   * this throws, and the join is refused with the reason.
+   */
+  async function callConnectionId(): Promise<string> {
+    const cid = await useWsStore().waitForConnectionId(CALL_SOCKET_WAIT_MS)
+    if (!cid) throw new Error('Not connected to the server. Check your connection and try again.')
+    return cid
+  }
+
   async function joinCall(tenantId: string, roomId: string) {
+    const connection_id = await callConnectionId()
     const data = await api.post<{ participant_id: string; joined: boolean; transports?: unknown }>(
       `/tenant/${tenantId}/room/${roomId}/call/join`,
-      callSessionBody(),
+      { connection_id },
     )
     return data
   }
@@ -249,7 +349,13 @@ export const useRoomStore = defineStore('rooms', () => {
   }
 
   async function deleteRoomFile(tenantId: string, fileId: string) {
-    await api.delete(`/tenant/${tenantId}/file/${fileId}`)
+    try {
+      await api.delete(`/tenant/${tenantId}/file/${fileId}`)
+    } catch (e) {
+      // A 404 is a file already deleted (#3327): it leaves the room's list
+      // all the same, and no error is shown.
+      if (!alreadyDeleted(e)) throw e
+    }
     roomFiles.value = roomFiles.value.filter((f) => f.id !== fileId)
   }
 
@@ -276,6 +382,10 @@ export const useRoomStore = defineStore('rooms', () => {
   }
 
   async function fetchAllUnreadCounts(tenantId: string) {
+    // #4257 — over this org's rooms only: a fetch that a newer one superseded
+    // settles with it, and the shell's count after it would ask for the new
+    // org's rooms under the previous org.
+    if (!listIsOf(tenantId)) return
     for (const room of rooms.value) {
       fetchUnreadCount(tenantId, room.id)
     }
@@ -312,7 +422,10 @@ export const useRoomStore = defineStore('rooms', () => {
   return {
     // State
     rooms,
+    roomsTenantId,
     current,
+    currentTenantId,
+    shownRoomId,
     participants,
     loading,
     rootRooms,
@@ -322,6 +435,7 @@ export const useRoomStore = defineStore('rooms', () => {
     // Room operations
     childrenOf,
     fetchRooms,
+    ensureRooms,
     searchRooms,
     createRoom,
     deleteRoom,
@@ -330,10 +444,12 @@ export const useRoomStore = defineStore('rooms', () => {
     fetchRoom,
     explore,
     setCurrent,
+    showRoom,
     fetchMembers,
     // Call operations
     updateRoomCallStatus,
     startCall,
+    callConnectionId,
     joinCall,
     leaveCall,
     endCall,

@@ -28,6 +28,14 @@ roomler-ai-tunnel-core = { path = "../../crates/tunnel-core" }
 # default-features = false drops the `server` half (Mongo audit DAO + Hub) —
 # agent-side code only needs the wire/model/permission surface (P3e Phase 3).
 roomler-ai-remote-control = { path = "../../crates/remote_control", default-features = false }
+# The daemon's shared crate, for two things. On every OS it reads the facts a
+# tunnel client's own id is bound to (FR-159, `machine`): the host name and
+# the machine id on Linux, the root half's hardware facts on macOS, the
+# computer name and the `MachineGuid` on Windows. On Linux it also names a
+# command's own folders (#3866, `appdirs::own_folders`): root's are its own
+# beneath `/root`, whatever `HOME` it was given. Default features only; never
+# `overlay-l3`/`overlay-netstack`.
+roomler-node-core = { path = "../../crates/agent-core" }
 
 # Async + networking
 tokio = { workspace = true }
@@ -44,11 +52,7 @@ toml = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
-# `raw_value`: `roomler hive adopt` keeps every setting it does not own
-# exactly as written (FR-90 P1j-3).
-serde_json = { workspace = true, features = ["raw_value"] }
-# ... and in the order written.
-indexmap = { version = "2", features = ["serde"] }
+serde_json = { workspace = true }
 base64 = { workspace = true }
 
 # Tracing
@@ -98,8 +102,12 @@ socket2 = "0.5"
 # the one it saves a dependency on. This crate restores on drop.
 rpassword = "7.5.4"
 
-# SIGPIPE reset at the CLI entry (cli::run_from) so `roomler … | head` dies
-# quietly on EPIPE instead of panicking — Rust starts with SIGPIPE ignored.
+# SIGPIPE at the CLI entry (cli::run_from): reset to its default, so
+# `roomler … | head` ends quietly on EPIPE instead of panicking (Rust starts
+# with SIGPIPE ignored). A command can choose otherwise
+# (Command::on_broken_pipe): forward and socks5 without --daemon, enroll and
+# self-update keep it ignored, so a write to a socket the server has closed
+# returns EPIPE and the command ends by its own path.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # FR-97 P6b — `self-update` on Linux and macOS reads the binary out of the
@@ -119,6 +127,8 @@ embed-resource = "3"
 [dev-dependencies]
 tokio-test = { workspace = true }
 tempfile = { workspace = true }
+# #3403 — the one way a test reads its own log lines.
+roomler-log-capture = { path = "../../crates/log-capture" }
 
 # ---------------------------------------------------------------------------
 # Packaging metadata — mirrors roomlerd. release-tunnel.yml CI lands
