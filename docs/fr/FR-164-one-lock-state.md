@@ -200,7 +200,7 @@ the bound.
 `auto`'s "nobody at the computer" is presence's tracker: no person's input for `UNATTENDED_AFTER` (`unattended`,
 `lock_on_end.rs:444`). The tracker leaves out the controller's injected input and keep busy's own moves
 (`Tracker::observe`, `presence.rs:126`), so neither counts as a person's. Presence starts before
-keep busy when the daemon starts (`app.rs:5485`), so the tracker's first reading, which it counts as a
+keep busy when the daemon starts (`app.rs:5486`), so the tracker's first reading, which it counts as a
 person's, comes before any move of keep busy's. No person's input known is never an empty chair, as before.
 
 ### Each decision line names its source
@@ -250,7 +250,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   is read directly at each seed, not through the config bridge, whose values are read once at start, so a set made
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
-- **Live.** The start seeds it (`app.rs:5477`), and a local `ConfigSet` of the key re-seeds it
+- **Live.** The start seeds it (`app.rs:5478`), and a local `ConfigSet` of the key re-seeds it
   (`localapi_state.rs:1765`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
   `lock_state.rs:485`).

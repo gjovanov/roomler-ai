@@ -1,0 +1,41 @@
+# The questions `node docs/tools/docs-find.cjs --bench` holds the search against.
+# One a line, four fields with a TAB between them: topic, question, doc, and
+# words of the heading that answers it (any heading above the answer counts).
+# A question is asked in everyday words, not in the words of its heading. When
+# a heading is renamed the bench reports the line as GONE: correct it here.
+encoders	which codec and chroma combinations does a host advertise	docs/encoders.md	The cell table
+encoders	how long is an encoder probe result kept and when is it run again	docs/encoders.md	The probe lifecycle
+encoders	GPU frames handed straight to the hardware encoder on Linux	docs/encoders.md	VAAPI on Linux
+encoders	why does full colour VP9 call the library directly	docs/encoders.md	why VP9 4:4:4 uses raw libvpx FFI
+encoders	how do latency, balanced and sharper change resolution and bitrate	docs/rate-control.md	The Priority dial
+encoders	when does the rate estimator trust a measurement window	docs/rate-control.md	The validity gate
+keys	soft keyboard and a hardware keyboard both type the same key	docs/remote-control.md	One owner per key
+keys	the host switches its keyboard layout by itself during a session	docs/remote-control.md	Keyboard-layout auto-switch
+keys	key strokes typed on a Mac host come out in the wrong layout	docs/remote-control.md	The keyboard layout on a Mac
+keys	CapsLock types a digit and Ctrl chords do nothing	docs/fr/FR-13-rc-keyboard-hid-mapping-mac-chords.md	Remote-desktop keyboard
+clipboard	an admin switches off copy paste and file transfer for a device	docs/remote-control.md	Clipboard, files and audio by policy
+clipboard	a record of what was pasted or transferred in a session	docs/remote-control.md	What crossed the clipboard and file channels
+clipboard	copy and paste on a Wayland desktop	docs/fr/FR-93-wayland-out-of-the-box.md	4.8 Clipboard
+network	two laptops behind home routers connect directly	docs/overlay-communication.md	UC-3
+network	UDP is blocked and only TCP gets out	docs/overlay-communication.md	UC-5
+network	how overlay addresses are handed out and freed	docs/overlay-communication.md	Address leases
+network	DNS leaks while an exit node is in use	docs/overlay-exit-nodes.md	DNS steering
+network	UDP sockets leak when a WebRTC peer is dropped	docs/tunnels.md	A WebRTC peer MUST be
+network	who is allowed to open a port forward	docs/tunnels.md	Policy — two independent gates
+network	an SSH login waits for the person at the device to approve	docs/roomler-ssh.md	Operator consent
+conference	who may send media in a call	docs/real-time.md	Who may use
+conference	what happens to a call when its room is deleted	docs/real-time.md	A room deleted mid-call
+conference	a big meeting downloads only the tiles on screen	docs/real-time.md	A meeting receives what is visible
+conference	simulcast layers for a meeting	docs/fr/FR-127-meeting-room-scales-past-one-worker.md	3.2 P2
+install	what an upgrade does to the Windows service	docs/installation.md	What an MSI run does to the
+install	remove the product from any operating system	docs/installation.md	Uninstall: every platform
+install	the setup wizard on Linux	docs/installation.md	The wizard on Linux
+install	where the machine-wide Windows installer writes its log	docs/installation.md	Where the per-Machine MSI
+deploy	change the token signing secret without logging everyone out	docs/deployment.md	Rotating the JWT secret
+deploy	does a rollout cut a live remote desktop session	docs/deployment.md	A roll and a live remote session
+deploy	the image is on the nodes before the rollout starts	docs/deployment.md	The pre-pull
+deploy	video works for one org and not another on a cluster node	docs/deployment.md	Cluster hosts: the media DNAT
+deploy	query the production database safely	docs/deployment.md	Reading production Mongo
+fr	how do I claim an FR number	docs/fr/README.md	Claiming a number
+fr	what must be done before an FR is closed	docs/fr/README.md	Closing an FR
+fr	keyframes wasted while dragging a window over a relay	docs/fr/FR-10-relay-drag-quality.md	Relay drag quality

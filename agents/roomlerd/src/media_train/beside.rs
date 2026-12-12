@@ -128,6 +128,25 @@ const FULL_ROUNDS: u32 = 2;
 /// delivery and 6.7 % in 10 to 97 %.
 const GRAIN: (u64, u64) = (103, 100);
 
+/// FR-148 D98 — the least gap in the acknowledgement clock that opens a
+/// window ([`Beside::gap`]): between two steps that took acknowledgements,
+/// with bytes in flight. A gap that long or longer is a stall of the clock
+/// rather than its own pace, and a sample whose packet was in flight across
+/// it proves nothing: what the link delivered in it is still counted in
+/// flight until the held SACKs come, so its J/s reads that over the link.
+/// On the harness a whole-process stall of about 100 ms lifted J/s to 1.106
+/// and 1.345 C, and the pipe with it.
+const GAP_FLOOR: Duration = Duration::from_millis(40);
+
+/// FR-148 D98 — the packets whose time at what the path was shown to deliver
+/// (`shown`) a gap must pass as well ([`Beside::gap`]). A receiver may hold
+/// a lone packet's SACK up to [`DELAYED_ACK`], so a sparse stream's clock
+/// steps far apart at its own pace; 16 packets at `shown` keep such a pace
+/// out of every window. At 0.4 and 1 Mbit/s that is 523 and 201 ms, longer
+/// than a stall's gap there (130 and 93 ms on the model), where the probe's
+/// budget ends it first and J stays under the link.
+const GAP_PACKETS: u64 = 16;
+
 /// The most pipes [`padding_budget`] plans: F's least above 1 passes any top
 /// within them, or [`BUDGET`] is spent first.
 const PLANNED_PIPES: u32 = 256;
@@ -396,6 +415,16 @@ pub struct Probed {
     pub t3_expiries: u64,
     /// From the first step to the stop.
     pub duration: Duration,
+    /// FR-148 D98 — the spacing of the probe's steps, each from the one
+    /// before it: the median and the most. A coarse step reads here.
+    pub step_p50: Duration,
+    pub step_max: Duration,
+    /// FR-148 D98 — the windows the acknowledgement clock's gaps opened
+    /// ([`Beside::gap`]), and their length, overlaps counted once.
+    pub windows: u32,
+    pub windows_len: Duration,
+    /// FR-148 D98 — the samples a window refused.
+    pub refused: u32,
 }
 
 /// What the writer does after a step of a probe beside a stream.
@@ -404,8 +433,10 @@ pub enum BesideStep {
     /// Write this many bytes of padding now, as one message of
     /// [`Beside::message_len`] bytes; 0 writes nothing.
     Write(u64),
-    /// The probe is over: write nothing more, and run its [`Exit`].
-    Stopped(Probed),
+    /// The probe is over: write nothing more, and run its [`Exit`]. Boxed:
+    /// a reading is a few hundred bytes next to a count (clippy
+    /// `large_enum_variant`).
+    Stopped(Box<Probed>),
 }
 
 /// FR-148 P3-2 — the open-time train's machine, run beside a running stream.
@@ -487,6 +518,20 @@ pub struct Beside {
     stalled: u32,
     closed_pipes: [u64; 2],
     round_offer: Option<u64>,
+    /// FR-148 D98 — the windows the acknowledgement clock's gaps opened
+    /// ([`Beside::gap`]), oldest first, overlapping ones merged: from the
+    /// step that took acknowledgements before a gap to a least after the
+    /// step that ended it. How many opened, and the samples they refused.
+    windows: Vec<(Duration, Duration)>,
+    opened: u32,
+    refused: u32,
+    /// FR-148 D98 — what stood in flight after the last step that took
+    /// acknowledgements, or at the first step before any did.
+    inflight_acked: u64,
+    /// FR-148 D98 — the last step's time, and each step's spacing from the
+    /// one before it, µs.
+    last_step: Option<Duration>,
+    spacing: Vec<u32>,
 }
 
 impl Beside {
@@ -545,6 +590,12 @@ impl Beside {
             stalled: 0,
             closed_pipes: [pipe; 2],
             round_offer: None,
+            windows: Vec::new(),
+            opened: 0,
+            refused: 0,
+            inflight_acked: 0,
+            last_step: None,
+            spacing: Vec::new(),
         }
     }
 
@@ -809,6 +860,57 @@ impl Beside {
         true
     }
 
+    /// FR-148 D98 — G, the least gap in the acknowledgement clock that opens
+    /// a window: [`GAP_FLOOR`], or [`GAP_PACKETS`] packets' time at what the
+    /// path was shown to deliver (`shown`, as it stands) where that is
+    /// longer. None while nothing was shown: beside a still screen, until a
+    /// round closes.
+    fn gap(&self) -> Option<Duration> {
+        (self.shown > 0).then(|| GAP_FLOOR.max(time_of(GAP_PACKETS * self.train.msg, self.shown)))
+    }
+
+    /// FR-148 D98 — the gap window. At a step at `at` that took
+    /// acknowledgements, the one before it at `last` (or the first step):
+    /// where the clock stood more than G ([`Beside::gap`]) and bytes stood
+    /// in flight after that step, a window opens from `last` to a least
+    /// after `at`. While the clock stood, the link went on delivering, and
+    /// those bytes are counted in flight until the SACKs that the gap held
+    /// come: a packet that left meanwhile reads them in its lo and its J/s
+    /// over the link, and one that left before the gap reads its own delay
+    /// with the gap in it. Bytes in flight are read after the previous step
+    /// that took acknowledgements, since read at this one a restart after an
+    /// empty pipe would open a window. Overlapping windows merge.
+    fn open_window(&mut self, last: Duration, at: Duration) {
+        let Some(gap) = self.gap() else {
+            return;
+        };
+        if self.inflight_acked == 0 || at.saturating_sub(last) <= gap {
+            return;
+        }
+        let to = at + self.least();
+        self.opened += 1;
+        match self.windows.last_mut() {
+            Some(w) if w.1 >= last => w.1 = w.1.max(to),
+            _ => self.windows.push((last, to)),
+        }
+    }
+
+    /// FR-148 D98 — whether the packet of a sample of delay `s`, taken at
+    /// `at`, was in flight across a window: it left before the window's end
+    /// and was acknowledged after its start. Such a sample counts toward
+    /// nothing, the gap-ending step's own among them.
+    fn crosses(&self, at: Duration, s: Duration) -> bool {
+        let left = at.saturating_sub(s);
+        self.windows
+            .iter()
+            .any(|&(from, to)| left < to && at > from)
+    }
+
+    /// FR-148 D98 — whether a window touches the span from `from` to `to`.
+    fn touches(&self, from: Duration, to: Duration) -> bool {
+        self.windows.iter().any(|&(a, b)| a <= to && b >= from)
+    }
+
     /// The least acknowledgement delay rounds are judged against.
     fn least(&self) -> Duration {
         self.train.min.unwrap_or(QUEUE_FLOOR)
@@ -830,7 +932,12 @@ impl Beside {
         seen: Seen,
     ) -> BesideStep {
         if let Some(p) = &self.stopped {
-            return BesideStep::Stopped(p.clone());
+            return BesideStep::Stopped(Box::new(p.clone()));
+        }
+        // FR-148 D98: the steps' spacing, for the line.
+        if let Some(last) = self.last_step.replace(at) {
+            let us = at.saturating_sub(last).as_micros();
+            self.spacing.push(u32::try_from(us).unwrap_or(u32::MAX));
         }
         let msg = self.train.msg;
         let Some(start) = self.train.start else {
@@ -845,6 +952,7 @@ impl Beside {
             // What is in flight now left before the probe: its first round
             // ends when the first byte sent after now is acknowledged.
             self.sent = gauges.inflight_bytes;
+            self.inflight_acked = gauges.inflight_bytes;
             self.offered = self.sent.saturating_add(gauges.pending_bytes);
             self.offered_at_start = self.offered;
             self.round_offered = self.offered;
@@ -881,6 +989,14 @@ impl Beside {
         }
         self.meter(at);
         let step_acked = acked.saturating_sub(acked_before);
+        // FR-148 D98: the gap this step's acknowledgements end, and what
+        // stood in flight before them, read before they move the clock; a
+        // gap of G or more opens a window ([`Beside::open_window`]).
+        let last_ack = self.train.last_ack_at.unwrap_or(start.at);
+        let inflight_acked = self.inflight_acked;
+        if step_acked > 0 {
+            self.open_window(last_ack, at);
+        }
         // A SACK of one message is a lone packet's, and may have waited for
         // the receiver's delayed acknowledgement: it is not a sample.
         let mut ran = false;
@@ -888,16 +1004,28 @@ impl Beside {
         if step_acked > msg
             && let Some(s) = gauges.ack_delay_min
         {
-            self.train.sample(s);
-            ran = self.train.extend_run(s, at, acked, sent);
-            // D95 (R1‴): the pipe's judgement reads the least-delay
-            // sample's two halves, one packet's, as the association paired
-            // them.
-            sampled = gauges.ack_sample_min;
+            if self.crosses(at, s) {
+                // FR-148 D98: its packet was in flight across a window, and
+                // counts toward nothing: not J, not the pipe, no judgement
+                // nor its reset, no run and no round's sample.
+                self.refused += 1;
+            } else {
+                self.train.sample(s);
+                ran = self.train.extend_run(s, at, acked, sent);
+                // D95 (R1‴): the pipe's judgement reads the least-delay
+                // sample's two halves, one packet's, as the association
+                // paired them.
+                sampled = gauges.ack_sample_min;
+                if sampled.is_some_and(|p| self.crosses(at, p.delay)) {
+                    self.refused += 1;
+                    sampled = None;
+                }
+            }
         }
         if step_acked > 0 {
             self.train.last_acked = acked;
             self.train.last_ack_at = Some(at);
+            self.inflight_acked = gauges.inflight_bytes;
             self.train.disperse(at, acked, step_acked);
         }
         if gauges.fast_retransmits > start.fast_retransmits
@@ -927,23 +1055,31 @@ impl Beside {
             // over the span a delivery is read over (`Train::span`). The
             // first round answers what the stream had in flight before the
             // probe, short of the pipe (R11), so no reading holds it: `None`
-            // at the first two rounds' closes.
-            let delivered_over_two = self.last_round.filter(|_| self.train.rounds >= 2).map(
-                |(from_at, _, from_acked)| {
+            // at the first two rounds' closes. FR-148 D98: nor where a
+            // window touches the two rounds: their delivery holds the gap,
+            // and is neither a growth nor a stall.
+            let delivered_over_two = self
+                .last_round
+                .filter(|&(from_at, _, _)| self.train.rounds >= 2 && !self.touches(from_at, at))
+                .map(|(from_at, _, from_acked)| {
                     rate(
                         acked.saturating_sub(from_acked),
                         self.train.span(from_at, from_acked, at, acked),
                     )
-                },
-            );
+                });
             self.note_queue(round.min);
             // FR-148 D97: what the round showed the link carries, its bytes
             // less [`start_pipe`]'s two messages over the span its delivery
-            // is read over (`Train::close_round`).
-            let showed = rate(
-                acked.saturating_sub(round.acked).saturating_sub(2 * msg),
-                self.train.span(round.at, round.acked, at, acked),
-            );
+            // is read over (`Train::close_round`). FR-148 D98: nothing where
+            // a window touches the round.
+            let showed = if self.touches(round.at, at) {
+                0
+            } else {
+                rate(
+                    acked.saturating_sub(round.acked).saturating_sub(2 * msg),
+                    self.train.span(round.at, round.acked, at, acked),
+                )
+            };
             let stop = self.train.close_round(at, acked, sent);
             self.note_round(delivered_over_two, showed, offered_over_two);
             self.last_round = Some((round.at, self.round_offered, round.acked));
@@ -990,8 +1126,18 @@ impl Beside {
         }
         // Nothing acknowledged for longer than a delayed acknowledgement and
         // two round trips, counted from the start where nothing came since.
-        let last = self.train.last_ack_at.unwrap_or(start.at);
-        if gauges.inflight_bytes > 0 && at.saturating_sub(last) > 2 * (DELAYED_ACK + self.least()) {
+        // FR-148 D98: at a step that took acknowledgements, the gap they
+        // ended, with what stood in flight before them: read after them, a
+        // stall that ended within a step was never seen.
+        let (last, held) = if step_acked > 0 {
+            (last_ack, inflight_acked)
+        } else {
+            (
+                self.train.last_ack_at.unwrap_or(start.at),
+                gauges.inflight_bytes,
+            )
+        };
+        if held > 0 && at.saturating_sub(last) > 2 * (DELAYED_ACK + self.least()) {
             let bps = self.round_bps(at);
             return self.end(Ended::Stop(Stop::Stall), at, gauges, bps);
         }
@@ -1167,6 +1313,15 @@ impl Beside {
             Some(edge) => Some(edge.max(low)),
             None => self.train.high.filter(|&h| !floor_only && h >= low),
         };
+        // FR-148 D98: the steps' spacing, and the windows within the probe.
+        let mut spacing = self.spacing.clone();
+        spacing.sort_unstable();
+        let us = |v: Option<&u32>| Duration::from_micros(u64::from(v.copied().unwrap_or(0)));
+        let windows_len = self
+            .windows
+            .iter()
+            .map(|&(from, to)| to.min(at).saturating_sub(from))
+            .sum();
         let probed = Probed {
             low_bps: low * 8,
             high_bps: high.map(|h| h * 8),
@@ -1191,9 +1346,14 @@ impl Beside {
                 .saturating_sub(start.fast_retransmits),
             t3_expiries: gauges.t3_expiries.saturating_sub(start.t3_expiries),
             duration: at.saturating_sub(start.at),
+            step_p50: us(spacing.get(spacing.len() / 2)),
+            step_max: us(spacing.last()),
+            windows: self.opened,
+            windows_len,
+            refused: self.refused,
         };
         self.stopped = Some(probed.clone());
-        BesideStep::Stopped(probed)
+        BesideStep::Stopped(Box::new(probed))
     }
 }
 

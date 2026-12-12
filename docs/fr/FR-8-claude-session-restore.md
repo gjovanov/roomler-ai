@@ -178,6 +178,10 @@ sequenceDiagram
 - ⚠️ The skill the guard runs is `hub-handoff`, which writes outside every repository. A handoff skill that writes into the working tree would put the handoff in a public repository such as this one.
 - ⚠️ Saving the plugin's files reloads it in every live session, and a reload drops a held command. Change it in a copy and swap the folder in with one rename.
 
+## The journal (FR-154)
+
+Since 2026-11-25 the restore, the handoff tab's launcher, the tracker hook and `bring-back.mjs` each write one line to the session tools' journal for each thing they do, and since crestore 2026.12.02 the VS Code extension does too: each run with its counts, each session it offered, started, queued or left out and why, each `-Prepare` answer, each start from a handoff, and each session start and end the hook records. handoff-guard writes its holds, handoffs and answers there too. What a line holds and never holds, the writers, the report and the kill switches are in [`agent-hub.md` §12.7](../agent-hub.md#127-the-session-tools-journal), and the work is [FR-154](FR-154-session-tools-journal.md).
+
 ## Not established yet
 
 - The usage-window trigger in the real engine: no session has reached 90 % of a window since the install.
