@@ -302,3 +302,49 @@ or UI code, the CSP or an nginx config inside the folder it started in
 - **`.claude/rules/<topic>.md`** invariants tied to code paths. The `paths:` frontmatter makes the rule load on Read/Edit of a matching file. Keep each under 40,000 chars. A rule whose YAML does not parse silently loads on EVERY prompt. Measured 2026-12-10 on Claude Code 2.1.332: a rule loads on a Read, a Write or a one-file `cat` of a matching file, and on an Edit made without a Read only after that edit. It does not load on a Grep or a Glob, and not for a file outside the folder the session started in (a sibling worktree). A 1M-window session is handed only the first 150,000 chars of a rule; the documented cut on a 200k window is 40,000. A block comment, such as the maintainer note in `CLAUDE.md`, is stripped; an inline comment and one inside a code fence reach the model.
 - **`docs/*.md`** mechanics, history, field logs.
 - **a skill** procedures (release, encoder cells, fleet tests).
+
+### Finding a section of a doc
+
+The docs are a field record and are long on purpose: 276 Markdown files and 15.8 MB under `docs/`, `.claude/` and the root on 2026-12-12, two of them near 900 KB each. A session that reads one whole has spent its context before it has changed a line. `docs/tools/docs-find.cjs` prints the few sections that match a question best, each as `path:first-last` with its size and the headings above it, and the session reads that range. It needs Node 18 or later, and it lists the files through git where there is one. It keeps no index and no cache, so nothing is stale after a pull and nothing is left in a worktree. Its header says how a search ranks.
+
+| Call | Prints |
+|---|---|
+| `node docs/tools/docs-find.cjs <words of the question>` | the six sections that match best. `--in <path prefix>` narrows the corpus or names another one, `--top N` changes the count, from 1 to 20 |
+| `--outline <doc>` | the doc's headings, each with its first line and the size under it. `--under <words>` keeps one branch, `--depth N` cuts the levels |
+| `--fr <N>` | the FR's registry row in short, and the outline of its spec. `--fr <words>` searches the specs |
+| `--rules <path>` | the rules under `.claude/rules/` whose `paths:` match the file, or any file under the folder, for a session that the rule does not load for by itself |
+| `--root <checkout>` | the same from another checkout's docs, as for a worktree whose branch has no copy of the script yet |
+
+**What holds the ranking to account.** `--bench` asks the questions of `docs/tools/docs-find-cases.tsv` and counts how often the wanted section is the first result, among the first three and among the first five. A change to the ranking is tuned on that file and judged on `docs/tools/docs-find-heldout.tsv`: eighty questions in everyday words, ten a topic, written from the docs by sessions that had never seen the script. Forty-eight of them had been read once before the last two changes to the ranking, and the other 32 never before they were counted. A heading that was renamed shows as GONE, a line that lost its TABs as BAD, and the bench then ends with a fault, so the line is corrected. `--selftest` checks the parts with no doc open. No CI lane runs either yet.
+
+Measured 2026-12-12 at `9456a9db7`, the wanted section's place among the results:
+
+| Questions | First | In the first 3 | In the first 5 |
+|---|---|---|---|
+| the 36 the ranking was tuned on | 23 | 30 | 31 |
+| the 80 held out | 33 | 45 | 53 |
+| of those, the 32 never read before | 10 | 14 | 18 |
+
+Of the held-out ten a topic, among the first five: encoders 6, keys 9, clipboard 7, network 6, conference 6, install 5, deploy 8, FRs 6. A result counts when any heading above it is the wanted one. A call with its six results prints about 1.5 KB and takes about a third of a second, the start of Node included. The wanted section is the first result four times in ten, so the results are read as candidates: a miss is most often a question asked in words the docs do not use: search again in other words, or outline the doc the first results name.
+
+A full-text index was held against the same eighty questions: SQLite FTS5 over chunks of the docs and the code, built by a script that is not kept here, in 17 s, 51 MB a checkout, built again whenever `HEAD` moves. On the ranking of that day it placed 22 first, 27 in the first three and 30 in the first five. An index also has to be built in each of a hundred worktrees and can be stale, which the search without one cannot.
+
+What it saves a session was measured the same day, once, on 24 of the held-out questions: the first three of each topic. Each was put to a headless session (Sonnet, medium effort, at most 30 turns) in two checkouts of the same commit, one with the script and its paragraph in `CLAUDE.md` and one without, and the session had to name the doc and the line of the heading that answers the question, after reading the section. A script judged the answer: the wanted doc, and a line inside the wanted section. The run tells the script and the paragraph apart from nothing else, and not from each other. Both found the right section 24 times of 24. With the script a session sent 369,000 input tokens on average against 530,000, counted over all its requests with what the cache served (the median 286,000 against 460,000), in 10.2 turns against 14.0, for $0.28 against $0.34. It sent less on 18 of the 24 questions, more on 3, and within a twentieth of the same on 3.
+
+### What a first request holds
+
+Every session pays for its first request before it has read the question, and every subagent pays for most of it again. Measured 2026-12-12 on Claude Code 2.1.332, at master, on one maintainer's setup, as `claude -p --model haiku --max-turns 1 --output-format json --no-session-persistence` with a one-line prompt, the sum of the three input counts of `usage`. A part's weight is the difference between two such runs, one with it and one without:
+
+| Part | Tokens |
+|---|---|
+| Claude Code itself, with every customisation off (`--safe-mode`) | 24,300 |
+| `CLAUDE.md` (14.7 KB reached a session that day) | 5,600 |
+| the index of the project's memory, `MEMORY.md` (19.9 KB) | 9,200 |
+| the MCP servers (`--strict-mcp-config` takes them out) | 8,500 |
+| the listing of the skills (`--disable-slash-commands` takes it out) | 3,900 |
+| the rest: the user-level `CLAUDE.md`, the git status, the agents | 3,100 |
+| the whole first request | 54,600 |
+
+Three things follow from it. `CLAUDE.md` is a tenth of the request, and a byte of it costs every session, so its budget is held (its maintainer note). The memory index costs more than `CLAUDE.md` does, at about 2.1 bytes a token since it is dense with numbers and names: a line of status belongs in its note, and the index keeps the line that says when to open the note. An MCP server costs a name for each of its tools even when no tool is called: one server with 229 tools was 5,700 of the 8,500, measured alone, and the connectors of a claude.ai account 2,500. A server that one kind of session uses is registered for that kind of session and not for the project.
+
+The 24,300 of Claude Code itself are mostly the definitions of its built-in tools. Taking one tool out of a request (`--disallowedTools <name>`) took off, the same day: `Skill` 3,900 (it carries the listing above), `Agent` 2,900, `Workflow` 2,100, `Bash` 1,900, `ScheduleWakeup` 1,700, `Grep` 1,300, `ReportFindings` 900, `Read` 700, `ListAgents` 600, and under 400 each for the rest. The deferred loading of tools is what keeps the request this small: with `ToolSearch` taken out, every deferred tool arrives in full and the request grew by 21,000. The git instructions with the status snapshot were 900 (`includeGitInstructions`).
