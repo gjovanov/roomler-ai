@@ -360,7 +360,7 @@ jobs:
           # was ever limited. Fired concurrently it depends on the limiter
           # rather than the runner, so the skip is gone.)
           #
-          # ⚠️ Adding a third skip should feel expensive. If this list grows,
+          # ⚠️ Adding a second skip should feel expensive. If this list grows,
           # the lane is drifting back toward the unfalsifiable state it
           # replaced.
           skip=conference_tests::call_leave_cleans_up_participant_media
