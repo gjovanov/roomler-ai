@@ -25,7 +25,7 @@
  *
  *   struct Frame {
  *     u32  size_le;          // payload length, little-endian
- *     u8   flags;            // bit 0: keyframe
+ *     u8   flags;            // bit 0: keyframe; bit 1: discardable (FR-148 P4b-6)
  *     u64  timestamp_us;     // the agent's process clock at framing
  *                            // (`agent_epoch_us()`), not the capture time
  *     [u8] payload;          // the codec's frame: VP9 or AV1 as encoded,
@@ -36,7 +36,10 @@
  * Header is 13 bytes. SCTP is reliable+ordered so a single frame
  * may arrive across multiple `onmessage` chunks; the assembler in
  * this worker concatenates by tracking how many bytes of the
- * declared payload size remain.
+ * declared payload size remain. A framed session (FR-17) assembles
+ * each channel's frames by `frame_seq` instead (`rc-chunk-framing.ts`,
+ * one state per channel), and the frame order (`rc-frame-order.ts`,
+ * FR-148 P4b-6) decides which whole frames go on, and in what order.
  */
 
 import {
@@ -65,12 +68,16 @@ import {
 } from './rc-fsr-render'
 import {
   createChunkFraming,
+  dropPartials,
   stripChunkPrefix,
+  type ChunkFramingResult,
+  type ChunkFramingState,
 } from './rc-chunk-framing'
 import { createBenchSampler } from './rc-bench-sampler'
 import { startViewerHzBursts } from './rc-viewer-hz'
 import { createDecoderColorSpace, frameColorSpace, rcDecoderConfig } from './rc-decoder-config'
 import { createDecodeRecovery } from './rc-decode-recovery'
+import { createFrameOrder } from './rc-frame-order'
 import { createViewerMediaRecorder } from './rc-media-window'
 import { createDeliveryGapClock, type VideoChannelMessage } from './rc-video-channel'
 import { PAINT_GAP_CLOSED, PAINT_GAP_MARK, PAINT_GAP_MARKED, createPaintGapMark } from './rc-paint-gap'
@@ -105,9 +112,6 @@ type InitCanvasMessage = {
    *  Absent/false reports the failure as before, and it sticks across the
    *  idempotent visible-canvas re-init. */
   decodeRecover?: boolean
-  /** FR-135 R1 — this session's video channel is unordered (`videoDcOptions`),
-   *  so a chunk gap is routine and keeps the deltas moving. Sticks the same way. */
-  unorderedVideo?: boolean
   /** FR-17 — true when the controller negotiated per-chunk framing for
    *  this session (the agent advertised `chunk-framing` in
    *  `AgentCaps.video`). Absent/false keeps the pre-FR-17 bare byte
@@ -153,6 +157,9 @@ type ChunkMessage = {
    *  `onmessage` → measures the main→worker forwarding hop. On the page's
    *  clock, so it is read through `pageSkewMs` (#3566). */
   sentAt?: number
+  /** FR-148 P4b-2 — true on a message the page relayed off `video-deadline`,
+   *  the unordered channel; absent off `video-bytes`. */
+  deadline?: boolean
 }
 /** P7 — the canvas element's CSS box + devicePixelRatio (composable
  *  ResizeObserver). Drives the FSR sizing policy; until the first report
@@ -170,6 +177,10 @@ type MediaHoldMessage = { type: 'media-hold' }
 /** FR-138 — the page started to hold its session: the cut `rc.resume`'s
  *  `gap_ms` is measured across (`rc-paint-gap.ts`). */
 type PaintGapMarkMessage = { type: typeof PAINT_GAP_MARK }
+/** FR-148 P4b-6 step 6b — the page's watchdog read a decode stall, or the
+ *  decoder failed past R1's budget: restart the decode path in place
+ *  (`restartDecode`). `why` is the page's, for its own line. */
+type RestartDecodeMessage = { type: 'restart-decode'; why?: 'error' | 'stall' }
 type CloseMessage = { type: 'close' }
 type IncomingMessage =
   | InitCanvasMessage
@@ -183,10 +194,14 @@ type IncomingMessage =
   | BenchArmMessage
   | MediaHoldMessage
   | PaintGapMarkMessage
+  | RestartDecodeMessage
   | CloseMessage
 
 const HEADER_BYTES = 13
 const FLAG_KEYFRAME = 0x01
+/** The largest payload a frame may announce. 16 MB is generous: a 4K I444 VP9
+ *  keyframe at very high bitrate is ~6 MB, a 4K HEVC IDR 0.5-2 MB. */
+const MAX_FRAME_BYTES = 16 * 1024 * 1024
 /** The codec when `init-canvas` names none: VP9 profile 1 (4:4:4 8-bit), the
  *  one this worker decoded when it was the VP9 worker. Browsers' WebCodecs
  *  decoders use libvpx and accept it without quibble. */
@@ -230,6 +245,8 @@ let ctx: OffscreenCanvasRenderingContext2D | null = null
 let decoder: VideoDecoder | null = null
 let configured = false
 let framesDecoded = 0
+// FR-148 P4b-6 step 6b — restarts in place since the last frame out.
+let restartsSinceOutput = 0
 let framesReceived = 0
 // rc.103 — leading-delta gate. A VideoDecoder rejects a delta as its FIRST
 // input after configure()/flush() ("A key frame is required"). The agent's
@@ -456,8 +473,17 @@ function maybeEmitStats(): void {
     // is real loss costing an IDR each. Told apart only if both
     // are readable - FR-18 shipped a counter nothing read and its
     // acceptance criterion became unmeasurable.
-    chunkGaps: framingState.gaps,
-    chunkStragglers: framingState.stragglers,
+    // FR-148 P4b-6 — both channels' assemblers, and the chunks of each whole
+    // frame the frame order dropped as late: moved past, as a straggler is.
+    chunkGaps: chunkGaps(),
+    chunkStragglers: framingStates[0].stragglers + framingStates[1].stragglers + lateChunks,
+    // FR-148 P4b-5a — the key frames completed whole, `[video-bytes,
+    // video-deadline]`, from the session's start, for the agent's line
+    // (`rc:decodestat`'s `kf`). A framed session's alone: unframed, no key.
+    ...(chunkFraming ? { kf: [keyFramesWhole[0], keyFramesWhole[1]] } : {}),
+    // FR-148 P4b-6 — the frame order's counts from the session's start, with
+    // the switch on alone (`rc:decodestat`'s `order`).
+    ...(chunkFraming && frameOrder.enabled ? { order: frameOrder.counts() } : {}),
     paint: paintStats.snapshotAndReset(),
     // FR-1 P7 — end-to-end frame age; null until the clock probe lands.
     age: clockOffsetUs !== null ? ageStats.snapshotAndReset() : null,
@@ -480,7 +506,7 @@ function maybeEmitStats(): void {
     renderW: canvas?.width ?? 0,
     renderH: canvas?.height ?? 0,
     // FR-135 R0 — the window for the agent (`rc-media-window.ts`).
-    media: mediaWindow.take(framingState.gaps),
+    media: mediaWindow.take(chunkGaps()),
   })
   outGapMaxMs = 0
   statsBytesInWindow = 0
@@ -504,20 +530,41 @@ const assembler = {
   pendingTimestampUs: 0n,
 }
 
-/** FR-17 — reset the byte assembler after a chunk gap. Its header/size
- *  state describes a frame that can no longer be completed, so leaving it
- *  in place would make the next good chunk 0 look like payload. */
-function resetAssembler(): void {
-  assembler.headerHave = 0
-  assembler.payloadBuf = null
-  assembler.payloadHave = 0
-}
-
 /** FR-17 — per-session, set by `init-canvas`. Default false so an agent
  *  that never advertised `chunk-framing` (or a viewer that didn't ask)
  *  keeps the pre-FR-17 bare byte stream exactly. */
 let chunkFraming = false
-const framingState = createChunkFraming()
+/** FR-148 P4b-6 — one assembler state per video channel, `[video-bytes,
+ *  video-deadline]`: a frame is overtaken only by a newer frame on its own
+ *  channel, and the order across the two is `frameOrder`'s. A framed frame
+ *  comes out whole, so the byte assembler above is the bare stream's alone. */
+const framingStates: [ChunkFramingState, ChunkFramingState] = [createChunkFraming(), createChunkFraming()]
+/** Both channels' chunk gaps, from the session's start. */
+function chunkGaps(): number {
+  return framingStates[0].gaps + framingStates[1].gaps
+}
+/** A whole frame, read from its record: what the gate and the decoder take. */
+interface WholeFrame {
+  payload: Uint8Array
+  key: boolean
+  timestampUs: bigint
+  /** When its last chunk was in hand, epoch us (`pendingArrivalUs`). */
+  arrivedUs: number
+}
+/** FR-148 P4b-6 — which whole frames go on to the gate and the decoder, and
+ *  in what order (`rc-frame-order.ts`). Its switch is `decodeRecover`. */
+const frameOrder = createFrameOrder<WholeFrame>()
+/** The chunks of the whole frames the order dropped as late, from the
+ *  session's start, counted with the stragglers as the one assembler counted
+ *  them before P4b-6. */
+let lateChunks = 0
+/** FR-148 P4b-5a — the key frames the assemblers completed whole, from the
+ *  session's start: `[video-bytes, video-deadline]`, by the channel of the
+ *  message that completed each. A frame evicted, abandoned or overtaken while
+ *  partial, and a straggling chunk, never complete, so never count. One that
+ *  completes behind the frames handed over counts, though the frame order
+ *  drops it (FR-148 P4b-6): it came whole off the wire. */
+const keyFramesWhole: [number, number] = [0, 0]
 
 workerScope.onmessage = (e) => {
   const msg = e.data
@@ -554,8 +601,11 @@ workerScope.onmessage = (e) => {
     // FR-130 P2 — before `initDecoder`, whose configure() reads it.
     if (typeof msg.colorSpace === 'boolean') decoderColorSpace.setWanted(msg.colorSpace)
     // FR-135 R1 — sticky across the visible-canvas re-init, which omits it.
-    if (typeof msg.decodeRecover === 'boolean') decodeRecovery.setEnabled(msg.decodeRecover)
-    if (typeof msg.unorderedVideo === 'boolean') decodeRecovery.setUnorderedChannel(msg.unorderedVideo)
+    // FR-148 P4b-6 — the frame order's rules 3 to 5 go with it.
+    if (typeof msg.decodeRecover === 'boolean') {
+      decodeRecovery.setEnabled(msg.decodeRecover)
+      frameOrder.setEnabled(msg.decodeRecover)
+    }
     initDecoder()
   } else if (msg.type === 'viewport') {
     // P7 — cache the element box; the sizing policy runs per paint.
@@ -580,11 +630,15 @@ workerScope.onmessage = (e) => {
     if (msg.sharpen !== undefined) sharpenMode = normalizeSharpenMode(msg.sharpen)
     if (msg.sharpness !== undefined) sharpness = normalizeSharpness(msg.sharpness)
   } else if (msg.type === 'chunk') {
-    onChunk(msg.bytes, msg.sentAt)
+    onChunk(msg.bytes, msg.sentAt, msg.deadline === true)
+  } else if (msg.type === 'restart-decode') {
+    restartDecode()
   } else if (msg.type === 'video-channel') {
     // FR-135 R3 — the page moved the channel itself here, and keeps no copy
     // of it, so it waits to hear the channel arrived (`video-channel-attached`).
-    attachVideoChannel(msg.channel)
+    // FR-148 P4b-2 — `video-deadline` comes in the same message when the
+    // session opened one, and the one answer covers both.
+    attachVideoChannel(msg.channel, msg.deadline)
     workerScope.postMessage({ type: 'video-channel-attached' })
   } else if (msg.type === 'close') {
     teardown()
@@ -598,11 +652,18 @@ workerScope.onmessageerror = () => {
   workerScope.postMessage({ type: 'message-error' })
 }
 
-/** One message off the `video-bytes` channel, however it came: relayed by the
- *  page (`chunk`, stamped with the page's `sentAt`, so the hop is timed) or
+/** One message off a video channel, however it came: relayed by the page
+ *  (`chunk`, stamped with the page's `sentAt`, so the hop is timed) or
  *  straight off the channel the page moved here (FR-135 R3), which has no
- *  page hop to time. */
-function onChunk(bytes: ArrayBuffer, sentAt: number | undefined): void {
+ *  page hop to time.
+ *
+ *  FR-148 P4b-2 (D55) — `deadline` is true for a message off `video-deadline`,
+ *  the unordered channel, and false off `video-bytes`; the agent keeps one
+ *  frame_seq space across the two. FR-148 P4b-6 — each channel has its own
+ *  assembler (`framingStates`), and the frame order takes the whole frames of
+ *  both (`orderFrame`). The channel also decides (FR-148 P4b-5a) which side of
+ *  `keyFramesWhole` a key frame this message completes counts on. */
+function onChunk(bytes: ArrayBuffer, sentAt: number | undefined, deadline: boolean): void {
   framesReceived++
   if (typeof sentAt === 'number') {
     // #3566 — `sentAt` is on the page's clock: read through the skew. #3596 — a
@@ -618,31 +679,28 @@ function onChunk(bytes: ArrayBuffer, sentAt: number | undefined): void {
   statsBytesTotal += u8.byteLength
   noteChunkForStallCheck()
   // FR-17 — when the session negotiated framing, every message carries
-  // an 8-byte prefix and a gap in it means the frame under assembly can
-  // never complete. Feeding its surviving chunks to `consumeBytes`
-  // would splice two frames into one bitstream, which the decoder
-  // reports as corruption rather than loss, so the assembler is reset
-  // and a fresh IDR requested instead.
+  // an 8-byte prefix, and its channel's assembler hands over whole frames
+  // alone: a gap means a frame there can never complete, and the frame
+  // order says whether it was one anyone needs (FR-148 P4b-6, its rule 5).
   if (chunkFraming) {
-    const { payload, gap } = stripChunkPrefix(framingState, u8)
-    if (gap) {
-      resetAssembler()
+    const lane = deadline ? 1 : 0
+    const r = stripChunkPrefix(framingStates[lane], u8)
+    // FR-148 P4b-5a — a key frame whole, on the channel this message came on.
+    if (r.payload && r.key) keyFramesWhole[lane]++
+    if (r.gap && frameOrder.lost(deadline, r.abandoned ?? [], performance.now())) {
       // FR-135 R1 — the deltas behind the gap reference the frame it lost,
       // so they wait at the gate for the IDR asked for below. Decoded, they
-      // paint garbage until it lands, or fail the decoder. Not where a gap is
-      // routine, or with the switch off (`gapClosesGate`).
-      if (decodeRecovery.gapClosesGate()) {
-        sawKeyframe = false
-        mediaWindow.onGateArmed(performance.now())
-      }
+      // paint garbage until it lands, or fail the decoder. With the switch
+      // off the gate stays open, as before R1.
+      if (frameOrder.enabled) closeGate()
       workerScope.postMessage({
         type: 'frame-rejected',
         reason: 'chunk-gap',
-        gaps: framingState.gaps,
+        gaps: chunkGaps(),
       })
       requestKeyframeResync()
     }
-    if (payload) consumeBytes(payload)
+    if (r.payload) orderFrame(r, deadline)
   } else {
     consumeBytes(u8)
   }
@@ -651,26 +709,30 @@ function onChunk(bytes: ArrayBuffer, sentAt: number | undefined): void {
 
 /** FR-135 R3 — the `video-bytes` channel the page moved here
  *  (`moveVideoChannelToWorker`), and the delivery-gap clock the page keeps for
- *  a channel it relays: only the worker sees this one's messages. */
+ *  a channel it relays: only the worker sees this one's messages. FR-148
+ *  P4b-2 — and `video-deadline`, moved beside it. The gap clock is the video
+ *  stream's, over both channels, as the page's is: the agent sends on one at
+ *  a time, so a switch is no silence. */
 let videoChannel: RTCDataChannel | null = null
+let deadlineChannel: RTCDataChannel | null = null
 const videoChannelGap = createDeliveryGapClock()
 let videoChannelOpenSaid = false
 let videoChannelClosedSaid = false
 
-/** Read `channel` here. Its open and close go to the page
- *  (`video-channel-open`, `video-channel-closed`), which logs them and marks
- *  `dc_open` as it does for a channel it relays, and a silence longer than
- *  `VIDEO_DC_GAP_MS` goes as `video-channel-gap`. The binary type does not
- *  travel with a channel, so it is set here. */
-function attachVideoChannel(channel: RTCDataChannel): void {
+/** Read `channel` here, and `deadline` beside it when the page moved one. The
+ *  open and close of `channel` go to the page (`video-channel-open`,
+ *  `video-channel-closed`), which logs them and marks `dc_open` as it does for
+ *  a channel it relays, and a silence on both longer than `VIDEO_DC_GAP_MS`
+ *  goes as `video-channel-gap`. `deadline`'s open and close say nothing: the
+ *  video path's state is `video-bytes`'s, and an agent that never sends on
+ *  `video-deadline` (all of them before P4b-3) leaves it idle. */
+function attachVideoChannel(channel: RTCDataChannel, deadline?: RTCDataChannel): void {
   detachVideoChannel()
   videoChannel = channel
-  channel.binaryType = 'arraybuffer'
-  channel.onmessage = (ev: MessageEvent) => {
-    if (!(ev.data instanceof ArrayBuffer)) return
-    const gapMs = videoChannelGap.note(performance.now())
-    if (gapMs !== null) workerScope.postMessage({ type: 'video-channel-gap', gapMs: Math.round(gapMs) })
-    onChunk(ev.data, undefined)
+  readVideoChannel(channel, false)
+  if (deadline) {
+    deadlineChannel = deadline
+    readVideoChannel(deadline, true)
   }
   channel.onopen = () => sayVideoChannel('open')
   channel.onclose = () => sayVideoChannel('closed')
@@ -678,6 +740,18 @@ function attachVideoChannel(channel: RTCDataChannel): void {
   // past that says so now, because its event will not come again.
   if (channel.readyState === 'open') sayVideoChannel('open')
   else if (channel.readyState === 'closed') sayVideoChannel('closed')
+}
+
+/** Feed a moved channel's messages to `onChunk`. The binary type does not
+ *  travel with a channel, so it is set here. */
+function readVideoChannel(channel: RTCDataChannel, deadline: boolean): void {
+  channel.binaryType = 'arraybuffer'
+  channel.onmessage = (ev: MessageEvent) => {
+    if (!(ev.data instanceof ArrayBuffer)) return
+    const gapMs = videoChannelGap.note(performance.now())
+    if (gapMs !== null) workerScope.postMessage({ type: 'video-channel-gap', gapMs: Math.round(gapMs) })
+    onChunk(ev.data, undefined, deadline)
+  }
 }
 
 /** Tell the page the moved channel opened or closed, once each. */
@@ -693,15 +767,18 @@ function sayVideoChannel(state: 'open' | 'closed'): void {
   }
 }
 
-/** Stop reading the moved channel. It is not closed: a relayed channel stays
- *  open when its path stops too, and the session's `pc.close()` closes either. */
+/** Stop reading the moved channels. They are not closed: a relayed channel
+ *  stays open when its path stops too, and the session's `pc.close()` closes
+ *  either. */
 function detachVideoChannel(): void {
-  if (videoChannel) {
-    videoChannel.onmessage = null
-    videoChannel.onopen = null
-    videoChannel.onclose = null
-    videoChannel = null
+  for (const ch of [videoChannel, deadlineChannel]) {
+    if (!ch) continue
+    ch.onmessage = null
+    ch.onopen = null
+    ch.onclose = null
   }
+  videoChannel = null
+  deadlineChannel = null
   videoChannelGap.reset()
   videoChannelOpenSaid = false
   videoChannelClosedSaid = false
@@ -711,8 +788,11 @@ function detachVideoChannel(): void {
  *  as after configure() (the leading-delta gate drops the deltas meanwhile and
  *  keeps asking for one). FR-130 P2 calls this when a decoder told the colour
  *  space fails before its first frame (`initDecoder` then configures without
- *  it), and FR-135 R1 when any decoder fails after it. */
-function rebuildDecoder(): void {
+ *  it), FR-135 R1 when any decoder fails after it, and FR-148 P4b-6 step 6b,
+ *  with `restart`, when the page restarts the decode path in place
+ *  (`restartDecode`): close() and never flush(), so nothing waits on a decoder
+ *  that may hang, and every frame in flight is written off as well. */
+function rebuildDecoder(restart = false): void {
   try {
     decoder?.close()
   } catch {
@@ -720,9 +800,13 @@ function rebuildDecoder(): void {
   }
   decoder = null
   configured = false
-  sawKeyframe = false
+  if (restart) {
+    for (const st of framingStates) dropPartials(st)
+    frameOrder.restart()
+    decodeRecovery.onRestart()
+  }
   // FR-135 R0 (N12) — the picture waits from here (R1's recovery is this case).
-  mediaWindow.onGateArmed(performance.now())
+  closeGate()
   framesSkippedAwaitingKey = 0
   // The failed decoder's submissions will never come out; left in, they
   // would read as a growing backlog and shed the new decoder's deltas.
@@ -748,7 +832,29 @@ function onDecoderFailure(type: 'decoder-error' | 'decode-error', err: unknown):
     rebuildDecoder()
     return
   }
+  // FR-148 P4b-6 step 6b — nothing more goes to the dead decoder, so it reports
+  // once: the page keeps the path and restarts it in place (`restartDecode`),
+  // or takes it down as before.
+  configured = false
   workerScope.postMessage({ type, error })
+}
+
+/** FR-148 P4b-6 step 6b — the page restarts the decode path in place: a new
+ *  decoder, the leading-delta gate closed, every frame in flight written off
+ *  (both assemblers' partials, the frame order's held frames, the backlog) and
+ *  one key frame asked, with the channels, the peer and the session kept. R1's
+ *  budget is left as it is. The answer carries what the page's ladder reads:
+ *  the restarts since the last frame out, the frames out, and the whole key
+ *  frames per channel (null on a session that never framed). */
+function restartDecode(): void {
+  restartsSinceOutput++
+  rebuildDecoder(true)
+  workerScope.postMessage({
+    type: 'decode-restarted',
+    attempt: restartsSinceOutput,
+    framesDecoded,
+    kfWhole: chunkFraming ? [keyFramesWhole[0], keyFramesWhole[1]] : null,
+  })
 }
 
 function initDecoder() {
@@ -756,6 +862,7 @@ function initDecoder() {
   decoder = new VideoDecoder({
     output: (frame) => {
       framesDecoded++
+      restartsSinceOutput = 0
       // FR-135 R2 — the first picture means the page is up, so its rAF ticks.
       if (framesDecoded === 1) startViewerHzBursts((hz) => workerScope.postMessage({ type: 'viewer-hz', hz }))
       statsFramesInWindow++
@@ -988,9 +1095,8 @@ function consumeBytes(bytes: Uint8Array): void {
         const ts_lo = view.getUint32(5, true)
         const ts_hi = view.getUint32(9, true)
         const ts_us = (BigInt(ts_hi) << 32n) | BigInt(ts_lo)
-        if (size === 0 || size > 16 * 1024 * 1024) {
-          // Out-of-spec; drop and resync. 16 MB cap is generous: a 4K I444
-          // VP9 keyframe at very high bitrate is ~6 MB, a 4K HEVC IDR 0.5-2 MB.
+        if (size === 0 || size > MAX_FRAME_BYTES) {
+          // Out-of-spec; drop and resync (`MAX_FRAME_BYTES`).
           workerScope.postMessage({
             type: 'frame-rejected',
             reason: 'implausible-size',
@@ -1029,20 +1135,95 @@ function consumeBytes(bytes: Uint8Array): void {
   }
 }
 
+/** The bare stream's frame, whole in the byte assembler. */
 function emitFrame(): void {
+  const arrivedUs = epochNowUs()
+  noteArrival(assembler.pendingTimestampUs, arrivedUs)
+  const payload = assembler.payloadBuf
+  if (!payload) return
+  decodeFrame({
+    payload,
+    key: (assembler.pendingFlags & FLAG_KEYFRAME) !== 0,
+    timestampUs: assembler.pendingTimestampUs,
+    arrivedUs,
+  })
+}
+
+/** A whole frame reached the worker, decoded or not. */
+function noteArrival(timestampUs: bigint, arrivedUs: number): void {
   // FR-135 R0 (N10) — the cadence whole frames arrive at, decoder or not.
   mediaWindow.onArrival(performance.now())
   // FR-135 R3 — and the transit queue's growth, read here, at arrival.
-  arrivalQueueDrift.add(Number(assembler.pendingTimestampUs), epochNowUs())
+  arrivalQueueDrift.add(Number(timestampUs), arrivedUs)
+}
+
+/** FR-148 P4b-6 — a framed record, whole: the 13-byte header and exactly the
+ *  payload it announces. Any other is out of spec, rejected as the byte
+ *  assembler rejects an implausible size. */
+function wholeFrame(record: Uint8Array): WholeFrame | null {
+  const hdr = parseFrameHeader(record)
+  const size = hdr?.payloadSize ?? 0
+  if (!hdr || size === 0 || size > MAX_FRAME_BYTES || size !== record.length - HEADER_BYTES) {
+    workerScope.postMessage({ type: 'frame-rejected', reason: 'implausible-size', size })
+    return null
+  }
+  return {
+    payload: record.subarray(HEADER_BYTES),
+    key: isKeyframe(hdr.flags),
+    timestampUs: hdr.timestampUs,
+    arrivedUs: epochNowUs(),
+  }
+}
+
+/** FR-148 P4b-6 — one whole frame off a channel's assembler, through the frame
+ *  order. Its arrival is noted, as every whole frame's is, unless the order
+ *  drops it as late: a frame moved past, which the one assembler never
+ *  completed before P4b-6, so its chunks count with the stragglers. */
+function orderFrame(r: ChunkFramingResult, deadline: boolean): void {
+  const f = wholeFrame(r.payload!)
+  if (!f) return
+  const v = frameOrder.frame(
+    { seq: r.seq!, key: r.key === true, discardable: r.discardable === true, unordered: deadline, item: f },
+    performance.now(),
+  )
+  if (v.outcome === 'late') {
+    lateChunks += r.chunks ?? 1
+    return
+  }
+  // FR-135 N11 (#3875) — the host framed this frame at its timestamp, whether
+  // the order, the gate, the backlog shed or the decoder then takes it.
+  mediaWindow.onFramed(Number(f.timestampUs))
+  noteArrival(f.timestampUs, f.arrivedUs)
+  if (v.outcome === 'gap') {
+    // Rule 3: a referenced frame off `video-deadline` that does not follow
+    // the last frame handed over. The one before it is lost.
+    closeGate()
+    workerScope.postMessage({ type: 'frame-rejected', reason: 'order-gap', seq: r.seq, last: frameOrder.last })
+    requestKeyframeResync()
+  }
+  if (v.outcome === 'gap' || v.outcome === 'refused') decodeFrame(f, true)
+  for (const h of v.handOver) decodeFrame(h)
+}
+
+/** Close the leading-delta gate behind a frame lost (FR-148 P4b-6): the deltas
+ *  behind it wait at the gate for a key frame. */
+function closeGate(): void {
+  sawKeyframe = false
+  mediaWindow.onGateArmed(performance.now())
+}
+
+/** The gate, the backlog shed and the decoder, for one whole frame: the frame
+ *  order's rule 6. A frame the order `refused` goes as the closed gate drops a
+ *  delta, whatever the gate says. */
+function decodeFrame(f: WholeFrame, refused = false): void {
   if (!decoder || !configured) return
-  const payload = assembler.payloadBuf
-  if (!payload) return
-  const isKey = (assembler.pendingFlags & FLAG_KEYFRAME) !== 0
+  const payload = f.payload
+  const isKey = f.key
   // rc.103 — gate on the first keyframe (see `sawKeyframe` note above).
   // Feeding a leading delta to the decoder throws "A key frame is required"
   // and the composable then tears the whole path down. Drop deltas until the
   // IDR (right behind them) arrives.
-  if (!shouldDecodeFrame(sawKeyframe, isKey)) {
+  if (refused || !shouldDecodeFrame(sawKeyframe, isKey)) {
     framesSkippedAwaitingKey++
     // 2026-07-24 freeze fix — keep re-requesting the resync IDR while gated.
     // The backlog branch below fires the request exactly ONCE (it re-arms the
@@ -1066,7 +1247,7 @@ function emitFrame(): void {
   }
   if (isKey && !sawKeyframe) {
     sawKeyframe = true
-    mediaWindow.onGateOpened(Number(assembler.pendingTimestampUs))
+    mediaWindow.onGateOpened(Number(f.timestampUs))
     workerScope.postMessage({
       type: 'keyframe-acquired',
       droppedBefore: framesSkippedAwaitingKey,
@@ -1098,7 +1279,7 @@ function emitFrame(): void {
   // EncodedVideoChunk.timestamp is a microsecond integer per spec.
   // We pass the agent-side framing timestamp through unmodified —
   // VideoDecoder uses it for ordering / frame.timestamp passthrough.
-  const ts = Number(assembler.pendingTimestampUs)
+  const ts = Number(f.timestampUs)
   try {
     const chunk = new EncodedVideoChunk({
       type: isKey ? 'key' : 'delta',
@@ -1108,9 +1289,9 @@ function emitFrame(): void {
     // P1 — record the submission time for the submit→output hop; FR-119
     // P2b-7 — and for the decode backlog (bounded inside `DecodeBacklog`).
     backlog.submitted(ts, performance.now())
-    // FR-70 M0 — and the frame's arrival (its last chunk is in hand here).
+    // FR-70 M0 — and the frame's arrival (when its last chunk was in hand).
     if (pendingArrivalUs.size > 240) pendingArrivalUs.clear()
-    pendingArrivalUs.set(ts, epochNowUs())
+    pendingArrivalUs.set(ts, f.arrivedUs)
     decoder.decode(chunk)
   } catch (err) {
     onDecoderFailure('decode-error', err)
@@ -1194,6 +1375,7 @@ function teardown(): void {
   // FR-135 R3 — a moved channel stops being read with the session.
   detachVideoChannel()
   framesDecoded = 0
+  restartsSinceOutput = 0
   framesReceived = 0
   lastPostedW = 0
   lastPostedH = 0
@@ -1205,6 +1387,8 @@ function teardown(): void {
   // P1 — drop the hop-instrumentation state with the session.
   backlog.clear()
   pendingArrivalUs.clear()
+  // FR-148 P4b-6 — and the frames the order holds.
+  frameOrder.reset()
   paintStats.snapshotAndReset()
   fwdStats.snapshotAndReset()
   decodeStats.snapshotAndReset()

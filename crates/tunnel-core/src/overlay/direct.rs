@@ -683,11 +683,11 @@ fn is_cgnat(ip: Ipv4Addr) -> bool {
 /// NAT-traversal Phase A — opt-in gate for the **direct-to-public** carrier
 /// tier (`ROOMLERD_OVERLAY_PUBLIC_DIRECT` — see [`crate::env::node_env`]).
 /// **Default OFF** until field-proven, mirroring the QUIC gate's arc (CC8 in
-/// the NAT-traversal plan). Gates the whole tier: dialing a peer's public
-/// endpoint, AND the accept side (the runtime only wires the inbound-handshake
-/// receiver when this is on). The accept path doubles as a roaming fix for
-/// restarted same-LAN peers, but it rides this flag too so the fleet default
-/// stays byte-identical until the tier is field-proven per-host.
+/// the NAT-traversal plan). It gates dialing a peer's public endpoint; the
+/// accept side is not its alone. The runtime wires the inbound-handshake
+/// receiver when this or [`srflx_enabled`] is on, and srflx defaults on, so
+/// the accept path (also a roaming fix for restarted same-LAN peers) runs
+/// with this flag off.
 pub fn public_direct_enabled() -> bool {
     match crate::env::node_env("OVERLAY_PUBLIC_DIRECT") {
         Some(v) => {
@@ -1198,12 +1198,12 @@ pub fn session_trace_enabled() -> bool {
 /// counter proves. A prober shipped before that measures nothing but its own
 /// deployment order, which is why it waited.
 ///
-/// It costs one small UDP frame per DIRECT peer per 5 s tick and cannot
-/// disturb a relay-parked pair, because [`disco_round`] only walks carriers
-/// that are already direct. ⚠️ That is also its present LIMIT: it can measure
-/// a direct path in use, but it cannot yet tell you whether a CANDIDATE path
-/// would work for a pair currently parked on relay — which is exactly the
-/// question the neo16↔MacBook investigation needed. Probing candidates is A2.
+/// It costs one small UDP frame per DIRECT peer per 5 s tick, plus (A2) one
+/// per CANDIDATE path (LAN, public, srflx) of each peer parked on a relay,
+/// which tells whether a direct path would work for a pair on relay. Neither
+/// disturbs a pair: a disco ping is a stateless echo the peer answers to the
+/// packet's observed source, so it creates no carrier and leaves the relay
+/// one in use alone (`disco_round` in the overlay runtime).
 pub fn disco_probe_enabled() -> bool {
     crate::env::flag("OVERLAY_DISCO_PROBE", true)
 }
@@ -2125,6 +2125,10 @@ mod tests {
     /// The connect()-trick resolves a plausible source IP for a routable dst on
     /// any platform (no packet is sent; we only read the bound local address).
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, os_src_ip_for, binds the socket of its connect() trick on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn os_src_ip_for_returns_a_source_on_a_routable_dst() {
         // 8.8.8.8 resolves via the default route on any host with networking;
         // loopback is the fallback that always works in a sandbox.

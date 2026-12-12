@@ -14,6 +14,7 @@ use crate::fixtures::test_app::TestApp;
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// A command that prints `hello` on whichever shell the host defaults to.
 /// CI is Linux, the dev box is Windows, and the agent resolves `""` to the
@@ -29,7 +30,7 @@ fn echo_hello() -> &'static str {
 /// Spawn the agent signalling loop, mirroring `run_cmd`'s wiring. Local copy
 /// rather than a shared helper because this module needs to vary the config
 /// (`exec_enabled`) per test, which is the whole point of gate 4.
-fn spawn_agent(
+pub(crate) fn spawn_agent(
     cfg: AgentConfig,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -45,9 +46,11 @@ fn spawn_agent(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
             // stub but the real production value on every platform except a
             // macOS daemon supervising a worker, or the worker it supervises.
@@ -59,7 +62,10 @@ fn spawn_agent(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             // Remote config: tests never PUSH one, but the live `exec_enabled`
             // must still be SEEDED from the config this agent was handed —
             // which is exactly what `main.rs` does. Hardcoding `false` made the
@@ -82,7 +88,7 @@ fn spawn_agent(
     })
 }
 
-async fn enrol(
+pub(crate) async fn enrol(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     machine_id: &str,
@@ -104,6 +110,10 @@ async fn enrol(
         machine_id,
         machine_name: "Exec test host",
         install: None,
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
     .expect("agent enrollment")
@@ -111,7 +121,11 @@ async fn enrol(
 
 /// Wait for the agent's row to report online — the exec push needs a live WS,
 /// not just an enrolled row.
-async fn wait_online(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant, agent_id: &str) {
+pub(crate) async fn wait_online(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    agent_id: &str,
+) {
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let row: Value = app
@@ -132,7 +146,11 @@ async fn wait_online(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant
     panic!("agent never came online");
 }
 
-async fn set_org_exec(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant, on: bool) {
+pub(crate) async fn set_org_exec(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    on: bool,
+) {
     let resp = app
         .auth_put(
             &format!("/api/tenant/{}/exec-settings", seeded.tenant_id),
@@ -149,7 +167,7 @@ async fn set_org_exec(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenan
     );
 }
 
-async fn set_device_policy(
+pub(crate) async fn set_device_policy(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     agent_id: &str,
@@ -195,7 +213,10 @@ async fn run_exec(
     resp.json().await.unwrap()
 }
 
-async fn audit_rows(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant) -> Vec<Value> {
+pub(crate) async fn audit_rows(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+) -> Vec<Value> {
     let body: Value = app
         .auth_get(
             &format!("/api/tenant/{}/exec-audit", seeded.tenant_id),
@@ -754,4 +775,105 @@ async fn long_output_is_capped_and_flagged() {
 
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+/// #4254 — a device's exec policy (gate 3, `MANAGE_AGENTS`) and the org's
+/// exec switch (gate 1, `MANAGE_TENANT`) decide their bit before they read
+/// their body at all: a member without the bit gets the one 403 `forbidden`
+/// naming it for a body that does not even parse, the answer a body the route
+/// reads gets, and someone outside the org the one `not_a_member`. While they
+/// took `Json<T>` as an extractor, axum answered such a body before the
+/// handler ran, with a 400, 415 or 422 decided by the body alone.
+#[tokio::test]
+async fn the_exec_policy_and_the_exec_switch_decide_their_bit_before_a_body_that_does_not_parse() {
+    use crate::tunnel_policy_permission_tests::{
+        Gate, GatedWrite, assert_no_problems, gate_problems,
+    };
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("exec-unparsed").await;
+    let other = app.seed_tenant("exec-unparsed-b").await;
+    let org = format!("/api/tenant/{}", seeded.tenant_id);
+    let fresh = bson::oid::ObjectId::new().to_hex();
+    let writes = [
+        (
+            "MANAGE_AGENTS",
+            GatedWrite {
+                method: "PUT",
+                path: format!("{org}/agent/{fresh}/exec-policy"),
+                reads: json!({}),
+                refused_field: r#"{"can_originate": "x"}"#,
+            },
+        ),
+        (
+            "MANAGE_TENANT",
+            GatedWrite {
+                method: "PUT",
+                path: format!("{org}/exec-settings"),
+                reads: json!({ "remote_exec_enabled": false }),
+                refused_field: r#"{"remote_exec_enabled": "x"}"#,
+            },
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (bit, write) in &writes {
+        wrong.extend(
+            gate_problems(
+                &app,
+                "a member without the bit",
+                &seeded.member.access_token,
+                Gate::Bit(bit),
+                write,
+            )
+            .await,
+        );
+        wrong.extend(
+            gate_problems(
+                &app,
+                "another org's owner",
+                &other.admin.access_token,
+                Gate::NotAMember,
+                write,
+            )
+            .await,
+        );
+    }
+    assert_no_problems("answered before the bit", &wrong);
+}
+
+/// #4254's control. The org's owner is answered an exec policy or an exec
+/// switch that does not parse exactly as axum's `Json` extractor answers it,
+/// the status and the plain-text words: the policy's body is read before the
+/// device is looked up, as the extractor read it before the handler ran.
+#[tokio::test]
+async fn a_holder_is_answered_an_exec_write_that_does_not_parse_as_the_json_extractor_answers_it() {
+    use crate::tunnel_policy_permission_tests::{assert_no_problems, holder_problems};
+    use roomler_ai_mod_fleet::agent_exec::{ExecPolicyBody, OrgExecSettings};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("exec-unparsed-holder").await;
+    let owner = &seeded.admin.access_token;
+    let org = format!("/api/tenant/{}", seeded.tenant_id);
+    let fresh = bson::oid::ObjectId::new().to_hex();
+
+    let mut wrong = holder_problems::<ExecPolicyBody>(
+        &app,
+        owner,
+        "PUT",
+        &format!("{org}/agent/{fresh}/exec-policy"),
+        r#"{"can_originate": "x"}"#,
+    )
+    .await;
+    wrong.extend(
+        holder_problems::<OrgExecSettings>(
+            &app,
+            owner,
+            "PUT",
+            &format!("{org}/exec-settings"),
+            r#"{"remote_exec_enabled": "x"}"#,
+        )
+        .await,
+    );
+    assert_no_problems("the org's owner", &wrong);
 }

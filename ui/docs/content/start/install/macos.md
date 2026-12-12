@@ -1,11 +1,11 @@
 ---
 title: Install on macOS
-description: Install the Roomler agent on macOS as one device, with screen sharing and the private mesh, and grant the two privacy permissions it needs.
+description: Install the Roomler daemon on macOS as one device, with screen sharing and the private mesh, and grant the two privacy permissions it needs.
 tags: [install, macos, getting-started, enrollment, permissions]
 order: 11
 ---
 
-macOS is the one platform where the agent runs as **two processes**, and it is
+macOS is the one platform where the daemon runs as **two processes**, and it is
 worth understanding why before you install — otherwise the second half looks
 like a bug rather than a requirement.
 
@@ -90,16 +90,24 @@ under both:
 
 :::steps
 1. **Screen & System Audio Recording** — without it, capture returns the desktop picture and nothing else.
-2. **Accessibility** — without it, your keyboard and mouse input is dropped on the floor.
+2. **Accessibility**, which macOS 27 calls **Device Control and Data Access** — without it, your keyboard and mouse input is dropped on the floor.
+:::
+
+:::note Turn on roomlerd, not Roomler
+A **Roomler** entry, if a list shows one, is the menu-bar app, and its toggle
+changes nothing. On macOS 27, Privacy & Security has no Accessibility row: the
+input grant is listed under **Device Control and Data Access**. The
+**Accessibility** page in the sidebar is a different one, for assistive
+settings.
 :::
 
 You do not have to hunt for these. The **Roomler menu-bar app** names whichever
 grant is missing and gives you a button per permission that opens the right
-pane. The agent also probes both at startup, logs what is missing, and reports
+pane. The daemon also probes both at startup, logs what is missing, and reports
 it to the server — so the device list shows *"No screen access"* / *"No input
 access"* rather than letting you discover it by connecting to a blank desktop.
 
-Then restart the agent; the installer prints the line for your Mac. On one
+Then restart the daemon; the installer prints the line for your Mac. On one
 device:
 
 ```bash
@@ -124,9 +132,9 @@ installer tells you when this has happened rather than leaving you to find out.
 | Path | What it is |
 |---|---|
 | `/Applications/Roomler.app` | The **menu-bar companion** — status, routes, and the permissions panel. No Dock tile. The only Roomler icon you should see. |
-| `/Library/Roomler/roomlerd.app` | The agent itself. A background service with nothing to launch, so deliberately not in `/Applications` — but still a bundle, because the two privacy grants attach to a bundle identity. |
+| `/Library/Roomler/roomlerd.app` | The daemon itself. A background service with nothing to launch, so deliberately not in `/Applications` — but still a bundle, because the two privacy grants attach to a bundle identity. |
 | `/usr/local/bin/roomler` | The CLI. |
-| `/usr/local/bin/roomlerd` | The agent on `PATH`, for `roomlerd enroll` and `--version`. A symlink into the bundle, not a second copy. |
+| `/usr/local/bin/roomlerd` | The daemon on `PATH`, for `roomlerd enroll` and `--version`. A symlink into the bundle, not a second copy. |
 
 Configuration lives at `/etc/roomler/config.toml` for the root half.
 
@@ -156,7 +164,7 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- --uninstall
 ```
 
 It stops both halves through launchd **before** removing anything: the
-per-user agent and the menu-bar app (for every account that has them), then the
+user half and the menu-bar app (for every account that has them), then the
 root half and the update helper. That stop is the daemon's clean stop, so the
 routes and DNS settings it added to the Mac go with it. Then it removes
 `/Library/Roomler`, `/Applications/Roomler.app`, the CLI, the package receipt
@@ -178,6 +186,6 @@ mesh address.
 ## Troubleshooting
 
 - **Screen is the wallpaper and nothing else** → the Screen Recording grant. See above.
-- **Clicks and keys do nothing** → the Accessibility grant.
+- **Clicks and keys do nothing** → the Accessibility grant (Device Control and Data Access on macOS 27).
 - **The Mac is missing from `roomler peers`** → it has the user half only (`--per-user`, or installed that way before one device became the default). For one device, run the install again with `--one-row` and a new token, then remove the old row under **Devices**. Or add the root half as a device of its own: `--daemon-token`, or enroll it (`sudo /Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd --config /etc/roomler/config.toml enroll … --overlay`) and run `sudo roomlerd service install --as-service`.
 - **More** → [Troubleshooting](/docs/troubleshooting/).

@@ -104,7 +104,7 @@ you the twenty minutes the published image exists to save, and it does it
 silently.
 
 > Images are published at
-> [`ghcr.io/gjovanov/roomler-ai`](https://github.com/gjovanov/roomler-ai/pkgs/container/roomler-ai)
+> [`ghcr.io/gjovanov/roomler-ai`](https://github.com/users/gjovanov/packages/container/package/roomler-ai)
 > for **linux/amd64 and linux/arm64**. The tag is a manifest list, so a
 > Raspberry Pi, an Apple Silicon Mac and an x86 VPS all pull the same name and
 > get the right image. Each architecture is built on its own native runner and
@@ -142,6 +142,9 @@ Watch it come up:
 docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost logs -f roomler
 curl -fsS http://localhost:8080/health && echo OK
 ```
+
+The server's log is plain text here: it colours its lines only when its output is a terminal,
+and a container's output is not.
 
 Open <http://localhost:8080> and register, then create your organization from
 the dashboard. The organization owns your devices, invitations and rooms, and

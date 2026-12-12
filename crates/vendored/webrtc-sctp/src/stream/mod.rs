@@ -80,6 +80,9 @@ pub struct Stream {
     pub(crate) unordered: AtomicBool,
     pub(crate) reliability_type: AtomicU8, //ReliabilityType,
     pub(crate) reliability_value: AtomicU32,
+    // roomler (FR-148 P4b-1, D55): marked deadline-limited by the association
+    // (`AssociationInternal::mark_deadline_stream`), never cleared.
+    pub(crate) deadline: AtomicBool,
     pub(crate) buffered_amount: AtomicUsize,
     pub(crate) buffered_amount_low: AtomicUsize,
     pub(crate) on_buffered_amount_low: ArcSwapOption<Mutex<OnBufferedAmountLowFn>>,
@@ -102,6 +105,7 @@ impl fmt::Debug for Stream {
             .field("unordered", &self.unordered)
             .field("reliability_type", &self.reliability_type)
             .field("reliability_value", &self.reliability_value)
+            .field("deadline", &self.deadline)
             .field("buffered_amount", &self.buffered_amount)
             .field("buffered_amount_low", &self.buffered_amount_low)
             .field("name", &self.name)
@@ -137,6 +141,7 @@ impl Stream {
             unordered: AtomicBool::new(false),
             reliability_type: AtomicU8::new(0), //ReliabilityType::Reliable,
             reliability_value: AtomicU32::new(0),
+            deadline: AtomicBool::new(false), // roomler (FR-148 P4b-1)
             buffered_amount: AtomicUsize::new(0),
             buffered_amount_low: AtomicUsize::new(0),
             on_buffered_amount_low: ArcSwapOption::empty(),
@@ -170,6 +175,17 @@ impl Stream {
         self.reliability_value.store(rel_val, Ordering::SeqCst);
     }
 
+    /// roomler (FR-148 P4b-1, D55): whether this stream's chunks are abandoned
+    /// on loss instead of at their first send: marked deadline-limited, with
+    /// `maxRetransmits: 0`. Any other reliability keeps today's rules, mark
+    /// or not.
+    pub(crate) fn abandons_on_loss(&self) -> bool {
+        self.deadline.load(Ordering::SeqCst)
+            && ReliabilityType::from(self.reliability_type.load(Ordering::SeqCst))
+                == ReliabilityType::Rexmit
+            && self.reliability_value.load(Ordering::SeqCst) == 0
+    }
+
     /// Reads a packet of len(p) bytes, dropping the Payload Protocol Identifier.
     ///
     /// Returns `Error::ErrShortBuffer` if `p` is too short.
@@ -185,6 +201,23 @@ impl Stream {
     /// Returns `(0, PayloadProtocolIdentifier::Unknown)` if the reading half of this stream is shutdown or it (the stream) was reset.
     pub async fn read_sctp(&self, p: &mut [u8]) -> Result<(usize, PayloadProtocolIdentifier)> {
         loop {
+            // Roomler patch (#4116): the wait is registered before the checks,
+            // tokio's pattern for a flag and a `Notify` (`Notified::enable`).
+            // Both shutdowns, `shutdown` and the association's
+            // `unregister_stream`, set `read_shutdown` and then wake the
+            // waiters of that instant with `notify_waiters()`, which stores no
+            // permit. Upstream made its `notified()` only once it had found
+            // nothing to read, so a shutdown that landed between the check and
+            // the wait was lost, and the read waited for good for data that
+            // never came. Registered first, the wait catches a shutdown that
+            // lands after it, and the check sees one that landed before. A
+            // chunk's `notify_one()` that reaches the registered wait of a
+            // read that then finds data is not lost either: the `Notified`,
+            // dropped unreceived, passes it on to the next waiter, or stores
+            // it as the permit.
+            let mut notified = std::pin::pin!(self.read_notifier.notified());
+            notified.as_mut().enable();
+
             if self.read_shutdown.load(Ordering::SeqCst) {
                 return Ok((0, PayloadProtocolIdentifier::Unknown));
             }
@@ -198,7 +231,7 @@ impl Stream {
                 Ok(_) | Err(Error::ErrShortBuffer { .. }) => return result,
                 Err(_) => {
                     // wait for the next chunk to become available
-                    self.read_notifier.notified().await;
+                    notified.await;
                 }
             }
         }

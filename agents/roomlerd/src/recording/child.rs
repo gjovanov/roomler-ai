@@ -395,7 +395,8 @@ pub async fn run(args: RecordArgs, config_path: &std::path::Path) -> Result<()> 
         emit(&ev);
         return Ok(());
     }
-    if let Ok(cfg) = roomler_node_core::config::load(&config_path.to_path_buf()) {
+    // FR-155 P3b — a read writes nothing.
+    if let Ok(cfg) = roomler_node_core::config::load_without_writing(&config_path.to_path_buf()) {
         register_encoder_fallbacks(&cfg);
     }
 

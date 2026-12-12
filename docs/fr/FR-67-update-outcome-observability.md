@@ -1,6 +1,6 @@
 # FR-67 — An update's outcome is written, and nothing ever reads it
 
-**Issue:** [#1267](https://github.com/gjovanov/roomler-ai/issues/1267) · **Status:** in progress (P1, P2, P7 shipped; P1+P2 field-verified on 0.4.172 and re-read on 0.4.174 and 0.4.177, 2026-10-26; P3 built — its field read is owed on the release that carries it; P7 field-verified on 0.4.146; P5 open) · **Found:** field-testing `agent-v0.4.48`, 2026-09-02 · **Doc:** [`docs/update-outcome.md`](../update-outcome.md)
+**Issue:** [#1267](https://github.com/gjovanov/roomler-ai/issues/1267) · **Status:** in progress (P1, P2, P7 shipped; P1+P2 field-verified on 0.4.172 and re-read on 0.4.174 and 0.4.177, 2026-10-26; P3 built — its field read is owed on the release that carries it; P7 field-verified on 0.4.146; P5 built (#4534) — its field read is owed too) · **Found:** field-testing `agent-v0.4.48`, 2026-09-02 · **Doc:** [`docs/update-outcome.md`](../update-outcome.md)
 
 ## Goal
 
@@ -11,8 +11,8 @@ Today the question has an answer computed for it, and that answer is thrown away
 
 `roomlerd` already computes a verdict for every install: `InstallStatus` is a
 five-state enum (`InProgress | SucceededVerified | SucceededUnverified |
-InstallerFailed | Timeout`, `post_install.rs:139-167`) persisted to
-`<log_dir>/last-install.json` (`post_install.rs:182`).
+InstallerFailed | Timeout`, `post_install.rs:172-200`) persisted to
+`<log_dir>/last-install.json` (`post_install.rs:212`).
 
 Measured on the fleet:
 
@@ -29,11 +29,11 @@ updates, and not one recorded an outcome.
 **1. The watcher waits for its own parent to die, and that death is what kills it.**
 
 `install_tarball_linux` completes the entire install **synchronously** and returns
-`Ok(std::process::id())` — *the daemon's own pid* (`updater.rs:2265`). That pid is
+`Ok(std::process::id())` — *the daemon's own pid* (`updater.rs:2341`). That pid is
 handed to the watcher as `--installer-pid`, and `watch()` calls
 `wait_for_pid(installer_pid, INSTALLER_BUDGET)` unconditionally
-(`post_install.rs:294`), polling `kill(pid, 0)` for up to 600 s
-(`post_install.rs:1139-1164`).
+(`post_install.rs:421`), polling `kill(pid, 0)` for up to 600 s
+(`post_install.rs:1820-1845`).
 
 So the watcher's only exit condition is the daemon's exit — while the daemon's
 exit is precisely what tears down the cgroup and kills the watcher. There is
@@ -44,7 +44,7 @@ nothing being waited *for*: the install finished before the watcher existed. The
 **2. The cgroup teardown then removes any chance of finishing.** Both packaged
 units ship with no `KillMode` (`packaging/linux/roomlerd.service`,
 `roomler.service`) ⇒ systemd's default `control-group`. `spawn_watcher` launches
-the watcher as a plain child (`updater.rs:2640`) on the reasoning that it "is
+the watcher as a plain child (`updater.rs:2716`) on the reasoning that it "is
 reparented to init and runs to completion on its own" — but reparenting to PID 1
 does not leave the cgroup. `docs/fr/FR-36-wayland-capture.md:371` already recorded
 this exact lesson for a different subsystem.
@@ -55,9 +55,9 @@ mostly moot. Fixing (2) alone would be building a systemd mechanism to support a
 wait that should not exist.
 
 **3. Nothing reads the verdict, on any platform.** `post_install::read_outcome()`
-(`post_install.rs:258`) has **zero callers**. The module doc's claim that "the new
+(`post_install.rs:385`) has **zero callers**. The module doc's claim that "the new
 binary reads `last-install.json` at startup to surface the outcome"
-(`post_install.rs:85-86`, echoed at `:10`, `:124`, `docs/remote-control.md:1256`)
+(`post_install.rs:97-98`, echoed at `:10`, `:136`, `docs/remote-control.md:10092`)
 was never wired. So even on Windows — where the staged watcher does produce a
 verdict — nothing surfaces it. **P3 wires it** (2026-10-26): the daemon reads
 the record at startup and on every `roomler status`, see the P3 section below.
@@ -92,7 +92,7 @@ It was the first design, and it was refuted:
   file — see 3), and `.output()` with no timeout on the daemon's exit path is a
   genuine fleet-freeze mode.
 - **The config kill switch is inert against that mode**: config changes are
-  `restart_required` (`docs/remote-config.md:225-239`), and the failure being
+  `restart_required` (`docs/remote-config.md:510-533`), and the failure being
   guarded blocks the very exit a restart needs.
 - **It would create a failure mode that cannot exist today**: with the watcher
   surviving, PID reuse on the daemon's freed pid makes `kill(pid,0)` keep
@@ -118,16 +118,16 @@ flowchart LR
     W[post-install watcher] -->|writes| F[last-install.json]
     F -->|read at startup| L["one `last install:` log line<br/>INFO · WARN by verdict"]
     F -->|read on every answer| S["NodeStatus.last_install<br/>→ `roomler status` · `--json`"]
-    F -.->|P5, open| H["the hello's caps<br/>→ the fleet answer"]
+    F -->|"read every 30 s (P5)"| H["AgentCaps.last_install<br/>→ the devices page"]
 ```
 
 | Piece | Where |
 |---|---|
-| The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:573`; `NodeStatus.last_install`, `:476` |
-| The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:1450`), its pure half `summarize` (`:1469`) |
-| The startup line and its level | `log_at_startup` (`:1526`), `startup_level` (`:1510`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4302`) |
-| The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1063`) |
-| The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2966`), printed under `version` (`:2556`) |
+| The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:616`; `NodeStatus.last_install`, `:490` |
+| The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:2155`), its pure half `summarize` (`:2174`) |
+| The startup line and its level | `log_at_startup` (`:1829`), `startup_level` (`:1813`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4568`) |
+| The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1192`) |
+| The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2987`), printed under `version` (`:2575`) |
 
 - ⚠️ **Read on every answer, never cached at startup.** On Windows the MSI
   starts the new service while the watcher is still waiting on msiexec, so
@@ -186,10 +186,10 @@ sequenceDiagram
 
 | Piece | Where |
 |---|---|
-| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:360`); `UpdateRefusal` and `update_refusal()` (`:576`, `:1255`) |
-| Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:5559`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3127`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3109`), else `self` |
-| Stamped at **every** announcement | `stub_caps` (`signaling.rs:7188`, `:7204`) |
-| Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:1742`): a 409 on one device (`:1789`), a `refused` row with its `refused_code` in a bulk (`:1921`) |
+| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1481`) |
+| Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:6916`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
+| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9256`, `:9272`) |
+| Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2401`): a 409 on one device (`:2528`), a `refused` row with its `refused_code` in a bulk (`:2666`) |
 | Shown before the click | `ui/src/utils/updateRefusal.ts`; `AgentsSection.vue` disables "Update now" with the reason and lists those devices in the Update-all dialog |
 
 > [!WARNING]
@@ -207,6 +207,44 @@ sequenceDiagram
 - ⚠️ The codes are a compatibility surface with every dashboard: `primary_org`,
   `auto_update_off`, and FR-2's `pin_downgrade`.
 
+### P5 — the fleet answer
+
+Built 2026-11-27 (#4534), in one PR with #3332's crash word, in P7's shape (the
+decision is under Open decisions). Two additive words ride the caps: the last
+install's verdict (`last_install`) and the host's crash ladder (`crash_health`:
+`ok` · `crashing` · `rolled_back` · `rollback_failed`). The full treatment, with
+each word's fields, the crash states and what never leaves the device, is
+[`docs/update-outcome.md`](../update-outcome.md) §8.
+
+```mermaid
+flowchart LR
+    F["last-install.json · the crash ladder<br/>· the attention sentinels"] -->|"every 30 s, off the loop"| C["health_words cache"]
+    C -->|"stub_caps, at every announcement"| H["AgentCaps.last_install<br/>AgentCaps.crash_health"]
+    H -->|"hello · a heartbeat that re-announces"| S["the stored caps<br/>(replaced whole)"]
+    S -->|"GET the org's devices"| UI["a marker beside presence"]
+```
+
+| Piece | Where |
+|---|---|
+| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2219`), `CrashHealth` (`:2289`), spellings locked by `the_health_word_spellings_are_locked` |
+| Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5514`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2929`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:265`) |
+| Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9285`, `:9286`); the beat compares `Announced` whole (`:9244`) |
+| Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:671`, `:650`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:3080`) takes out `gui_worker` alone |
+| Shown beside presence, never instead of it | `ui/src/utils/deviceHealth.ts`; `ui/src/components/admin/AgentsSection.vue` (the table `:306`, `:321`; the cards `:728`, `:739`); the crash marker opens `AgentCrashesDialog.vue` |
+
+- ⚠️ **`rolled_back` compares like for like**: the raw stored
+  `last_known_good_version`, trimmed, against the running
+  `CARGO_PKG_VERSION`, which is what the clean-run promotion stored it from.
+  A version is never parsed here, and the rollback mark alone reads nothing
+  (`rolled_back_needs_the_last_known_good_running_not_the_mark_alone`).
+- ⚠️ **A sentinel accuses by FR-53's rule, in one place**: `notify::rollback_accuses`
+  (`crates/agent-core/src/notify.rs:274`) sits beside the writer in
+  `roomler-node-core`, so another reader of the sentinels (#3373) asks the same
+  question the same way.
+- ⚠️ **Three states, as in P3**: no key (an older agent) shows nothing new,
+  `Absent` and `ok` show no marker, and a word the page does not know is
+  ignored.
+
 ## Phases
 
 | # | Phase | Kill switch | Status |
@@ -215,7 +253,7 @@ sequenceDiagram
 | P2 | Recover a `(deleted)` exe path + refuse a non-existent watcher binary + log the anyhow chain | revert = today's ENOENT | **shipped (#1427)** — ⚠️ NOT the guard it was scoped as: this is the whole reason the `.deb` path had no watcher |
 | P3 | Read the verdict: startup log + `NodeStatus` + `roomler status` | pure addition; revert = today's silence | **built** (#2924, 2026-10-26) — field read owed on the release that carries it |
 | P4 | macOS `AbandonProcessGroup` — **`com.roomler.update.plist`** is the job that matters (`update-helper` is that LaunchDaemon's body and is where `installer -pkg` is spawned) | packaging-only revert | proposed — see the note below |
-| P5 | Fleet answer: report the outcome to the server and show it | render-only; absent field ⇒ today's blank | proposed |
+| P5 | Fleet answer: the last install's verdict and (#3332) the crash ladder's state stamped into the caps at every announcement, stored with them, and a marker on the device's row beside presence | render-only: an agent without the words leaves today's row, and the page shows nothing for a word it does not know | **built** (#4534, 2026-11-27) — field read owed on the release that carries it |
 | P6 | Transient systemd unit — **only if P1 leaves a measurable race** | `update_watcher_escape_cgroup`, default OFF | deferred, evidence-gated |
 | P7 | The dashboard is told which devices will not act on an update ordered from it, and why: `update_mode` in the caps, refused up front with a `refused_code`, marked before the click | revert = today's blind push; an agent without the word is pushed as before | **shipped (#2545)** · field-verified on 0.4.146 + `hosted-20261019-e46da07` |
 
@@ -259,7 +297,10 @@ sequenceDiagram
       and the hypothesis was right.** 21 `post-install watcher spawn failed` in
       seven days against **zero** `post-install watcher started` (P2, #1427)
 - [ ] A fleet query answers "did this update succeed on each host" without SSH
-      (P5, open — the shape is in `docs/update-outcome.md` §8)
+      — **built** (P5, #4534): every row of the org's device list carries
+      `capabilities.last_install`, and the devices page marks each install
+      short of verified (`docs/update-outcome.md` §8); the field read is owed
+      on the release that carries it (§7 there lists the cells)
 - [x] Windows behaviour is byte-for-byte unchanged — the install path, which
       is what this criterion guards: P1 kept the wait (`should_wait_for_installer`
       stays true for a live pid, and Windows passes `already_exited: false`), P3
@@ -280,7 +321,8 @@ sequenceDiagram
       never collapse, who reads it from which process, the three surfaces, the
       field table — with diagrams, linked from `docs/README.md`;
       `docs/remote-control.md` §19.2's "future agent startups read the file" is
-      true now and points there (#2924)
+      true now and points there (#2924). P5's fleet answer is its §8, and the
+      device row's two markers are in `docs/ui.md` (#4534)
 - [x] **P7**: an update ordered from a device's **secondary** org is refused with
       `primary_org` and the way out, and never counted delivered. ⚠️ The "before"
       is recorded: on 2026-10-19 the bulk route counted it delivered (field log)
@@ -292,7 +334,7 @@ sequenceDiagram
 
 ## Out of scope
 
-- A Unix `ensure_service_running` equivalent (`post_install.rs:665`). Windows needs
+- A Unix `ensure_service_running` equivalent (`post_install.rs:1055`). Windows needs
   it because the SCM does not auto-restart; Linux has `Restart=always` +
   `RestartPreventExitStatus=7 8`, and a watcher running `systemctl start` would
   fight the supervisor.
@@ -302,9 +344,19 @@ sequenceDiagram
 
 ## Open decisions
 
-- **P5 shape**: an additive `#[serde(default)]` field on `ClientMsg::AgentHello`
-  (matching `advertised_routes`) versus a dedicated report message. Hello is
-  simpler; a message reports without waiting for a reconnect.
+- **P5 shape** — **decided 2026-11-27 by the hub**: the words ride the caps in
+  P7's shape, neither a hello-only field nor a report message of their own.
+  The two options this line once weighed (an additive field on
+  `ClientMsg::AgentHello`, or a dedicated message) each lose to the caps: a
+  heartbeat that re-announces changed caps replaces the stored blob
+  (`AgentDao::update_capabilities`, `crates/services/src/dao/agent.rs:650`), so
+  a word the hello alone carries would be erased at a device's first login, and
+  a message of its own would need a reader, a store and a route for what the
+  caps already carry. The caps also give the re-announce a verdict landing
+  after the hello needs, with no new code: the beat compares `Announced` whole
+  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:9244`; `Announced`
+  derives `PartialEq`, `:8965`), and `stub_caps` stamps both words at every
+  announcement (`:9285`, `:9286`).
 - **P6 at all?** Decide from P1's field data, not in the abstract.
 
 ## Field-verification log
@@ -314,7 +366,7 @@ sequenceDiagram
 | 2026-09-02 | Found while field-testing `agent-v0.4.48` | `last-install.json` stuck at `InProgress` on two hosts, one since 2026-08-29 for `agent-v0.4.16` while running 0.4.50 |
 | 2026-09-02 | Preconditions measured on two distros | `systemd-run` present and `INVOCATION_ID` set in the unit process on both (Fedora/systemd 257, Ubuntu/systemd 255); `KillMode=control-group` on both |
 | 2026-09-02 | ⚠️ Measurement hazard | `pgrep -x roomlerd` matched a **container's** process on a host running containerised test nodes (cgroup `/system.slice/docker-….scope`). A first reading wrongly showed `INVOCATION_ID` absent on Ubuntu. Probe `systemctl show roomlerd -p MainPID` instead |
-| 2026-09-02 | ⛔ First design refuted before implementation | A systemd transient unit was the initial P1. Adversarial review found its safety premise false without `--service-type=exec`, its kill switch inert against the mode it guards, and that it would *create* a PID-reuse false-`Timeout` mode. The real defect is the self-pid wait (`updater.rs:1577` + `post_install.rs:221`) — removing it needs no systemd at all |
+| 2026-09-02 | ⛔ First design refuted before implementation | A systemd transient unit was the initial P1. Adversarial review found its safety premise false without `--service-type=exec`, its kill switch inert against the mode it guards, and that it would *create* a PID-reuse false-`Timeout` mode. The real defect is the self-pid wait (`updater.rs:1610` + `post_install.rs:343`) — removing it needs no systemd at all |
 | 2026-10-19 | ❌ P7's "before", on the fleet | The operator's **Update all** counted a two-org aarch64 device (Fedora/Asahi) as pushed three times. Its journal logged `rc:agent.update ignored — only the primary enrollment drives the machine-wide self-updater` three times: the dashboard's org was its secondary enrollment. That day's remedy was `roomlerd org set-primary` on the device, which exposed #2540 (both meshes off; fixed in #2541) |
 | 2026-10-19 | ❌ The "before" on a cell | A kept vmtest Ubuntu cell in two orgs, on 0.4.145 and the then-prod server `hosted-20261019-dd59ede`. A push to its secondary org's row: `HTTP 200 {"delivered":true}`, and in the same second the device logged `rc:agent.update ignored … ignored_total=1` |
 | 2026-10-19 | ✅ **P7 field-verified on 0.4.146** | Server `hosted-20261019-e46da07`, candidate run 39331259421 (its `.deb` byte-identical to the published one). AC1: a push from the secondary org → `HTTP 409` naming `roomlerd org set-primary`, and 0 `rc:agent.update` lines on the device. AC2: `auto_update false` → row `update_mode=off` → `HTTP 409` (`auto_update_off`). AC3: a 0.4.145 agent (no word) → `HTTP 200 delivered`, as before. AC4: a live `keep_busy_enabled` flip made both connections re-announce their caps (`announcing changed capabilities on the heartbeat`), and both rows still carried the word. A lock/unlock first changed no caps, so it re-announced nothing and is not counted. A Win11 SYSTEM install laid over 0.4.145 reads `update_mode=self` |
@@ -327,7 +379,7 @@ sequenceDiagram
 | 2026-10-26, 08:01Z | ✅ **Windows again, on 0.4.174 — and the panic beside every Windows record** | The dev box's worker record: `SucceededVerified` for `agent-v0.4.174`, `started_unix 1793001660 → finished_unix 1793001677` (17 s on msiexec), `note … service Roomler: running (0 starts; seen Running)`, written at 1793001692 once the service had settled. In the same second, `panic-58744-1793001692.log`: `failed printing to stdout: The pipe is being closed. (os error 232)` — and the 10-25 22:39Z record has its twin, `panic-30080-1792967976.log`, 16 s after its verdict. That is #2934: under an exec-driven `self-update` the watcher inherits the exec's stdout pipe, the install closes it, and the verdict `println!` — which runs **after** `write_outcome` — panicked. Pre-existing, not this FR's, fixed on master by #2935 (line-neutral in `main.rs`, so no anchor here moved); neither 0.4.173 nor 0.4.174 carries it. AC7 stands: the record, which is all P3 reads, was complete every time |
 | 2026-10-26, 09:55Z | ✅ **The no-key state, on a live daemon** | The branch's `roomler` (built from 98dfc4cac) against the dev box's released 0.4.174 daemon, which predates P3: `roomler status` prints no `last update` line and `--json` carries no `last_install` key — silence, never `none recorded`. The third of the three states that must stay apart, read against a real daemon rather than the CLI's own test |
 | 2026-10-26, 23:20Z | ✅ **Re-read on 0.4.177, three hosts and the dev box — and the journal surface's end date** | mars, jupiter, zeus: `SucceededVerified` for `agent-v0.4.177` on each, `started_unix == finished_unix`, mtime = the journal's verdict line (17:32:49–56Z); two more organic updates since the 0.4.174 row (0.4.175 at 13:03Z, 0.4.177 at 17:32Z — mars and zeus skipped 0.4.176, `current=0.4.175 latest=agent-v0.4.177`), every one `spawning installer and exiting` → `apt-get` → `watcher started … already_exited=true` → the verdict; mars **17 of 17** since 0.4.155. The dev box, 0.4.175 → 0.4.177 at 15:34Z: `SucceededVerified`, 13 s on msiexec, the service settled, and for the first time **no panic log** beside the record — the watcher was 0.4.175's, the first release carrying #2935 (AC7 holds; the #2934 panic is confirmed gone). ⚠️ What this read cannot show yet: **#2943** (0.4.176+) spawns the watcher with no stdio at all (`without_caller_stdio`), so the journal's `post-install watcher started` and `post-install verdict:` lines — the surface the P7 field log and the earlier rows of this log read — end with the first update a 0.4.176+ daemon spawns. None has happened on these hosts yet (every watcher so far was a ≤0.4.175 daemon's), so the end is predicted by the code, not observed. From then on the record file and P3's two readers are the only surfaces: the case for P3, made in the field |
-| 2026-10-26 | ❌→✅ **A label corrected: the dev box is attended, not SystemContext** | The 10-26 AC7 row first called the dev box "perMachine SystemContext". `roomler status` answers `mode service (per-user)` from `privileged: false` (`process_is_privileged` is `process_is_local_system()` on Windows, `agents/roomlerd/src/localapi_state.rs:481`), and `WorkerRole` names a worker `SystemContext` only when its own token is the LocalSystem SID (`agents/roomlerd/src/system_context/worker_role.rs:208`) — the record under the signed-in user's `%LOCALAPPDATA%` says the same. That is `docs/installation.md`'s "machine (attended)" row: perMachine MSI, SCM service, no SystemContext. The topology claim holds (the worker runs the updater, and the reader runs in the worker); the SystemContext mode — a LocalSystem worker whose `<log_dir>` is the SYSTEM profile's, where this box's July `InProgress` for `agent-v0.3.0-rc.183` still sits — is **unread**. Corrected in the spec, `docs/update-outcome.md` §5/§7 and the PR |
+| 2026-10-26 | ❌→✅ **A label corrected: the dev box is attended, not SystemContext** | The 10-26 AC7 row first called the dev box "perMachine SystemContext". `roomler status` answers `mode service (per-user)` from `privileged: false` (`process_is_privileged` is `process_is_local_system()` on Windows, `agents/roomlerd/src/localapi_state.rs:493`), and `WorkerRole` names a worker `SystemContext` only when its own token is the LocalSystem SID (`agents/roomlerd/src/system_context/worker_role.rs:208`) — the record under the signed-in user's `%LOCALAPPDATA%` says the same. That is `docs/installation.md`'s "machine (attended)" row: perMachine MSI, SCM service, no SystemContext. The topology claim holds (the worker runs the updater, and the reader runs in the worker); the SystemContext mode — a LocalSystem worker whose `<log_dir>` is the SYSTEM profile's, where this box's July `InProgress` for `agent-v0.3.0-rc.183` still sits — is **unread**. Corrected in the spec, `docs/update-outcome.md` §5/§7 and the PR |
 
 ## P4 — scoped, and one question left before it is safe to write
 

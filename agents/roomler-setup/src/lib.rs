@@ -39,6 +39,9 @@ pub mod launch;
 /// role's machine enrollment is written by an administrator's process, the
 /// elevated wizard or the step that ran the installer.
 pub mod machine_write;
+/// FR-141 P2 — a new Mac made ONE device row from one token, and whether
+/// that form is open on this Mac for this server.
+pub mod one_row_form;
 pub mod orchestrator_agent;
 pub mod orchestrator_tunnel;
 /// FR-129 B1 — the Linux and macOS daemon pipeline: the embedded
@@ -51,6 +54,13 @@ pub mod package_step;
 /// token live here, in this process, and never reach the webview.
 pub mod pairing;
 pub mod proxy;
+/// FR-141 P3 (D2-A) — a Mac that is one row already gets no install and no
+/// pairing: the root daemon says so over its person socket.
+pub mod reinstall_guard;
+/// #4815 — the gate on how the wizard builds an HTTP client: by the one
+/// builder, which takes a bound.
+#[cfg(test)]
+mod request_gate;
 pub mod role;
 /// FR-129 B1 (F3) — the running root daemon's own word on which device it is
 /// (Linux: its person socket), asked before a system-scope enroll.
@@ -164,6 +174,73 @@ mod front_tests {
             "the button has no visibility of its own"
         );
         assert!(js.contains("invoke(\"cmd_relaunch_elevated\""));
+    }
+
+    /// FR-141 P3 — a Mac that is one row already: the Welcome page shows the
+    /// stop Rust worded, and Continue stays off for every card but the tunnel
+    /// client's.
+    #[test]
+    fn a_one_row_mac_goes_no_further_than_the_note() {
+        let html = include_str!("front/index.html");
+        assert!(
+            html.contains("<p id=\"one-row-note\" class=\"warning\" hidden></p>"),
+            "the note, hidden until Rust sends a stop"
+        );
+        let js = include_str!("front/app.js");
+        for line in [
+            "const oneRowStop = oneRowStopOf(a);",
+            "oneRowNote.hidden = oneRowStop === null;",
+            "oneRowNote.textContent = oneRowStop ?? \"\";",
+            "const oneRowHolds = oneRowStop !== null && state.role !== null && state.role !== \"tunnel-client\";",
+            "state.role !== null && (warning === null || state.roleAck) && !needsElevation && !oneRowHolds;",
+            "return typeof said === \"string\" && said !== \"\" ? said : null;",
+        ] {
+            assert!(js.contains(line), "app.js lacks {line:?}");
+        }
+    }
+
+    /// FR-141 P2 — a Mac where the one-row form is open: the card and the
+    /// box say ONE device, the paste takes one token (root's, rule 3), the
+    /// pairing's own answer and the form the page showed go to Rust, and
+    /// Done names one device. Where the form is closed, the note under the
+    /// card names this Mac's own road. No one-row text says two devices, a
+    /// second one or a half (rule 5).
+    #[test]
+    fn a_one_row_mac_asks_for_one_token_and_says_one_device() {
+        let html = include_str!("front/index.html");
+        assert!(
+            html.contains("<p class=\"muted\" id=\"role-note-daemon-user\" hidden></p>"),
+            "the closed form's note, under the Mac card"
+        );
+        let js = include_str!("front/app.js");
+        for line in [
+            "return state.os === \"macos\" && !!f && f.server === state.server && f.oneRowOpen === true;",
+            "return wantsRootHalf() && oneRowOpen();",
+            "oneRow && c.descOneRow ? c.descOneRow : c.desc;",
+            "const closedNote = oneRowStop === null ? oneRowClosedNote() : null;",
+            "const rootHalf = wantsRootHalf() && !oneRowForm();",
+            "p.oneRow = view.oneRow === true;",
+            "const oneRow = rootHalf && (paired ? state.pair.oneRow === true : oneRowForm());",
+            "rootToken: !paired && rootHalf && !oneRow ? state.rootToken : null,",
+            "oneRow: !paired && rootHalf ? oneRow : null,",
+            "if (done.oneRow === true) {",
+        ] {
+            assert!(js.contains(line), "app.js lacks {line:?}");
+        }
+        for marker in [
+            "descOneRow: \"",
+            "joins as one device. Untick it",
+            "This Mac joins as one device, “",
+            "This Mac joined as one device",
+        ] {
+            let line = js
+                .lines()
+                .find(|l| l.contains(marker))
+                .unwrap_or_else(|| panic!("app.js lacks {marker:?}"));
+            for word in ["two devices", "second", "half"] {
+                assert!(!line.contains(word), "{line:?} says {word:?}");
+            }
+        }
     }
 
     /// #3247 item 11 — `install.ps1 -Uninstall` removes the service and leaves

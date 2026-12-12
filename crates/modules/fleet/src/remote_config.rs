@@ -105,16 +105,25 @@ pub enum DeviceSwitch {
     /// the loss of the control socket. The server stages the fleet through
     /// its resume scope instead.
     SessionsSurviveReattach,
+    /// FR-158 P3a — `tunnel_sessions_survive_reattach`, a live tunnel session
+    /// kept through the loss of the control socket. The server stages the
+    /// fleet through the same resume scope.
+    TunnelSessionsSurviveReattach,
 }
 
 impl DeviceSwitch {
-    const ALL: [Self; 2] = [Self::MediaCanary, Self::SessionsSurviveReattach];
+    const ALL: [Self; 3] = [
+        Self::MediaCanary,
+        Self::SessionsSurviveReattach,
+        Self::TunnelSessionsSurviveReattach,
+    ];
 
     /// The switch's key in the device's config.
     pub fn key(self) -> &'static str {
         match self {
             Self::MediaCanary => "rc_media_canary",
             Self::SessionsSurviveReattach => "rc_sessions_survive_reattach",
+            Self::TunnelSessionsSurviveReattach => "tunnel_sessions_survive_reattach",
         }
     }
 
@@ -159,6 +168,11 @@ impl ConfigDenyReason {
                 "rc_sessions_survive_reattach keeps a live remote session through the loss \
                  of the device's control socket, which is the device's decision or a \
                  release's: no server can push it"
+            }
+            Self::DeviceOwnedSwitch(DeviceSwitch::TunnelSessionsSurviveReattach) => {
+                "tunnel_sessions_survive_reattach keeps a device's live tunnel sessions \
+                 through the loss of its control socket, which is the device's decision or \
+                 a release's: no server can push it"
             }
         }
     }
@@ -777,11 +791,12 @@ mod tests {
         }
     }
 
-    /// FR-135 §7.1, FR-138 — a body naming one of the device's own switches is
-    /// refused by the switch's WHOLE name, under the one code
+    /// FR-135 §7.1, FR-138, FR-158 — a body naming one of the device's own
+    /// switches is refused by the switch's WHOLE name, under the one code
     /// `device_owned_switch`, in words that name that switch and no other. A
     /// key that only starts like a switch, or that one only starts like, is
-    /// not it: `ssh` is a prefix of `ssh-consent`, and the two differ.
+    /// not it: `ssh` is a prefix of `ssh-consent`, and the two differ. Nor is
+    /// R3's `tunnel_peers_survive_reattach`, a different switch.
     #[test]
     fn a_device_switch_is_refused_by_its_whole_name() {
         let body = |key: &str| {
@@ -803,6 +818,9 @@ mod tests {
             "x_rc_sessions_survive_reattach",
             "rc_media_canary_x",
             "rc_media",
+            "tunnel_sessions_survive_reattach_v2",
+            "tunnel_sessions_survive",
+            "tunnel_peers_survive_reattach",
         ] {
             assert_eq!(DeviceSwitch::named_in(&body(near)), None, "{near}");
         }
@@ -864,5 +882,50 @@ mod tests {
                 Ok(s) => panic!("{unread:?} must be refused, got {s:?}"),
             }
         }
+    }
+}
+
+/// FR-148 P0 step 4b-7 — `path_probe`, the open-time train's switch, is the
+/// device's own, as `path_model`, `inflight_budget` and `video_deadline` are.
+#[cfg(test)]
+mod path_probe_tests {
+    use super::*;
+
+    /// The body has no field for it, so a push naming it lands in `rest`,
+    /// which the route reads only for a device-owned refusal: it is no
+    /// `external_*` key and no `DeviceSwitch`, so it is dropped unread with
+    /// the body's other unknown keys, as its siblings are. And
+    /// `DesiredConfig`, what the route stores and a device reconciles, cannot
+    /// hold it: read with it and written back, it carries none.
+    #[test]
+    fn desired_config_carries_no_path_probe() {
+        let body: DesiredConfigBody = serde_json::from_value(serde_json::json!({
+            "exec_enabled": true,
+            "path_probe": "open",
+        }))
+        .expect("a body");
+        assert_eq!(body.exec_enabled, Some(true));
+        assert_eq!(
+            body.rest.get("path_probe"),
+            Some(&serde_json::json!("open")),
+            "no field of the body takes it"
+        );
+        assert!(!names_a_device_owned_key(&body.rest));
+        assert_eq!(DeviceSwitch::named_in(&body.rest), None);
+        let stored: DesiredConfig = serde_json::from_value(serde_json::json!({
+            "exec_enabled": true,
+            "path_probe": "open",
+            "revision": 1,
+        }))
+        .expect("a desired config");
+        let json = serde_json::to_value(&stored).expect("serialises");
+        let keys: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(keys.contains(&"exec_enabled"), "{keys:?}");
+        assert!(!keys.contains(&"path_probe"), "{keys:?}");
     }
 }

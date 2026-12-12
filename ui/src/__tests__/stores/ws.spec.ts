@@ -76,6 +76,12 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify(data) })
   }
 
+  // FR-162 P2 — the server's first frame on an accepted socket. The store is
+  // connected from it, not from the open.
+  simulateConnected(connectionId = 'conn-1') {
+    this.simulateMessage({ type: 'connected', user_id: 'u1', connection_id: connectionId })
+  }
+
   simulateClose() {
     this.readyState = MockWebSocket.CLOSED
     this.onclose?.()
@@ -138,10 +144,13 @@ describe('useWsStore', () => {
       expect(store.status).toBe('connecting')
     })
 
-    it('should transition to connected on WebSocket open', () => {
+    // FR-162 P2 — wsPageSeat.spec.ts has the rest of the page's part.
+    it("should transition to connected on the server's connected frame, not on the open", () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      expect(store.status).toBe('connecting')
+      mockWsInstance.simulateConnected()
       expect(store.status).toBe('connected')
     })
 
@@ -149,6 +158,7 @@ describe('useWsStore', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
       expect(store.status).toBe('connected')
 
       mockWsInstance.simulateClose()
@@ -302,13 +312,16 @@ describe('useWsStore', () => {
       expect(spy).toHaveBeenNthCalledWith(2, unpin)
     })
 
-    it('should increment unread for message:create in a non-current room', () => {
+    // #4395 — "a page shows this room" is `showRoom`, which the chat and call
+    // pages claim while mounted; `setCurrent` alone (the last opened room,
+    // kept after its page is left) no longer stops a count.
+    it('should increment unread for message:create in a room no page shows', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
 
       const roomStore = useRoomStore()
-      roomStore.setCurrent({ id: 'current-room' } as never)
+      roomStore.showRoom('current-room')
       const spy = vi.spyOn(roomStore, 'incrementUnread')
 
       mockWsInstance.simulateMessage({
@@ -319,13 +332,13 @@ describe('useWsStore', () => {
       expect(spy).toHaveBeenCalledWith('other-room')
     })
 
-    it('should NOT increment unread for message:create in the current room', () => {
+    it('should NOT increment unread for message:create in the room a page shows', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
 
       const roomStore = useRoomStore()
-      roomStore.setCurrent({ id: 'current-room' } as never)
+      roomStore.showRoom('current-room')
       const spy = vi.spyOn(roomStore, 'incrementUnread')
 
       mockWsInstance.simulateMessage({
@@ -334,6 +347,25 @@ describe('useWsStore', () => {
       })
 
       expect(spy).not.toHaveBeenCalled()
+    })
+
+    it('should increment unread for the last opened room once its page released it', () => {
+      const store = useWsStore()
+      store.connect()
+      mockWsInstance.simulateOpen()
+
+      const roomStore = useRoomStore()
+      roomStore.setCurrent({ id: 'current-room' } as never, 'T')
+      const release = roomStore.showRoom('current-room')
+      release()
+      const spy = vi.spyOn(roomStore, 'incrementUnread')
+
+      mockWsInstance.simulateMessage({
+        type: 'message:create',
+        data: { id: 'm1', room_id: 'current-room', content: 'hi', author_id: 'other' },
+      })
+
+      expect(spy).toHaveBeenCalledWith('current-room')
     })
 
     it('should route room:call_started to roomStore.updateRoomCallStatus', () => {
@@ -575,6 +607,7 @@ describe('useWsStore', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
 
       vi.advanceTimersByTime(30_000)
 
@@ -772,6 +805,7 @@ describe('useWsStore tenant affinity (PR-1)', () => {
     const store = useWsStore()
     store.connect()
     mockWsInstance.simulateOpen()
+    mockWsInstance.simulateConnected()
     const live = mockWsInstance
     store.setTenantAffinity(other)
     expect(mockWsInstance).toBe(live)

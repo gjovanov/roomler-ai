@@ -12,23 +12,25 @@
 //!    so it can pin — there's no CA).
 //! 2. Run an **accept loop** that authenticates the one client
 //!    connection by the server-minted token, then reads each inbound
-//!    flow stream's `flow_id` preamble and hands the stream to whichever
-//!    forward is waiting for it.
+//!    flow stream's `flow_id` preamble on a task of its own (#4501) and
+//!    hands the stream to whichever forward is waiting for it.
 //! 3. Expose [`take_flow`] so [`crate::tunnel::acceptor`] can, after
 //!    dialing the destination + sending `TcpForwardAccept`, grab the
 //!    client-opened QUIC stream for that `flow_id` and drive
-//!    [`tunnel_core::forward::run_flow_quic`].
+//!    [`tunnel_core::forward::run_flow_quic_until`].
 //!
 //! Lifecycle: `ServerMsg::TunnelQuicSetup` → [`setup`] → reply
 //! `ClientMsg::TunnelQuicReady { cert_fingerprint, addrs }` →
 //! `ServerMsg::TcpForwardForward` per flow → acceptor dials + `take_flow`
-//! → `run_flow_quic`. `TunnelTerminate` → [`close`]. Or no terminate at all
+//! → `run_flow_quic_until`. `TunnelTerminate` → [`close`], or [`end`] when it asks
+//! the exit to close the session's connection (`close_connection`): the
+//! connection closes with [`SESSION_END_CODE`], then the flows stop. Or no terminate at all
 //! (#1754): the accept loop serves exactly ONE connection, so when it ends —
 //! the client closed, or quinn idle-timed the connection out 30 s after the
 //! client's 8 s keepalives stopped — the session is over, and the loop
-//! reports that on the org loop's [`super::reap`] channel so the signaling
-//! loop drops the peer, and with it the endpoint's socket and, on the
-//! relayed flavours, the TURN allocation.
+//! reports that on the org loop's [`super::reap`] channel: the signaling
+//! loop's reap arm takes the peer out of its map and ends it
+//! ([`AgentQuicPeer::reap`]), or the R3 reclaim does when the peer is parked.
 //!
 //! **Rendezvous** uses two maps so it's order-independent: a stream may
 //! arrive before OR after the acceptor registers interest (the client
@@ -38,20 +40,174 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bson::oid::ObjectId;
 use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tracing::{debug, info, warn};
-use tunnel_core::transport::quic::{self, QuicPeer, RecvStream, SendStream};
+use tunnel_core::transport::quic::{
+    self, QuicConnection, QuicPeer, QuicSocket, RecvStream, SendStream,
+};
 use tunnel_core::transport::relay::{RelayConn, RelayUdpSocket};
 
 use super::reap::{ReapSender, ReapSignal, TunnelReap};
 
-/// The two stream halves of one QUIC flow.
-pub type FlowStreams = (SendStream, RecvStream);
+/// The application close code [`AgentQuicPeer::end`] closes a session's
+/// connection with. Distinct from the failed auth's `1`.
+pub const SESSION_END_CODE: u32 = 2;
+
+/// The close reason sent with [`SESSION_END_CODE`].
+pub const SESSION_END_REASON: &[u8] = b"session ended";
+
+/// The two stream halves of one QUIC flow, and the [`FlowHold`] its forward
+/// keeps while the flow runs.
+pub type FlowStreams = (SendStream, RecvStream, FlowHold);
+
+/// What a forward keeps while its flow runs, so the session's end
+/// ([`SessionLink::end`]) reaches the flow: the session's stop, which the
+/// flow runs under.
+pub struct FlowHold {
+    _conn: Arc<QuicConnection>,
+    stop: CancellationToken,
+}
+
+impl FlowHold {
+    /// Resolves when the session ends ([`SessionLink::end`]).
+    pub fn stopped(&self) -> WaitForCancellationFuture<'_> {
+        self.stop.cancelled()
+    }
+}
+
+/// How a session's end reaches its connection and its flows: a [`Weak`] to
+/// the connection, and the stop every flow runs under ([`FlowHold`]). Cheap
+/// to clone, and to keep after the session left the signaling loop's map
+/// ([`EndedQuicSessions`]).
+#[derive(Clone, Default)]
+pub struct SessionLink(Arc<LinkInner>);
+
+#[derive(Default)]
+struct LinkInner {
+    conn: std::sync::Mutex<Weak<QuicConnection>>,
+    stop: CancellationToken,
+}
+
+impl SessionLink {
+    /// The authenticated connection, from the accept loop.
+    fn attach(&self, conn: &Arc<QuicConnection>) {
+        *self.0.conn.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(conn);
+    }
+
+    /// What a flow on `conn` keeps while it runs.
+    fn hold(&self, conn: &Arc<QuicConnection>) -> FlowHold {
+        FlowHold {
+            _conn: Arc::clone(conn),
+            stop: self.0.stop.clone(),
+        }
+    }
+
+    /// The session's connection, while it can still be reached.
+    pub fn conn(&self) -> Option<Arc<QuicConnection>> {
+        self.0
+            .conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    /// End the session: close the connection with [`SESSION_END_CODE`], then
+    /// stop every flow. The close goes first: a flow stopped while the
+    /// connection is open drops its send stream, which finishes it, and the
+    /// client could read that clean end before the close. Returns whether a
+    /// connection was there to close. Idempotent.
+    pub fn end(&self) -> bool {
+        let conn = self.conn();
+        if let Some(conn) = &conn {
+            conn.close(SESSION_END_CODE.into(), SESSION_END_REASON);
+        }
+        self.0.stop.cancel();
+        conn.is_some()
+    }
+
+    /// Whether the session was ended ([`Self::end`]).
+    #[cfg(test)]
+    pub(crate) fn ended(&self) -> bool {
+        self.0.stop.is_cancelled()
+    }
+}
+
+/// How long a session a terminate took out of the map without closing its
+/// connection stays reachable through [`EndedQuicSessions`].
+pub const ENDED_SESSION_TTL: Duration = Duration::from_secs(60);
+
+/// The most sessions [`EndedQuicSessions`] keeps; the oldest goes first.
+pub const ENDED_SESSIONS_CAP: usize = 64;
+
+/// The sessions a terminate took out of the map without closing their
+/// connection, each by its [`SessionLink`], for [`ENDED_SESSION_TTL`]: a
+/// terminate that asks to close the connection and arrives after one that did
+/// not still reaches the session through here.
+#[derive(Default)]
+pub struct EndedQuicSessions {
+    by_session: HashMap<ObjectId, (Instant, SessionLink)>,
+}
+
+impl EndedQuicSessions {
+    /// Keep `link` for `session_id`.
+    pub fn record(&mut self, session_id: ObjectId, link: SessionLink) {
+        self.record_at(session_id, link, Instant::now());
+    }
+
+    fn record_at(&mut self, session_id: ObjectId, link: SessionLink, now: Instant) {
+        self.prune(now);
+        self.by_session.insert(session_id, (now, link));
+        while self.by_session.len() > ENDED_SESSIONS_CAP {
+            let Some(oldest) = self
+                .by_session
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(sid, _)| *sid)
+            else {
+                break;
+            };
+            self.by_session.remove(&oldest);
+        }
+    }
+
+    /// End the session recorded for `session_id` ([`SessionLink::end`]).
+    /// Returns whether one was recorded.
+    pub fn end(&mut self, session_id: ObjectId) -> bool {
+        self.end_at(session_id, Instant::now())
+    }
+
+    fn end_at(&mut self, session_id: ObjectId, now: Instant) -> bool {
+        self.prune(now);
+        match self.by_session.remove(&session_id) {
+            Some((_, link)) => {
+                link.end();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.by_session
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < ENDED_SESSION_TTL);
+    }
+
+    /// How many sessions are kept.
+    pub fn len(&self) -> usize {
+        self.by_session.len()
+    }
+
+    /// Whether none is kept.
+    pub fn is_empty(&self) -> bool {
+        self.by_session.is_empty()
+    }
+}
 
 /// Order-independent rendezvous between the accept loop (which produces
 /// streams) and [`take_flow`] (which consumes them).
@@ -84,6 +240,9 @@ pub struct AgentQuicPeer {
     /// the client knows which DERP identity to dial. `None` on the
     /// TURN/direct paths.
     derp_pubkey_hex: Option<String>,
+    /// The session's connection and the stop its flows run under, reached
+    /// without holding either ([`Self::end`], [`Self::link`]).
+    link: SessionLink,
 }
 
 /// Spawn the accept loop shared by [`AgentQuicPeer::setup`],
@@ -98,17 +257,19 @@ pub struct AgentQuicPeer {
 /// the client closed, quinn idle-timed the connection out (30 s, with the
 /// client's 8 s keepalives gone), the client failed auth, or the endpoint
 /// closed under it. An idle but live client never ends it — quinn's
-/// keepalive is below its idle timeout by design. Our own `close()` ABORTS
-/// the task, so it never reports a close the loop already did.
+/// keepalive is below its idle timeout by design, and one stream's failure
+/// never does (#4501). Our own `close()` ABORTS the task, so it never
+/// reports a close the loop already did.
 fn spawn_accept_loop(
     peer: Arc<QuicPeer>,
     session_id: ObjectId,
     quic_auth_token: String,
     rendezvous: Arc<Mutex<Rendezvous>>,
     reap_tx: ReapSender,
+    link: SessionLink,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        serve_one_connection(peer, session_id, quic_auth_token, rendezvous).await;
+        serve_one_connection(peer, session_id, quic_auth_token, rendezvous, link).await;
         // Already on a task of our own, so the send can simply be awaited;
         // it fails only when the org loop itself is gone.
         if reap_tx
@@ -131,6 +292,7 @@ async fn serve_one_connection(
     session_id: ObjectId,
     quic_auth_token: String,
     rendezvous: Arc<Mutex<Rendezvous>>,
+    link: SessionLink,
 ) {
     let conn = match peer.accept().await {
         Some(Ok(c)) => c,
@@ -152,33 +314,84 @@ async fn serve_one_connection(
         return;
     }
     info!(%session_id, "agent quic: client authenticated; serving flow streams");
-    loop {
-        match quic::accept_flow(&conn).await {
-            Ok((flow_id, send, recv)) => {
-                let mut rdv = rendezvous.lock().await;
-                if let Some(tx) = rdv.waiters.remove(&flow_id) {
-                    // A forward is already waiting — hand it over.
-                    if tx.send((send, recv)).is_err() {
-                        debug!(%session_id, flow_id, "agent quic: forward dropped before stream");
-                    }
-                } else {
-                    // Stream beat the forward — stash it.
-                    rdv.ready.insert(flow_id, (send, recv));
-                }
+    let conn = Arc::new(conn);
+    link.attach(&conn);
+    // #4501: each stream's preamble is read on a task of its own, so a stream
+    // that fails or stalls before its `flow_id` costs that stream alone. The
+    // loop awaits only `accept_bi`, whose error is the connection's end, and
+    // the reads still running end with the loop: the set aborts them on drop.
+    let mut preambles = tokio::task::JoinSet::new();
+    let ended = loop {
+        match conn.accept_bi().await {
+            Ok((send, recv)) => {
+                preambles.spawn(hand_over(
+                    session_id,
+                    send,
+                    recv,
+                    link.hold(&conn),
+                    Arc::clone(&rendezvous),
+                ));
+                // Collect the reads that are done, without waiting on any.
+                while preambles.try_join_next().is_some() {}
             }
-            Err(e) => {
-                debug!(%session_id, %e, "agent quic: accept_flow loop ended");
-                break;
-            }
+            Err(e) => break e,
         }
+    };
+    info!(%session_id, error = %ended, "agent quic: the connection ended; the accept loop stops");
+}
+
+/// How long a stream the accept loop took has to deliver its 4-byte
+/// `flow_id` preamble before it is dropped (#4501): the forward's own wait
+/// for its stream ([`super::acceptor::FLOW_RENDEZVOUS_WAIT`]).
+const PREAMBLE_WAIT: Duration = super::acceptor::FLOW_RENDEZVOUS_WAIT;
+
+/// One stream the accept loop took: read its `flow_id` preamble within
+/// [`PREAMBLE_WAIT`], then hand it to the forward waiting for it, or stash it
+/// for the forward still to come. A stream that fails or stalls before its
+/// preamble is dropped with one line that names the session and why, and
+/// the session goes on (#4501).
+async fn hand_over(
+    session_id: ObjectId,
+    send: SendStream,
+    mut recv: RecvStream,
+    hold: FlowHold,
+    rendezvous: Arc<Mutex<Rendezvous>>,
+) {
+    let flow_id = match tokio::time::timeout(PREAMBLE_WAIT, quic::read_flow_id(&mut recv)).await {
+        Ok(Ok(flow_id)) => flow_id,
+        Ok(Err(e)) => {
+            info!(
+                %session_id, stream = %recv.id(), error = %format!("{e:#}"),
+                "agent quic: a stream ended before its flow id; dropped it, the session goes on"
+            );
+            return;
+        }
+        Err(_) => {
+            info!(
+                %session_id, stream = %recv.id(), wait = ?PREAMBLE_WAIT,
+                "agent quic: a stream sent no flow id in time; dropped it, the session goes on"
+            );
+            return;
+        }
+    };
+    let streams = (send, recv, hold);
+    let mut rdv = rendezvous.lock().await;
+    if let Some(tx) = rdv.waiters.remove(&flow_id) {
+        // A forward is already waiting — hand it over.
+        if tx.send(streams).is_err() {
+            debug!(%session_id, flow_id, "agent quic: forward dropped before stream");
+        }
+    } else {
+        // Stream beat the forward — stash it.
+        rdv.ready.insert(flow_id, streams);
     }
 }
 
 impl AgentQuicPeer {
     /// Bind a quinn server endpoint for this session + spawn the accept
     /// loop. `bind` is the local socket to listen on (`0.0.0.0:0` in
-    /// production so all interfaces are reachable; tests use
-    /// `127.0.0.1:0`). The loop accepts ONE client connection,
+    /// production so all interfaces are reachable; tests bind `127.0.0.1:0`
+    /// through [`setup_with`](Self::setup_with)). The loop accepts ONE client connection,
     /// validates `quic_auth_token`, then rendezvouses inbound flow
     /// streams. Ship [`cert_fingerprint`] + [`addrs`] to the client in
     /// `ClientMsg::TunnelQuicReady`. `reap_tx` is the org loop's
@@ -190,17 +403,38 @@ impl AgentQuicPeer {
         bind: SocketAddr,
         reap_tx: ReapSender,
     ) -> Result<Self> {
+        Self::setup_with(
+            session_id,
+            quic_auth_token,
+            bind,
+            reap_tx,
+            QuicSocket::default(),
+        )
+    }
+
+    /// [`setup`](Self::setup) on the socket `socket` names. Production calls
+    /// `setup`, which passes [`QuicSocket::Quinn`]. A test passes
+    /// [`QuicSocket::Loopback`], so nothing it does binds off loopback (#4548).
+    pub fn setup_with(
+        session_id: ObjectId,
+        quic_auth_token: String,
+        bind: SocketAddr,
+        reap_tx: ReapSender,
+        socket: QuicSocket,
+    ) -> Result<Self> {
         let (peer, cert_fingerprint) =
-            QuicPeer::server(bind).context("agent quic: server endpoint")?;
+            QuicPeer::server_with(bind, socket).context("agent quic: server endpoint")?;
         let local_addr = peer.local_addr().context("agent quic: local_addr")?;
         let peer = Arc::new(peer);
         let rendezvous: Arc<Mutex<Rendezvous>> = Arc::new(Mutex::new(Rendezvous::default()));
+        let link = SessionLink::default();
         let accept_task = spawn_accept_loop(
             Arc::clone(&peer),
             session_id,
             quic_auth_token,
             Arc::clone(&rendezvous),
             reap_tx,
+            link.clone(),
         );
 
         Ok(Self {
@@ -212,6 +446,7 @@ impl AgentQuicPeer {
             _peer: peer,
             relay: None,
             derp_pubkey_hex: None,
+            link,
         })
     }
 
@@ -242,12 +477,14 @@ impl AgentQuicPeer {
             .context("agent quic relay: server endpoint over relay")?;
         let peer = Arc::new(peer);
         let rendezvous: Arc<Mutex<Rendezvous>> = Arc::new(Mutex::new(Rendezvous::default()));
+        let link = SessionLink::default();
         let accept_task = spawn_accept_loop(
             Arc::clone(&peer),
             session_id,
             quic_auth_token,
             Arc::clone(&rendezvous),
             reap_tx,
+            link.clone(),
         );
 
         Ok(Self {
@@ -259,6 +496,7 @@ impl AgentQuicPeer {
             _peer: peer,
             relay: Some(relay),
             derp_pubkey_hex: None,
+            link,
         })
     }
 
@@ -286,12 +524,14 @@ impl AgentQuicPeer {
             .context("agent quic derp: server endpoint over derp conn")?;
         let peer = Arc::new(peer);
         let rendezvous: Arc<Mutex<Rendezvous>> = Arc::new(Mutex::new(Rendezvous::default()));
+        let link = SessionLink::default();
         let accept_task = spawn_accept_loop(
             Arc::clone(&peer),
             session_id,
             quic_auth_token,
             Arc::clone(&rendezvous),
             reap_tx,
+            link.clone(),
         );
 
         Ok(Self {
@@ -303,6 +543,7 @@ impl AgentQuicPeer {
             _peer: peer,
             relay: Some(relay),
             derp_pubkey_hex: Some(self_pubkey_hex),
+            link,
         })
     }
 
@@ -375,8 +616,13 @@ impl AgentQuicPeer {
     /// waiter. Times out so a client that never opens the stream doesn't
     /// leak the forward.
     pub async fn take_flow(&self, flow_id: u32, timeout: Duration) -> Result<FlowStreams> {
+        let stop = self.link.0.stop.clone();
         let rx = {
             let mut rdv = self.rendezvous.lock().await;
+            if stop.is_cancelled() {
+                rdv.ready.remove(&flow_id);
+                bail!("agent quic: flow {flow_id}: the session ended");
+            }
             if let Some(streams) = rdv.ready.remove(&flow_id) {
                 return Ok(streams);
             }
@@ -384,7 +630,14 @@ impl AgentQuicPeer {
             rdv.waiters.insert(flow_id, tx);
             rx
         };
-        match tokio::time::timeout(timeout, rx).await {
+        let waited = tokio::select! {
+            waited = tokio::time::timeout(timeout, rx) => waited,
+            () = stop.cancelled() => {
+                self.rendezvous.lock().await.waiters.remove(&flow_id);
+                bail!("agent quic: flow {flow_id}: the session ended")
+            }
+        };
+        match waited {
             Ok(Ok(streams)) => Ok(streams),
             Ok(Err(_)) => {
                 self.rendezvous.lock().await.waiters.remove(&flow_id);
@@ -404,12 +657,49 @@ impl AgentQuicPeer {
         debug!(session_id = %self.session_id, "agent quic peer closed");
     }
 
+    /// End the session: close the connection with [`SESSION_END_CODE`], then
+    /// stop every flow (each aborts both halves, which releases its
+    /// destination socket and its streams), as [`SessionLink::end`] does;
+    /// close the endpoint, and stop the accept loop. The endpoint's socket,
+    /// and on the relayed flavours the TURN allocation, go when the closed
+    /// connection drains and the last `Arc` of this peer drops. Idempotent.
+    pub fn end(&self) {
+        let had_connection = self.link.end();
+        self._peer.close(SESSION_END_CODE, SESSION_END_REASON);
+        self.accept_task.abort();
+        info!(session_id = %self.session_id, had_connection, "agent quic: session ended; connection closed");
+    }
+
+    /// #1754 — the accept loop reported its end. When the connection ended
+    /// too, or was never served, [`end`](Self::end) the session and return
+    /// `true`. When the connection is still up, only [`close`](Self::close)
+    /// and return `false`: the caller keeps [`link`](Self::link) so a later
+    /// terminate can still end it.
+    pub fn reap(&self) -> bool {
+        match self.link.conn() {
+            Some(conn) if conn.close_reason().is_none() => {
+                self.close();
+                false
+            }
+            _ => {
+                self.end();
+                true
+            }
+        }
+    }
+
+    /// The session's [`SessionLink`], to end it after this peer left the
+    /// signaling loop's map.
+    pub fn link(&self) -> SessionLink {
+        self.link.clone()
+    }
+
     /// #1754 — has the one connection this peer serves already ended?
     /// The accept task's end IS that event (see [`spawn_accept_loop`]);
     /// the task reports on the reap channel as its last act, so this
     /// reads true a poll after the report lands. Read by the R3 reclaim —
     /// a whole reconnect later — so a peer whose client went away while
-    /// it was parked across a control-WS reattach is dropped rather than
+    /// it was parked across a control-WS reattach is ended rather than
     /// re-adopted; its report on the reap channel is answered by an
     /// empty map either way.
     pub fn accept_ended(&self) -> bool {
@@ -443,13 +733,20 @@ mod tests {
         let session_id = ObjectId::new();
         let token = "session-token-xyz";
         let (reap_tx, _reap_rx) = reap_channel();
-        let agent =
-            AgentQuicPeer::setup(session_id, token.to_string(), loopback(), reap_tx).unwrap();
+        let agent = AgentQuicPeer::setup_with(
+            session_id,
+            token.to_string(),
+            loopback(),
+            reap_tx,
+            QuicSocket::Loopback,
+        )
+        .unwrap();
         let fingerprint = agent.cert_fingerprint().to_string();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
 
         // Client: pin the agent's cert, connect, authenticate.
-        let client = ClientQuicPeer::client(loopback(), &fingerprint).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback).unwrap();
         let conn = client.connect(addr).await.unwrap();
         quic::client_authenticate(&conn, token).await.unwrap();
 
@@ -462,7 +759,7 @@ mod tests {
             send.finish().unwrap();
         });
 
-        let (_a_send, mut a_recv) = taken.expect("agent must receive flow 5's stream");
+        let (_a_send, mut a_recv, _hold) = taken.expect("agent must receive flow 5's stream");
         // quinn's RecvStream has its own read_to_end(size_limit) → Vec.
         let buf = a_recv.read_to_end(64 * 1024).await.unwrap();
         assert_eq!(
@@ -476,20 +773,27 @@ mod tests {
     /// #1754 — a client that drops its connection and endpoint (a crash,
     /// a `roomler kill` on a CLI too old to send `rc:tunnel.terminate`)
     /// ends the accept loop, and the loop reports the session on the
-    /// reap channel so the signaling loop drops the peer — endpoint socket
-    /// and all. Nothing is reported while the client lives, and
+    /// reap channel, whose arm in the signaling loop takes the peer out of
+    /// its map and ends it. Nothing is reported while the client lives, and
     /// `accept_ended` flips with the report.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_drops_its_connection_is_reaped() {
         let session_id = ObjectId::new();
         let token = "session-token-gone";
         let (reap_tx, mut reap_rx) = reap_channel();
-        let agent =
-            AgentQuicPeer::setup(session_id, token.to_string(), loopback(), reap_tx).unwrap();
+        let agent = AgentQuicPeer::setup_with(
+            session_id,
+            token.to_string(),
+            loopback(),
+            reap_tx,
+            QuicSocket::Loopback,
+        )
+        .unwrap();
         let fingerprint = agent.cert_fingerprint().to_string();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
 
-        let client = ClientQuicPeer::client(loopback(), &fingerprint).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback).unwrap();
         let conn = client.connect(addr).await.unwrap();
         quic::client_authenticate(&conn, token).await.unwrap();
         // One flow, so the connection is unmistakably in service.
@@ -536,6 +840,226 @@ mod tests {
         agent.close();
     }
 
+    /// Bytes both ways on one flow: client to agent, then agent to client.
+    async fn round_trip(
+        client_send: &mut SendStream,
+        agent_recv: &mut RecvStream,
+        agent_send: &mut SendStream,
+        client_recv: &mut RecvStream,
+        tag: &[u8],
+    ) {
+        client_send.write_all(tag).await.unwrap();
+        let mut got = vec![0u8; tag.len()];
+        tokio::time::timeout(Duration::from_secs(5), agent_recv.read_exact(&mut got))
+            .await
+            .expect("client to agent within 5 s")
+            .expect("client to agent read");
+        assert_eq!(got, tag);
+        agent_send.write_all(tag).await.unwrap();
+        let mut back = vec![0u8; tag.len()];
+        tokio::time::timeout(Duration::from_secs(5), client_recv.read_exact(&mut back))
+            .await
+            .expect("agent to client within 5 s")
+            .expect("agent to client read");
+        assert_eq!(back, tag);
+    }
+
+    /// What a stray stream does after the first half of its 4-byte `flow_id`
+    /// preamble.
+    #[derive(Clone, Copy, Debug)]
+    enum Stray {
+        /// Resets the stream.
+        Reset,
+        /// Finishes the stream.
+        Finish,
+        /// Sends nothing more.
+        Stall,
+    }
+
+    impl Stray {
+        fn label(self) -> &'static str {
+            match self {
+                Stray::Reset => "reset",
+                Stray::Finish => "finished",
+                Stray::Stall => "stalled",
+            }
+        }
+    }
+
+    /// Flow 1's four halves, client and agent, and the hold the agent's
+    /// forward keeps.
+    struct InFlight {
+        client_send: SendStream,
+        client_recv: RecvStream,
+        agent_send: SendStream,
+        agent_recv: RecvStream,
+        _hold: FlowHold,
+    }
+
+    impl InFlight {
+        async fn round_trip(&mut self, tag: &[u8]) {
+            round_trip(
+                &mut self.client_send,
+                &mut self.agent_recv,
+                &mut self.agent_send,
+                &mut self.client_recv,
+                tag,
+            )
+            .await;
+        }
+    }
+
+    /// What [`a_stray_costs_only_its_stream`] leaves open, for a cell's own
+    /// checks after it.
+    struct AfterStray {
+        agent: AgentQuicPeer,
+        reap_rx: mpsc::Receiver<TunnelReap>,
+        stray: SendStream,
+        flow1: InFlight,
+        _client: (ClientQuicPeer, QuicConnection, RecvStream),
+    }
+
+    /// #4501: the scenario of every stray-stream cell. A session serves
+    /// flow 1, which moves bytes; then a stray stream sends half of its
+    /// preamble and does `stray`; then flow 3 opens. The stray must cost that
+    /// stream alone: flow 3 is served, nothing is reaped while the client
+    /// lives, and flow 1 still moves bytes both ways.
+    ///
+    /// The stray never carries a whole preamble, so the outcome does not
+    /// depend on which of its frames the agent reads first.
+    async fn a_stray_costs_only_its_stream(stray: Stray) -> AfterStray {
+        let session_id = ObjectId::new();
+        let token = "session-token-stray";
+        let (reap_tx, mut reap_rx) = reap_channel();
+        let agent = AgentQuicPeer::setup_with(
+            session_id,
+            token.to_string(),
+            loopback(),
+            reap_tx,
+            QuicSocket::Loopback,
+        )
+        .unwrap();
+        let fingerprint = agent.cert_fingerprint().to_string();
+        let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback).unwrap();
+        let conn = client.connect(addr).await.unwrap();
+        quic::client_authenticate(&conn, token).await.unwrap();
+
+        // Flow 1 is the in-flight connection: served, and moving bytes.
+        let (taken, opened) = tokio::join!(
+            agent.take_flow(1, Duration::from_secs(10)),
+            quic::open_flow(&conn, 1)
+        );
+        let (agent_send, agent_recv, hold) = taken.expect("agent must receive flow 1's stream");
+        let (client_send, client_recv) = opened.expect("client opens flow 1");
+        let mut flow1 = InFlight {
+            client_send,
+            client_recv,
+            agent_send,
+            agent_recv,
+            _hold: hold,
+        };
+        flow1.round_trip(b"before").await;
+
+        // The stray: half a preamble, then `stray`. A reset is what a flow
+        // whose local app went away before the agent read which flow it is
+        // sends.
+        let (mut stray_send, stray_recv) = conn.open_bi().await.unwrap();
+        stray_send
+            .write_all(&2u32.to_le_bytes()[..2])
+            .await
+            .unwrap();
+        match stray {
+            Stray::Reset => stray_send.reset(0u32.into()).unwrap(),
+            Stray::Finish => stray_send.finish().unwrap(),
+            Stray::Stall => {}
+        }
+
+        // A flow opened after the stray is still served, and nothing is
+        // reaped while the client lives.
+        let (third, opened3) = tokio::join!(
+            agent.take_flow(3, Duration::from_secs(5)),
+            quic::open_flow(&conn, 3)
+        );
+        let _client3 = opened3.expect("client opens flow 3");
+        let reaped = reap_rx.try_recv().ok().map(|r| r.signal);
+        assert!(
+            third.is_ok() && reaped.is_none() && !agent.accept_ended(),
+            "a stream {} before its preamble must cost only that stream: \
+             flow 3 = {:?}, reaped = {reaped:?}, accept loop ended = {}",
+            stray.label(),
+            third.as_ref().map(|_| "served").map_err(|e| e.to_string()),
+            agent.accept_ended()
+        );
+
+        // The in-flight flow still moves bytes both ways.
+        flow1.round_trip(b"after").await;
+        AfterStray {
+            agent,
+            reap_rx,
+            stray: stray_send,
+            flow1,
+            _client: (client, conn, stray_recv),
+        }
+    }
+
+    /// #4501: one stream that ends before its 4-byte `flow_id` preamble
+    /// arrives costs that stream, never the session. A client on an older
+    /// release resets a flow's stream whenever its local TCP read fails
+    /// (`tunnel_core::forward::run_flow_quic`); a local app that aborts its
+    /// connection right after the SOCKS reply does that to a brand-new flow.
+    /// The accept loop read each preamble inline and took that error for the
+    /// connection's end: it reported `QuicConnEnded`, the signalling loop
+    /// reaped the session and told the client, and every in-flight flow on it
+    /// was cut. The field measured whole sessions ending this way under live
+    /// traffic, each a few milliseconds after a flow that moved no byte.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_reset_before_its_preamble_costs_only_that_stream() {
+        let after = a_stray_costs_only_its_stream(Stray::Reset).await;
+        after.agent.close();
+    }
+
+    /// #4501: a stream finished before its whole preamble arrived costs that
+    /// stream alone too. Its preamble read ends early where a reset one's
+    /// fails, and the accept loop took either for the connection's end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_finished_before_its_preamble_costs_only_that_stream() {
+        let after = a_stray_costs_only_its_stream(Stray::Finish).await;
+        after.agent.close();
+    }
+
+    /// #4501: a stream that stops sending partway through its preamble
+    /// delays no stream opened after it, and the agent drops it once the
+    /// preamble wait (10 s) is over, while the session goes on serving.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_stalled_before_its_preamble_costs_only_that_stream() {
+        let mut after = a_stray_costs_only_its_stream(Stray::Stall).await;
+
+        // The agent drops the stalled stream: its send half is stopped.
+        let stopped = tokio::time::timeout(
+            PREAMBLE_WAIT + Duration::from_secs(5),
+            after.stray.stopped(),
+        )
+        .await;
+        assert!(
+            matches!(stopped, Ok(Ok(Some(_)))),
+            "a stream stalled before its preamble is dropped once the preamble wait is over: {stopped:?}"
+        );
+
+        // The drop costs that stream alone.
+        after.flow1.round_trip(b"after the drop").await;
+        assert!(
+            matches!(after.reap_rx.try_recv(), Err(TryRecvError::Empty)),
+            "nothing is reaped while the client lives"
+        );
+        assert!(
+            !after.agent.accept_ended(),
+            "the accept loop still serves the session"
+        );
+        after.agent.close();
+    }
+
     /// A client presenting the WRONG token must NOT get its flow served:
     /// the accept loop closes the connection after auth fails, so
     /// `take_flow` times out (no stream is ever rendezvoused).
@@ -543,15 +1067,18 @@ mod tests {
     async fn agent_quic_rejects_bad_token_so_no_flow() {
         let session_id = ObjectId::new();
         let (reap_tx, _reap_rx) = reap_channel();
-        let agent = AgentQuicPeer::setup(
+        let agent = AgentQuicPeer::setup_with(
             session_id,
             "the-real-token".to_string(),
             loopback(),
             reap_tx,
+            QuicSocket::Loopback,
         )
         .unwrap();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
-        let client = ClientQuicPeer::client(loopback(), agent.cert_fingerprint()).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), agent.cert_fingerprint(), QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(addr).await.unwrap();
         // Wrong token → agent auth fails → connection closed.
         let _ = quic::client_authenticate(&conn, "WRONG-token").await;
@@ -620,12 +1147,82 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             });
 
-        let (_a_send, mut a_recv) = taken.expect("agent must receive flow 9 over the relay");
+        let (_a_send, mut a_recv, _hold) = taken.expect("agent must receive flow 9 over the relay");
         let buf = a_recv.read_to_end(64 * 1024).await.unwrap();
         assert_eq!(
             &buf, b"flow bytes over the relay",
             "flow bytes must survive the relay socket bridge"
         );
         agent.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_end_stops_a_forward_waiting_for_its_stream() {
+        let session_id = ObjectId::new();
+        let (reap_tx, _reap_rx) = reap_channel();
+        let agent = Arc::new(
+            AgentQuicPeer::setup_with(
+                session_id,
+                "tok".to_string(),
+                loopback(),
+                reap_tx,
+                QuicSocket::Loopback,
+            )
+            .unwrap(),
+        );
+        let waiting = Arc::clone(&agent);
+        let forward =
+            tokio::spawn(async move { waiting.take_flow(5, Duration::from_secs(60)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        agent.end();
+
+        let taken = tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("a forward waiting for its stream returns when the session ends")
+            .unwrap();
+        assert!(taken.is_err(), "no stream is handed over after the end");
+        assert!(
+            agent.take_flow(6, Duration::from_secs(60)).await.is_err(),
+            "nor to a forward that asks after it"
+        );
+    }
+
+    #[test]
+    fn an_ended_session_is_kept_for_its_ttl_and_the_oldest_goes_first() {
+        let t0 = Instant::now();
+        let mut ended = EndedQuicSessions::default();
+        let first = ObjectId::new();
+        let link = SessionLink::default();
+        ended.record_at(first, link.clone(), t0);
+        assert!(
+            ended.end_at(first, t0 + ENDED_SESSION_TTL - Duration::from_secs(1)),
+            "a session is reachable inside its TTL"
+        );
+        assert!(
+            !ended.end_at(first, t0),
+            "and ending it takes it out, so a second end finds nothing"
+        );
+
+        ended.record_at(first, link, t0);
+        assert!(
+            !ended.end_at(first, t0 + ENDED_SESSION_TTL),
+            "past its TTL it is gone"
+        );
+
+        let oldest = ObjectId::new();
+        ended.record_at(oldest, SessionLink::default(), t0);
+        for i in 0..ENDED_SESSIONS_CAP {
+            ended.record_at(
+                ObjectId::new(),
+                SessionLink::default(),
+                t0 + Duration::from_millis(1 + i as u64),
+            );
+        }
+        assert_eq!(ended.len(), ENDED_SESSIONS_CAP, "the cap holds");
+        assert!(
+            !ended.end_at(oldest, t0 + Duration::from_secs(1)),
+            "the oldest made room"
+        );
     }
 }

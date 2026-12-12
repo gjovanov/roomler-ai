@@ -298,7 +298,7 @@ fn record_inner_at(
         log_tail: scrubbed_tail,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
-        hostname: detect_hostname(),
+        hostname: crate::machine::hostname().unwrap_or_else(|_| "unknown".to_string()),
         pid,
         suppressed_since_last,
     };
@@ -465,18 +465,21 @@ fn in_machine_tree(dir: &Path) -> bool {
 }
 
 /// FR-145's kill switch (`ROOMLERD_MACHINE_TREE_HELD=0`): off, the records are
-/// written and read by path as before, with one WARN naming the switch.
+/// written and read by path as before, with one WARN naming the variable that
+/// turned it off ([`crate::machine_tree::held_switch_turned_off_by`]).
 #[cfg(windows)]
 fn held_switch_on() -> bool {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let on = crate::machine_tree::Switches::from_env().held;
-    if !on && !WARNED.swap(true, Ordering::Relaxed) {
+    let by = crate::machine_tree::held_switch_turned_off_by();
+    if let Some(by) = &by
+        && !WARNED.swap(true, Ordering::Relaxed)
+    {
         tracing::warn!(
-            "crash_recorder: ROOMLERD_MACHINE_TREE_HELD=0: crash records in the machine folder \
-             are written and read by path, not by handle"
+            "crash_recorder: {by}: crash records in the machine folder are written and read by \
+             path, not by handle"
         );
     }
-    on
+    by.is_none()
 }
 
 /// A pending sidecar: its name and the folder it was read from, so the
@@ -1436,29 +1439,6 @@ fn estimate_json_size(payload: &AgentCrashPayload) -> usize {
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-fn detect_hostname() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "unknown".to_string())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // Read /etc/hostname; on most Linux/macOS this is the same
-        // as `hostname(1)`. Falls back to env-var HOSTNAME if not.
-        // `.ok()` collapses the Result so `.filter` (Option) is
-        // applicable; without it CI's Linux clippy step blows up
-        // with E0599 (Result is not an iterator).
-        std::fs::read_to_string("/etc/hostname")
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "unknown".to_string())
-    }
-}
-
 /// How much of the rolling log's end a crash sidecar reads. Its callers run in a
 /// dying process, and a per-user Windows daemon's stderr reaches this file, up to
 /// 256 MiB a day (`logging::send_stderr_to_the_log`, #3292).
@@ -1991,6 +1971,62 @@ mod tests {
         let _ = record_with_appendix as fn(CrashReason, &str, WriterContext, &str);
     }
 
+    // ─── #3934: the host a record names ─────────────────────────────────────
+
+    /// Set in the child [`a_crash_record_names_its_host_from_the_os`] starts.
+    const CHILD_3934: &str = "ROOMLER_TEST_3934_CHILD";
+
+    /// #3934 — a crash record names its host as the OS names it
+    /// ([`crate::machine::hostname`]). The record is written in a child of
+    /// this test binary with no `HOSTNAME`, as launchd and systemd start the
+    /// daemon: the recorder's own reader tried `/etc/hostname`, which a Mac
+    /// does not have, then `HOSTNAME`, so every record a Mac wrote said
+    /// `unknown`. The macOS job runs this case.
+    #[test]
+    fn a_crash_record_names_its_host_from_the_os() {
+        if std::env::var_os(CHILD_3934).is_some() {
+            let dir = tempdir_for_test();
+            let written = record_inner_at(
+                dir.path(),
+                CrashReason::SupervisorDetected,
+                "worker exit: a test",
+                Some("the worker's last line".into()),
+            )
+            .expect("a record in the test's own folder");
+            let record: AgentCrashPayload =
+                serde_json::from_slice(&fs::read(&written).expect("the record")).expect("JSON");
+            let os = crate::machine::hostname().expect("the OS names this host");
+            println!("3934|{}|{os}|", record.hostname);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash_recorder::tests::a_crash_record_names_its_host_from_the_os",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_3934, "1")
+            .env_remove("HOSTNAME")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "the child failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // libtest prints the test's name on the line the child's row starts.
+        let row: Vec<&str> = stdout
+            .split_once("3934|")
+            .map_or(Vec::new(), |(_, rest)| rest.split('|').take(2).collect());
+        assert_eq!(row.len(), 2, "the child printed: {stdout}");
+        assert_eq!(
+            row[0], row[1],
+            "the record's host (left) is the OS's (right)"
+        );
+    }
+
     // ─── #3018: an appendix after the tail ──────────────────────────────────
 
     /// #3018 — the appendix comes after the tail, and an empty side adds no
@@ -2100,6 +2136,56 @@ mod tests {
     /// which is process-wide. Making a sealed folder and writing into it
     /// takes SYSTEM's or an elevated administrator's token, so a case says so
     /// and stops unelevated, and fails in CI's elevated lane.
+    /// FR-145 — the switch's WARN names the variable that turned it off, as
+    /// [`crate::machine_tree::held_switch_on`]'s does: here the alias
+    /// `ROOMLER_NODE_MACHINE_TREE_HELD=0`, with `ROOMLERD_MACHINE_TREE_HELD`
+    /// unset, in a child process (the WARN is said once a process).
+    #[cfg(windows)]
+    #[test]
+    fn the_switch_warn_names_the_variable_that_turned_it_off() {
+        const CHILD: &str = "ROOMLER_NODE_TEST_SWITCH_WARN";
+        const CHECKED: &str = "switch warn case: checked";
+        if std::env::var_os(CHILD).is_some() {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
+                .with_target(false)
+                .finish();
+            let on = roomler_log_capture::with_default(subscriber, held_switch_on);
+            assert!(!on, "the alias turned the switch off");
+            let text = log.text();
+            let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+            assert!(
+                matches!(
+                    warned[..],
+                    [line] if line.contains("crash_recorder: ROOMLER_NODE_MACHINE_TREE_HELD=0")
+                        && !line.contains("ROOMLERD_")
+                ),
+                "{text}"
+            );
+            println!("{CHECKED}");
+            return;
+        }
+        let module = module_path!();
+        let test = format!(
+            "{}::the_switch_warn_names_the_variable_that_turned_it_off",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("ROOMLER_NODE_MACHINE_TREE_HELD", "0")
+            .env_remove("ROOMLERD_MACHINE_TREE_HELD")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the case: {said}");
+    }
+
     #[cfg(windows)]
     mod in_the_machine_folder {
         use std::path::{Path, PathBuf};

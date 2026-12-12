@@ -285,8 +285,8 @@ gh workflow run release-agent.yml -f version=<v> -f publish_release=false -f sig
 > (warn with the same message it would fail with) so the rehearsal can see it.
 
 Do **not** rehearse with throwaway `agent-v*` tags: a tag push publishes a
-non-prerelease Release that the field fleet's 6-hourly `/releases/latest`
-poll picks up immediately. `installer-smoke.yml` additionally runs the
+non-prerelease Release that the field fleet's next update check picks up (the
+roomler.ai feed, every 4 h by default). `installer-smoke.yml` additionally runs the
 payload-signing step in `local` mode on every master push once the
 `WIN_TEST_PFX_*` secrets exist — free permanent regression coverage.
 
@@ -332,7 +332,7 @@ keeps the version it is already running.
 | Embedded version vs manifest claim | `artifact_version::verify_artifact_version` | *Which release* are they? | every installable: the `.msi`, and since FR-97 P6a the `.deb`, `.pkg` and tarball |
 
 Before any of them, the asset's name is checked: an asset's name must be a plain file name
-(`plain_file_name`, `agents/roomlerd/src/updater.rs:1577`). Any other name is refused before
+(`plain_file_name`, `agents/roomlerd/src/updater.rs:1610`). Any other name is refused before
 anything is downloaded or written. Where the manifest comes from does not change these gates. The
 update check, the tray refresh, the Linux companion's sync and a pinned release all read it from
 the update feed on roomler.ai (#3818), and a pinned release can also come from GitHub's by-tag
@@ -370,7 +370,7 @@ installed. Measured on 0.4.143 before the fix: a feed offering `agent-v0.4.999`
 with the signed 0.4.142 `.deb` passed the `.asc` gate and was staged for
 install (FR-97 §8). Each format now states its own version inside the signed
 bytes, and the updater refuses when it disagrees with the tag
-(`updater.rs:1544`):
+(`updater.rs:1577`):
 
 | Format | Where the artifact states its version | Read by | Anchor |
 |---|---|---|---|

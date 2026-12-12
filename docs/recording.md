@@ -89,10 +89,11 @@ relay-capped session on `hevc_videotoolbox` beside it, and 0.64 % with none: the
 The late ticks fell exactly one every 5.02 s. Every 5 s the paced loop asked `folder::available_space` how much room
 was left. That was a full `sysinfo` disk refresh, which on macOS queries every volume and walks IOKit for each one,
 and the loop's next tick waited for it. **Since FR-85 P7 the check is off the loop.**
-[`recorder.rs:141`](../agents/roomlerd/src/recording/recorder.rs#L141) `watch_free_space` asks it on a blocking
+[`recorder.rs:144`](../agents/roomlerd/src/recording/recorder.rs#L144) `watch_free_space` asks it on a blocking
 thread every `disk_check_every` (5 s) and raises a flag. The loop only reads that flag and stops `disk_low` as
-before. [`folder.rs:300`](../agents/roomlerd/src/recording/folder.rs#L300) refreshes storage only, so the IOKit
-walks are gone too. A check that takes 120 ms, asked every 250 ms, cost a 3-second recording 25 late ticks inside
+before. P7 also had the probe refresh storage only, so the IOKit walks went too, and since #3355
+[`folder.rs:375`](../agents/roomlerd/src/recording/folder.rs#L375) reads no disk list at all: it asks the
+folder's own volume (§5). A check that takes 120 ms, asked every 250 ms, cost a 3-second recording 25 late ticks inside
 the loop, and costs it none now (`tests/recorder.rs`). On release 0.4.201, which carries P7, the same MacBook
 recorded 10:29 beside a relay-capped session with 0 late ticks of 18,871, and 2:33 with no session with 0 of 4,598.
 
@@ -290,6 +291,12 @@ but the recorder skipped would only be a courtesy.
 | Fallback | `%USERPROFILE%\Roomler Recordings` | same rule | same rule |
 | Last resort | the recorder's data dir (`%LOCALAPPDATA%\…\recordings`, never roaming) | `~/Library/Application Support/…/recordings` | `~/.local/share/roomler/recordings` |
 
+On Linux `~`, the XDG videos folder and the data folder are the account's own
+(`appdirs::own_folders`, #3866): a person's come from `HOME`, the XDG variables
+and their `user-dirs.dirs`; a root command's home is `/root`, whatever `HOME` it
+was given, with root's own folders and `user-dirs.dirs` beneath it
+([`folder.rs:215`](../agents/roomlerd/src/recording/folder.rs#L215) `default_choice`).
+
 **The write rule** — which identity writes where, and the fallback:
 
 ```mermaid
@@ -387,6 +394,28 @@ Guards: the recorder refuses to start with under 2 GiB free, stops cleanly
 under 1 GiB, and stops at the maximum length. A display that changes size ends
 the file cleanly (`display_changed`) instead of scaling mid-recording.
 
+**The free space is the folder's own** (#3355). Each reader asks the recorder's
+probe (`RecordOptions::free_space`) about its own folder:
+
+| Reader | Asks about | Below | Then |
+|---|---|---|---|
+| the start gate ([`recorder.rs:417`](../agents/roomlerd/src/recording/recorder.rs#L417)) | the staging folder | 2 GiB | refused `disk_low` |
+| the continue gate, every 5 s from a blocking thread ([`recorder.rs:144`](../agents/roomlerd/src/recording/recorder.rs#L144)) | the staging folder | 1 GiB | stopped `disk_low` |
+| the stop path's remux ([`recorder.rs:858`](../agents/roomlerd/src/recording/recorder.rs#L858)) | the folder the copy goes to | the copy's size | the fragmented file is kept |
+
+The reconciler's remux and the editor's export ask `folder::available_space`
+itself, about the folder the copy goes to. That probe asks the operating system
+about the folder: `statfs` on a Mac, whose `statvfs` counts blocks in 32 bits,
+`statvfs` on other Unix, and `GetDiskFreeSpaceExW` on Windows
+([`free_space.rs:38`](../agents/roomlerd/src/free_space.rs#L38), `:54`, `:70`).
+So a folder on a tmpfs, an NFS or SMB mount or a mapped drive reads that
+volume's room. It used to match the folder against `sysinfo`'s mount list, which
+leaves those mounts out, and such a folder read the room of `/`, or nothing on
+Windows. "Can't tell" is the answer only when the query fails, for example
+because the folder is gone, and it stops nothing. A folder whose file system has
+stopped answering, such as a hard NFS mount whose server is gone, can block the
+query, as it blocks the recording's own writes there.
+
 **Crash recovery.** A recorder that died (a crash, `kill -9`, the Windows
 installer's Restart Manager during an update) leaves its partial in the staging
 dir. Every `roomlerd record` runs `recorder::reconcile_partials` over its own
@@ -408,28 +437,46 @@ error as "nothing recoverable", so it deleted the partial: a finished recording
 lost, every fragment of it (measured 2026-11-02 on Windows, 0.4.197; every
 release had it, on every OS). `mp4::finalize` now removes that temp and creates
 its own with `create_new`: the caller holds the partial's lock, so nothing else
-writes that name, and a link planted there is not written through.
+writes that name, and a link planted there is not written through. Since #3355
+the temp goes at the remux's first step
+([`mp4.rs:1037`](../agents/roomlerd/src/recording/mp4.rs#L1037)), before the
+partial is read, so it goes beside a partial that cannot be read too. A folder
+at that name is not a file: it stays, and the remux fails.
 `reconcile_partials` removes a partial only on `mp4::NothingRecoverable`: no
-`moov`, or no complete fragment. Read on release 0.4.198 (2026-11-03): a
+`moov`, or no complete fragment. A first fragment header (`moof`) that is
+corrupt or zeroed is the second case. One that does not decode ends the read
+([`mp4.rs:926-931`](../agents/roomlerd/src/recording/mp4.rs#L926-L931)), and a
+zeroed one reads as a box to the end of the file, so no fragment is complete
+([`mp4.rs:1039`](../agents/roomlerd/src/recording/mp4.rs#L1039)) and that
+partial is removed. Read on release 0.4.198 (2026-11-03): a
 Windows recorder terminated with its temp written and no final file came back
 whole at the next start, all 14,772 frames, marked `interrupted`.
 
-Every other failure, such as a full disk or a corrupt fragment, follows the stop
+Every other failure, such as a full disk or a fragment that cannot be indexed
+(a media box with no fragment header before it), follows the stop
 path's rule: the fragmented file goes under its final name, marked `interrupted`,
 the whole error chain goes to the log, and the `recovered` event names it. That
 is one attempt per partial. Read on release 0.4.198 with a folder holding the
 temp's name: `Access is denied` in the log, the partial under its final name with
 its 31 fragments, listed, and Windows' Media Player plays it. Listing, deleting and downloading never read a
 recording's contents, so this file takes them like any other. The sidecar's
-duration, frames and bytes come from its fragments. The editor reads progressive
+duration and frames come from its fragments, and its bytes from the file's size
+(`mp4::fragmented_summary`,
+[`mp4.rs:1165`](../agents/roomlerd/src/recording/mp4.rs#L1165)). A kept file
+that cannot be indexed has zero frames and a zero duration in its sidecar: only
+its size is real. The editor reads progressive
 files only and finds no video in it, as in the stop path's fragmented file. A
 partial stays for the next start only if that rename fails too, because the
-folder is gone or another program holds the file.
+folder is gone or another program holds the file. A partial whose final name is
+already taken is not remuxed or renamed at all: it stays in staging, at that
+start and at every later one
+([`recorder.rs:1100`](../agents/roomlerd/src/recording/recorder.rs#L1100)).
 
 A remux that cannot fit is not started. `mp4::finalize` compares the copy's exact
-size with `folder::available_space` first, because running the volume to zero to
-find out would stop whatever else writes there, the next recording included.
-Where the room cannot be told, the remux goes ahead.
+size with the room in the folder the copy goes to first
+([`mp4.rs:1096`](../agents/roomlerd/src/recording/mp4.rs#L1096)), because running
+the volume to zero to find out would stop whatever else writes there, the next
+recording included. Where the room cannot be told, the remux goes ahead.
 
 ⚠️ **A partial is finalized only if its `.partial.lock` can be taken**
 (`recorder::PartialLock`). The recorder takes that OS file lock before it
@@ -442,9 +489,8 @@ unrecoverable**. `a_live_partial_is_left_alone_by_the_reconciler` is red with
 the lock disabled.
 
 A recorder's own WGC capture can end it during the remux. `docs/remote-control.md`
-§5.1 has that fault, which was over a moving screen, and its fix. A recording of a
-few seconds exits before the capture thread leaves its apartment, so it never gets
-that far.
+§5.1 has that fault, which was over a moving screen, and its fix. A short recording
+can exit before its capture thread leaves the apartment.
 
 ## 6. Recording through the daemon — the local verbs (P2a)
 
@@ -757,7 +803,7 @@ flowchart LR
   (`recording/launch.rs:1468`).
 - **An attended recording is never asked.** The watch over a remote recording
   asks who is signed in only while the recording is unattended: `follow`
-  (`recording/remote.rs:2127`), and `grace_watch` for a detached recording
+  (`recording/remote.rs:2142`), and `grace_watch` for a detached recording
   (`recording/remote.rs:430`). A local recording has no watch at all. So a
   person's own recording, or a recording of their screen with the banner up,
   runs on through a hung logind. logind cannot switch sessions while it hangs.
@@ -765,8 +811,8 @@ flowchart LR
   finds their session with the same `loginctl` walk
   (`launch::unix::spawn_session_user`) and their account through NSS
   (`exec::drop_to_std`). So `launch::spawn` runs on a blocking thread, for a
-  start (`recording/manager.rs:704`) and for `record --where`
-  (`recording/manager.rs:1038`). No timeout surrounds it: a recorder spawned
+  start (`recording/manager.rs:705`) and for `record --where`
+  (`recording/manager.rs:1039`). No timeout surrounds it: a recorder spawned
   after its caller had given up would run with nothing holding it. #3855 — the
   account itself is looked up 1.5 s at most, through the one lookup in flight
   for that account that exec and SSH ask too (`docs/roomler-ssh.md`, "The
@@ -1381,9 +1427,10 @@ sequenceDiagram
   restarted.
 - **A re-offer on the same session** (its old peer replaced; the session
   goes on) comes only from a server that forwards a second offer. The hub
-  forwards one per session (`admit_offer`), and a peer the agent builds from
-  a second offer gets the default grant, without RECORD, and no record
-  context, so nothing on it can pick a recording up (#3468, from review).
+  forwards one per session (`admit_offer`). A peer the agent builds from a
+  second offer is built from the session's own setup, the one its request
+  left (#4690), so it carries RECORD and a record context exactly when the
+  session does (#3468, from review).
   The handler is ready for a replacement that carries the recording: it is
   picked up like any other, but the banner is left alone, because "the old
   banner" is this one. Only for such a replacement does the loop say so
@@ -1416,10 +1463,11 @@ sequenceDiagram
   so a start launching there still hears its session's end, or its peer's
   replacement. An end something else asked for first (the controller's Stop,
   the host's Disconnect) stands: the start stops nothing more.
-- ⚠️⚠️ **Today every channel end during the launch is the session's end**
-  (#3468, from review). The loop says `peer_replaced` only when the new peer
-  carries RECORD and a record context (`signaling::reoffer_carries_record`),
-  and a second offer, the only re-offer there is, carries neither. #3451 had
+- ⚠️⚠️ **A channel end during the launch is the session's end, but for a
+  re-offer whose new peer carries the recording** (#3468, from review). The
+  loop says `peer_replaced` only when the new peer carries RECORD and a record
+  context (`signaling::reoffer_carries_record`), both read from the session's
+  setup, which a re-offer is built from (#4690). #3451 had
   it said for any re-offer: a recording launching under the old peer then
   waited in the grace, the host's Disconnect reached only the old, ended
   handler, and the controller's next session picked it up. The early exits of
@@ -1469,10 +1517,10 @@ sequenceDiagram
 
 | Piece | Where | What it guarantees |
 |---|---|---|
-| The record context crosses | `delegate.rs:438` (`SessionParams::record`), `signaling.rs:4222` (sent AFTER the consent mode is resolved), `signaling.rs:3141` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`peer.rs:1102`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before |
-| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:1629` (`effective_record`), `signaling.rs:7057` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
-| An OFF is live | `remote.rs:600` (`subscribe_gates`), `delegate_worker.rs:596-615` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
-| The worker's account of a recording | `delegate.rs:1542` (noted where the grant crosses), `delegate.rs:2204` (`records_session_of`) | `RecordingActivity` is the ONE message outside the delegation whitelist the worker may send, and only about a session handed over with `RECORD` (bounded memory, `delegate.rs:762`). The server bounds it again to a live session of this agent |
+| The record context crosses | `delegate.rs:747` (`SessionParams::record`), `agents/roomlerd/src/signaling.rs:5506` (sent AFTER the consent mode is resolved), `agents/roomlerd/src/signaling.rs:3998` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`agents/roomlerd/src/signaling.rs:6075`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before (`agents/roomlerd/src/peer.rs:1383`) |
+| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:2242` (`effective_record`), `agents/roomlerd/src/signaling.rs:9105` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
+| An OFF is live | `remote.rs:601` (`subscribe_gates`), `delegate_worker.rs:625-644` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
+| The worker's account of a recording | `delegate.rs:1962` (noted where the grant crosses), `delegate.rs:2952` (`records_session_of`) | `RecordingActivity` is the ONE message outside the delegation whitelist the worker may send, and only about a session handed over with `RECORD` (bounded memory, `delegate.rs:805`). The server bounds it again to a live session of this agent |
 
 - **Whose gates:** the worker's, which are the person's own config: the
   worker runs without `--config`, so it reads the user's. The companion's
@@ -1494,7 +1542,7 @@ sequenceDiagram
   for the new console user and stops the old worker's process group, recorder
   included. The partial is finalized as `interrupted` the next time that
   person records (the recorder reconciles its staging folder as it starts,
-  `child.rs:423-431`); a recording never follows a user switch.
+  `child.rs:424-432`); a recording never follows a user switch.
 - **Both audio sources on a supervised Mac.** Computer audio since FR-97 P2a
   (ScreenCaptureKit, in the worker's session: the worker advertises
   `remote-audio` while the owner allows it, as any host does). The microphone
@@ -1636,9 +1684,9 @@ signals that session and never terminates the channel.
 A recording that a person keeps somewhere synced is theirs to sync. That is why
 the default folder stays out of OneDrive (§4).
 
-The conference module's call recordings are a different feature with its own
-storage. `crates/tests/src/recording_tests.rs` tests those, and
-`remote_recording_tests.rs` tests this one.
+The conference module's call recordings are a different thing: rows only, since
+nothing records a call (#4163). `crates/tests/src/recording_tests.rs` tests
+those rows, and `remote_recording_tests.rs` tests this feature.
 
 ### The microphone is the person's
 
@@ -1933,5 +1981,5 @@ the music in the preview.
 | `agents/roomler-desktop` editor unit tests (P5c) | the event prefix is the recorder's; the probe's answer skips log lines and keeps a refusal; an export folded from the engine's events; a run that ends without an answer is `engine_failed` with its exit (red without the fallback) and a refusal the engine said is kept as said; the stderr tail reads everything and keeps the end; an edit list round-trips under roomlerd's name with no temporary file left; it names its own recording and nothing else, and needs one (red without the check); a directory at a recording's name is not one | `ci.yml` "Test the desktop companion (roomler-desktop)" |
 
 ⚠️ `agents/roomlerd/tests/*.rs` runs only when a step **names** it. Every other
-roomlerd test step is `--lib`, which is why `tests/file_dc.rs` has never run in
-CI.
+roomlerd test step is `--lib`, which is why `tests/file_dc.rs` ran in no lane
+until #4598 gave it a step of its own in the recorder job.

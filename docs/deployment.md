@@ -175,17 +175,17 @@ is kept unless all three are on:
 
 | Switch | Where it lives | Default | Who sets it | Off, fast |
 |---|---|---|---|---|
-| **The window**, `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1069`) | 0: off, and the scope is not read | whoever deploys the server | 0, for the whole fleet. It lands only with the roll that restarts the pods, so the scope is faster |
-| **The resume scope**, `GET` / `PUT /api/admin/rc-resume-scope`, entries of kind `all`, `org` or `device` ([api.md](api.md)) | the `rc_resume_scope` collection | empty | a platform admin. Anyone else gets the 404 every `/api/admin/*` route gives | a `PUT` without the entry, or with no entries at all. Every pod tells each device it no longer covers a window of 0 on its live connection, with no roll (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:255`) |
-| **The device's switch**, `rc_sessions_survive_reattach` (`ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`) | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:726`) | on, since FR-138 P4-1. Only `0`, `false`, `no` or `off` turns it off: an empty or unknown value is on. On with no window, a device behaves exactly as off (P4-0), so the resume scope decides which devices keep sessions | nobody, to have it on. Whoever administers the device turns it off, on the device. Remote config cannot set it: a push naming it is refused 403 `device_owned_switch`, by name ([remote-config.md](remote-config.md#6-shape)) | for one device: `roomler config set rc_sessions_survive_reattach off`, then `roomler restart`. Not `roomler config clear`: a cleared key is the default, on. `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH=0` in the service's environment wins over the key. For a class of devices, the scope is faster (the row above) |
+| **The window**, `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1132`) | 0: off, and the scope is not read | whoever deploys the server | 0, for the whole fleet. It lands only with the roll that restarts the pods, so the scope is faster |
+| **The resume scope**, `GET` / `PUT /api/admin/rc-resume-scope`, entries of kind `all`, `org` or `device` ([api.md](api.md)) | the `rc_resume_scope` collection | empty | a platform admin. Anyone else gets the 404 every `/api/admin/*` route gives | a `PUT` without the entry, or with no entries at all. Every pod tells each device it no longer covers a window of 0 on its live connection, with no roll (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:283`) |
+| **The device's switch**, `rc_sessions_survive_reattach` (`ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`) | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:742`) | on, since FR-138 P4-1. Only `0`, `false`, `no` or `off` turns it off: an empty or unknown value is on. On with no window, a device behaves exactly as off (P4-0), so the resume scope decides which devices keep sessions | nobody, to have it on. Whoever administers the device turns it off, on the device. Remote config cannot set it: a push naming it is refused 403 `device_owned_switch`, by name ([remote-config.md](remote-config.md#6-shape)) | for one device: `roomler config set rc_sessions_survive_reattach off`, then `roomler restart`. Not `roomler config clear`: a cleared key is the default, on. `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH=0` in the service's environment wins over the key. For a class of devices, the scope is faster (the row above) |
 
 Production runs the window at 60 s, and its scope has read `all` since 2026-11-13, after FR-138's P4
 widened it class by class (D4). The staged entries stay beside `all`, so a `PUT` that drops `all`
 alone returns the scope to its last stage. From the agent release that carries FR-138 P4-1 every
 device's switch is on unless someone turned it off, so every device on such a release is told the window.
 Whatever the setting says, the server announces at most 120 s (`MAX_WINDOW_SECS`,
-`crates/modules/fleet/src/resume_scope.rs:377`), and the device keeps a peer no longer than that
-either (`WINDOW_CAP`, `agents/roomlerd/src/session_table.rs:70`).
+`crates/modules/fleet/src/resume_scope.rs:493`), and the device keeps a peer no longer than that
+either (`WINDOW_CAP`, `agents/roomlerd/src/session_table.rs:71`).
 
 ⚠️ **The `PUT` replaces the whole list.** Read the list first and send it back with your change: a
 list of one entry leaves exactly one device or org in the scope. An id that names no org or device
@@ -243,6 +243,27 @@ session has really ended.
 the audit of a session that holds them. What a rollback above the floor still costs is in
 [remote-control.md §11.19](remote-control.md#1119-a-session-outlives-its-control-socket-the-roll-old-meets-new-and-the-floor-fr-138).
 
+### A roll and a live tunnel session (FR-158)
+
+A live quic-v1 tunnel session gets a window of its own: the server keeps it across either device's
+control-socket drop and ends what nobody claims by `resume_by`
+([tunnels.md](tunnels.md#a-tunnel-session-outlives-its-control-sockets-for-a-window-fr-158-p2),
+[FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md)). Three switches decide, as for a
+remote session, and nothing is kept unless all three are on:
+
+| Switch | Where it lives | Default | Off, fast |
+|---|---|---|---|
+| **The tunnel window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced, as for FR-138's | 0: off. Nothing is announced or recorded, the sweep does not run, a socket loss ends a session as before, and a device's removal reads nothing | 0, with the roll that restarts the pods |
+| **The resume scope**, FR-138's list (`/api/admin/rc-resume-scope`) | the `rc_resume_scope` collection | empty | a `PUT` without the entry: each device it covered is told a tunnel window of 0 on its live connection, with no roll |
+| **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:670`); no release before FR-158 P3a has it | off. Not pushable ([remote-config.md](remote-config.md#6-shape)) | off on the device, then a restart |
+
+So until both devices of a session say the verb, no tunnel session is kept, whatever the window. The
+window stays 0 in production until FR-158's field flip (P4). From P2b the server resumes a session its
+device claims ([tunnels.md](tunnels.md#the-claim-p2b)). From P3a an exit keeps the sessions it serves
+through its own control socket's loss and claims them in its next hello
+([tunnels.md](tunnels.md#the-exit-keeps-its-sessions-for-the-window-p3a)); the client's half is P3b,
+so until it ships a roll still ends a session at its client.
+
 ## The country database the image carries (#1896)
 
 The platform user analytics records the **country** a browser session came from: the server
@@ -280,7 +301,7 @@ flowchart LR
 | Bake + default | `Dockerfile:155` (`COPY`), `Dockerfile:161` (`ENV`) | The image names its own database; the deployment sets nothing |
 | Load | `crates/core/src/user_analytics.rs:100` | Logs `geoip database loaded` with the database's type and build date, or warns once and degrades. An **empty** value is an explicit off, with no warning |
 | Smoke | `hosted-image.yml:229`, `publish-selfhost-image.yml:264` | When the fetch staged a database: the server must log `geoip database loaded` for `DBIP-Country-Lite`, and a non-root user must be able to read the file. When it staged none: a warning, never a failure |
-| Payload | `crates/api/src/routes/stats.rs:1296` | `geoip_database`: the loaded database's own `database_type`, or `null` |
+| Payload | `crates/api/src/routes/stats.rs:1364` | `geoip_database`: the loaded database's own `database_type`, or `null` |
 | Credit | `ui/src/utils/geoipCredit.ts:35`, `ObservabilityView.vue:369` | "IP Geolocation by DB-IP" linking <https://db-ip.com> under the Countries table, shown only when the server reports a DB-IP database |
 
 **The licence.** DB-IP licenses the Lite database under
@@ -349,7 +370,17 @@ nesting), loaded via the `config` crate. The ones that matter first:
 | `ROOMLER__MEDIASOUP__ANNOUNCED_IP_MAP` | `<node_ip>=<public_ip>,…` — per-pod announced IP resolution for multi-node clusters |
 | `ROOMLER__STRIPE__*` / `ROOMLER__CLAUDE__*` / `ROOMLER__S3__*` / SMTP / OAuth | Integrations |
 | `ROOMLER__STATS__GEOIP_MMDB` | The country database for the user analytics. **The image already sets it** to the DB-IP database it carries; set it only to use your own `.mmdb`, or to empty to turn lookups off. See [the country database](#the-country-database-the-image-carries-1896) |
+| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `false`, the default: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name, so nothing a response says changes. The word is stored either way ([`settings.rs:1152`](../crates/config/src/settings.rs#L1152)). It stays off until FR-157's field cells read green |
 | `ROOMLER__RC__SESSION_RESUME_SECS` | How long a live remote session may outlive its device's control socket, in seconds: 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope are told it. See [a roll and a live remote session](#a-roll-and-a-live-remote-session-fr-138) |
+| `ROOMLER__RC__TUNNEL_RESUME_SECS` | How long a live quic-v1 tunnel session may outlive either device's control socket, in seconds ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) P2): 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope that say `tunnel-resume` are told it. See [a roll and a live tunnel session](#a-roll-and-a-live-tunnel-session-fr-158) |
+| `ROOMLER__WS__SOCKET_BUDGET` | How far a pod's socket budget goes ([FR-162](fr/FR-162-socket-budget-per-identity.md)): `off`, `shadow` (the default) or `act`. At `shadow` a pod counts the sockets each identity holds, shows the counts to a platform admin at `/api/cluster/status` (`local.sockets`) and writes one `stats_sockets` document an hour ([production-mongo-reads.md](production-mongo-reads.md) §11). No socket is refused and none is ended. At `act` a pod also ends a device's oldest socket that has said no hello, when the device holds more of them than `ROOMLER__WS__SOCKET_BUDGET_DEVICE`: it drops the socket and writes nothing to it, so a daemon that still holds one paces its next dial by its reconnect ladder. A socket that has said its hello is never ended. A tunnel client's socket that holds no session and no admitted overlay join is ended the same way, over `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT` or at the end of `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_SECS`, and only where those are set. So is a device's relay socket that has sent no registration frame, over `ROOMLER__WS__SOCKET_BUDGET_RELAY` or at the end of `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS`, and never the registration in place. A person's sockets are counted as seats against `ROOMLER__WS__SOCKET_BUDGET_PERSON`: with a number given, `act` ends the idle seat open longest for one page more, never a seat that carries a call or a remote-control session ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)). No other role's socket is ended ([real-time.md](real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162)). ⚠️ Turn `act` on only after a day of `shadow` records shows `would_end_then_worked` at 0 for devices, and take the number from `shadow` hours (FR-162 AC1 and D1). At `off` nothing is counted and nothing is written. A word that names no level is read as `off`, with one warning at boot (`from_setting`, `crates/core/src/ws/budget.rs:591`). Read at boot |
+| `ROOMLER__WS__SOCKET_BUDGET_DEVICE` | The number a device identity's sockets that have said no hello yet are counted against: 4 by default, and a smaller value is read as 4 (`device_waiting_at_most`, `crates/config/src/settings.rs:1902`). At `shadow` it decides which sockets the record marks as ones `act` would have ended, and at `act` which are ended |
+| `ROOMLER__WS__SOCKET_BUDGET_PERSON` | The ceiling of seats a person's sockets are counted against on a pod ([FR-162](fr/FR-162-socket-budget-per-identity.md) P2): one seat for each page, and one for each socket that names no page. Unset by default, and a value under 8 is read as 8 (`person_seats_at_most`, `crates/config/src/settings.rs:1908`). With a number, at `act` one page more than it is let in and the idle seat open longest ends, never a seat that carries a call or a remote-control session, and at `shadow` the hour's record counts the seats `act` would have ended ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)). ⚠️ Take the number from the seat peaks of a week of records, and give none before ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)). Read at boot |
+| `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT` | The number a tunnel client's sockets that hold no session and no admitted overlay join are counted against on a pod ([FR-162](fr/FR-162-socket-budget-per-identity.md) P3). Unset by default: its sockets are counted against no number. A value under 8 is read as 8 (`tunnel_client_waiting_at_most`, `crates/config/src/settings.rs:1915`), since each forward and SOCKS5 process holds a socket and they all dial again at once after a roll. At `shadow` it decides which sockets the record marks, and at `act` which are ended: the oldest that still waits, dropped with nothing written, so the released client dials again by its growing wait. A socket that holds a session or whose overlay join was admitted is never ended ([real-time.md](real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162)). ⚠️ Take the number from `shadow` hours in which `would_end_then_worked` reads 0. Read at boot |
+| `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_SECS` | How long a tunnel client's socket may wait for its work, its session or an admitted overlay join, in seconds ([FR-162](fr/FR-162-socket-budget-per-identity.md) P3). Unset by default: the wait is 30 s and only counts, at every level. Set, a value under 15 is read as 15 (`tunnel_client_wait_secs`, `crates/config/src/settings.rs:1922`), the time a released client gives its open, and a socket whose wait runs out is ended at `act`, and at `shadow` taken out of its number's count. The record counts what the wait did apart from what the number did, at every level: `waited_out`, the sockets that still waited when it ran out, `waited_out_ended`, the ones it ended, and `waited_out_then_worked`, the ones work reached after. ⚠️ Set it only from `shadow` hours in which `waited_out_then_worked` reads 0 for the role. A socket that carries work is never ended by it. Read at boot |
+| `ROOMLER__WS__SOCKET_BUDGET_RELAY` | The number a device's relay sockets that have sent no registration frame are counted against on a pod ([FR-162](fr/FR-162-socket-budget-per-identity.md) P3). Unset by default: its relay sockets are counted against no number. A value under 4 is read as 4 (`relay_waiting_at_most`, `crates/config/src/settings.rs:1929`), since a daemon dials its relay again 1 s to 10 s after a lost one and one network change can leave a few of its dials at the pod. At `shadow` it decides which sockets the record marks, and at `act` which are ended: the oldest that has sent no frame, dropped with nothing written. The registration in place, and a socket whose registration a newer one replaced, are never ended ([real-time.md](real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162)). ⚠️ Take the number from `shadow` hours in which `would_end_then_worked` reads 0 for the relay. Read at boot |
+| `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS` | How long a device's relay socket may wait for its registration frame, in seconds ([FR-162](fr/FR-162-socket-budget-per-identity.md) P3). Unset by default: the wait is 30 s and only counts, at every level. Set, a value under 15 is read as 15 (`relay_wait_secs`, `crates/config/src/settings.rs:1936`), and a socket whose wait runs out is ended at `act`, and at `shadow` taken out of its number's count. The record counts what the wait did apart from what the number did, at every level: `waited_out`, the sockets that still waited when it ran out, `waited_out_ended`, the ones it ended, and `waited_out_then_worked`, the ones work reached after. ⚠️ Set it only from `shadow` hours in which `waited_out_then_worked` reads 0 for the role. A socket that has registered is never ended by it. Read at boot |
+| `ROOMLER__RC__CONTROL_WS_HANDOVER` | How far the server accepts a device's replacement control socket at a network change ([FR-22](fr/FR-22-time-to-first-frame.md) Part 5): `off`, `shadow` (the default) or `act`. A device that says the `ws-handover` verb is told the level after its hello and does the lower of it and its own `control_ws_handover` key. Where both say `act`, a control socket that stays silent after a network change is replaced by the second one the device opened beside it ([remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5)). `off` is the fleet-wide switch: nothing is told, and from its next connection no device opens a second socket. A word that names no level is read as `off`, with one warning in the log. See [real-time.md](real-time.md#how-an-agent-socket-ended-3517) |
 
 Rate limiting (per-IP governor + per-account brute-force gate) and JWT TTLs are
 also settings — see `crates/config/src/settings.rs` for the full surface.
@@ -428,19 +459,19 @@ sequenceDiagram
 | A dump holds | Why |
 |---|---|
 | per thread: name, run state, kernel `wchan`, and the syscall **with its arguments** from `/proc/self/task/<tid>/syscall` | `write#1 0x1 …` on a thread in `pipe_write` means it is blocked writing stdout |
-| per thread: its stack, symbolized in-process | each thread walks its own stack in a signal handler (`SIGRTMIN+5`, `crates/api/src/stall_watchdog.rs:499`), claimed per request so a late walk can't corrupt the next (`stack_of`, `:576`) |
+| per thread: its stack, symbolized in-process | each thread walks its own stack in a signal handler (`SIGRTMIN+5`, `crates/api/src/stall_watchdog.rs:565`), claimed per request so a late walk can't corrupt the next (`stack_of`, `:642`). The handler is installed **once per process** (`install_handler`, `:516`): a caller that arrives during the install waits for it, and every caller gets its one outcome, a foreign handler on the signal included (#3564) |
 | fd 1 and fd 2: what they are, `unread_bytes`, `pipe_capacity` | `unread == capacity`: the log reader stopped reading |
 | tokio `workers` / `alive_tasks` / `global_queue_depth` | `global_queue_depth` counts tasks woken from OUTSIDE the runtime (timers, I/O, other threads) that no worker has picked up |
 | `VmRSS`, cgroup `memory.current/max/events`, memory/cpu/io **PSI**, `cpu.stat` | rules reclaim thrash and CPU throttling in or out |
 
-A sample is written in **stages**, each synced before the next (`sample_process`, `:794`): the
+A sample is written in **stages**, each synced before the next (`sample_process`, `:860`): the
 header, then every thread's `/proc` line, then stacks one thread at a time. A sample cut short by
 the kill still keeps every earlier stage. Threads in `D`/`T`/`Z` cannot run a handler, so they are
 not asked; their `/proc` line is the evidence. A sample's stack walks share a 5 s budget. At most
 one stall is dumped per 10 min, and the watchdog retires when its runtime shuts down.
 
 ⚠️ **The dump never goes through stdout or `tracing`.** The dump is written to a file (`DumpOut`,
-`stall_watchdog.rs:237`). A copy goes to stderr from a throwaway thread (`:280`), so a blocked
+`stall_watchdog.rs:229`). A copy goes to stderr from a throwaway thread (`:282`), so a blocked
 pipe blocks only that thread.
 
 ### A log pipe that stops draining must not stop the server (#1731)
@@ -450,6 +481,8 @@ enqueues its line (up to 16,384 lines queued) and returns. One `log-writer` thre
 the container's log pipe stops draining, that thread waits alone, the queue fills, and further
 lines are **dropped and counted**. Once a minute, and once the pipe drains again, the log says so:
 `log output was not draining: lines were dropped so the server kept serving (#1731) … total=N`.
+The lines carry ANSI colour codes only when stdout is a terminal and `NO_COLOR` is unset or empty
+(`crates/api/src/logging.rs:58`, #4402), so a pod's log is plain text.
 
 Before this, the fmt layer wrote stdout **synchronously under the process-wide stdout lock**. The
 server runs as many tokio workers as its CPU limit, **two** in production, so a stopped pipe froze
@@ -534,6 +567,15 @@ The multi-pod design is settled and documented in
     The regional PoPs leave it unset and serve every network. Set but empty or
     malformed, the relay refuses to start
     ([`scripts/relay-pop/README.md`](../scripts/relay-pop/README.md)).
+  - `DERP_FLOORS_FILE` (FR-155 P1e) is where a relay keeps the generation floors
+    the API pushes it, written on every change and read at the start, so a
+    restart holds them before the API's first push. The PoP compose file sets
+    it to a file on the host's `/opt/relay-pop/state`. Unset, the floors are
+    kept in memory only, which the start logs. Every PoP rolls before the API's
+    pods ([the roll](../scripts/relay-pop/README.md#generation-floors-fr-155-p1e)).
+  - Its log lines are coloured only when stdout is a terminal (#3938), so what a
+    PoP's container or a unit's journal stores is plain text
+    ([installation.md](installation.md#console-lines-colour-only-on-a-terminal-3938)).
 
 ## Cluster hosts: the media DNAT and the host's own mesh node
 
@@ -588,7 +630,7 @@ the server proxies the downloads and gets a cache-bust ping
 any family that page lacks** (`crates/modules/fleet/src/releases.rs`, #2468).
 Before that recovery, a family that ships less often than ~100 of the others
 fell off the page, and every route serving it 404'd. `tunnel-v0.3.0-rc.266`
-(2026-07-28) is still the newest tunnel release. From about 09-07 every
+(2026-07-28) was then the newest tunnel release. From about 09-07 every
 tunnel-client install (the wizard's tunnel role, `install.ps1 -Role
 tunnel-client`, `install.sh --role tunnel`) and `roomler self-update` failed
 with `404 no release matching version=latest`, for six weeks, unnoticed. The
@@ -596,13 +638,18 @@ tell is `GET /api/tunnel/latest-release` answering `[]`. The refresh report's
 `newest` read those two families by list position, not version, until the
 same fix.
 
-All assets carry `.sha256`, GPG `.asc`, and SLSA provenance (⚠️ except the
-last tunnel release: rc.266, cut 07-28, has only `.sha256`); releases are
+Every `agent-v*`, `tunnel-v*` and `setup-v*` release cut since #599, merged
+2026-08-23, carries a `.sha256` and a GPG `.asc` for each artifact. Its SLSA
+provenance is a GitHub attestation, not a release asset: check it with
+`gh attestation verify <file> --repo gjovanov/roomler-ai`. ⚠️ Those cut
+before #599 have only `.sha256`, and the tunnel lane cut nothing between
+`tunnel-v0.3.0-rc.266` of 2026-07-28 and `tunnel-v0.4.149` of 2026-10-21, so
+until 10-21 its newest release had no `.asc` and no provenance. Releases are
 published non-prerelease so `/releases/latest` stays resolvable for the fleet's
 auto-updaters. `/api/setup/{windows,linux,macos}` serve the newest `setup-v*`,
 so the wizard a new install downloads is only as current as the last lockstep
-roll — verify one by its tag, `git ls-remote origin 'refs/tags/setup-v<V>^{}'`
-(the agent-v<V> commit), and `gh release view setup-v<V> --json assets`. The
+roll — verify one by its tag, `git ls-remote origin 'refs/tags/setup-v<V>'`
+(the agent-v<V> commit; the tag is lightweight, so a `^{}` pattern lists nothing), and `gh release view setup-v<V> --json assets`. The
 recipe, the re-run after a failure, and why the release no longer records a
 `targetCommitish` (#2013) are in the `ship-it` skill §6.
 

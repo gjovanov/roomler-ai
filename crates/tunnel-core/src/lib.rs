@@ -65,6 +65,13 @@ pub mod frozen;
 /// compiling this crate's data plane — webrtc, quinn, turn and rustls are
 /// non-optional here, 285 crates in the default graph.
 pub use roomler_localapi as localapi;
+/// FR-163 P2 — the tunnel flows this process carries, each with its own end,
+/// so the server can end one flow while its session goes on.
+pub mod live_flows;
+/// FR-156 P1 — proven liveness: when an SSH connection's client or a tunnel
+/// flow was last heard, on a clock that counts the host's sleep, and the
+/// lists the update gate counts from.
+pub mod liveness;
 pub mod mux;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
@@ -78,6 +85,10 @@ pub mod overlay_footprint;
 /// the agent, so the CLI's `self-update` shares it (FR-97 P6b).
 pub mod pgp_verify;
 pub mod policy;
+/// #4639 — a tunnel session's refusal that cannot heal, read by its typed code:
+/// the one classifier `roomler forward` / `roomler socks5` and `roomlerd`'s
+/// flow supervisor share.
+pub mod refusal;
 pub mod signaling;
 /// The tunnel-session driver's signaling seam — the cloneable sink + single-
 /// consumer source `run_tunnel_session` rides instead of owning a WebSocket.

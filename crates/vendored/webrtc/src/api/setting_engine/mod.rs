@@ -4,7 +4,7 @@ mod setting_engine_test;
 use std::sync::Arc;
 
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
-use ice::agent::agent_config::{CarrierRank, InterfaceFilterFn, IpFilterFn};
+use ice::agent::agent_config::{CarrierRank, InterfaceFilterFn, IpFilterFn, ServerSocketBind};
 use ice::mdns::MulticastDnsMode;
 use ice::network_type::NetworkType;
 use ice::udp_network::UDPNetwork;
@@ -48,6 +48,10 @@ pub struct Candidates {
     /// Roomler patch (FR-148 P4): the ICE agent's carrier rank. `None`, the
     /// default, changes nothing.
     pub carrier_rank: Arc<Option<CarrierRank>>,
+    /// Roomler patch (#4549): where the ICE agent binds the sockets of its
+    /// server-reflexive and relay gathers. `Unspecified`, the default, binds
+    /// as upstream does.
+    pub server_socket_bind: ServerSocketBind,
 }
 
 #[derive(Default, Clone)]
@@ -217,6 +221,16 @@ impl SettingEngine {
     /// the IP filter is.
     pub fn set_ice_carrier_rank(&mut self, rank: CarrierRank) {
         self.candidates.carrier_rank = Arc::new(Some(rank));
+    }
+
+    /// Roomler patch (#4549): sets where the ICE agent binds the sockets of
+    /// its server-reflexive and relay gathers
+    /// (`ice::agent::agent_config::ServerSocketBind`), carried to the agent
+    /// the way the IP filter is. Unset, it binds them on `0.0.0.0` or `[::]`,
+    /// as upstream does. A test whose STUN or TURN server is on loopback sets
+    /// `Loopback`; nothing else does.
+    pub fn set_ice_server_socket_bind(&mut self, bind: ServerSocketBind) {
+        self.candidates.server_socket_bind = bind;
     }
 
     /// set_nat_1to1_ips sets a list of external IP addresses of 1:1 (D)NAT

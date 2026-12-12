@@ -217,7 +217,7 @@ TEARDOWN_OK=1
 teardown() {
   [ "$TORN" = 0 ] || return 0
   TORN=1
-  docker rm -f "$CNAME" >/dev/null 2>&1 || true
+  docker rm -fv "$CNAME" >/dev/null 2>&1 || true # -v: the image's two volumes go with it
   if [ -n "$PF" ]; then
     kill "$PF" 2>/dev/null || true
     wait "$PF" 2>/dev/null || true
@@ -231,7 +231,7 @@ teardown() {
   say "teardown: port-forward stopped and port $PORT free=$pf_gone, container $CNAME gone=$ctr_gone, credential files gone=$files_gone"
   if [ "$pf_gone$ctr_gone$files_gone" != yesyesyes ]; then
     TEARDOWN_OK=0
-    say "⚠️ teardown incomplete: stop what is left by hand (kill ${PF:-?}; docker rm -f $CNAME; rm -rf $D)"
+    say "⚠️ teardown incomplete: stop what is left by hand (kill ${PF:-?}; docker rm -fv $CNAME; rm -rf $D)"
   fi
 }
 trap 'teardown; [ "$TEARDOWN_OK" = 1 ] || exit 5' EXIT

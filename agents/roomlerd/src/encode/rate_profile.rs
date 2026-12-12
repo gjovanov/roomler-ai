@@ -70,6 +70,12 @@ pub struct FlipTracker {
 }
 
 impl FlipTracker {
+    /// FR-148 P3-3 (R7) — a flip seen and not yet confirmed or dropped: the
+    /// session probe task waits it out.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn new(initial_constrained: bool) -> Self {
         Self {
             stable: initial_constrained,
@@ -1022,6 +1028,21 @@ impl IdleRefine {
     /// Whether the pump should currently run WITHOUT the resolution cap.
     pub fn refined(&self) -> bool {
         self.refined
+    }
+
+    /// FR-135 R4b — when either leg last noted a significant frame.
+    pub fn last_real(&self) -> Option<Instant> {
+        self.last_real
+    }
+
+    /// Test hook: whether the window holds its notes oldest first, which
+    /// [`Self::prune`] reads it as.
+    #[cfg(test)]
+    pub(crate) fn window_in_order(&self) -> bool {
+        self.window
+            .iter()
+            .zip(self.window.iter().skip(1))
+            .all(|(a, b)| a <= b)
     }
 
     fn prune(&mut self, now: Instant) {

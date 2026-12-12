@@ -91,10 +91,10 @@ pub trait TenantLifecycle: Send + Sync {
 pub trait FleetLifecycle: Send + Sync {
     /// The agent is being removed (admin delete, self-unenroll, the ephemeral
     /// reaper). Release what you hold for it. Runs BEFORE the row is deleted
-    /// or tombstoned and BEFORE the socket is kicked — the order the overlay
-    /// release has always needed (the kick's teardown must find an
-    /// already-tombstoned node rather than race the release CAS). Return the
-    /// lease you freed, if any.
+    /// or tombstoned and BEFORE the socket is kicked, while the device is
+    /// still addressable: a holder's last frame to it is queued before the
+    /// kick. A failing holder stops the removal before the row goes. Return
+    /// the lease you freed, if any.
     async fn agent_removed(
         &self,
         tenant_id: ObjectId,
@@ -104,6 +104,27 @@ pub trait FleetLifecycle: Send + Sync {
     ) -> anyhow::Result<Option<ReleasedLease>> {
         let _ = (tenant_id, agent_id, machine_id, reason);
         Ok(None)
+    }
+
+    /// The agent's row is gone: tombstoned, or hard-deleted for a temporary
+    /// device (#4674). Runs AFTER the row and BEFORE the kick. Release once
+    /// more what you hold for the agent: `network` releases the machine's live
+    /// overlay node that belongs to the agent, through the one release, as
+    /// [`Self::agent_removed`] does. Normally there is none, and nothing
+    /// happens. With an overlay join's check of its owner after its write,
+    /// this makes a removal and a join agree in any order.
+    ///
+    /// The row is gone whatever a holder answers, so an error here stops
+    /// neither the removal nor the other holders: fleet logs it.
+    async fn agent_row_removed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        machine_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (tenant_id, agent_id, machine_id, reason);
+        Ok(())
     }
 
     /// A REMOVED agent's machine is enrolling again, and its row is about to
@@ -174,6 +195,42 @@ pub trait FleetLifecycle: Send + Sync {
         let _ = (tenant_id, target, viewers);
         None
     }
+
+    /// FR-155 P1d — the agent's token rotated to `generation`, and the
+    /// rotation committed on this pod. Fleet calls it once, on that pod,
+    /// after it ended the agent's control sockets below `generation` on
+    /// every pod, and before it answers the new token. `network` takes the
+    /// overlay node offline, ends the agent's DERP registrations below
+    /// `generation` on this pod, and orders the device to rotate its overlay
+    /// key (FR-40, trigger `credential_rotation`). An error is logged,
+    /// counted and audited by fleet, and the new token is answered all the
+    /// same: it is the device's only working credential now.
+    async fn agent_credentials_rotated(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> anyhow::Result<()> {
+        let _ = (tenant_id, agent_id, generation);
+        Ok(())
+    }
+
+    /// FR-155 P1d — a rotation of the agent's token to `generation`
+    /// committed on another pod: end what you admitted for the agent below
+    /// `generation` on this pod, and admit nothing below it while the floor
+    /// you keep for it lasts. Fleet calls it on every pod that applies the
+    /// control event `end_below_generation`, beside the hub's own end; sync,
+    /// as that handler is. `network` ends the agent's DERP registrations.
+    /// Returns how many connections ended.
+    fn end_below_generation(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> usize {
+        let _ = (tenant_id, agent_id, generation);
+        0
+    }
 }
 
 /// Hooks the owner of a membership invokes when someone stops being a member.
@@ -182,7 +239,9 @@ pub trait FleetLifecycle: Send + Sync {
 /// admin, or left), `chat` owns room membership (`POST …/room/{room_id}/leave`)
 /// and the room itself (`DELETE …/room/{room_id}`, which ends every membership
 /// of the room at once). A module that admitted something on a membership
-/// withdraws it here: `network` the person's tunnel clients in the org, `fleet`
+/// withdraws it here: `remote` the remote-control sessions the person controls
+/// on the org's devices (FR-163), `network` the person's tunnel clients in the
+/// org, `fleet`
 /// the enrollment keys they minted there, `conference` the call seats they hold
 /// (`media:join` admitted them as a member) and the call of a deleted room,
 /// `chat` their room memberships.
@@ -231,11 +290,13 @@ pub trait MembershipLifecycle: Send + Sync {
         Ok(())
     }
 
-    /// Who holds which role in the org `tenant_id` changed, or a role of it
-    /// was deleted: called AFTER the write, by every writer of a member's
-    /// roles (assign, unassign, delete, a member added with roles, an invite
-    /// redeemed). A holder that compiled role-scoped rules ahead of their use
-    /// recompiles them.
+    /// Who holds which role in the org `tenant_id` changed, a role of it was
+    /// deleted, or what a role or a device admits changed: called AFTER the
+    /// write, by every writer of a member's roles (assign, unassign, delete, a
+    /// member added with roles, an invite redeemed), of a role's permissions,
+    /// and of a device's allow-list or owner (FR-163). A holder that compiled
+    /// role-scoped rules ahead of their use recompiles them, and one that
+    /// admitted someone on them decides again.
     ///
     /// ⚠️ It must return at once and cannot fail the write that already
     /// happened: an implementation schedules its work (and coalesces a
@@ -429,6 +490,29 @@ impl HookRegistry {
         Ok(released)
     }
 
+    /// Run every `agent_row_removed` hook in order, once the agent's row is
+    /// gone (#4674). The row is gone whatever a holder answers, so one that
+    /// answers an error does not stop the others: every holder runs, and the
+    /// answer names each that failed, with its error, in order.
+    pub async fn agent_row_removed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        machine_id: &str,
+        reason: &str,
+    ) -> Vec<(&'static str, anyhow::Error)> {
+        let mut failed = Vec::new();
+        for (module, hook) in self.fleet_lifecycles() {
+            if let Err(e) = hook
+                .agent_row_removed(tenant_id, agent_id, machine_id, reason)
+                .await
+            {
+                failed.push((module, e));
+            }
+        }
+        failed
+    }
+
     /// Run every `agent_revived` hook in order, before a removed agent's row
     /// comes back for a new enrollment. A failing holder stops the cascade and
     /// the enrollment: reviving the row beside a grant a holder could not drop
@@ -496,6 +580,42 @@ impl HookRegistry {
             }
         }
         None
+    }
+
+    /// FR-155 P1d — run every `agent_credentials_rotated` hook in order, once
+    /// a rotation committed. The rotation is made whatever a module answers,
+    /// so one that answers an error does not stop the others: every one
+    /// runs, and the answer names each that failed, with its error, in order.
+    pub async fn agent_credentials_rotated(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> Vec<(&'static str, anyhow::Error)> {
+        let mut failed = Vec::new();
+        for (module, hook) in self.fleet_lifecycles() {
+            if let Err(e) = hook
+                .agent_credentials_rotated(tenant_id, agent_id, generation)
+                .await
+            {
+                failed.push((module, e));
+            }
+        }
+        failed
+    }
+
+    /// FR-155 P1d — run every `end_below_generation` hook in order: how many
+    /// connections they ended.
+    pub fn end_below_generation(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> usize {
+        self.fleet_lifecycles()
+            .iter()
+            .map(|(_, hook)| hook.end_below_generation(tenant_id, agent_id, generation))
+            .sum()
     }
 
     /// Run every `tenant_archived` hook in order and sum what they did. A
@@ -582,6 +702,70 @@ mod tests {
         ) -> anyhow::Result<()> {
             anyhow::bail!("policy store unreachable")
         }
+
+        async fn agent_row_removed(
+            &self,
+            _tenant_id: ObjectId,
+            _agent_id: ObjectId,
+            _machine_id: &str,
+            _reason: &str,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("node store unreachable")
+        }
+    }
+
+    /// Records which holders were told an agent's row is gone, in order.
+    struct AfterTheRow(&'static str, Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[async_trait]
+    impl FleetLifecycle for AfterTheRow {
+        async fn agent_row_removed(
+            &self,
+            _tenant_id: ObjectId,
+            _agent_id: ObjectId,
+            _machine_id: &str,
+            _reason: &str,
+        ) -> anyhow::Result<()> {
+            self.1.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    /// #4674 — after the row, every holder is told in hook order, and one that
+    /// fails stops none of the others: the row is already gone. The answer
+    /// names the holder that failed.
+    #[tokio::test]
+    async fn after_the_row_every_holder_runs_and_a_failing_one_stops_none() {
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = HookRegistry::default();
+        reg.register(
+            "fleet",
+            Hooks {
+                fleet: Some(Arc::new(AfterTheRow("fleet", told.clone()))),
+                ..Default::default()
+            },
+        );
+        reg.register(
+            "network",
+            Hooks {
+                fleet: Some(Arc::new(AfterTheRow("network", told.clone()))),
+                ..Default::default()
+            },
+        );
+        reg.register(
+            "remote",
+            Hooks {
+                fleet: Some(Arc::new(Fails)),
+                ..Default::default()
+            },
+        );
+        let failed = reg
+            .agent_row_removed(ObjectId::new(), ObjectId::new(), "m", "test")
+            .await;
+        assert_eq!(*told.lock().unwrap(), vec!["network", "fleet"]);
+        assert_eq!(failed.len(), 1, "one holder failed: {failed:?}");
+        assert_eq!(failed[0].0, "remote");
+        assert!(failed[0].1.to_string().contains("node store unreachable"));
     }
 
     /// Records which holders were asked to forget a revived agent, in order.
@@ -699,6 +883,11 @@ mod tests {
             .await
             .unwrap();
         assert!(out.is_none());
+        assert!(
+            reg.agent_row_removed(ObjectId::new(), ObjectId::new(), "m", "test")
+                .await
+                .is_empty()
+        );
         reg.agent_revived(ObjectId::new(), ObjectId::new(), "m")
             .await
             .unwrap();

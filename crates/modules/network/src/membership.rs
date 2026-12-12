@@ -33,7 +33,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    extract::{State, rejection::JsonRejection},
+};
 use bson::{Bson, Document, doc, oid::ObjectId};
 use roomler_ai_services::dao::base::DaoError;
 use roomler_core::{ApiError, MembershipLifecycle, extractors::auth::AuthUser};
@@ -78,15 +81,12 @@ impl MembershipLifecycle for MembershipHooks {
     /// Who holds which role in the org changed: re-fan its overlay so the
     /// nodes stop (or start) matching role-scoped rules now, not at their next
     /// reconnect. Scheduled, never inline, and never two at once for one org
-    /// ([`RefanQueue`]).
+    /// ([`RefanQueue`]). FR-163 P2 — and every SSH grant on the org's devices,
+    /// and every live flow of a forward through them, is decided again
+    /// ([`crate::access::ssh_roles_changed`]).
     async fn org_roles_changed(&self, tenant_id: ObjectId) {
-        let state = self.state.clone();
-        self.roles_refan.request(tenant_id, move |tenant| {
-            let state = state.clone();
-            async move {
-                crate::routes::overlay_policy::refan_for_role_change(&state, tenant).await;
-            }
-        });
+        self.refan(tenant_id);
+        crate::access::ssh_roles_changed(&self.state, tenant_id);
     }
 
     async fn org_member_removed(
@@ -102,8 +102,30 @@ impl MembershipLifecycle for MembershipHooks {
                 "tunnel clients ended with the org membership"
             );
         }
+        // FR-163 — the person's roles and membership went with the row, so
+        // the org's overlay rules are compiled again, as at a role change.
+        self.refan(tenant_id);
+        // FR-163 P2 — and the person's SSH grants on the org's devices end,
+        // and each live flow of their forwards that the forward gate does not
+        // admit is sent its end at its exit, and at its origin when the origin
+        // is a device; a device that advertises `tunnel-flow-end` ends it
+        // ([`crate::access::ssh_member_removed`]).
+        crate::access::ssh_member_removed(&self.state, tenant_id, user_id);
         // Never `Err`: see the module doc.
         Ok(())
+    }
+}
+
+impl MembershipHooks {
+    /// The org's overlay re-fan, queued ([`RefanQueue`]).
+    fn refan(&self, tenant_id: ObjectId) {
+        let state = self.state.clone();
+        self.roles_refan.request(tenant_id, move |tenant| {
+            let state = state.clone();
+            async move {
+                crate::routes::overlay_policy::refan_for_role_change(&state, tenant).await;
+            }
+        });
     }
 }
 
@@ -423,13 +445,19 @@ pub struct PruneClient {
 /// A pair counts as ended only when nothing of theirs is left live after the
 /// cascade, because this module's hook answers `Ok` when it could not finish.
 ///
+/// The operator check comes before the body is read (#4218), so the route
+/// stays unseen (one 404) to everyone else whatever the body is. An operator
+/// is answered a body that does not parse as the `Json` extractor answered
+/// it (`ApiError::JsonBody`).
+///
 /// [`HookRegistry::org_member_removed`]: roomler_core::HookRegistry::org_member_removed
 pub async fn prune(
     State(state): State<NetworkState>,
     auth: AuthUser,
-    Json(body): Json<PruneRequest>,
+    body: Result<Json<PruneRequest>, JsonRejection>,
 ) -> Result<Json<PruneResponse>, ApiError> {
     roomler_core::guards::require_platform_admin(&state, &auth)?;
+    let Json(body) = body?;
     let limit = body
         .limit
         .unwrap_or(DEFAULT_PRUNE_LIMIT)

@@ -31,7 +31,7 @@ use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
 /// Enroll a device with a fresh single-use token. Returns its id and agent
 /// token.
-async fn enroll(
+pub(crate) async fn enroll(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     machine_id: &str,
@@ -81,7 +81,7 @@ async fn remove(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant, age
     assert_eq!(resp.status(), 200, "remove the device");
 }
 
-async fn renew(app: &TestApp, token: &str) -> reqwest::Response {
+pub(crate) async fn renew(app: &TestApp, token: &str) -> reqwest::Response {
     app.auth_post("/api/agent/self/renew", token)
         .send()
         .await
@@ -89,7 +89,7 @@ async fn renew(app: &TestApp, token: &str) -> reqwest::Response {
 }
 
 /// An `AuthAgent` route: the device's own view of its org.
-async fn self_devices(app: &TestApp, token: &str) -> u16 {
+pub(crate) async fn self_devices(app: &TestApp, token: &str) -> u16 {
     app.auth_get("/api/agent/self/devices", token)
         .send()
         .await
@@ -100,7 +100,7 @@ async fn self_devices(app: &TestApp, token: &str) -> u16 {
 
 /// The status an upgrade to `path` answers with this token: 101 when the
 /// socket is accepted, the HTTP status when it is refused.
-async fn upgrade_status(app: &TestApp, path: &str, token: &str) -> u16 {
+pub(crate) async fn upgrade_status(app: &TestApp, path: &str, token: &str) -> u16 {
     let url = format!(
         "ws://{}{path}?token={}&role=agent",
         app.addr,
@@ -119,7 +119,7 @@ async fn upgrade_status(app: &TestApp, path: &str, token: &str) -> u16 {
 /// A token signed with the test server's own secret: what an old build, or
 /// the calendar, would have produced. `exp_offset` is relative to now;
 /// `generation` None leaves the claim out entirely (a pre-FR-103 token).
-fn forge_agent_token(
+pub(crate) fn forge_agent_token(
     app: &TestApp,
     agent_id: &str,
     tenant_id: &str,
@@ -590,6 +590,122 @@ async fn a_tunnel_client_renews_and_a_removal_ends_its_tokens() {
     assert_eq!(renew_client(new).await.status(), 200);
 }
 
+/// #4574 — a tunnel client's HTTP routes, the renewal and the agent roster,
+/// ask the tunnel-client admission rule (`tunnel_admission::refusal`) with the
+/// generation of the token they are given. One client per refusal the rule
+/// gives, each named by its refusal and its row changed so that the rule gives
+/// it (the generation's row stays live): both routes answer 401 with the
+/// rule's reason. A client whose row the rule admits renews and reads the
+/// roster.
+#[tokio::test]
+async fn a_tunnel_clients_routes_refuse_what_the_admission_rule_refuses() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use crate::tunnel_tests::{enroll_tunnel_client_with_token, tunnel_client_row};
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    /// A route's status and its JSON body (`null` when there is none).
+    async fn answer(req: reqwest::RequestBuilder) -> (u16, Value) {
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-routes-rule").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+    let routes = |token: &str| {
+        [
+            (
+                "the renewal",
+                app.auth_post("/api/tunnel-client/renew", token),
+            ),
+            (
+                "the agent roster",
+                app.auth_get("/api/tunnel-client/agents", token),
+            ),
+        ]
+    };
+
+    // A client whose row the rule admits.
+    let (_, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-routes-rule-admits", "Admitted").await;
+    for (route, req) in routes(&token) {
+        let (status, body) = answer(req).await;
+        assert_eq!(status, 200, "the rule admits the row: {route}: {body}");
+    }
+
+    // One client per refusal the rule gives, named by it.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut wrong = Vec::new();
+    for want in [
+        Refusal::Deleted,
+        Refusal::Quarantined,
+        Refusal::Unenrolled,
+        generation,
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-routes-rule-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // Enrollment mints the token at the row's generation.
+        let token_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at a later generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, token_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+        for (route, req) in routes(&token) {
+            let (status, body) = answer(req).await;
+            if (status, body["message"].as_str()) != (401, Some(want.reason())) {
+                wrong.push(format!(
+                    "{name}: {route} answers {status} {body}, not 401 with the rule's reason {:?}",
+                    want.reason()
+                ));
+            }
+        }
+    }
+    assert_no_problems("a route the admission rule refuses", &wrong);
+}
+
 // ---------------------------------------------------------------------------
 // FR-103 P2 — the DEVICE's half: the real `roomlerd` renewal code against
 // this server.
@@ -658,6 +774,7 @@ async fn a_device_renews_before_its_token_expires() {
         tenant_id: cfg.tenant_id.clone(),
         agent_id: cfg.agent_id.clone(),
         token: roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+        save_waits: token_renewal::SaveWaits::default(),
     };
     let now = chrono::Utc::now().timestamp();
 
@@ -828,6 +945,7 @@ async fn a_secondary_org_renews_against_its_own_server() {
         tenant_id: org_b.tenant_id.clone(),
         agent_id: org_b.agent_id.clone(),
         token: roomlerd::token_slot::TokenSlot::new(org_b.agent_token.clone()),
+        save_waits: token_renewal::SaveWaits::default(),
     };
     // A token minted in the same second as the enrollment's is byte-identical.
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -883,6 +1001,7 @@ async fn an_old_server_answering_404_changes_nothing() {
         tenant_id: cfg.tenant_id.clone(),
         agent_id: cfg.agent_id.clone(),
         token: roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+        save_waits: token_renewal::SaveWaits::default(),
     };
     let due_now = Settings {
         horizon: Some(Duration::from_secs(400 * 86_400)),

@@ -63,7 +63,7 @@ sequenceDiagram
 - ⚠️ **Both frames are gated at both ends.** An older agent cannot parse them. The agent advertises
   `mouse-rel` in `AgentCaps.input` only where its injector carries relative motion
   ([`mod.rs:254`](../agents/roomlerd/src/input/mod.rs#L254) `advertises_mouse_rel`, appended at every
-  announcement, [`signaling.rs:7229`](../agents/roomlerd/src/signaling.rs#L7229)). The viewer offers the
+  announcement, [`signaling.rs:9315`](../agents/roomlerd/src/signaling.rs#L9315)). The viewer offers the
   control only to an agent that says so, matched by equality
   ([`relativeMouse.ts:17`](../ui/src/composables/relativeMouse.ts#L17) `agentSupportsRelativeMouse`).
 
@@ -71,12 +71,12 @@ sequenceDiagram
 
 | Host | Relative motion | A press where the pointer is |
 |---|---|---|
-| Windows, user worker | `SendInput` with `MOUSEEVENTF_MOVE` and no `ABSOLUTE` ([`enigo_backend.rs:240`](../agents/roomlerd/src/input/enigo_backend.rs#L240)) | [`enigo_backend.rs:247`](../agents/roomlerd/src/input/enigo_backend.rs#L247) |
+| Windows, user worker | `SendInput` with `MOUSEEVENTF_MOVE` and no `ABSOLUTE` ([`enigo_backend.rs:244`](../agents/roomlerd/src/input/enigo_backend.rs#L244)) | [`enigo_backend.rs:251`](../agents/roomlerd/src/input/enigo_backend.rs#L251) |
 | Windows, SystemContext | the same `dispatch`, on its desktop-bound thread | the same |
 | Linux, system install (uinput) | ✅ **P2b**: a second, relative-only pointer beside the absolute tablet (`REL_X`/`REL_Y` plus buttons), made on the first `mouse_rel` ([`uinput_backend.rs:470`](../agents/roomlerd/src/input/uinput_backend.rs#L470) `open_rel_device`; the frame at [`uinput_backend.rs:564`](../agents/roomlerd/src/input/uinput_backend.rs#L564)). libinput adds it as a pointer on GNOME and KDE and hands relative-pointer clients its unaccelerated deltas, the counts sent | ✅ [`uinput_backend.rs:555`](../agents/roomlerd/src/input/uinput_backend.rs#L555) |
 | Linux, per-user Wayland (the RemoteDesktop session) | ✅ **P2c**: the session's own relative call, which names no stream ([`portal/input.rs:163`](../agents/roomlerd/src/capture/portal/input.rs#L163)): the portal's `NotifyPointerMotion` ([`portal/input.rs:470`](../agents/roomlerd/src/capture/portal/input.rs#L470)), or `NotifyPointerMotionRelative` on mutter's own session, where FR-93 routes GNOME's input ([`portal/input.rs:499`](../agents/roomlerd/src/capture/portal/input.rs#L499)). Both move the pointer by exactly the counts sent | ✅ [`portal/input.rs:155`](../agents/roomlerd/src/capture/portal/input.rs#L155) |
-| Linux X11 (enigo, XTest) | ✅ **P2a**: XTest relative motion (`XTestFakeRelativeMotionEvent`, enigo's `Coordinate::Rel`, [`enigo_backend.rs:240`](../agents/roomlerd/src/input/enigo_backend.rs#L240)), which an XI2 raw reader sees 1:1 | ✅ the same `dispatch` |
-| macOS (the per-user agent) | ✅ **P2d**: enigo's `Coordinate::Rel` posts a `MouseMoved` CGEvent (a `…Dragged` one with a button held) at the cursor plus the delta, with the event's delta fields set to the counts sent ([`enigo_backend.rs:240`](../agents/roomlerd/src/input/enigo_backend.rs#L240)). The session's event stream carries each event with exactly that delta, and an app reads it as `NSEvent`'s `deltaX`/`deltaY`, also with the cursor decoupled from the mouse the way a game decouples it | ✅ the same `dispatch` |
+| Linux X11 (enigo, XTest) | ✅ **P2a**: XTest relative motion (`XTestFakeRelativeMotionEvent`, enigo's `Coordinate::Rel`, [`enigo_backend.rs:244`](../agents/roomlerd/src/input/enigo_backend.rs#L244)), which an XI2 raw reader sees 1:1 | ✅ the same `dispatch` |
+| macOS (the per-user agent) | ✅ **P2d**: enigo's `Coordinate::Rel` posts a `MouseMoved` CGEvent (a `…Dragged` one with a button held) at the cursor plus the delta, with the event's delta fields set to the counts sent ([`enigo_backend.rs:244`](../agents/roomlerd/src/input/enigo_backend.rs#L244)). The session's event stream carries each event with exactly that delta, and an app reads it as `NSEvent`'s `deltaX`/`deltaY`, also with the cursor decoupled from the mouse the way a game decouples it | ✅ the same `dispatch` |
 
 ⚠️ **On Windows, enigo has to be told to send a relative move as relative.** enigo 0.6's default
 (`windows_subject_to_mouse_speed_and_acceleration_level = false`) turns `Coordinate::Rel` into an
@@ -84,7 +84,7 @@ ABSOLUTE move to cursor + delta, so that pointer acceleration does not apply. Ra
 absolute event and no motion, and a game sees nothing. Agent 0.4.140 shipped that way: ten `mouse_rel`
 frames reached the host as 0 relative counts and 10 absolute events (the spec's §8 row 5). Every enigo
 the agent builds now starts from one helper with the flag set
-([`enigo_backend.rs:159`](../agents/roomlerd/src/input/enigo_backend.rs#L159) `enigo_settings`), and a
+([`enigo_backend.rs:163`](../agents/roomlerd/src/input/enigo_backend.rs#L163) `enigo_settings`), and a
 test locks it.
 The visible cursor then follows pointer speed and acceleration, as a real mouse does; the raw deltas are
 the counts sent.
@@ -142,18 +142,18 @@ each absolute move as a large jump. In relative mode the same probe read the del
 ## The viewer
 
 - **The control** is a toolbar button, shown only for an agent that advertises `mouse-rel`
-  ([`RemoteControl.vue:3752`](../ui/src/views/remote/RemoteControl.vue#L3752) `relativeMouseOffered`).
+  ([`RemoteControl.vue:3779`](../ui/src/views/remote/RemoteControl.vue#L3779) `relativeMouseOffered`).
   Pointer Lock needs a user gesture, and the click is one.
 - **Entering** asks for raw, unaccelerated deltas (`unadjustedMovement`). A browser that rejects the option
-  gets plain Pointer Lock ([`useRemoteControl.ts:7356`](../ui/src/composables/useRemoteControl.ts#L7356)
+  gets plain Pointer Lock ([`useRemoteControl.ts:7661`](../ui/src/composables/useRemoteControl.ts#L7661)
   `enterRelativeMouse`).
 - **While locked**, every pointer move is a delta into the accumulator
-  ([`useRemoteControl.ts:12112`](../ui/src/composables/useRemoteControl.ts#L12112)), and a hint at the
+  ([`useRemoteControl.ts:12593`](../ui/src/composables/useRemoteControl.ts#L12593)), and a hint at the
   bottom of the picture says how to get the pointer back.
 - **Leaving** is Esc, the browser's own rule. Under Keyboard Lock in fullscreen, Esc reaches the host, so
   the browser wants it held, and the hint says so. Leaving sends the motion still gathered and lets go of
   any held button where the pointer is, before moves turn absolute again
-  ([`useRemoteControl.ts:13035`](../ui/src/composables/useRemoteControl.ts#L13035)). An absolute button-up
+  ([`useRemoteControl.ts:13516`](../ui/src/composables/useRemoteControl.ts#L13516)). An absolute button-up
   there would throw the host's cursor to an old position.
 - A blur or a hidden tab releases held buttons with `mouse_release` in relative mode, never with a
   position.
@@ -177,15 +177,15 @@ stateDiagram-v2
 ```
 
 - **The click that switches is the gesture, not input**
-  ([`useRemoteControl.ts:12174`](../ui/src/composables/useRemoteControl.ts#L12174)). Forwarded as an
+  ([`useRemoteControl.ts:12655`](../ui/src/composables/useRemoteControl.ts#L12655)). Forwarded as an
   absolute press, it would first jump the captured pointer to where the click happened. Its button-up is
   swallowed too.
 - **The cursor coming back** is the next `cursor:pos` after a `cursor:hide`, not `cursor:shape`, which
-  arrives only when the shape changes ([`useRemoteControl.ts:7377`](../ui/src/composables/useRemoteControl.ts#L7377)
+  arrives only when the shape changes ([`useRemoteControl.ts:7682`](../ui/src/composables/useRemoteControl.ts#L7682)
   `onHostCursorShown`). It ends a lock the auto-switch took. A lock the person took from the toolbar stays
   theirs until Esc.
 - **Esc while the cursor stays hidden** leaves relative mode and holds it off until the cursor shows again
-  ([`useRemoteControl.ts:13049`](../ui/src/composables/useRemoteControl.ts#L13049)). Otherwise a host that
+  ([`useRemoteControl.ts:13530`](../ui/src/composables/useRemoteControl.ts#L13530)). Otherwise a host that
   keeps its cursor hidden, fullscreen video for one, would trap the person on every click.
 - ⚠️ **Never while the host is locked.** The lock screen hides the cursor too
   ([`relativeMouse.ts:108`](../ui/src/composables/relativeMouse.ts#L108) `shouldAutoEnterRelative`
@@ -193,7 +193,7 @@ stateDiagram-v2
   and then hidden on a locked Windows host, the click stayed a click; unlocked through the viewer in the
   same session, the same click entered relative mode.
 - ⚠️ **Only after this host has reported its pointer** on the channel, a `cursor:pos` or `cursor:shape`
-  ([`useRemoteControl.ts:7311`](../ui/src/composables/useRemoteControl.ts#L7311) `hostCursorTracked`). A
+  ([`useRemoteControl.ts:7616`](../ui/src/composables/useRemoteControl.ts#L7616) `hostCursorTracked`). A
   tracker that sees no pointer (a Linux host without DRM capture, macOS) sends one `cursor:hide` when the
   channel opens and nothing after it. Those Linux hosts advertise `mouse-rel` since P2, so without this rule
   their first click would take the pointer. The price is small: a Windows session that starts with the

@@ -21,7 +21,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 
-type Ws =
+pub(crate) type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -29,18 +29,18 @@ const WAIT: Duration = Duration::from_secs(5);
 /// asserts that none does.
 const QUIET: Duration = Duration::from_millis(1500);
 
-fn key(seed: u8) -> String {
+pub(crate) fn key(seed: u8) -> String {
     BASE64.encode([seed; 32])
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     s.replace('+', "%2B")
         .replace('/', "%2F")
         .replace('=', "%3D")
 }
 
 /// An agent socket whose hello advertises `rpc`.
-async fn connect(app: &TestApp, token: &str, rpc: &[&str]) -> Ws {
+pub(crate) async fn connect(app: &TestApp, token: &str, rpc: &[&str]) -> Ws {
     let url = format!("ws://{}/ws?token={}&role=agent", app.addr, urlencode(token));
     let (mut ws, _) = connect_async(&url).await.expect("agent ws connect");
     ws.send(Message::Text(
@@ -84,7 +84,7 @@ async fn join(ws: &mut Ws, seed: u8, refusal_aware: bool) {
 }
 
 /// The next frame of type `want`, or `None` once `wait` passes.
-async fn recv_t(ws: &mut Ws, want: &str, wait: Duration) -> Option<Value> {
+pub(crate) async fn recv_t(ws: &mut Ws, want: &str, wait: Duration) -> Option<Value> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -151,7 +151,7 @@ async fn still_served(ws: &mut Ws) -> bool {
 }
 
 /// Join and require the netmap: the join was admitted.
-async fn join_admitted(ws: &mut Ws, seed: u8) {
+pub(crate) async fn join_admitted(ws: &mut Ws, seed: u8) {
     join(ws, seed, true).await;
     assert!(
         recv_t(ws, "rc:overlay.netmap", WAIT).await.is_some(),
@@ -159,7 +159,7 @@ async fn join_admitted(ws: &mut Ws, seed: u8) {
     );
 }
 
-async fn set_mode(app: &TestApp, t: &SeededTenant, mode: &str) {
+pub(crate) async fn set_mode(app: &TestApp, t: &SeededTenant, mode: &str) {
     let resp = app
         .auth_put(
             &format!("/api/tenant/{}/overlay-retired-keys", t.tenant_id),
@@ -173,7 +173,7 @@ async fn set_mode(app: &TestApp, t: &SeededTenant, mode: &str) {
 }
 
 /// The device's live overlay node row.
-async fn node_row(app: &TestApp, t: &SeededTenant, machine: &str) -> Document {
+pub(crate) async fn node_row(app: &TestApp, t: &SeededTenant, machine: &str) -> Document {
     app.db
         .collection::<Document>("overlay_nodes")
         .find_one(doc! {
@@ -278,6 +278,82 @@ async fn the_switch_is_off_by_default_and_its_write_is_strict() {
         .await
         .unwrap();
     assert_eq!(got["mode"], "enforce", "{got}");
+}
+
+/// #4218 — the switch's write decides `MANAGE_AGENTS` before it reads its
+/// body at all: a member without the bit gets the one 403 `forbidden` for a
+/// body that does not even parse, the answer a body the route reads gets, and
+/// someone outside the org the one `not_a_member`. While the write took
+/// `Json<T>` as an extractor, axum answered such a body before the handler
+/// ran, with a 400, 415 or 422 decided by the body alone.
+#[tokio::test]
+async fn the_bit_is_decided_before_a_body_that_does_not_parse() {
+    use crate::tunnel_policy_permission_tests::{
+        Gate, GatedWrite, assert_no_problems, gate_problems,
+    };
+
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("fr40p2a-unparsed").await;
+    let other = app.seed_tenant("fr40p2a-unparsed-b").await;
+    let write = GatedWrite {
+        method: "PUT",
+        path: format!("/api/tenant/{}/overlay-retired-keys", t.tenant_id),
+        reads: json!({ "mode": "off" }),
+        refused_field: r#"{"mode": 7}"#,
+    };
+
+    let mut wrong = gate_problems(
+        &app,
+        "a member without the bit",
+        &t.member.access_token,
+        Gate::Bit("MANAGE_AGENTS"),
+        &write,
+    )
+    .await;
+    wrong.extend(
+        gate_problems(
+            &app,
+            "another org's owner",
+            &other.admin.access_token,
+            Gate::NotAMember,
+            &write,
+        )
+        .await,
+    );
+    assert_no_problems("answered before the bit", &wrong);
+}
+
+/// #4218's control. A holder of the bit is answered a body that does not
+/// parse exactly as axum's `Json` extractor answers it, the status and the
+/// plain-text words, and the switch stays as it was.
+#[tokio::test]
+async fn a_holder_is_answered_a_body_that_does_not_parse_as_the_json_extractor_answers_it() {
+    use crate::tunnel_policy_permission_tests::{assert_no_problems, holder_problems};
+    use roomler_ai_mod_network::routes::overlay_key::SetRetiredKeyModeBody;
+
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("fr40p2a-unparsed-holder").await;
+    let path = format!("/api/tenant/{}/overlay-retired-keys", t.tenant_id);
+
+    let wrong = holder_problems::<SetRetiredKeyModeBody>(
+        &app,
+        &t.admin.access_token,
+        "PUT",
+        &path,
+        r#"{"mode": 7}"#,
+    )
+    .await;
+    assert_no_problems("a holder of the bit", &wrong);
+
+    let got: Value = app
+        .auth_get(&path, &t.admin.access_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["mode"], "off", "{got}");
 }
 
 /// The ledger records in every mode, from day one: a join under a new key

@@ -15,10 +15,15 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ws::sub_probe::ProbeCounters;
+
 /// rc `SessionRequest` misses answered with `agent_on_other_pod` (C-2).
 pub static RC_REHOME_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Tunnel opens rejected with `agent_on_other_pod` (C-3).
 pub static TUNNEL_REHOME_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Tunnel opens answered `agent_offline` (#4821): neither this pod's hub nor
+/// another pod's presence record held the exit.
+pub static TUNNEL_EXIT_OFFLINE_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Idle-agent nudges EXECUTED (WS cycled so both ends re-hash) (C-2).
 pub static AGENT_NUDGE_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Bus RPCs that hit their deadline (owner presumed dead) (C-1).
@@ -75,6 +80,21 @@ pub static RC_SLOT_CLAIM_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// FR-115 P3b — session requests refused because every slot of the payer
 /// (an org, or an account in no org) was held.
 pub static RC_SLOT_FULL_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// FR-155 P1d — token rotations after whose commit a module's
+/// `agent_credentials_rotated` hook answered an error. The new token was
+/// answered, and the decision's audit row says `hook_failed`.
+pub static CREDENTIAL_ROTATION_HOOK_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// FR-155 P1e — answers asked again that were given at their bound
+/// (`REPLAY_WAIT_SECS` in the fleet module's `rotation_work`), before the
+/// work of their commit marked its end.
+pub static CREDENTIAL_ROTATION_REPLAY_UNSETTLED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// #3952 — each Redis subscriber's probe of its own connection
+/// (`crate::ws::sub_probe`): probes sent, heard, missed and unknown, and the
+/// deaf verdicts, each one a new subscription. On a Redis that answers,
+/// `heard` keeps up with `sent` and `missed` and `deaf` stay 0.
+pub static SUB_PROBE_FANOUT: ProbeCounters = ProbeCounters::new();
+pub static SUB_PROBE_BUS: ProbeCounters = ProbeCounters::new();
+pub static SUB_PROBE_TURN: ProbeCounters = ProbeCounters::new();
 
 pub fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);

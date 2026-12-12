@@ -51,6 +51,7 @@
 //! | **the lifeline**: the daemon keeps its end of the worker's stdin open for the worker's life ([`LIFELINE_LINE`]), and the worker stops when it closes | a worker of this release, whatever ended its daemon |
 //! | **the reap**: a daemon with no worker of its own stops every process running exactly `<exe> run --supervised` as a person ([`stale_workers`]), at start and after a worker exits 0 at once | workers from older releases, and any lifeline that leaked |
 
+use roomler_ai_remote_control::models::GuiWorkerBrief;
 use std::time::Duration;
 
 /// How often the supervisor re-reads the world (console user, worker health).
@@ -159,6 +160,105 @@ pub fn decide(i: Inputs) -> Action {
     }
 }
 
+/// FR-157 P1 — the daemon's switches the screen-worker word reads. Fixed for
+/// its life: set once at its start
+/// ([`DelegateHost::set_word_config`](crate::delegate::DelegateHost::set_word_config)),
+/// from what the supervisor's `run` is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WordConfig {
+    /// The daemon runs as root: only root supervises a worker.
+    pub is_root: bool,
+    /// `macos_supervise_gui_worker`.
+    pub supervise: bool,
+    /// `macos_one_row`.
+    pub one_row: bool,
+}
+
+/// FR-157 P1 — what the screen-worker word is built from: facts the daemon
+/// already holds, as plain data, so the word is tested on every platform as
+/// [`decide`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WordInputs {
+    pub config: WordConfig,
+    /// A worker holds the delegation channel.
+    pub attached: bool,
+    /// The supervisor's last decision, noted at the transition it logs once;
+    /// `None` until its first.
+    pub last: Option<Action>,
+}
+
+/// FR-157 P1 — the screen worker as this daemon says it, on its row
+/// (`AgentCaps.gui_worker`) and in its `Status` (D5), from this one function
+/// so the two never disagree. A claim by the host: nothing decides on it.
+///
+/// `attached` wins over the supervisor's decision: it is the truth about who
+/// would serve a session now. The map from [`Action`] is one `match` with no
+/// catch-all arm, so a new `Action` cannot compile without a word.
+pub fn gui_worker_word(i: WordInputs) -> GuiWorkerBrief {
+    let word = |state: &str, reason: Option<&str>| GuiWorkerBrief {
+        state: state.to_string(),
+        reason: reason.map(str::to_string),
+        one_row: i.config.one_row,
+    };
+    let not_attached = |reason: &str| word(GuiWorkerBrief::NOT_ATTACHED, Some(reason));
+    // No worker is supervised here. A root daemon on one row then serves no
+    // screen at all, the case `run` warns of; any other daemon serves its own.
+    let off = || {
+        if i.config.is_root && i.config.one_row {
+            not_attached(GuiWorkerBrief::SUPERVISOR_OFF)
+        } else {
+            word(GuiWorkerBrief::UNSUPERVISED, None)
+        }
+    };
+    if !(i.config.is_root && i.config.supervise) {
+        return off();
+    }
+    if i.attached {
+        return word(GuiWorkerBrief::ATTACHED, None);
+    }
+    match i.last {
+        // The supervisor is on and has not decided yet: its first tick spawns,
+        // stands down or waits, and each of those is noted at once.
+        None => not_attached(GuiWorkerBrief::STARTING),
+        Some(Action::Disabled) => off(),
+        Some(Action::NoGuiSession) => not_attached(GuiWorkerBrief::NO_CONSOLE_USER),
+        Some(Action::LaunchdOwns) | Some(Action::HandBack(_)) => {
+            not_attached(GuiWorkerBrief::LAUNCHD_OWNS)
+        }
+        Some(Action::Spawn(_)) | Some(Action::Replace(_)) | Some(Action::Healthy) => {
+            not_attached(GuiWorkerBrief::STARTING)
+        }
+        Some(Action::GaveUp) => not_attached(GuiWorkerBrief::GAVE_UP),
+    }
+}
+
+/// FR-157 P1 (D1) — whether this process says the screen-worker word at all.
+/// A Mac's daemon does, on every loop. The worker it supervises
+/// (`run --supervised`, which [`crate::supervision`] records as
+/// [`Supervision::MacosSupervisor`](crate::supervision::Supervision::MacosSupervisor))
+/// is the screen side itself and says none, and neither does any other
+/// platform.
+pub fn says_word(macos: bool, supervision: Option<crate::supervision::Supervision>) -> bool {
+    macos && supervision != Some(crate::supervision::Supervision::MacosSupervisor)
+}
+
+/// FR-157 P1 — what a connection of this process says while it holds no
+/// delegate host: `None` where the process says no word ([`says_word`]), and
+/// on a Mac's daemon `unsupervised`, since that connection never hands a
+/// session to the worker. `one_row` is the config's `macos_one_row`, as in
+/// every word.
+pub fn word_without_host(
+    macos: bool,
+    supervision: Option<crate::supervision::Supervision>,
+    one_row: bool,
+) -> Option<GuiWorkerBrief> {
+    says_word(macos, supervision).then(|| GuiWorkerBrief {
+        state: GuiWorkerBrief::UNSUPERVISED.to_string(),
+        reason: None,
+        one_row,
+    })
+}
+
 /// Grow the respawn backoff. `ran` is how long the worker that just exited
 /// stayed up; a healthy run resets the ladder.
 pub fn next_backoff(current: Duration, ran: Duration) -> Duration {
@@ -259,8 +359,12 @@ const SIGNAL_NAMES: &[(i32, &str)] = &[
 /// - exit code 0;
 /// - the codes the agent exits with on purpose (`ALREADY_RUNNING`,
 ///   `AGENT_DELETED`, `RESTART_REQUESTED`), and `STALL`, which the watchdog
-///   recorded itself before it forced the exit. The Windows supervisor skips
-///   the same list (`should_record_supervisor_crash`), plus a session-teardown
+///   recorded itself before it forced the exit;
+/// - `NO_ENROLLMENT` (78, #4071): `run` found no config (`daemon_error::NoConfig`),
+///   or (#4379) one that does not load, which it does not restore. That is the
+///   device's state, not a fault, and the give-up says so for certain
+///   ([`gave_up_reason`]). The Windows supervisor skips the
+///   same codes (`should_record_supervisor_crash`), plus a session-teardown
 ///   code that macOS has no equivalent of;
 /// - SIGTERM, SIGHUP and SIGINT: a logout, a closed terminal or a person
 ///   ending the process on purpose.
@@ -269,6 +373,7 @@ const SIGNAL_NAMES: &[(i32, &str)] = &[
 /// restart someone asked for; signal 9 is a kill. Only the [`WorkerEnd`]
 /// variant tells them apart, which is why this takes no flat number.
 pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> {
+    use crate::daemon_error::NO_ENROLLMENT_EXIT_CODE;
     use crate::watchdog::{
         AGENT_DELETED_EXIT_CODE, ALREADY_RUNNING_EXIT_CODE, RESTART_REQUESTED_EXIT_CODE,
         STALL_EXIT_CODE,
@@ -279,7 +384,8 @@ pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> 
             | STALL_EXIT_CODE
             | AGENT_DELETED_EXIT_CODE
             | ALREADY_RUNNING_EXIT_CODE
-            | RESTART_REQUESTED_EXIT_CODE,
+            | RESTART_REQUESTED_EXIT_CODE
+            | NO_ENROLLMENT_EXIT_CODE,
         ) => return None,
         WorkerEnd::Code(code) => format!("exited with code {code}"),
         WorkerEnd::Signal(SIGHUP | SIGINT | SIGTERM) => return None,
@@ -305,6 +411,12 @@ pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> 
 /// ⚠️ Session-side knobs ONLY. The worker is a full agent, so a knob it must
 /// not act on (the overlay, a relay server, the updater) never belongs here: it
 /// would start a second one of them in the person's session.
+///
+/// FR-156's live-work switches are not listed here: [`worker_env_args`] hands
+/// them on from their one list, `tunnel_core::env::LIVE_WORK_SWITCHES`, as the
+/// Windows service does. They keep the rule above, because each is a
+/// default-ON kill switch: handing one on can only turn a behaviour off, and
+/// never starts a component.
 pub const WORKER_ENV_FORWARD: &[&str] = &[
     // FR-97 P2d-1 — the lock hint, in a session and at a prompt.
     "LOCK_HINT",
@@ -345,17 +457,35 @@ pub const WORKER_ENV_FORWARD: &[&str] = &[
     // worker's own session table and its hello follow the root's value, never
     // the person's config, so the root's off is the worker's off.
     "RC_SESSIONS_SURVIVE_REATTACH",
+    // FR-149 P1 — the session panel's switch: the root's `0` means its
+    // questions are never asked on the worker's panel, and the worker then
+    // does not say `consent-panel`.
+    "SESSION_PANEL",
 ];
 
 /// The worker's `ROOMLERD_<suffix>=<value>` assignments: every
 /// [`WORKER_ENV_FORWARD`] suffix `lookup` has a value for, in that order.
 /// `lookup` is `tunnel_core::env::node_env` in the daemon (environment, then
 /// config). No shell sees them, so a value like `*:144` stays literal.
+///
+/// FR-156 P1d — then each live-work switch `lookup` reads, from
+/// `tunnel_core::env::worker_switches`: `ROOMLERD_<suffix>=1` or `=0`, for what
+/// the root's own `flag` makes of the value, so the worker reads the switch as
+/// the root does, where `sudo`'s `env_reset` would leave it on its default. A
+/// switch read nowhere adds nothing, so a root that sets none starts its worker
+/// with the same arguments as before. Each one can only turn a behaviour off,
+/// so handing it on keeps [`WORKER_ENV_FORWARD`]'s session-side rule.
 pub fn worker_env_args(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    WORKER_ENV_FORWARD
+    let mut args: Vec<String> = WORKER_ENV_FORWARD
         .iter()
         .filter_map(|suffix| lookup(suffix).map(|v| format!("ROOMLERD_{suffix}={v}")))
-        .collect()
+        .collect();
+    args.extend(
+        tunnel_core::env::worker_switches(&lookup)
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    args
 }
 
 /// #2987 — the line the supervisor writes on a worker's stdin AFTER the
@@ -516,9 +646,9 @@ pub fn stale_workers(ps: &str, commands: &[String], own_pid: u32) -> Vec<(u32, u
 /// #2987 — why the supervisor stopped spawning, read off how the last worker
 /// ended. On a Mac, a worker that finds another roomlerd holding this
 /// person's single-instance lock exits **0** (`already_running_exit`: 0 is
-/// launchd's "don't relaunch me"). A missing per-user enrollment ends in an
-/// error, which is code 1. Before #2987 the give-up named only the second, so
-/// the first was misreported as an enrollment problem.
+/// launchd's "don't relaunch me"). A missing per-user enrollment ended in an
+/// error, code 1, until #4071. Before #2987 the give-up named only the second,
+/// so the first was misreported as an enrollment problem.
 ///
 /// FR-43 P3a — a worker with no enrollment needs no per-user config, so under
 /// `one_row` that second reading would send a person after the wrong thing.
@@ -528,6 +658,12 @@ pub fn stale_workers(ps: &str, commands: &[String], own_pid: u32) -> Vec<(u32, u
 /// that is the cause whatever the exit, and the reading names the folder and
 /// what gives it back (`move_aside`), never the log the worker could not
 /// write.
+///
+/// #4071 — a worker this supervisor started that finds no config exits 78
+/// (`daemon_error::NO_ENROLLMENT_EXIT_CODE`); #4379: so does one whose config
+/// does not load, which it no longer restores. After a 78 the give-up names
+/// both, and the worker's own line. Every other end keeps the reading it had: a
+/// likely cause and the command that checks it. `not_theirs` and `one_row` first.
 pub fn gave_up_reason(
     last: Option<WorkerEnd>,
     one_row: bool,
@@ -555,6 +691,15 @@ pub fn gave_up_reason(
             "this worker holds no enrollment, so the cause is not a per-user config: read how \
              it ended in its own log, under the console user's \
              Library/Application Support/live.roomler.roomler/logs"
+        }
+        Some(WorkerEnd::Code(crate::daemon_error::NO_ENROLLMENT_EXIT_CODE)) => {
+            "each worker exited 78: the console user has no enrollment on this Mac, or their \
+             config does not load and this worker no longer restores its last good copy. The \
+             worker runs AS the console user and loads THAT user's config; its own line says \
+             which, in its log under the console user's Library/Application \
+             Support/live.roomler.roomler/logs. That is the Mac's state, not a fault, so no \
+             crash is recorded for it. It ends once that user enrolls (roomlerd enroll, run as \
+             them) or their config loads again"
         }
         _ => {
             "almost always this Mac has no per-user enrollment: the worker runs AS the \
@@ -1713,6 +1858,9 @@ mod imp {
                     error = %e,
                     "macOS supervisor: cannot resolve own exe — not supervising"
                 );
+                // FR-157 P1 — nothing will start a worker for the rest of
+                // this daemon's life, which the row's word says as `gave-up`.
+                delegate.note_supervisor(Action::GaveUp);
                 return;
             }
         };
@@ -1810,6 +1958,10 @@ mod imp {
             // Log transitions, not every tick: this loop runs every 5 s for
             // the daemon's whole life.
             if last_action != Some(action) {
+                // FR-157 P1 — and tell the row's screen-worker word, here and
+                // never on a tick that repeats the state, so a steady
+                // supervisor wakes no connection.
+                delegate.note_supervisor(action);
                 if matches!(action, Action::GaveUp) {
                     let mut not_theirs = uid_now.and_then(person_folder_not_theirs);
                     // #3802 — bounded and off this thread (`administrator_reads`).
@@ -2219,6 +2371,218 @@ mod imp {
 mod tests {
     use super::*;
 
+    /// FR-157 P1 — every `Action` the supervisor can note, one of each.
+    const EVERY_ACTION: [Action; 8] = [
+        Action::Disabled,
+        Action::NoGuiSession,
+        Action::LaunchdOwns,
+        Action::HandBack(501),
+        Action::Spawn(501),
+        Action::Replace(502),
+        Action::GaveUp,
+        Action::Healthy,
+    ];
+
+    /// FR-157 P1 — the supervisor's last decision: none yet, then each.
+    fn every_last() -> impl Iterator<Item = Option<Action>> {
+        std::iter::once(None).chain(EVERY_ACTION.map(Some))
+    }
+
+    /// FR-157 P1 — a word as `(state, reason, one_row)`.
+    fn said(word: &GuiWorkerBrief) -> (&str, Option<&str>, bool) {
+        (word.state.as_str(), word.reason.as_deref(), word.one_row)
+    }
+
+    /// FR-157 P1 (AC3) — on a root daemon with the supervisor on, every
+    /// decision the supervisor can note maps to one `(state, reason)`, as the
+    /// spec's table says, and `attached` wins over each of them. `one_row` is
+    /// the config's in every cell.
+    #[test]
+    fn every_action_maps_to_one_word_and_attached_wins() {
+        use GuiWorkerBrief as W;
+        let not_attached: [(Option<Action>, &str); 8] = [
+            (None, W::STARTING),
+            (Some(Action::NoGuiSession), W::NO_CONSOLE_USER),
+            (Some(Action::LaunchdOwns), W::LAUNCHD_OWNS),
+            (Some(Action::HandBack(501)), W::LAUNCHD_OWNS),
+            (Some(Action::Spawn(501)), W::STARTING),
+            (Some(Action::Replace(502)), W::STARTING),
+            (Some(Action::Healthy), W::STARTING),
+            (Some(Action::GaveUp), W::GAVE_UP),
+        ];
+        for action in EVERY_ACTION {
+            assert!(
+                action == Action::Disabled || not_attached.iter().any(|(l, _)| *l == Some(action)),
+                "{action:?} has a row"
+            );
+        }
+        for one_row in [false, true] {
+            let config = WordConfig {
+                is_root: true,
+                supervise: true,
+                one_row,
+            };
+            for (last, reason) in not_attached {
+                let word = gui_worker_word(WordInputs {
+                    config,
+                    attached: false,
+                    last,
+                });
+                assert_eq!(
+                    said(&word),
+                    (W::NOT_ATTACHED, Some(reason), one_row),
+                    "{last:?} one_row={one_row}"
+                );
+            }
+            // `Disabled` is what the supervisor decides with its switch off or
+            // off root, and here reads as that daemon's word.
+            let disabled = gui_worker_word(WordInputs {
+                config,
+                attached: false,
+                last: Some(Action::Disabled),
+            });
+            let off = if one_row {
+                (W::NOT_ATTACHED, Some(W::SUPERVISOR_OFF), true)
+            } else {
+                (W::UNSUPERVISED, None, false)
+            };
+            assert_eq!(said(&disabled), off, "Disabled one_row={one_row}");
+            for last in every_last() {
+                let word = gui_worker_word(WordInputs {
+                    config,
+                    attached: true,
+                    last,
+                });
+                assert_eq!(
+                    said(&word),
+                    (W::ATTACHED, None, one_row),
+                    "attached wins over {last:?}, one_row={one_row}"
+                );
+            }
+        }
+    }
+
+    /// FR-157 P1 — the switches speak before the channel and the supervisor,
+    /// as the spec's flowchart has it: a daemon that is not root, or runs no
+    /// supervisor, says what it is. Root with `macos_one_row` on and the
+    /// supervisor off has no screen (`run` warns of it at start); every other
+    /// such daemon is `unsupervised`, the healthy two-row Mac's two halves
+    /// among them. Nothing attaches to such a daemon anyway: only the
+    /// supervisor's spawn mints the secret.
+    #[test]
+    fn the_switches_speak_before_the_supervisor() {
+        use GuiWorkerBrief as W;
+        let cells = [
+            // The person's daemon on a two-row Mac, whatever its file says.
+            ((false, false, false), (W::UNSUPERVISED, None)),
+            ((false, false, true), (W::UNSUPERVISED, None)),
+            ((false, true, false), (W::UNSUPERVISED, None)),
+            ((false, true, true), (W::UNSUPERVISED, None)),
+            // The root daemon of a two-row Mac: the default install.
+            ((true, false, false), (W::UNSUPERVISED, None)),
+            // One row with the supervisor off.
+            (
+                (true, false, true),
+                (W::NOT_ATTACHED, Some(W::SUPERVISOR_OFF)),
+            ),
+        ];
+        for ((is_root, supervise, one_row), (state, reason)) in cells {
+            for last in every_last() {
+                for attached in [false, true] {
+                    let word = gui_worker_word(WordInputs {
+                        config: WordConfig {
+                            is_root,
+                            supervise,
+                            one_row,
+                        },
+                        attached,
+                        last,
+                    });
+                    assert_eq!(
+                        said(&word),
+                        (state, reason, one_row),
+                        "root={is_root} supervise={supervise} one_row={one_row} \
+                         attached={attached} {last:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// FR-157 P1 — whatever the facts, the word is a locked spelling
+    /// (`GuiWorkerBrief::STATES`, `::REASONS`), a reason rides `not-attached`
+    /// alone, and `one_row` is the config's.
+    #[test]
+    fn every_word_is_a_locked_spelling() {
+        for is_root in [false, true] {
+            for supervise in [false, true] {
+                for one_row in [false, true] {
+                    for attached in [false, true] {
+                        for last in every_last() {
+                            let word = gui_worker_word(WordInputs {
+                                config: WordConfig {
+                                    is_root,
+                                    supervise,
+                                    one_row,
+                                },
+                                attached,
+                                last,
+                            });
+                            let cell = format!(
+                                "root={is_root} supervise={supervise} one_row={one_row} \
+                                 attached={attached} {last:?}: {word:?}"
+                            );
+                            assert!(
+                                GuiWorkerBrief::STATES.contains(&word.state.as_str()),
+                                "{cell}"
+                            );
+                            assert_eq!(
+                                word.reason.is_some(),
+                                word.state == GuiWorkerBrief::NOT_ATTACHED,
+                                "{cell}"
+                            );
+                            if let Some(reason) = &word.reason {
+                                assert!(
+                                    GuiWorkerBrief::REASONS.contains(&reason.as_str()),
+                                    "{cell}"
+                                );
+                            }
+                            assert_eq!(word.one_row, one_row, "{cell}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-157 P1 (D1) — a Mac's daemon says the word, whatever supervises it,
+    /// and a loop of it that holds no delegate host says `unsupervised`; the
+    /// worker it supervises says none, and no other platform does.
+    #[test]
+    fn a_macs_daemon_says_the_word_and_its_worker_and_other_platforms_do_not() {
+        use crate::supervision::Supervision;
+        let daemons = [None, Some(Supervision::Launchd), Some(Supervision::None)];
+        for supervision in daemons {
+            assert!(says_word(true, supervision), "{supervision:?}");
+            let word = word_without_host(true, supervision, true).expect("a Mac's daemon");
+            assert_eq!(said(&word), (GuiWorkerBrief::UNSUPERVISED, None, true));
+        }
+        let worker = Some(Supervision::MacosSupervisor);
+        assert!(!says_word(true, worker), "the worker is the screen side");
+        assert_eq!(word_without_host(true, worker, true), None);
+        for supervision in [
+            None,
+            Some(Supervision::Launchd),
+            Some(Supervision::MacosSupervisor),
+            Some(Supervision::WindowsScm),
+            Some(Supervision::WindowsTask),
+            Some(Supervision::None),
+        ] {
+            assert!(!says_word(false, supervision), "off macOS: {supervision:?}");
+            assert_eq!(word_without_host(false, supervision, false), None);
+        }
+    }
+
     /// FR-97 / FR-119 — the worker gets the root's value of each forwarded
     /// knob the root has, as a real variable, in the allowlist's order and
     /// verbatim, and nothing for a knob the root lacks or one not on the list.
@@ -2289,6 +2653,114 @@ mod tests {
                 ),
                 vec![format!("ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH={value}")],
                 "{value}"
+            );
+        }
+    }
+
+    /// FR-149 P1 — the session panel's switch is the root's: its off reaches
+    /// the worker as off, and the worker then does not say `consent-panel`.
+    #[test]
+    fn the_roots_session_panel_switch_binds_the_worker() {
+        assert!(WORKER_ENV_FORWARD.contains(&"SESSION_PANEL"));
+        assert_eq!(
+            worker_env_args(|s| (s == "SESSION_PANEL").then(|| "0".to_string())),
+            vec!["ROOMLERD_SESSION_PANEL=0"]
+        );
+    }
+
+    // ── FR-156 P1d: the live-work switches the root hands its worker ─────────
+
+    /// A root whose reads give `value` for the live-work switch and nothing
+    /// else, as `tunnel_core::env::node_env` would.
+    fn root_reads_the_switch_as(value: &str) -> impl Fn(&str) -> Option<String> + '_ {
+        move |suffix: &str| (suffix == "LIVE_WORK_PROOF").then(|| value.to_string())
+    }
+
+    /// FR-156 P1d-1 — a root that reads the live-work switch off hands it to
+    /// its worker off, under the current spelling, whichever off word it was
+    /// set with: `sudo`'s `env_reset` would otherwise leave the worker on the
+    /// default, on.
+    #[test]
+    fn the_roots_live_work_switch_read_off_reaches_the_worker_off() {
+        for off in ["0", "false", "no", "off", "FALSE", " Off "] {
+            assert_eq!(
+                worker_env_args(root_reads_the_switch_as(off)),
+                vec!["ROOMLERD_LIVE_WORK_PROOF=0"],
+                "{off:?}"
+            );
+        }
+    }
+
+    /// FR-156 P1d-2 — any other value keeps a default-ON switch on, in the
+    /// root as in `tunnel_core::env::flag`, so the worker is handed `1`, an
+    /// empty value too.
+    #[test]
+    fn any_other_value_of_the_roots_switch_reaches_the_worker_on() {
+        for on in ["1", "yes", "TRUE", "on", "", "weird"] {
+            assert_eq!(
+                worker_env_args(root_reads_the_switch_as(on)),
+                vec!["ROOMLERD_LIVE_WORK_PROOF=1"],
+                "{on:?}"
+            );
+        }
+    }
+
+    /// FR-156 P1d-3 — a root that reads no live-work switch, every host today,
+    /// hands its worker exactly the forwarded knobs it reads, in the list's
+    /// order, and nothing for a knob on neither list.
+    #[test]
+    fn with_no_switch_read_the_worker_is_handed_the_forwarded_knobs_alone() {
+        let root = |suffix: &str| {
+            (WORKER_ENV_FORWARD.contains(&suffix) || suffix == "RELAY_SERVER_ENABLED")
+                .then(|| format!("v-{suffix}"))
+        };
+        let todays: Vec<String> = WORKER_ENV_FORWARD
+            .iter()
+            .map(|suffix| format!("ROOMLERD_{suffix}=v-{suffix}"))
+            .collect();
+        assert_eq!(worker_env_args(root), todays);
+        assert!(worker_env_args(|_| None).is_empty());
+    }
+
+    /// FR-156 P1d-4 — each switch of `tunnel_core::env::LIVE_WORK_SWITCHES`
+    /// the root reads reaches the worker once, after the forwarded knobs, so a
+    /// switch P2-P4 add to that list reaches the worker with no change here.
+    #[test]
+    fn every_live_work_switch_the_root_reads_reaches_the_worker_once() {
+        use tunnel_core::env::LIVE_WORK_SWITCHES;
+        for switch in LIVE_WORK_SWITCHES {
+            assert_eq!(
+                worker_env_args(|suffix| (suffix == *switch).then(|| "0".to_string())),
+                vec![format!("ROOMLERD_{switch}=0")],
+                "{switch}"
+            );
+        }
+        let root = |suffix: &str| {
+            (WORKER_ENV_FORWARD.contains(&suffix) || LIVE_WORK_SWITCHES.contains(&suffix))
+                .then(|| "0".to_string())
+        };
+        let got = worker_env_args(root);
+        let want: Vec<String> = WORKER_ENV_FORWARD
+            .iter()
+            .chain(LIVE_WORK_SWITCHES)
+            .map(|suffix| format!("ROOMLERD_{suffix}=0"))
+            .collect();
+        assert_eq!(got, want);
+        for switch in LIVE_WORK_SWITCHES {
+            let name = format!("ROOMLERD_{switch}=");
+            let entries = got.iter().filter(|a| a.starts_with(&name)).count();
+            assert_eq!(entries, 1, "{switch}");
+        }
+    }
+
+    /// FR-156 P1d-5 — no live-work switch is also a forwarded knob, so none is
+    /// handed on twice.
+    #[test]
+    fn no_live_work_switch_is_also_a_forwarded_knob() {
+        for switch in tunnel_core::env::LIVE_WORK_SWITCHES {
+            assert!(
+                !WORKER_ENV_FORWARD.contains(switch),
+                "{switch} reaches the worker from LIVE_WORK_SWITCHES, not as a knob"
             );
         }
     }
@@ -3755,5 +4227,63 @@ mod tests {
             gave_up_reason(Some(WorkerEnd::Code(0)), true, None),
             gave_up_reason(Some(WorkerEnd::Code(0)), false, None)
         );
+    }
+
+    /// #4071 — a worker whose console user has no enrollment on this Mac finds
+    /// no config and exits 78 (`daemon_error::NO_ENROLLMENT_EXIT_CODE`). That is
+    /// the device's state, not a crash, so it leaves no record. An exit 1, any
+    /// other error, still leaves one, worded as before.
+    #[test]
+    fn a_worker_with_no_enrollment_leaves_no_crash_record() {
+        assert_eq!(crate::daemon_error::NO_ENROLLMENT_EXIT_CODE, 78);
+        let ran = Duration::from_secs(5);
+        assert_eq!(crash_summary(WorkerEnd::Code(78), 501, ran), None);
+        assert_eq!(
+            crash_summary(WorkerEnd::Code(1), 501, ran).as_deref(),
+            Some("macOS supervisor: the GUI worker (uid 501) exited with code 1 after 5 s")
+        );
+    }
+
+    /// #4071 — after fast exits of 78 the give-up says for certain what the
+    /// worker found, and what ends it. #4379: either of the two ends that exit
+    /// 78, no enrollment or a config that does not load (this worker no longer
+    /// restores its last good copy), and where the worker's own line says
+    /// which. Every other end reads as before, and so do the two readings
+    /// that come first: a one-row worker holds no enrollment, so it cannot
+    /// miss one, and a folder another account owns is the cause whatever the
+    /// exit.
+    #[test]
+    fn the_give_up_after_exit_78_names_the_missing_enrollment_for_certain() {
+        let no_enrollment = Some(WorkerEnd::Code(78));
+        assert_eq!(
+            gave_up_reason(no_enrollment, false, None),
+            "each worker exited 78: the console user has no enrollment on this Mac, or their \
+             config does not load and this worker no longer restores its last good copy. The \
+             worker runs AS the console user and loads THAT user's config; its own line says \
+             which, in its log under the console user's Library/Application \
+             Support/live.roomler.roomler/logs. That is the Mac's state, not a fault, so no \
+             crash is recorded for it. It ends once that user enrolls (roomlerd enroll, run as \
+             them) or their config loads again"
+        );
+        let other = Some(WorkerEnd::Code(1));
+        assert_eq!(
+            gave_up_reason(other, false, None),
+            "almost always this Mac has no per-user enrollment: the worker runs AS the \
+             console user and loads THAT user's config. Check with: sudo launchctl asuser \
+             <uid> sudo -u '#<uid>' roomlerd caps"
+        );
+        assert_eq!(
+            gave_up_reason(no_enrollment, true, None),
+            gave_up_reason(other, true, None)
+        );
+        let root_made =
+            folder_not_theirs(F.into(), 501, 0, 0o40755, Vec::new(), STAMP).expect("root's");
+        for one_row in [false, true] {
+            assert_eq!(
+                gave_up_reason(no_enrollment, one_row, Some(&root_made)),
+                gave_up_reason(other, one_row, Some(&root_made)),
+                "{one_row}"
+            );
+        }
     }
 }

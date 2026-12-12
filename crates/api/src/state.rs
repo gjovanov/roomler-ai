@@ -153,6 +153,9 @@ impl AppState {
         // cluster layer ⇒ every consumer fails soft to pod-local
         // behavior (the standing degradation rule). Constructed HERE
         // (not main.rs) so two-pod TestApps exercise them.
+        // #3952 — how often each subscriber probes its own connection, read
+        // once for the fan-out and the bus (TURN usage reads its own).
+        let sub_probe = roomler_core::ws::sub_probe::ProbeSettings::from_settings(&settings.redis);
         let (cluster_directory, cluster_bus) = match &redis_pubsub {
             Some(ps) => (
                 Some(crate::cluster::directory::OwnershipDirectory::new(
@@ -163,6 +166,7 @@ impl AppState {
                     pod.clone(),
                     ps.connection(),
                     settings.redis.url.clone(),
+                    sub_probe,
                 )),
             ),
             None => (None, None),
@@ -215,6 +219,16 @@ impl AppState {
         // one carries a derp_url (the stats host). The stats sink makes each
         // poll tick durable (`stats_relay` buckets) when stats are enabled.
         let relay_load: roomler_ai_remote_control::turn_creds::RelayLoadMap = Default::default();
+        // FR-155 P1e — the generation floors the regional relays hold for a
+        // rotated device: built only while the token rotation is on and a
+        // ticket key is configured. Without Redis, a pod pushes what it
+        // committed itself.
+        let relay_floors = roomler_core::relay_floors::RelayFloors::new(
+            &settings,
+            redis_pubsub.clone(),
+            db.name(),
+        )
+        .map(Arc::new);
         crate::relay_load::spawn_poller(
             turn_map.clone(),
             relay_load.clone(),
@@ -264,6 +278,8 @@ impl AppState {
                         db.name(),
                     )
                 }),
+            // FR-155 P1e — the live floors, pushed on the same poll.
+            relay_floors.clone(),
         );
 
         // C-1 — the directory heartbeat: every 30 s, re-assert this pod's
@@ -316,8 +332,10 @@ impl AppState {
             cluster_bus: cluster_bus.clone(),
             turn_map: turn_map.clone(),
             relay_load: relay_load.clone(),
+            relay_floors: relay_floors.clone(),
             hooks: roomler_core::HookRegistry::default(),
             agent_socket: roomler_core::AgentSocketRegistry::default(),
+            socket_budget: socket_budget(&settings.ws.socket_budget),
             // FR-115 — plans bind only where they are sold (`saas` compiled
             // in and switched on); self-hosting stays free and unlimited.
             plans_sold: cfg!(feature = "saas") && settings.modules.saas,
@@ -353,6 +371,8 @@ impl AppState {
                 settings.redis.url.clone(),
                 redis_tx,
                 redis_sub_alive.clone(),
+                pubsub.connection(),
+                sub_probe,
             );
             tokio::spawn(async move {
                 loop {
@@ -461,6 +481,10 @@ impl AppState {
         // singleton per cycle via the same DB-name-scoped claim pattern.
         // No-op task when `stats.enabled=false`.
         crate::stats_rollup::spawn_stats_rollup(state.clone());
+        // FR-162 — this pod's socket hours, taken as the clock's hours end
+        // and written to `stats_sockets`. Nothing at `ws.socket_budget=off`;
+        // counted and not written at `stats.enabled=false`.
+        roomler_core::ws::budget_record::spawn_recorder(&state);
         // FR-102 P1d — the daily growth digest: once the clock passes
         // `growth.digest_hour_utc`, yesterday's digest is computed, stored
         // and mailed once (the `growth_digests._id` insert decides which pod).
@@ -491,6 +515,19 @@ impl AppState {
     }
 }
 
+/// FR-162 — the pod's socket table, at the level its setting asks, `act`
+/// included. P1: a device's waiting socket hears its end and closes. P2: a
+/// person's seat that carries a call or a remote-control session is never
+/// the one ended at the ceiling, as the modules that own them mark its
+/// connection (the conference module's `call_marks`, the remote module's
+/// `seat`).
+fn socket_budget(setting: &str) -> roomler_core::ws::budget::SocketBudget {
+    roomler_core::ws::budget::SocketBudget::from_setting(
+        setting,
+        roomler_core::ws::budget::Level::Act,
+    )
+}
+
 /// Phase A-1 graceful shutdown (SIGTERM/CTRL-C): make this pod's death
 /// honest BEFORE the process exits, so a roll never strands
 /// `agents.status = 'Online'` rows + stale presence claims (the
@@ -512,6 +549,9 @@ pub async fn shutdown_cleanup(state: &AppState) {
     // them Offline, compare-DEL their presence claims), then conference its
     // media claims. The host holds nothing of its own to release any more.
     state.modules.shutdown().await;
+    // FR-162 — the pod's last socket hour, a short one, goes on record: a
+    // roll would otherwise leave a gap in every pod's count. Bounded.
+    roomler_core::ws::budget_record::record_now(state).await;
 }
 
 #[cfg(test)]
@@ -564,5 +604,38 @@ mod notify_semantics_tests {
             woke.is_err(),
             "notify_waiters stores no permit — this is the bug"
         );
+    }
+}
+
+#[cfg(test)]
+mod socket_budget_tests {
+    use bson::oid::ObjectId;
+    use roomler_core::ws::budget::{Admit, Level, PersonPolicy};
+
+    /// FR-162 P2 — at `act` the pod's table ends a person's idle seat at the
+    /// ceiling, as it ends a device's waiting socket: a person's seats go as
+    /// far as the setting asks. At `shadow` the seat stays.
+    #[test]
+    fn at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling() {
+        for (setting, ends) in [("act", true), ("shadow", false)] {
+            let budget = super::socket_budget(setting);
+            let who = ObjectId::new();
+            let policy = || PersonPolicy {
+                seats_at_most: Some(1),
+            };
+            let Admit::In(Some(first)) = budget.admit_person(who, Some("a"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            let Admit::In(Some(second)) = budget.admit_person(who, Some("b"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            assert_eq!(
+                first.is_ended(),
+                ends,
+                "{setting}: the idle seat open longest"
+            );
+            assert!(!second.is_ended(), "{setting}: the newest page is let in");
+        }
+        assert_eq!(super::socket_budget("act").level(), Level::Act);
     }
 }

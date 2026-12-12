@@ -5,14 +5,19 @@ use std::collections::HashMap;
 use bson::{DateTime, Document, doc, oid::ObjectId};
 use mongodb::Database;
 use roomler_ai_remote_control::models::{
-    AccessPolicy, Agent, AgentCaps, AgentStatus, DesiredConfig, DisplayInfo, ExecAnchor,
-    ExecPolicy, ExternalAccessPolicy, InstallInfo, OsKind, PeerRelayPolicy, SshPolicy,
+    AccessPolicy, Agent, AgentCaps, AgentStatus, DesiredConfig, DisplayInfo, EnrollingProgram,
+    ExecAnchor, ExecPolicy, ExternalAccessPolicy, GuiWorkerBrief, InstallInfo, OsKind,
+    PeerRelayPolicy, SshPolicy, TokenRotation,
 };
 
 use super::base::{BaseDao, DaoError, DaoResult, PaginatedResult, PaginationParams};
 
 pub struct AgentDao {
     pub base: BaseDao<Agent>,
+    /// The same rows, read on the primary: the token rotation's reads
+    /// ([`Self::find_any_in_tenant_on_the_primary`]), and an access pass's
+    /// ([`Self::find_live_in_tenant_on_the_primary`]).
+    on_the_primary: BaseDao<Agent>,
 }
 
 /// FR-92 P7 — the slice of the agent row a heartbeat read BEFORE it wrote
@@ -39,12 +44,17 @@ impl AgentDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, Agent::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, Agent::COLLECTION),
         }
     }
 
     /// `install` is the enroll request's claim, already clamped by the route
     /// (FR-102 P3); `None` = the request did not say, stored as `unknown` so
     /// a row this code created can be told from one that predates it.
+    ///
+    /// `enrolling_program` (#3565) is the program that enrolled, already
+    /// clamped by the route. The row takes no version: only its daemon's
+    /// hello writes one ([`Self::update_hello`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         &self,
@@ -53,7 +63,7 @@ impl AgentDao {
         name: String,
         machine_id: String,
         os: OsKind,
-        agent_version: String,
+        enrolling_program: EnrollingProgram,
         agent_token_hash: String,
         install: Option<InstallInfo>,
     ) -> DaoResult<Agent> {
@@ -63,7 +73,7 @@ impl AgentDao {
             name,
             machine_id,
             os,
-            agent_version,
+            enrolling_program,
             agent_token_hash,
             install,
         );
@@ -85,7 +95,7 @@ impl AgentDao {
         name: String,
         machine_id: String,
         os: OsKind,
-        agent_version: String,
+        enrolling_program: EnrollingProgram,
         key_id: ObjectId,
         ttl_secs: Option<u64>,
         install: Option<InstallInfo>,
@@ -96,7 +106,7 @@ impl AgentDao {
             name,
             machine_id,
             os,
-            agent_version,
+            enrolling_program,
             String::new(),
             install,
         );
@@ -116,7 +126,7 @@ impl AgentDao {
         name: String,
         machine_id: String,
         os: OsKind,
-        agent_version: String,
+        enrolling_program: EnrollingProgram,
         agent_token_hash: String,
         install: Option<InstallInfo>,
     ) -> Agent {
@@ -141,7 +151,9 @@ impl AgentDao {
             // FR-97 P0d — the hello reports it; enrolment never does.
             arch: None,
             arch_emulated: false,
-            agent_version,
+            // #3565 — the daemon's hello reports it; an enrollment never does,
+            // whichever program enrolled. Not reported yet until then.
+            agent_version: None,
             // FR-27 — unknown until the device's first heartbeat, for the same
             // reason as the host key below: enrolment never reaches the machine.
             companion_version: None,
@@ -157,10 +169,11 @@ impl AgentDao {
             // first hello.
             peer_auth_key: String::new(),
             agent_token_hash,
-            // FR-103 — a new row starts at generation 0; only a removal
-            // advances it.
+            // FR-103 — a new row starts at generation 0; a removal and a
+            // token rotation (FR-155) advance it.
             token_gen: 0,
             token_exp: None,
+            token_rotation: None,
             status: AgentStatus::Offline,
             last_seen_at: now,
             last_presence: None,
@@ -183,6 +196,8 @@ impl AgentDao {
             // Always `Some` on a row this code creates: `None` is reserved
             // for rows that predate the install trace.
             install: Some(install.unwrap_or_else(InstallInfo::unknown)),
+            // #3565 — how the device was enrolled: the program and its version.
+            enrolling_program: Some(enrolling_program),
             ssh_policy: SshPolicy::default(),
             peer_relay_policy: Default::default(),
             // FR-52 gate 2 closed, and NO connect code. A code is minted on
@@ -231,8 +246,8 @@ impl AgentDao {
     }
 
     /// Refresh a LIVE agent row at re-enrollment time, for a device nobody
-    /// removed (a lost token, a reinstall): update os / agent_version from the
-    /// new enrollment payload, bump `updated_at`. Returns the updated row so
+    /// removed (a lost token, a reinstall): update os and the enrolling
+    /// program from the new enrollment payload, bump `updated_at`. Returns the updated row so
     /// the caller can issue a fresh agent token against it. Everything the
     /// device was allowed stays.
     ///
@@ -251,18 +266,23 @@ impl AgentDao {
     /// SAID how it was installed: a re-enroll by an agent from before P3, or
     /// a `roomlerd re-enroll` (which sends nothing), must not downgrade a
     /// known method to `unknown`.
+    ///
+    /// #3565: the row's version is left as it is. It is its daemon's own,
+    /// written by its hello ([`Self::update_hello`]), whichever program
+    /// enrolls the machine again. `enrolling_program` records the program of
+    /// this enrollment instead.
     pub async fn rehydrate(
         &self,
         agent_id: ObjectId,
         name: &str,
         os: OsKind,
-        agent_version: &str,
+        enrolling_program: &EnrollingProgram,
         install: Option<&InstallInfo>,
     ) -> DaoResult<Agent> {
         let os_bson = bson::to_bson(&os).unwrap_or(bson::Bson::Null);
         let mut set = doc! {
             "os": os_bson,
-            "agent_version": agent_version,
+            "enrolling_program": bson::to_bson(enrolling_program).unwrap_or(bson::Bson::Null),
             "updated_at": DateTime::now(),
         };
         if let Some(install) = install {
@@ -329,7 +349,7 @@ impl AgentDao {
         owner_user_id: ObjectId,
         name: String,
         os: OsKind,
-        agent_version: String,
+        enrolling_program: EnrollingProgram,
         install: Option<InstallInfo>,
     ) -> DaoResult<Option<Agent>> {
         let (Some(id), Some(removed_at)) = (tombstone.id, tombstone.deleted_at) else {
@@ -337,13 +357,15 @@ impl AgentDao {
                 "only a removed row with an id can be revived".to_string(),
             ));
         };
+        // #3565: like a new row, a revived one has no version until its
+        // daemon's hello reports one.
         let mut row = Self::new_row(
             tombstone.tenant_id,
             owner_user_id,
             name,
             tombstone.machine_id.clone(),
             os,
-            agent_version,
+            enrolling_program,
             String::new(),
             install,
         );
@@ -392,7 +414,43 @@ impl AgentDao {
         self.base
             .find_paginated(
                 doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
+                Some(doc! { "created_at": -1, "_id": -1 }),
+                params,
+            )
+            .await
+    }
+
+    /// FR-157 P2 — the org's live Macs that are online and whose screen
+    /// worker's word (`capabilities.gui_worker.state`) is `state`, paged and
+    /// ordered like [`Self::list_for_tenant`]. Online is the presence ledger
+    /// (`last_presence`), as the overviews' `gui_workers` counts read it, so
+    /// the filter names what they count online and never a word an offline
+    /// row last said. [`GuiWorkerBrief::UNKNOWN`] names the Macs that sent no
+    /// word, the rows the counts put under it; a word this build has never
+    /// heard of is matched as the word it is.
+    pub async fn list_online_macs_by_gui_worker(
+        &self,
+        tenant_id: ObjectId,
+        state: &str,
+        params: &PaginationParams,
+    ) -> DaoResult<PaginatedResult<Agent>> {
+        let word = if state == GuiWorkerBrief::UNKNOWN {
+            // Absent or null, as `$ifNull` counts it, or the word itself.
+            bson::Bson::Document(doc! { "$in": [bson::Bson::Null, GuiWorkerBrief::UNKNOWN] })
+        } else {
+            bson::Bson::String(state.to_string())
+        };
+        self.base
+            .find_paginated(
+                doc! {
+                    "tenant_id": tenant_id,
+                    "deleted_at": null,
+                    // `OsKind::Macos` on the row.
+                    "os": "macos",
+                    "last_presence": "online",
+                    "capabilities.gui_worker.state": word,
+                },
+                Some(doc! { "created_at": -1, "_id": -1 }),
                 params,
             )
             .await
@@ -406,6 +464,27 @@ impl AgentDao {
         self.base
             .find_many(doc! { "tenant_id": tenant_id, "deleted_at": null }, None)
             .await
+    }
+
+    /// FR-163 — the ids of every non-tombstoned device in the tenant, and
+    /// nothing else of their rows: for a reader that needs only the ids (the
+    /// remote module finding the pods that hold one of an org's devices). A
+    /// projection over the raw document, as [`Self::enrollments_for_tenants`]
+    /// reads.
+    pub async fn live_ids_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<Vec<ObjectId>> {
+        use futures::TryStreamExt;
+        let coll = self.base.collection().clone_with_type::<Document>();
+        let mut cursor = coll
+            .find(doc! { "tenant_id": tenant_id, "deleted_at": null })
+            .projection(doc! { "_id": 1 })
+            .await?;
+        let mut out = Vec::new();
+        while let Some(d) = cursor.try_next().await? {
+            if let Ok(id) = d.get_object_id("_id") {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     /// FR-88 P1a — `(tenant_id, created_at)` of every device ever enrolled
@@ -465,6 +544,27 @@ impl AgentDao {
         self.base.find_by_id_in_tenant(tenant_id, agent_id).await
     }
 
+    /// [`Self::find_live_in_tenant`], read on the primary whatever the
+    /// connection string prefers. FR-163: an access pass decides on the
+    /// device's allow-lists as it reads them.
+    pub async fn find_live_in_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<Agent> {
+        self.on_the_primary
+            .find_by_id_in_tenant(tenant_id, agent_id)
+            .await
+    }
+
+    /// The rows of `ids`, as the tunnel forward gate reads a forward's exit
+    /// and device origin (`base.find_by_ids`: by id alone, a tombstone
+    /// included), read on the primary whatever the connection string prefers.
+    /// FR-163: an access pass decides a live forward's flows on them.
+    pub async fn find_by_ids_on_the_primary(&self, ids: &[ObjectId]) -> DaoResult<Vec<Agent>> {
+        self.on_the_primary.find_by_ids(ids).await
+    }
+
     /// The per-device lookup that also returns a TOMBSTONE — for the readers
     /// whose job is the tombstone, and nothing else:
     ///
@@ -494,6 +594,27 @@ impl AgentDao {
         agent_id: ObjectId,
     ) -> DaoResult<Agent> {
         self.base
+            .find_any_by_id_in_tenant(tenant_id, agent_id)
+            .await
+    }
+
+    /// [`Self::find_any_in_tenant`], read on the primary whatever the connection string
+    /// prefers. For the token rotation (FR-155): its admission decides on the row's
+    /// generation and last rotation as read, its update compares against the primary's
+    /// row ([`Self::rotate_token`]), and after an update that matched nothing it reads
+    /// the row again to say why. The agent socket's (P1c) and DERP's (P1d) registrations
+    /// read it here, as do an answer asked again (P1e) and an overlay join's check of its
+    /// owner after its write (#4674). Each read must see what the primary has applied.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the token rotation tells a removed device that it was removed, as the revocation checks do"
+    )]
+    pub async fn find_any_in_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<Agent> {
+        self.on_the_primary
             .find_any_by_id_in_tenant(tenant_id, agent_id)
             .await
     }
@@ -537,6 +658,15 @@ impl AgentDao {
             .await
     }
 
+    /// #3565: the one writer of the row's `agent_version`, from the daemon's
+    /// own hello. An enrollment never writes it.
+    ///
+    /// #4685 — written only on a row that is live and not quarantined: the
+    /// row a registration admits (the fleet module's `refusal_reason`). On a
+    /// removed or quarantined row a hello writes nothing, its `Online` and its
+    /// `conn_id` included, and answers `false`, as it does for a row that is
+    /// gone. So a registration writes nothing on a row that its own read of
+    /// the row, after the admit, then refuses.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_hello(
         &self,
@@ -582,10 +712,15 @@ impl AgentDao {
             set.insert("arch", arch);
             set.insert("arch_emulated", arch_emulated);
         }
+        // #4704 — the row a registration admits ([`Self::admitted`]). Every
+        // presence write that sets a `status` takes the same filter, so none
+        // of them changes the `status` of a removed or a quarantined row,
+        // and a hello's write is one of them.
+        let admitted = Self::admitted(doc! { "_id": agent_id });
         // FR-55 P4 — a hello is the device awake again: whatever it last
         // said about going to sleep is over ([`Self::record_sleep`]).
         self.base
-            .update_by_id(agent_id, doc! { "$set": set, "$unset": { "sleep": "" } })
+            .update_one(admitted, doc! { "$set": set, "$unset": { "sleep": "" } })
             .await
     }
 
@@ -629,7 +764,7 @@ impl AgentDao {
     pub async fn mark_offline_if_conn(&self, agent_id: ObjectId, conn_id: &str) -> DaoResult<bool> {
         self.base
             .update_one(
-                doc! { "_id": agent_id, "conn_id": conn_id },
+                Self::admitted(doc! { "_id": agent_id, "conn_id": conn_id }),
                 doc! {
                     "$set": {
                         "status": bson::to_bson(&AgentStatus::Offline).unwrap(),
@@ -642,8 +777,8 @@ impl AgentDao {
 
     pub async fn mark_status(&self, agent_id: ObjectId, status: AgentStatus) -> DaoResult<bool> {
         self.base
-            .update_by_id(
-                agent_id,
+            .update_one(
+                Self::admitted(doc! { "_id": agent_id }),
                 doc! {
                     "$set": {
                         "status": bson::to_bson(&status).unwrap(),
@@ -666,11 +801,15 @@ impl AgentDao {
     /// true — and this bounds any status-clobber race (a displaced
     /// handler's or a late reaper's wrongful `Offline`) to ≤30 s.
     ///
-    /// FR-92 P7: ONE `find_one_and_update` that hands back the row as it was
-    /// BEFORE this beat ([`HeartbeatBefore`]), so the caller can derive a
-    /// keep-busy edge from the previous brief against the new one with no
-    /// second round trip. `None` = no row matched (the device was removed
-    /// while its socket was still up).
+    /// #4704 — `Online` only on a row that is live and not quarantined
+    /// ([`Self::admitted`]). A removed or a quarantined row keeps its
+    /// `status` and takes every other field of the beat.
+    ///
+    /// FR-92 P7: hands back the row as it was BEFORE this beat
+    /// ([`HeartbeatBefore`]), so the caller can derive a keep-busy edge from
+    /// the previous brief against the new one: ONE `find_one_and_update` on
+    /// a live row, two on any other. `None` = no row matched: the row is
+    /// gone.
     pub async fn touch_heartbeat(
         &self,
         agent_id: ObjectId,
@@ -684,10 +823,7 @@ impl AgentDao {
         // handed a dial target for this agent without waking its (possibly
         // captured) control WS; `$unset` while no leg is live so a stale
         // address can never be served.
-        let mut set = doc! {
-            "last_seen_at": DateTime::now(),
-            "status": bson::to_bson(&AgentStatus::Online).unwrap(),
-        };
+        let mut set = doc! { "last_seen_at": DateTime::now() };
         let mut unset = Document::new();
         match warm_relay {
             Some(ep) => {
@@ -737,21 +873,20 @@ impl AgentDao {
         }
         // `update_one` would stamp this; a raw find-and-update must itself.
         set.insert("updated_at", DateTime::now());
-        let update = if unset.is_empty() {
-            doc! { "$set": set }
-        } else {
-            doc! { "$set": set, "$unset": unset }
-        };
-        // Projected, so it is read as a plain document: an `Agent` cannot
-        // deserialise from three fields.
-        let before = self
-            .base
-            .collection()
-            .clone_with_type::<Document>()
-            .find_one_and_update(doc! { "_id": agent_id }, update)
-            .projection(doc! { "keep_busy": 1, "name": 1, "display_name": 1 })
-            .return_document(mongodb::options::ReturnDocument::Before)
-            .await?;
+        // #4704 — the first write takes `Online` with the other fields and
+        // matches only a row a registration admits ([`Self::admitted`]): one
+        // round trip on a live row. A row it does not match, removed or
+        // quarantined, takes the other fields in a second write, which hands
+        // back the row as it was too. A row that is gone matches neither.
+        let mut online = set.clone();
+        online.insert("status", bson::to_bson(&AgentStatus::Online).unwrap());
+        let admitted = Self::admitted(doc! { "_id": agent_id });
+        let mut before = self.heartbeat_write(admitted, online, &unset).await?;
+        if before.is_none() {
+            before = self
+                .heartbeat_write(doc! { "_id": agent_id }, set, &unset)
+                .await?;
+        }
         Ok(before.map(|d| HeartbeatBefore {
             // An unreadable stored brief reads as "the device did not say",
             // the same as an absent one: unknown, never off.
@@ -794,7 +929,7 @@ impl AgentDao {
         }
         self.base
             .update_many(
-                doc! { "_id": { "$in": ids.to_vec() } },
+                Self::admitted(doc! { "_id": { "$in": ids.to_vec() } }),
                 doc! { "$set": {
                     "status": bson::to_bson(&status).unwrap(),
                     "last_seen_at": DateTime::now(),
@@ -1331,6 +1466,86 @@ impl AgentDao {
             .await
     }
 
+    /// FR-155 — commit one token rotation, as ONE conditional update: the row
+    /// moves from generation `from_gen` to `from_gen + 1` and records the
+    /// rotation (`token_rotation`) and the new token's `exp`, only when it is
+    /// at `from_gen`, live, not quarantined, and its last rotation is absent
+    /// or earlier than `last_rotation_before`. One rotation per generation: a
+    /// committed rotation leaves the row at `from_gen + 1`, which a filter at
+    /// `from_gen` does not match. The last condition is the once-an-hour
+    /// ceiling, so it needs no state of its own. `false` when nothing matched;
+    /// the caller reads the row again to say why.
+    ///
+    /// `deleted_at: null` is the live predicate, null or absent, as in every
+    /// live reader of this collection (`BaseDao::find_by_id_in_tenant`); a
+    /// tombstone carries a date. A row from before FR-103 has no `token_gen`
+    /// field, which the model reads as 0, so generation 0 also matches the
+    /// absent field, and `$inc` then writes 1.
+    pub async fn rotate_token(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        from_gen: u32,
+        rotation: &TokenRotation,
+        last_rotation_before: DateTime,
+        token_exp_unix: i64,
+    ) -> DaoResult<bool> {
+        let generation = if from_gen == 0 {
+            bson::Bson::Document(doc! { "$in": [0_i64, bson::Bson::Null] })
+        } else {
+            bson::Bson::Int64(i64::from(from_gen))
+        };
+        let filter = doc! {
+            "_id": agent_id,
+            "tenant_id": tenant_id,
+            "token_gen": generation,
+            "deleted_at": null,
+            "status": { "$ne": "quarantined" },
+            "$or": [
+                { "token_rotation.at": { "$exists": false } },
+                { "token_rotation.at": { "$lt": last_rotation_before } },
+            ],
+        };
+        self.base
+            .update_one(
+                filter,
+                doc! {
+                    "$inc": { "token_gen": 1 },
+                    "$set": {
+                        "token_rotation": bson::to_bson(rotation)?,
+                        "token_exp": DateTime::from_millis(token_exp_unix.saturating_mul(1000)),
+                    },
+                },
+            )
+            .await
+    }
+
+    /// FR-155 P1e — mark the end of the work a rotation's commit started
+    /// (`token_rotation.settled_at`), only while the row's rotation is the
+    /// one that work ran for: its `generation` and its key's hash. `false`
+    /// when the row records another rotation, or none, so an earlier work
+    /// never marks a later rotation's record. [`Self::rotate_token`] writes
+    /// each rotation's record anew, without the mark.
+    pub async fn mark_rotation_settled(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+        key_sha256: &str,
+    ) -> DaoResult<bool> {
+        self.base
+            .update_one(
+                doc! {
+                    "_id": agent_id,
+                    "tenant_id": tenant_id,
+                    "token_rotation.gen": i64::from(generation),
+                    "token_rotation.key_sha256": key_sha256,
+                },
+                doc! { "$set": { "token_rotation.settled_at": DateTime::now() } },
+            )
+            .await
+    }
+
     /// FR-51 — remove an EPHEMERAL row outright. The `(tenant_id, machine_id)`
     /// unique index is not partial on `deleted_at`, so a tombstoned ephemeral
     /// row would reserve its random, never-reused machine_id forever — every
@@ -1418,5 +1633,277 @@ impl AgentDao {
                 doc! { "$set": { "owner_user_id": owner_user_id } },
             )
             .await
+    }
+
+    /// FR-155 P1c — `(agent, tenant, token_gen)` of each row among
+    /// `agent_ids` that is live and not quarantined, read on the primary in
+    /// one query with a projection: a pod's check of the entries it holds
+    /// (`generation_check` in the fleet module). A row from before FR-103 has
+    /// no `token_gen`, which reads as 0. A removed or quarantined row is left
+    /// out, as `refusal_reason` comes before the generation everywhere.
+    pub async fn live_generations_on_the_primary(
+        &self,
+        agent_ids: &[ObjectId],
+    ) -> DaoResult<Vec<(ObjectId, ObjectId, u32)>> {
+        use futures::TryStreamExt;
+        if agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let coll = self
+            .on_the_primary
+            .collection()
+            .clone_with_type::<Document>();
+        let mut cursor = coll
+            .find(doc! {
+                "_id": { "$in": agent_ids },
+                "deleted_at": null,
+                "status": { "$ne": "quarantined" },
+            })
+            .projection(doc! { "_id": 1, "tenant_id": 1, "token_gen": 1 })
+            .await?;
+        let mut out = Vec::with_capacity(agent_ids.len());
+        while let Some(d) = cursor.try_next().await? {
+            let (Ok(agent_id), Ok(tenant_id)) =
+                (d.get_object_id("_id"), d.get_object_id("tenant_id"))
+            else {
+                continue;
+            };
+            let generation = match d.get("token_gen") {
+                None | Some(bson::Bson::Null) => Some(0),
+                Some(bson::Bson::Int32(n)) => u32::try_from(*n).ok(),
+                Some(bson::Bson::Int64(n)) => u32::try_from(*n).ok(),
+                Some(_) => None,
+            };
+            if let Some(generation) = generation {
+                out.push((agent_id, tenant_id, generation));
+            }
+        }
+        Ok(out)
+    }
+
+    /// #4704 — each row among `agent_ids` as it stands, removed and
+    /// quarantined rows included, read on the primary in one query with a
+    /// projection: the round of `generation_check` in the fleet module. The
+    /// selection is [`Self::live_generations_on_the_primary`]'s without its
+    /// two live clauses; an id with no row is not in the answer.
+    pub async fn row_liveness_on_the_primary(
+        &self,
+        agent_ids: &[ObjectId],
+    ) -> DaoResult<Vec<RowLiveness>> {
+        use futures::TryStreamExt;
+        if agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let coll = self
+            .on_the_primary
+            .collection()
+            .clone_with_type::<Document>();
+        let mut cursor = coll
+            .find(doc! { "_id": { "$in": agent_ids } })
+            .projection(doc! {
+                "_id": 1, "tenant_id": 1, "token_gen": 1, "deleted_at": 1, "status": 1,
+            })
+            .await?;
+        let quarantined = bson::to_bson(&AgentStatus::Quarantined).unwrap();
+        let mut out = Vec::with_capacity(agent_ids.len());
+        while let Some(d) = cursor.try_next().await? {
+            let Ok(agent_id) = d.get_object_id("_id") else {
+                continue;
+            };
+            out.push(RowLiveness {
+                agent_id,
+                tenant_id: d.get_object_id("tenant_id").ok(),
+                // As `live_generations_on_the_primary` reads it.
+                token_gen: match d.get("token_gen") {
+                    None | Some(bson::Bson::Null) => Some(0),
+                    Some(bson::Bson::Int32(n)) => u32::try_from(*n).ok(),
+                    Some(bson::Bson::Int64(n)) => u32::try_from(*n).ok(),
+                    Some(_) => None,
+                },
+                removed: !matches!(d.get("deleted_at"), None | Some(bson::Bson::Null)),
+                quarantined: d.get("status") == Some(&quarantined),
+            });
+        }
+        Ok(out)
+    }
+
+    /// #4704 — `filter`, narrowed to the row a registration admits: live and
+    /// not quarantined (the fleet module's `refusal_reason`). The hello's
+    /// write and every presence write that sets a `status` take it
+    /// ([`Self::update_hello`], [`Self::mark_offline_if_conn`],
+    /// [`Self::mark_status`], [`Self::mark_status_many`], and the `Online`
+    /// of [`Self::touch_heartbeat`]), so none of them changes the `status`
+    /// of a removed or a quarantined row.
+    fn admitted(mut filter: Document) -> Document {
+        filter.insert("deleted_at", bson::Bson::Null);
+        filter.insert(
+            "status",
+            doc! { "$ne": bson::to_bson(&AgentStatus::Quarantined).unwrap() },
+        );
+        filter
+    }
+
+    /// #4704 — one write of a heartbeat on the row `filter` matches, handing
+    /// back that row as it was ([`Self::touch_heartbeat`]).
+    async fn heartbeat_write(
+        &self,
+        filter: Document,
+        set: Document,
+        unset: &Document,
+    ) -> DaoResult<Option<Document>> {
+        let update = if unset.is_empty() {
+            doc! { "$set": set }
+        } else {
+            doc! { "$set": set, "$unset": unset.clone() }
+        };
+        // Projected, so it is read as a plain document: an `Agent` cannot
+        // deserialise from three fields.
+        let before = self
+            .base
+            .collection()
+            .clone_with_type::<Document>()
+            .find_one_and_update(filter, update)
+            .projection(doc! { "keep_busy": 1, "name": 1, "display_name": 1 })
+            .return_document(mongodb::options::ReturnDocument::Before)
+            .await?;
+        Ok(before)
+    }
+}
+
+/// #4704 — a row as the round reads it
+/// ([`AgentDao::row_liveness_on_the_primary`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowLiveness {
+    pub agent_id: ObjectId,
+    /// `None` when the row's `tenant_id` is unreadable.
+    pub tenant_id: Option<ObjectId>,
+    /// A row from before FR-103 has no `token_gen`, which reads as 0.
+    /// `None` when the stored value is unreadable.
+    pub token_gen: Option<u32>,
+    /// The row's `deleted_at` is set.
+    pub removed: bool,
+    /// The row's `status` is `quarantined`.
+    pub quarantined: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+    use crate::dao::base::read_probe;
+
+    /// FR-163 P2 — an access pass reads the device's row, and so its
+    /// allow-lists, on the primary, whatever the connection string prefers,
+    /// while a lookup of the device keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_the_devices_row_on_the_primary() {
+        let (db, count) = read_probe::database("agent_reads");
+        let agents = AgentDao::new(&db);
+        let (tenant, agent) = (ObjectId::new(), ObjectId::new());
+
+        let read = agents
+            .find_live_in_tenant_on_the_primary(tenant, agent)
+            .await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a lookup of the device goes by it.
+        assert!(agents.find_live_in_tenant(tenant, agent).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — an access pass reads a forward's devices, its exit and its
+    /// device origin, on the primary, whatever the connection string prefers,
+    /// while the forward gate's read of them keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_forwards_devices_on_the_primary() {
+        let (db, count) = read_probe::database("agent_reads");
+        let agents = AgentDao::new(&db);
+        let ids = [ObjectId::new(), ObjectId::new()];
+
+        let read = agents.find_by_ids_on_the_primary(&ids).await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: the gate's read goes by it.
+        assert!(agents.base.find_by_ids(&ids).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// The token rotation decides on the row it reads and writes on a compare
+    /// with it, so its reads go to the primary whatever the connection string
+    /// prefers, while every other reader keeps the handle's preference. The
+    /// driver connects lazily: no server is needed to read where a handle
+    /// reads.
+    #[tokio::test]
+    async fn the_rotation_reads_its_row_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let db = client.database("agent_reads");
+        let agents = AgentDao::new(&db);
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                agents.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            agents.base.collection().selection_criteria()
+        );
+
+        let rotation = agents.on_the_primary.collection();
+        assert_eq!(rotation.name(), Agent::COLLECTION);
+        assert!(
+            matches!(
+                rotation.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the rotation reads {:?}",
+            rotation.selection_criteria()
+        );
+        assert_eq!(
+            format!("{:?}", rotation.write_concern()),
+            format!("{:?}", db.write_concern()),
+            "the rotation's handle keeps the write concern"
+        );
+    }
+
+    /// #4704 — every presence write that sets a `status` matches what it
+    /// matches on, and only on the row a registration admits: live and not
+    /// quarantined, the hello's own filter.
+    #[test]
+    fn a_presence_write_matches_only_a_row_a_registration_admits() {
+        let id = ObjectId::new();
+        let admitted = doc! { "deleted_at": null, "status": { "$ne": "quarantined" } };
+        let with = |mut filter: Document| {
+            filter.extend(admitted.clone());
+            filter
+        };
+        for filter in [
+            doc! { "_id": id },
+            doc! { "_id": id, "conn_id": "this-connection" },
+            doc! { "_id": { "$in": [id] } },
+        ] {
+            assert_eq!(AgentDao::admitted(filter.clone()), with(filter));
+        }
     }
 }

@@ -183,19 +183,13 @@ async fn overlay_of(remote_addr: &str) -> Option<Overlay> {
 }
 
 /// The selected pair, read once: the pump's own read of it has already
-/// waited for the nomination.
+/// waited for the nomination. It is the carrier line's read of the pair, so
+/// a prflx remote shown to be the far end's relay keys as that relay; on the
+/// pump's own path, that read waits for nothing (#3259).
 async fn selected_pair(pc: &RTCPeerConnection) -> Option<PairView> {
-    let sctp = pc.sctp();
-    let dtls = sctp.transport();
-    let ice = dtls.ice_transport();
-    let pair = ice.get_selected_candidate_pair().await?;
-    let (local, remote) = (pair.local(), pair.remote());
-    Some(PairView {
-        local_kind: local.typ.into(),
-        remote_kind: remote.typ.into(),
-        local_addr: local.address.clone(),
-        remote_addr: remote.address.clone(),
-    })
+    sc::nominated_pair(pc, Duration::ZERO, Duration::ZERO)
+        .await
+        .map(|(pair, _, _)| pair)
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +418,11 @@ impl Drop for ModelGuard {
             samples_under_plan = c.map_or(0, |c| c.under_plan),
             record_ended = c.is_some_and(|c| c.ended),
             frozen = self.frozen,
+            // FR-148 D46 B2 — of `samples_counted`, the delivery samples'
+            // push-backs: P1 (a standing queue) and P3 (backlogged under the
+            // in-flight budget, no still span in it).
+            samples_counted_p1 = c.map_or(0, |c| c.counted_p1.0),
+            samples_counted_p3 = c.map_or(0, |c| c.counted_p3.0),
             "{CLOSE_LINE}"
         );
     }
@@ -797,6 +796,8 @@ mod tests {
             counted: 0,
             counted_overproduced: 0,
             counted_clear: 0,
+            counted_p1: (0, 0),
+            counted_p3: (0, 0),
             ended: false,
             measured: true,
             at_unix: 1_795_000_000,
@@ -1238,29 +1239,12 @@ mod tests {
     /// What `f` logs, as the daemon's log file writes it (time, level,
     /// message, fields; no target), as `media_delivery`'s cells read theirs.
     fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+        roomler_log_capture::with_default(subscriber, f);
+        log.text()
     }
 
     /// A pump's memories with no file on either side, under `shadow`: today's
@@ -1409,7 +1393,7 @@ mod tests {
         "taken_why",
     ];
 
-    const CLOSE_FIELDS: [&str; 23] = [
+    const CLOSE_FIELDS: [&str; 25] = [
         "session_id",
         "key_id",
         "key_carrier",
@@ -1433,6 +1417,8 @@ mod tests {
         "samples_under_plan",
         "record_ended",
         "frozen",
+        "samples_counted_p1",
+        "samples_counted_p3",
     ];
 
     /// Both lines name their fields in this order, carry no address and no
@@ -1442,7 +1428,7 @@ mod tests {
     /// next session's open.
     #[test]
     fn the_two_lines_name_their_fields() {
-        use crate::encode::pipe::Basis;
+        use crate::encode::pipe::{Basis, PushedBy};
         let _env = crate::encode::RELAY_ENV_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1554,6 +1540,39 @@ mod tests {
         );
         drop(p);
         lines.push(("the session after it", open, String::new()));
+
+        // 4. FR-148 D46 B2 — the delivery samples' push-backs under a 2 M
+        // delivery: two queued (P1), one from an `Overproduced` window, and
+        // one backlogged under the in-flight budget (P3), all counted and in
+        // the split; a window's push-back beside them is today's.
+        let mut p = pump(guard(EntryState::None, None), None);
+        let open = open_line(&mut p, t0);
+        let mut mem = pm::SessionMemory::default();
+        mem.open(None, now_unix, t0);
+        mem.delivered(2_000_000, Basis::AppLimited, at(4));
+        let (over, clear) = (
+            pm::Take::Sample(pm::Read::Overproduced),
+            pm::Take::Sample(pm::Read::Clear),
+        );
+        mem.sample_pushed_back_in(1_800_000, PushedBy::P1, over, at(8));
+        mem.sample_pushed_back_in(1_700_000, PushedBy::P1, clear, at(12));
+        mem.sample_pushed_back_in(1_750_000, PushedBy::P3, clear, at(16));
+        mem.pushed_back(1_600_000, Basis::Backlogged, pm::Read::Clear, at(20));
+        let c = mem.closing(at(24), now_unix);
+        assert_eq!((c.counted_p1, c.counted_p3), ((2, 1), (1, 1)));
+        p.model.as_mut().unwrap().take(c, true);
+        let close = logged(|| drop(p));
+        assert!(
+            close.contains(
+                " samples_counted=4 samples_counted_overproduced=1 samples_counted_clear=3 "
+            ),
+            "{close}"
+        );
+        assert!(
+            close.contains(" frozen=false samples_counted_p1=2 samples_counted_p3=1"),
+            "{close}"
+        );
+        lines.push(("the delivery samples' push-backs", open, close));
 
         for (what, open, close) in &lines {
             assert_in_order(open, &OPEN_FIELDS);

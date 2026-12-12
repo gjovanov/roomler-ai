@@ -264,7 +264,7 @@ impl HeldAt {
 /// config this person reads holds none: the config to look for.
 ///
 /// - **Windows**: the machine-global one, when the machine-wide service is
-///   registered (`scmService`), as [`active_config_path`] reads it. A
+///   registered (`scmService`), as [`active_config`] looks for it. A
 ///   per-user install with a machine copy left behind is not asked.
 /// - **Linux**: [`ROOT_CONFIG`], when the root unit is registered
 ///   (`systemDaemon`). A per-user install is not asked.
@@ -367,44 +367,144 @@ fn resolve_log_dir_string(is_scm: bool) -> String {
         .unwrap_or_else(|| "(unknown)".to_string())
 }
 
+/// The config the companion reads ([`active_config`]): where it is, and what
+/// it holds.
+#[derive(Debug)]
+enum ActiveConfig {
+    /// The person's own per-user config, read and written by its path.
+    /// `machine_not_used`: why the machine config, which is there, is not
+    /// used.
+    PerUser {
+        path: PathBuf,
+        machine_not_used: Option<String>,
+    },
+    /// The machine config, judged the machine's as found, and what the open
+    /// that was judged held.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Machine {
+        path: PathBuf,
+        held: Result<Box<AgentConfig>, String>,
+    },
+}
+
+impl ActiveConfig {
+    /// The person's own per-user config at `path`.
+    fn persons(path: PathBuf) -> Self {
+        Self::PerUser {
+            path,
+            machine_not_used: None,
+        }
+    }
+
+    /// Where it is: what a save writes, and the folder the page shows.
+    fn path(&self) -> &PathBuf {
+        match self {
+            Self::PerUser { path, .. } | Self::Machine { path, .. } => path,
+        }
+    }
+
+    /// What it holds. No file there is `Ok(None)` ([`load_if_there`]). The
+    /// machine config is what its judged open held: it is not read again, and
+    /// nothing is recovered or written.
+    fn load(&self) -> Result<Option<AgentConfig>, String> {
+        match self {
+            Self::PerUser { path, .. } => load_if_there(path),
+            Self::Machine { held, .. } => held
+                .as_ref()
+                .map(|cfg| Some(AgentConfig::clone(cfg)))
+                .map_err(|e| format!("Loading config: {e}")),
+        }
+    }
+}
+
 /// The config file the daemon on this host actually reads. Mirrors the role
 /// rung of the daemon's own `pick_config_path` ladder: only a machine-wide
 /// (SCM/SystemContext) service reads the machine-global `%PROGRAMDATA%` config
 /// — a per-user daemon reads the per-user default ALWAYS, so a stale
 /// machine-global file left behind by an old perMachine install must never
-/// shadow it. Pure decision in [`choose_config_path`] so the precedence is
-/// locked by a test.
-fn active_config_path(is_scm: bool) -> Result<PathBuf, String> {
+/// shadow it. The choice is [`active_config_in`], over a machine tree a test
+/// can make.
+fn active_config(is_scm: bool) -> Result<ActiveConfig, String> {
     let default = config::default_config_path().map_err(|e| format!("Config path: {e}"))?;
     #[cfg(windows)]
     {
-        let mg = config::machine_global_config_path();
-        let mg_exists = mg.exists();
-        Ok(choose_config_path(is_scm, mg_exists, mg, default))
+        active_config_in(
+            is_scm,
+            &roomler_node_core::machine_tree::MachineTree::here(),
+            default,
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = is_scm;
-        Ok(default)
+        Ok(ActiveConfig::persons(default))
     }
 }
 
-/// Machine-global only for an SCM-service flavour AND when the file exists
-/// (an SCM install with no machine enrollment runs the person's own per-user
-/// config, as that person, until one is written: #3387); per-user in every
-/// other case.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn choose_config_path(
+/// [`active_config`] with the machine config under `tree` and the person's
+/// own at `per_user`. A per-user install never looks at the machine config.
+/// A machine-wide service's companion uses the machine config only when this
+/// process judged it the machine's as found, by the rule `roomlerd re-enroll`
+/// loads it with, through the one open it reads it by
+/// ([`config::read_machine_config`]), with the check always on, whatever
+/// `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's).
+/// Choosing and reading it repairs nothing, reads no copy and writes nothing.
+///
+/// With no machine config the person's own is used: the service runs on it
+/// until a machine enrollment is written (#3387). With one this process may
+/// not read, the person's own as well; where that holds no enrollment, the
+/// status takes the device service's word. With one that was not the
+/// machine's as found, the person's own too, as the service runs on such a
+/// host, and one WARN says so. One that does not open for another reason is
+/// an error that says to try again.
+#[cfg(windows)]
+fn active_config_in(
     is_scm: bool,
-    machine_global_exists: bool,
-    machine_global: PathBuf,
-    default: PathBuf,
-) -> PathBuf {
-    if is_scm && machine_global_exists {
-        machine_global
-    } else {
-        default
+    tree: &roomler_node_core::machine_tree::MachineTree,
+    per_user: PathBuf,
+) -> Result<ActiveConfig, String> {
+    use config::MachineConfig;
+    if !is_scm {
+        return Ok(ActiveConfig::persons(per_user));
     }
+    match config::read_machine_config(tree, roomler_node_core::machine_tree::Switches::ON) {
+        MachineConfig::TheMachines(held) => Ok(ActiveConfig::Machine {
+            path: tree.config(),
+            held,
+        }),
+        MachineConfig::Absent | MachineConfig::Denied(_) => Ok(ActiveConfig::persons(per_user)),
+        MachineConfig::NotTheMachines(why) => {
+            note_machine_config_not_used(&tree.config(), &why, &per_user);
+            Ok(ActiveConfig::PerUser {
+                path: per_user,
+                machine_not_used: Some(why),
+            })
+        }
+        MachineConfig::Failed(why) => Err(format!(
+            "The machine-wide configuration at {} could not be opened ({why}). Try again.",
+            tree.config().display()
+        )),
+    }
+}
+
+/// The WARN of a machine config at `path` that is not used (`why`), with the
+/// person's own config at `per_user` used instead: once a path and reason per
+/// process, as the status chooses the config at every poll.
+#[cfg(windows)]
+fn note_machine_config_not_used(path: &Path, why: &str, per_user: &Path) {
+    static NOTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = (path.to_path_buf(), why.to_string());
+    if noted.contains(&seen) {
+        return;
+    }
+    noted.push(seen);
+    tracing::warn!(
+        path = %path.display(),
+        reason = %why,
+        config = %per_user.display(),
+        "machine config: not the machine's as found, so this person's own config is used"
+    );
 }
 
 /// Is `path` the machine-global config? (`machine_global_config_path` is
@@ -435,11 +535,11 @@ fn config_split_detected() -> bool {
     false
 }
 
-/// The config directory to show / open — the parent of [`active_config_path`].
+/// The config directory to show / open — the parent of [`active_config`]'s.
 fn resolve_config_dir_path(is_scm: bool) -> Option<PathBuf> {
-    active_config_path(is_scm)
+    active_config(is_scm)
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .and_then(|active| active.path().parent().map(Path::to_path_buf))
 }
 
 fn resolve_config_dir_string(is_scm: bool) -> String {
@@ -480,6 +580,10 @@ pub struct DeviceView {
     /// Peers with their current connection type (empty when the overlay is off
     /// or the daemon is disconnected from the server).
     pub peers: Vec<PeerInfo>,
+    /// #1363 — MagicDNS's state in words, from `DnsStatus::health`: the same
+    /// words `roomler status` prints, so the two can never disagree. `None`
+    /// when the daemon publishes no DNS status.
+    pub dns_health: Option<String>,
 }
 
 impl DeviceView {
@@ -489,8 +593,18 @@ impl DeviceView {
             reason: Some(reason.to_string()),
             status: None,
             peers: Vec::new(),
+            dns_health: None,
         }
     }
+}
+
+/// #1363 — the DNS section's line for `status`, read at this moment.
+fn dns_health_line(status: &NodeStatus) -> Option<String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    status.dns.as_ref().map(|d| d.health(now_ms).one_line())
 }
 
 /// Read the live device view from the daemon over the LocalAPI. NEVER errors
@@ -543,6 +657,7 @@ async fn device_view(connected: std::io::Result<localapi::Client>) -> DeviceView
     DeviceView {
         available: true,
         reason: None,
+        dns_health: dns_health_line(&status),
         status: Some(status),
         peers,
     }
@@ -610,10 +725,7 @@ pub async fn cmd_enroll(
     let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
         .await
         .unwrap_or(false);
-    let path = match active_config_path(is_scm) {
-        Ok(p) => p,
-        Err(_) => config::default_config_path().map_err(|e| format!("Config path: {e}"))?,
-    };
+    let path = active_config(is_scm)?.path().clone();
     let machine_id = roomler_node_core::machine::derive_machine_id(&path);
     let cfg = enrollment::enroll(EnrollInputs {
         server_url: &server,
@@ -626,11 +738,32 @@ pub async fn cmd_enroll(
             enrollment::InstallMethod::Manual,
             enrollment::InstallScope::Unknown,
         )),
+        // #3565 — the companion names itself, with its own version, which
+        // need not be the daemon's.
+        program: companion_program(),
     })
     .await
-    .map_err(|e| format!("Enrollment failed: {e:#}"))?;
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    // The page puts "Enrollment failed: " before what this returns
+    // (`front/onboarding.js`), so it is not said here a second time.
+    .map_err(|e| {
+        format!(
+            "{:#}",
+            enrollment::explained(e, enrollment::Asked::CompanionEnroll)
+        )
+    })?;
     config::save(&path, &cfg).map_err(|e| format!("Saving config: {e}"))?;
     Ok(status_report())
+}
+
+/// #3565 — the companion's enroll and re-enroll name the companion, with the
+/// version it was built as. The server keeps it as how the device was
+/// enrolled; the device's version is its daemon's own, from its hello.
+fn companion_program() -> enrollment::EnrollingProgram {
+    enrollment::EnrollingProgram::new(
+        enrollment::EnrollingProgramName::RoomlerDesktop,
+        env!("CARGO_PKG_VERSION"),
+    )
 }
 
 /// FR-43 P3a, #3996 — what a re-enroll says when this account's config holds
@@ -668,13 +801,10 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
         .await
         .unwrap_or(false);
-    let path = active_config_path(is_scm)?;
+    let active = active_config(is_scm)?;
+    let path = active.path().clone();
     let machine_global = is_machine_global(&path);
-    // FR-43 P3a — this file has nothing to refresh. #3996 — nor has a file
-    // that is not there: the device service holds the enrollment.
-    let Some(existing) = load_if_there(&path)?.filter(AgentConfig::has_primary_enrollment) else {
-        return Err(enrollment_elsewhere());
-    };
+    let existing = re_enroll_base(&active)?;
     let fresh = enrollment::enroll(EnrollInputs {
         server_url: &existing.server_url,
         enrollment_token: &trimmed,
@@ -683,9 +813,18 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
         // A token refresh says nothing about how the binary got here; the
         // server keeps the row's recorded install.
         install: None,
+        program: companion_program(),
     })
     .await
-    .map_err(|e| format!("Re-enrollment failed: {e:#}"))?;
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    // The page puts "Re-enrollment failed: " before what this returns
+    // (`front/onboarding.js`), so it is not said here a second time.
+    .map_err(|e| {
+        format!(
+            "{:#}",
+            enrollment::explained(e, enrollment::Asked::CompanionReEnroll)
+        )
+    })?;
     // As `roomlerd re-enroll`: a token for another org is an ADD, which is
     // the Enroll flow's job, not a refresh of this one.
     if fresh.tenant_id != existing.tenant_id {
@@ -699,10 +838,39 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     // `roomlerd re-enroll` does. Saving the fresh, default-everything config
     // wholesale dropped every operator setting and every `[[orgs]]`
     // enrollment on the machine.
-    let (merged, _outcome) = enrollment::apply_enrollment(Some(existing), fresh, None, false)
-        .map_err(|e| format!("Re-enrollment failed: {e:#}"))?;
+    // #4352 — a refused fold writes nothing and removes the row the
+    // enrollment made, as every caller of the fold does.
+    let (merged, _outcome) = match enrollment::apply_enrollment(Some(existing), fresh, None, false)
+    {
+        Ok(folded) => folded,
+        Err(e) => {
+            let e = enrollment::remove_refused_row(e).await;
+            return Err(format!("{e:#}"));
+        }
+    };
     config::save(&path, &merged).map_err(|e| explain_save_error(e, &path, machine_global))?;
     Ok(status_report())
+}
+
+/// The enrollment a re-enroll refreshes: the one the config in use holds.
+/// FR-43 P3a — a file with no enrollment has nothing to refresh. #3996 — nor
+/// has a file that is not there: the device service holds the enrollment.
+/// Where the machine config is there and not used (`active_config_in`), a
+/// fresh one is written by Setup, and the answer says so.
+fn re_enroll_base(active: &ActiveConfig) -> Result<AgentConfig, String> {
+    if let Some(cfg) = active.load()?.filter(AgentConfig::has_primary_enrollment) {
+        return Ok(cfg);
+    }
+    match active {
+        ActiveConfig::PerUser {
+            machine_not_used: Some(why),
+            ..
+        } => Err(format!(
+            "This device's machine-wide configuration is not used: {why}. Run Setup, or \
+             `roomlerd enroll --machine-global` from an elevated prompt, to write a fresh one."
+        )),
+        _ => Err(enrollment_elsewhere()),
+    }
 }
 
 /// S1b — ask the RUNNING daemon to archive the stale config copy (the
@@ -791,20 +959,21 @@ pub async fn cmd_config_entries() -> Result<ConfigListing, String> {
     }
     tokio::task::spawn_blocking(|| {
         let is_scm = probe_service_state().0 == "scmService";
-        let path = active_config_path(is_scm)?;
-        entries_from_file(&path)
+        entries_from_file(&active_config(is_scm)?)
     })
     .await
     .map_err(|e| format!("task join: {e}"))?
 }
 
-/// The configuration page's rows from the file at `path`, when no device
-/// service answered the listing. #3996 — no file there is said so, with
-/// nothing in the log: the Welcome reads this listing as it opens, and a
+/// The configuration page's rows from the config in use (`active`), when no
+/// device service answered the listing. #3996 — no file there is said so,
+/// with nothing in the log: the Welcome reads this listing as it opens, and a
 /// start with no service answering logged "the host must be re-enrolled"
 /// for a one-row Mac's person or a host not enrolled yet.
-fn entries_from_file(path: &PathBuf) -> Result<ConfigListing, String> {
-    let cfg = load_if_there(path)?.ok_or_else(|| no_config_here(path))?;
+fn entries_from_file(active: &ActiveConfig) -> Result<ConfigListing, String> {
+    let cfg = active
+        .load()?
+        .ok_or_else(|| no_config_here(active.path()))?;
     Ok(ConfigListing {
         entries: roomler_node_core::config_surface::entries(&cfg),
         machine_merged: false,
@@ -885,9 +1054,11 @@ const ROOT_HALF_READ: Duration = Duration::from_millis(1500);
 
 /// …and for a `ConfigSet`, which the person clicked for: long enough for a
 /// config load → validate → save on the root half, short enough that a
-/// wedged root half answers the click with an error, not a hang.
+/// wedged root half answers the click with an error, not a hang. FR-155 P3b
+/// — and long enough for the root half's wait for the one-row lock (up to
+/// 10 s, then a refusal that says why), so that refusal reaches the person.
 #[cfg(target_os = "macos")]
-const ROOT_HALF_WRITE: Duration = Duration::from_secs(5);
+const ROOT_HALF_WRITE: Duration = Duration::from_secs(20);
 
 /// #2871 — a client on the root half's person socket for this account
 /// (`/var/run/roomler-person/<uid>.sock`, FR-97 P2g), kept only when ROOT
@@ -1106,11 +1277,12 @@ fn config_set_blocking(
     value: Option<String>,
 ) -> Result<localapi::ConfigEntry, String> {
     let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm)?;
-    let machine_global = is_machine_global(&path);
-    let mut cfg = load_if_there(&path)?.ok_or_else(|| no_config_here(&path))?;
+    let active = active_config(is_scm)?;
+    let path = active.path();
+    let machine_global = is_machine_global(path);
+    let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
     roomler_node_core::config_surface::apply(&mut cfg, &key, value.as_deref())?;
-    config::save(&path, &cfg).map_err(|e| explain_save_error(e, &path, machine_global))?;
+    config::save(path, &cfg).map_err(|e| explain_save_error(e, path, machine_global))?;
     roomler_node_core::config_surface::entry_for(&cfg, &key)
         .ok_or_else(|| format!("unknown config key {key:?}"))
 }
@@ -2060,12 +2232,11 @@ fn no_handler_message(scheme: &str) -> String {
 /// probe): call from the blocking pool.
 pub fn server_origin_blocking() -> Result<String, String> {
     let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm)?;
-    server_origin_from(&path, daemon_node_status_blocking)
+    server_origin_from(&active_config(is_scm)?, daemon_node_status_blocking)
 }
 
-/// [`server_origin_blocking`] for the config at `path`, asking the daemon
-/// (`daemon`) when that file holds no enrollment. #3996 — or is not there. A
+/// [`server_origin_blocking`] for the config in use (`active`), asking the
+/// daemon (`daemon`) when it holds no enrollment. #3996 — or is not there. A
 /// one-row Mac's screen worker (`run --supervised --unenrolled`) writes the
 /// person's `config.toml` at its first start, with no enrollment in it, so
 /// the file is missing only in the install's first seconds or on a device not
@@ -2073,11 +2244,11 @@ pub fn server_origin_blocking() -> Result<String, String> {
 /// `config::load`'s "must be re-enrolled" in the log, and the daemon was never
 /// asked.
 fn server_origin_from(
-    path: &PathBuf,
+    active: &ActiveConfig,
     daemon: impl FnOnce() -> Option<NodeStatus>,
 ) -> Result<String, String> {
     let not_enrolled = || "This device isn't enrolled yet — no server to open.".to_string();
-    let cfg = load_if_there(path).map_err(|_| not_enrolled())?;
+    let cfg = active.load().map_err(|_| not_enrolled())?;
     // FR-43 P3a — on a one-row Mac the server is in the root daemon's enrollment,
     // not in the person's file.
     let server = match cfg.filter(AgentConfig::has_primary_enrollment) {
@@ -2128,26 +2299,39 @@ pub async fn cmd_open_remote(
 ) -> Result<(), String> {
     let aid = agent_id.trim().to_ascii_lowercase();
     if aid.len() != 24 || !aid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid agent id".to_string());
+        return Err("invalid device id".to_string());
     }
     let url = tokio::task::spawn_blocking(move || {
         let is_scm = probe_service_state().0 == "scmService";
-        let path = active_config_path(is_scm)?;
-        // #3996 — no file is a file with no enrollment: ask the daemon.
-        let (server, tid) = match load_if_there(&path)?.filter(AgentConfig::has_primary_enrollment)
-        {
-            Some(cfg) => remote_target(&cfg, org.as_deref())?,
-            None => {
-                let status = daemon_node_status_blocking()
-                    .ok_or_else(|| "The Roomler service isn't answering.".to_string())?;
-                daemon_remote_target(&status, org.as_deref())?
-            }
-        };
+        let (server, tid) = view_screen_target(
+            &active_config(is_scm)?,
+            org.as_deref(),
+            daemon_node_status_blocking,
+        )?;
         Ok::<String, String>(format!("{server}/tenant/{tid}/agent/{aid}/remote"))
     })
     .await
     .map_err(|e| format!("task join: {e}"))??;
     open_web_or_browser(&app, &url)
+}
+
+/// The `(server origin, tenant id)` a "View screen" for a device in `org`
+/// opens against: from the config in use (`active`), or, when it holds no
+/// enrollment, from the daemon's own `orgs` (`daemon`). #3996 — no file is a
+/// file with no enrollment: ask the daemon.
+fn view_screen_target(
+    active: &ActiveConfig,
+    org: Option<&str>,
+    daemon: impl FnOnce() -> Option<NodeStatus>,
+) -> Result<(String, String), String> {
+    match active.load()?.filter(AgentConfig::has_primary_enrollment) {
+        Some(cfg) => remote_target(&cfg, org),
+        None => {
+            let status =
+                daemon().ok_or_else(|| "The Roomler service isn't answering.".to_string())?;
+            daemon_remote_target(&status, org)
+        }
+    }
 }
 
 /// The `(server origin, tenant id)` a "View screen" for a device in `org`
@@ -2298,11 +2482,12 @@ fn set_device_name_blocking(name: String) -> Result<StatusReport, String> {
         return Err("Device name is empty".to_string());
     }
     let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm)?;
-    let machine_global = is_machine_global(&path);
-    let mut cfg = load_if_there(&path)?.ok_or_else(|| no_config_here(&path))?;
+    let active = active_config(is_scm)?;
+    let path = active.path();
+    let machine_global = is_machine_global(path);
+    let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
     cfg.machine_name = trimmed;
-    config::save(&path, &cfg).map_err(|e| explain_save_error(e, &path, machine_global))?;
+    config::save(path, &cfg).map_err(|e| explain_save_error(e, path, machine_global))?;
     Ok(status_report())
 }
 
@@ -3804,8 +3989,8 @@ fn refresh_ok(surface: &'static str) {
 
 // ─── helpers ───────────────────────────────────────────────────────
 
-/// Load the agent config from the path the daemon actually reads
-/// ([`active_config_path`]). Returns `None` on "no config yet" (operator
+/// Load the agent config the daemon actually reads ([`active_config`]).
+/// Returns `None` on "no config yet" (operator
 /// hasn't enrolled), which is the natural pre-enrollment state. Errors
 /// during parse are also collapsed to `None` — the status view shows
 /// "not enrolled" and the operator re-onboards. Pre-overhaul this read
@@ -3813,8 +3998,7 @@ fn refresh_ok(surface: &'static str) {
 /// config, no per-user copy) showed "Not enrolled" while the service ran
 /// enrolled.
 fn load_optional_config(is_scm: bool) -> Option<AgentConfig> {
-    let path = active_config_path(is_scm).ok()?;
-    load_if_there(&path).ok().flatten()
+    active_config(is_scm).ok()?.load().ok().flatten()
 }
 
 /// #3996 — the config at `path`, for a caller to whom no file there is a
@@ -4258,16 +4442,12 @@ mod tests {
     /// start of a one-row Mac's script install logged the ERROR.
     #[test]
     fn a_start_with_no_config_and_no_service_logs_no_error() {
-        // A second live dispatcher, so that no other test thread's visit
-        // caches `config::load`'s callsites as never logged (see
-        // `first_run::tests::a_reopen_logs_what_it_shows`).
-        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let dir = tempfile::tempdir().expect("a temp dir");
-        let path = dir.path().join("config.toml");
+        let own = ActiveConfig::persons(dir.path().join("config.toml"));
         let (log, guard) = capture();
-        let listing = entries_from_file(&path).map(|l| l.entries.len());
-        let no_service = server_origin_from(&path, || None);
-        let one_row = server_origin_from(&path, || {
+        let listing = entries_from_file(&own).map(|l| l.entries.len());
+        let no_service = server_origin_from(&own, || None);
+        let one_row = server_origin_from(&own, || {
             Some(daemon_status(
                 "6ab7a24f352abff7547c5062",
                 Some("6a975e17971e2d55ddcdedb2"),
@@ -4300,13 +4480,12 @@ mod tests {
     /// must not be read the same way, nor hide it.
     #[test]
     fn a_broken_config_still_logs_its_error() {
-        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("config.toml");
         // All NUL, as an unclean shutdown once left one (`config::load`).
         std::fs::write(&path, [0u8; 64]).expect("the broken file");
         let (log, guard) = capture();
-        let listing = entries_from_file(&path).map(|l| l.entries.len());
+        let listing = entries_from_file(&ActiveConfig::persons(path)).map(|l| l.entries.len());
         drop(guard);
         let shown = listing.expect_err("a broken file lists nothing");
         assert!(shown.starts_with("Loading config: "), "{shown}");
@@ -4350,6 +4529,24 @@ mod tests {
         // `--as-service` failing outright (no answer line at all) is the same.
         let got = classify_service_state(Some(&out("Auto-start: installed")), Some(NOISE));
         assert_eq!(got, ("scheduledTask".to_string(), false));
+    }
+
+    /// FR-150 P1a (#3507) — a daemon whose task its account cannot replace
+    /// prints a `Note:` line after its answer (roomlerd's `print_status`). The
+    /// answer is read all the same, and the note's own words ("its auto-start
+    /// task") are never taken for an answer.
+    #[test]
+    fn a_note_after_the_answer_line_changes_nothing() {
+        let said = out("Auto-start: installed\n\
+             Note: this account cannot replace its auto-start task Roomler-S-1-5-21-1-2-3-1001: \
+             an elevated registration owns it, so a self-update cannot register it again \
+             (#3507). Run `roomlerd service install` once from an elevated prompt, or the \
+             installer as administrator, to repair it.");
+        let got = classify_service_state(Some(&said), Some(&out("Roomler: NotInstalled")));
+        assert_eq!(got, ("scheduledTask".to_string(), false));
+        let said = out("Auto-start: not installed\nNote: an elevated task.");
+        let got = classify_service_state(Some(&said), Some(&out("Roomler: NotInstalled")));
+        assert_eq!(got, ("none".to_string(), false));
     }
 
     #[test]
@@ -4901,33 +5098,6 @@ mod tests {
         );
     }
 
-    /// The split-brain lock: machine-global is read ONLY under an SCM
-    /// flavour — a stale `%PROGRAMDATA%` config from an old perMachine
-    /// install must never shadow a per-user daemon's real config, and an
-    /// SCM install falls back to per-user until the daemon self-heals the
-    /// machine-global copy into place.
-    #[test]
-    fn choose_config_prefers_machine_global_only_for_scm() {
-        let mg = PathBuf::from("mg/config.toml");
-        let user = PathBuf::from("user/config.toml");
-        assert_eq!(
-            choose_config_path(true, true, mg.clone(), user.clone()),
-            mg,
-            "SCM flavour + machine-global present must read machine-global"
-        );
-        assert_eq!(
-            choose_config_path(true, false, mg.clone(), user.clone()),
-            user,
-            "SCM flavour before self-heal falls back to per-user"
-        );
-        assert_eq!(
-            choose_config_path(false, true, mg.clone(), user.clone()),
-            user,
-            "a per-user daemon never reads a (stale) machine-global config"
-        );
-        assert_eq!(choose_config_path(false, false, mg, user.clone()), user);
-    }
-
     #[test]
     fn save_error_mentions_elevation_only_for_machine_global() {
         let p = Path::new("C:/ProgramData/roomler/config.toml");
@@ -4941,6 +5111,324 @@ mod tests {
             !user.contains("administrator"),
             "per-user failures must not claim elevation is needed: {user}"
         );
+    }
+
+    /// Which config the companion uses on a host whose device service is
+    /// machine-wide, and what its reads leave in the machine folder. Every
+    /// tree is made below a temp folder (`machine_tree::test_support`).
+    #[cfg(windows)]
+    mod machine_config {
+        use super::*;
+        use roomler_node_core::machine_tree::MachineTree;
+        use roomler_node_core::machine_tree::test_support::{self, ConfigPresent, MissingConfig};
+
+        const MACHINE: &str = "https://machine.example";
+        const PERSON: &str = "https://person.example";
+
+        /// The line a machine config that was not the machine's leaves.
+        const NOT_USED: &str =
+            "machine config: not the machine's as found, so this person's own config is used";
+
+        /// An enrolled config that names `server`.
+        fn enrolled(server: &str) -> AgentConfig {
+            let mut cfg = config::test_fixture();
+            cfg.server_url = server.to_string();
+            cfg.agent_id = "6ab7a24f352abff7547c5062".to_string();
+            cfg.tenant_id = "6a975e17971e2d55ddcdedb2".to_string();
+            cfg
+        }
+
+        /// `cfg` as the text of a config file: saved in a scratch folder of
+        /// its own, and read back.
+        fn config_text(cfg: &AgentConfig) -> Vec<u8> {
+            let scratch = tempfile::tempdir().expect("a scratch folder");
+            let path = scratch.path().join("config.toml");
+            config::save(&path, cfg).expect("the config saves");
+            std::fs::read(&path).expect("its text")
+        }
+
+        /// The person's own per-user config, below `root`, naming [`PERSON`].
+        fn persons_config(root: &Path) -> PathBuf {
+            let dir = root.join("person");
+            std::fs::create_dir(&dir).expect("the person's folder");
+            let path = dir.join("config.toml");
+            std::fs::write(&path, config_text(&enrolled(PERSON))).expect("the person's config");
+            path
+        }
+
+        /// `%ProgramData%\roomler` and its machine folder below a stand-in for
+        /// `%ProgramData%` under `root`, made by this process with only the
+        /// entries the stand-in hands down and no owner set: a config in it is
+        /// not the machine's as found. This needs no elevation.
+        fn open_tree(root: &Path) -> MachineTree {
+            let parent = test_support::program_data(root).join("roomler");
+            let folder = parent.join("roomler");
+            std::fs::create_dir_all(&folder).expect("the machine folder");
+            for dir in [&parent, &folder] {
+                assert!(test_support::icacls(dir, &["/reset"]), "{}", dir.display());
+            }
+            MachineTree::under(&parent)
+        }
+
+        /// The `%ProgramData%` stand-in `tree` was made below.
+        fn stand_in(tree: &MachineTree) -> &Path {
+            tree.parent().parent().expect("the stand-in")
+        }
+
+        /// One entry below a stand-in: its path, its bytes (a file this
+        /// process may read), its owner and DACL, and when it was last written.
+        type Found = (
+            PathBuf,
+            Option<Vec<u8>>,
+            String,
+            Option<std::time::SystemTime>,
+        );
+
+        /// Every entry below `dir`, in order.
+        fn snapshot(dir: &Path) -> Vec<Found> {
+            let mut out = Vec::new();
+            let mut folders = vec![dir.to_path_buf()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(&folder).expect("the folder lists") {
+                    let path = entry.expect("an entry").path();
+                    let meta = std::fs::symlink_metadata(&path).expect("its metadata");
+                    if meta.is_dir() {
+                        folders.push(path.clone());
+                    }
+                    let bytes = if meta.is_file() {
+                        std::fs::read(&path).ok()
+                    } else {
+                        None
+                    };
+                    let security = test_support::sddl(&path);
+                    out.push((path, bytes, security, meta.modified().ok()));
+                }
+            }
+            out.sort();
+            out
+        }
+
+        /// What every reader of the companion makes of `active`: the status,
+        /// the configuration page, Open Roomler, View screen and Re-enroll.
+        fn read_all(active: &ActiveConfig) {
+            let _ = active.load();
+            let _ = entries_from_file(active);
+            let _ = server_origin_from(active, || None);
+            let _ = view_screen_target(active, None, || None);
+            let _ = re_enroll_base(active);
+        }
+
+        /// The server `active` loads, when it loads one.
+        fn server_of(active: &ActiveConfig) -> Option<String> {
+            active.load().ok().flatten().map(|cfg| cfg.server_url)
+        }
+
+        /// Beside a machine config that was not the machine's as found, the
+        /// config in use is the person's own: what the device service runs on
+        /// such a host (#3387). One line says so, however often it is read. A
+        /// per-user install, and a host with no machine config, use the
+        /// person's own as well.
+        #[test]
+        fn the_persons_own_config_is_used_beside_a_machine_config_that_was_not_the_machines() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            let machine = config_text(&enrolled(MACHINE));
+            let (log, guard) = capture();
+            let no_machine_config = active_config_in(true, &tree, per_user.clone());
+            std::fs::write(tree.config(), machine).expect("the machine config");
+            let first = active_config_in(true, &tree, per_user.clone());
+            let second = active_config_in(true, &tree, per_user.clone());
+            let per_user_install = active_config_in(false, &tree, per_user.clone());
+            drop(guard);
+            for (case, active) in [
+                ("no machine config", no_machine_config),
+                ("a first read", first),
+                ("a second read", second),
+                ("a per-user install", per_user_install),
+            ] {
+                let active = active.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(active.path(), &per_user, "{case}");
+                assert_eq!(server_of(&active).as_deref(), Some(PERSON), "{case}");
+            }
+            let text = log.text();
+            assert_eq!(text.matches(NOT_USED).count(), 1, "{text}");
+        }
+
+        /// Reading a machine config that was not the machine's as found writes
+        /// nothing in the machine folder, not even where it does not load and
+        /// a copy beside it does.
+        #[test]
+        fn reading_a_machine_config_that_was_not_the_machines_writes_nothing() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            // All NUL, as an unclean shutdown once left one, beside a copy
+            // that loads.
+            std::fs::write(tree.config(), [0u8; 64]).expect("the machine config");
+            std::fs::write(tree.prev(), config_text(&enrolled(MACHINE))).expect("its copy");
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user.clone());
+            if let Ok(active) = &active {
+                read_all(active);
+            }
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            let active = active.expect("a config in use");
+            assert_eq!(active.path(), &per_user);
+            assert_eq!(server_of(&active).as_deref(), Some(PERSON));
+        }
+
+        /// Open Roomler and View screen take their server from the config in
+        /// use: beside a machine config that was not the machine's as found,
+        /// the person's own.
+        #[test]
+        fn open_roomler_and_view_screen_take_their_server_from_the_config_in_use() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            let active = active_config_in(true, &tree, per_user).expect("a config in use");
+            assert_eq!(
+                server_origin_from(&active, || None).as_deref(),
+                Ok(PERSON),
+                "Open Roomler"
+            );
+            let (server, _tenant) =
+                view_screen_target(&active, None, || None).expect("a View screen target");
+            assert_eq!(server, PERSON, "View screen");
+        }
+
+        /// Re-enroll starts from the config in use: beside a machine config
+        /// that was not the machine's as found, the person's own enrollment.
+        #[test]
+        fn re_enroll_starts_from_the_config_in_use() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            let active = active_config_in(true, &tree, per_user).expect("a config in use");
+            let base = re_enroll_base(&active).expect("an enrollment to refresh");
+            assert_eq!(base.server_url, PERSON);
+        }
+
+        /// A machine config this process may not open to read leaves the
+        /// person's own config in use, as a machine folder its person may not
+        /// read does.
+        #[test]
+        fn a_machine_config_this_process_may_not_read_leaves_the_persons_own_config_in_use() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            // Its content may be read by no one; its name and owner still show.
+            test_support::set_own_entries(&tree.config(), "D:(D;;0x1;;;WD)");
+            let active = active_config_in(true, &tree, per_user.clone()).expect("a config in use");
+            assert_eq!(active.path(), &per_user);
+            assert_eq!(server_of(&active).as_deref(), Some(PERSON));
+        }
+
+        /// A machine config that was the machine's as found is the config in
+        /// use, as before: every reader takes the machine's server from it,
+        /// and reading it writes nothing.
+        #[test]
+        fn the_machines_config_as_found_is_used_and_reading_it_writes_nothing() {
+            if !test_support::elevated_or_skip("the machine's own config, read by the companion") {
+                return;
+            }
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = test_support::config_present(root.path(), ConfigPresent::Sealed);
+            // Into the file the save sealed, so it keeps that owner and DACL.
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            let per_user = persons_config(root.path());
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user).expect("a config in use");
+            read_all(&active);
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            assert_eq!(active.path(), &tree.config());
+            assert_eq!(server_of(&active).as_deref(), Some(MACHINE), "the status");
+            assert_eq!(
+                server_origin_from(&active, || None).as_deref(),
+                Ok(MACHINE),
+                "Open Roomler"
+            );
+            let (server, _tenant) =
+                view_screen_target(&active, None, || None).expect("a View screen target");
+            assert_eq!(server, MACHINE, "View screen");
+            let base = re_enroll_base(&active).expect("an enrollment to refresh");
+            assert_eq!(base.server_url, MACHINE, "Re-enroll");
+        }
+
+        /// Where the machine's own config does not load, the companion writes
+        /// nothing: the config in use is still the machine's, each reader
+        /// answers that it does not load, and its copy stays where it is.
+        #[test]
+        fn the_companion_writes_nothing_where_the_machines_config_does_not_load() {
+            if !test_support::elevated_or_skip("the machine's own config that does not load") {
+                return;
+            }
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = test_support::config_present(root.path(), ConfigPresent::Sealed);
+            // Into the files the save sealed: a config of all NUL, and a copy
+            // that loads.
+            std::fs::write(tree.config(), [0u8; 64]).expect("the machine config");
+            std::fs::write(tree.prev(), config_text(&enrolled(MACHINE))).expect("its copy");
+            let per_user = persons_config(root.path());
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user);
+            let loaded = active
+                .as_ref()
+                .map(ActiveConfig::load)
+                .map_err(String::clone);
+            if let Ok(active) = &active {
+                read_all(active);
+            }
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            let active = active.expect("a config in use");
+            assert_eq!(active.path(), &tree.config());
+            let shown = loaded
+                .expect("a config in use")
+                .expect_err("a config that does not load");
+            assert!(shown.starts_with("Loading config: "), "{shown}");
+        }
+
+        /// With no machine config, and only the copy a start of the device
+        /// service would put back, the companion reads the person's own config
+        /// and puts nothing back.
+        #[test]
+        fn a_missing_machine_config_is_not_restored_by_the_companion() {
+            if !test_support::elevated_or_skip("a missing machine config, read by the companion") {
+                return;
+            }
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = test_support::missing_config(root.path(), MissingConfig::Restorable);
+            let per_user = persons_config(root.path());
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user.clone()).expect("a config in use");
+            read_all(&active);
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            assert_eq!(active.path(), &per_user);
+            assert_eq!(server_of(&active).as_deref(), Some(PERSON));
+        }
     }
 
     /// FR-84 D1 — the refresh-failure ledger: first failure logs, identical
@@ -5475,48 +5963,18 @@ mod tests {
     /// A session the daemon could be asking about.
     const SESSION: &str = "0123456789abcdef01234567";
 
-    /// The lines the code under test logs, as the desktop log writes them.
-    #[derive(Clone, Default)]
-    struct Captured(std::sync::Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-        type Writer = Captured;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl Captured {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
-        }
-    }
+    // The lines the code under test logs, as the desktop log writes them:
+    // the capture helper's buffer (#3403).
+    use roomler_log_capture::Captured;
 
     /// This thread's log lines while the guard lives. The tests below are
     /// `#[tokio::test]`s, on the current thread, so a click's lines land here.
-    fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    fn capture() -> (Captured, roomler_log_capture::Scope) {
         let out = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(out.clone())
-            .with_ansi(false)
+        let subscriber = roomler_log_capture::fmt(out.clone())
             .with_max_level(tracing::Level::INFO)
             .finish();
-        (out, tracing::subscriber::set_default(subscriber))
+        (out, roomler_log_capture::set_default(subscriber))
     }
 
     /// #3873 — a click whose answer never comes back ends at the bound, with
@@ -6123,6 +6581,64 @@ mod tests {
         );
     }
 
+    /// #1363 — the Overview's DNS line is `DnsStatus::health`'s words, the
+    /// ones `roomler status` prints. The app sends them and the page paints
+    /// them; it used to work the state out of the raw fields itself, and said
+    /// `active` from three attempts.
+    #[test]
+    fn the_dns_line_is_the_words_roomler_status_prints() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let with_dns = |dns: &str| -> NodeStatus {
+            serde_json::from_str(&format!(
+                r#"{{"node_id":"n","name":"w11","version":"0.4.228","mode":"service",
+                    "connected":true,"dns":{dns}}}"#
+            ))
+            .expect("a NodeStatus the daemon could send")
+        };
+        let policy_managed = with_dns(&format!(
+            r#"{{"magic_domain":"myorg.roomler.net","resolver_bound":true,
+                 "os_steer_active":true,"upstream":"1.1.1.1:53","answer_aaaa":true,
+                 "probe":{{"outcome":"unanswered","at_ms":{},
+                           "reason":"nrpt_policy_managed"}}}}"#,
+            now_ms - 5_000
+        ));
+        let line = dns_health_line(&policy_managed);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "the OS does not reach the resolver: the NRPT rule is written but not in \
+                 effect, because the NRPT is policy-managed on this host"
+            )
+        );
+        assert_eq!(
+            line,
+            policy_managed
+                .dns
+                .as_ref()
+                .map(|d| d.health(now_ms).one_line()),
+            "the same words as `roomler status`"
+        );
+        // An older daemon measures nothing: never `active`.
+        let older = with_dns(
+            r#"{"magic_domain":"myorg.roomler.net","resolver_bound":true,
+                "os_steer_active":true,"upstream":"1.1.1.1:53","answer_aaaa":true}"#,
+        );
+        assert_eq!(
+            dns_health_line(&older).as_deref(),
+            Some("steered, not measured (older daemon)")
+        );
+        assert_eq!(dns_health_line(&daemon_status("n", None)), None);
+        // The page paints the app's words and has none of its own left.
+        let js = include_str!("front/overview.js");
+        assert!(js.contains("paintDns(st.dns, dv.dns_health);"), "{js}");
+        for own in ["resolver DOWN", "OS steer failed", "steered but bypassed"] {
+            assert!(!js.contains(own), "{own}");
+        }
+    }
+
     /// #4020 — every connect of this app whose error is read goes through
     /// `connect_service`, so a stopped service reads "not running" on every
     /// OS and every page. A connect stays plain only where nothing reads its
@@ -6438,10 +6954,6 @@ mod tests {
         /// there, and a folder closed to it does not say.
         #[test]
         fn a_stat_tells_a_config_there_from_none_and_logs_nothing() {
-            // A second live dispatcher, so that no other test thread's visit
-            // caches a callsite as never logged (as in
-            // `a_start_with_no_config_and_no_service_logs_no_error`).
-            let _second = tracing::Dispatch::new(tracing_subscriber::registry());
             let dir = tempfile::tempdir().expect("a temp dir");
             let path = dir.path().join("config.toml");
             let (log, guard) = capture();
@@ -6580,6 +7092,249 @@ mod tests {
                 !onboarding.contains("btn.disabled = false;"),
                 "a finished click leaves the form as the status says"
             );
+        }
+    }
+
+    /// FR-133 — the companion calls the daemon `roomlerd`, "the daemon" or the
+    /// device it runs on, never an agent. The front is static HTML and JS the
+    /// app embeds as it is, so the files are the surface a person reads; every
+    /// one of them is read, a file added later included. The Rust half is the
+    /// text the app hands the page (an error a tooltip shows, a menu, a notice).
+    mod says_roomlerd {
+        use std::path::Path;
+
+        /// `agent` or `agents`, any case, with no letter, digit or `_` on either
+        /// side: `agent_id` and `agent_version` are wire fields, not the word.
+        fn says_agent(text: &str) -> bool {
+            let lower = text.to_ascii_lowercase();
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            lower.match_indices("agent").any(|(at, _)| {
+                let after = &lower[at + 5..];
+                let after = after.strip_prefix('s').unwrap_or(after);
+                !word(lower[..at].chars().next_back()) && !word(after.chars().next())
+            })
+        }
+
+        /// Every quoted string in `js`, outside comments, each `${…}` taken out
+        /// (a template's interpolation is code). Rough, but the front holds no
+        /// quote inside a regex literal.
+        fn js_strings(js: &str) -> Vec<String> {
+            let b = js.as_bytes();
+            let (mut out, mut i) = (Vec::new(), 0);
+            while i < b.len() {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        i = js[i..].find('\n').map_or(b.len(), |n| i + n);
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        i = js[i + 2..].find("*/").map_or(b.len(), |n| i + n + 4);
+                    }
+                    quote @ (b'"' | b'\'' | b'`') => {
+                        let start = i + 1;
+                        i += 1;
+                        while i < b.len() && b[i] != quote {
+                            i += if b[i] == b'\\' { 2 } else { 1 };
+                        }
+                        let mut shown = String::new();
+                        let mut rest = &js[start..i.min(b.len())];
+                        while let Some(at) = rest.find("${") {
+                            shown.push_str(&rest[..at]);
+                            rest = rest[at..].split_once('}').map_or("", |(_, r)| r);
+                        }
+                        shown.push_str(rest);
+                        out.push(shown);
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out
+        }
+
+        /// What a person meets in `html`: the text between tags, and what an
+        /// element shows or speaks (`placeholder`, `title`, `aria-label`, `alt`).
+        /// Comments, scripts and styles are not shown.
+        fn html_words(html: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut rest = html;
+            while !rest.is_empty() {
+                if let Some(after) = rest.strip_prefix("<!--") {
+                    rest = after.split_once("-->").map_or("", |(_, r)| r);
+                } else if let Some(tag) = rest.strip_prefix('<') {
+                    let (inside, after) = tag.split_once('>').unwrap_or((tag, ""));
+                    for name in ["placeholder", "title", "aria-label", "alt"] {
+                        let at = format!(" {name}=\"");
+                        if let Some((_, value)) = inside.split_once(at.as_str()) {
+                            out.push(value.split('"').next().unwrap_or("").to_string());
+                        }
+                    }
+                    rest = after;
+                    let name = inside.split_whitespace().next().unwrap_or("");
+                    if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") {
+                        let close = format!("</{}", name.to_ascii_lowercase());
+                        rest = rest.find(&close).map_or("", |n| &rest[n..]);
+                    }
+                } else {
+                    let next = rest.find('<').unwrap_or(rest.len());
+                    out.push(rest[..next].to_string());
+                    rest = &rest[next..];
+                }
+            }
+            out
+        }
+
+        /// Every string literal in `code` (comments skipped), and whether a log
+        /// macro (`trace!` … `error!`) holds it: a log line is engineering text,
+        /// not this FR's. The same lexer as the daemon's `notice_text_tests.rs`.
+        fn literals(code: &str) -> Vec<(&str, bool)> {
+            const LOG: [&str; 5] = ["trace!", "debug!", "info!", "warn!", "error!"];
+            let b = code.as_bytes();
+            let (mut out, mut i, mut depth, mut log_at) = (Vec::new(), 0, 0usize, None);
+            while i < b.len() {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        i = code[i..].find('\n').map_or(b.len(), |n| i + n);
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        i = code[i + 2..].find("*/").map_or(b.len(), |n| i + n + 4);
+                    }
+                    b'(' | b'[' | b'{' => {
+                        if log_at.is_none() && LOG.iter().any(|m| code[..i].ends_with(m)) {
+                            log_at = Some(depth);
+                        }
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' | b']' | b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if log_at == Some(depth) {
+                            log_at = None;
+                        }
+                        i += 1;
+                    }
+                    // A char literal (`'"'`, `'\''`) or a lifetime (`'a`).
+                    b'\'' => {
+                        if b.get(i + 1) == Some(&b'\\') {
+                            i = code[i + 3..].find('\'').map_or(b.len(), |n| i + n + 4);
+                        } else {
+                            let c = code[i + 1..].chars().next().map_or(1, char::len_utf8);
+                            i += if b.get(i + 1 + c) == Some(&b'\'') {
+                                c + 2
+                            } else {
+                                1
+                            };
+                        }
+                    }
+                    // A raw string: `r"…"`, `r#"…"#`.
+                    b'r' if matches!(b.get(i + 1), Some(b'"' | b'#'))
+                        && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+                    {
+                        let hashes = code[i + 1..].bytes().take_while(|&c| c == b'#').count();
+                        let open = i + 1 + hashes;
+                        if b.get(open) != Some(&b'"') {
+                            i += 1;
+                            continue;
+                        }
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let end = code[open + 1..]
+                            .find(&close)
+                            .map_or(b.len(), |n| open + 1 + n);
+                        out.push((&code[open + 1..end], log_at.is_some()));
+                        i = end + close.len();
+                    }
+                    b'"' => {
+                        let start = i + 1;
+                        i += 1;
+                        while i < b.len() && b[i] != b'"' {
+                            i += if b[i] == b'\\' { 2 } else { 1 };
+                        }
+                        out.push((&code[start..i.min(b.len())], log_at.is_some()));
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out
+        }
+
+        /// The files of `dir` that end in one of `exts`, each with its text.
+        fn files(dir: &Path, exts: &[&str]) -> Vec<(String, String)> {
+            let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| exts.iter().any(|x| p.extension().is_some_and(|e| e == *x)))
+                .map(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+                    (name, text)
+                })
+                .collect();
+            out.sort();
+            out
+        }
+
+        #[test]
+        fn the_pages_never_call_the_daemon_an_agent() {
+            let front = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/front");
+            let pages = files(&front, &["html", "js"]);
+            let found = pages.iter().any(|(name, _)| name == "index.html");
+            assert!(found, "no index.html in {}", front.display());
+            let mut said = Vec::new();
+            for (name, text) in &pages {
+                let words = if name.ends_with(".html") {
+                    html_words(text)
+                } else {
+                    // A string with no space is a key, a kind or an id
+                    // (`kind === 'agent'`), not a sentence.
+                    js_strings(text)
+                        .into_iter()
+                        .filter(|s| s.contains(' '))
+                        .collect()
+                };
+                for shown in words.into_iter().filter(|w| says_agent(w)) {
+                    said.push(format!("{name}: {}", shown.trim()));
+                }
+            }
+            assert!(said.is_empty(), "the companion says agent: {said:#?}");
+        }
+
+        #[test]
+        fn the_text_the_app_hands_the_page_never_says_agent() {
+            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let mut said = Vec::new();
+            for (name, text) in files(&src, &["rs"]) {
+                let code = text
+                    .split("\n#[cfg(test)]\nmod tests {")
+                    .next()
+                    .unwrap_or("");
+                for (lit, log) in literals(code) {
+                    if !log && lit.contains(' ') && says_agent(lit) {
+                        said.push(format!("{name}: {lit}"));
+                    }
+                }
+            }
+            assert!(
+                said.is_empty(),
+                "the companion's Rust says agent: {said:#?}"
+            );
+        }
+
+        /// The readers themselves, on the shapes they have to get right.
+        #[test]
+        fn the_readers_read_what_a_person_sees() {
+            assert!(says_agent("enter its agent id") && says_agent("Agents:"));
+            assert!(!says_agent("agent_id") && !says_agent("useragent") && !says_agent(""));
+            let js = "// 'a comment'\nconst a = `${x} is the agent`; f('two words', \"x\");";
+            assert_eq!(js_strings(js), [" is the agent", "two words", "x"]);
+            let html = "<!-- agent --><p title=\"a b\">Hi <b>there</b></p>\
+                        <script>var s = 'agent';</script><input placeholder=\"24-hex id\">";
+            let words: Vec<String> = html_words(html)
+                .into_iter()
+                .filter(|w| !w.trim().is_empty())
+                .collect();
+            assert_eq!(words, ["a b", "Hi ", "there", "24-hex id"]);
+            let rust = "let c = '\"'; fn f<'a>() {} warn!(\"a log\"); bail!(\"an error\");";
+            assert_eq!(literals(rust), [("a log", true), ("an error", false)]);
         }
     }
 }

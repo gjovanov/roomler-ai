@@ -20,8 +20,8 @@
 
 use crate::fixtures::test_app::TestApp;
 use crate::session_carrier_tests::{
-    Ws, ask, connect_agent, enrol_real, is_overlay_range, spawn_real_agent, urlencode,
-    wait_for_session_row, wait_online,
+    Ws, ask, connect_agent, enrol_real, spawn_real_agent, urlencode, wait_for_session_row,
+    wait_online,
 };
 use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
@@ -405,9 +406,10 @@ async fn a_viewer_decode_error_reaches_the_session_row_at_once() {
 
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    // No host candidate on an overlay address (see `session_carrier_tests`).
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket, so
+    // no pair is on an overlay address (see `session_carrier_tests`).
     let mut setting = SettingEngine::default();
-    setting.set_ip_filter(Box::new(|ip| !is_overlay_range(ip)));
+    confine_to_loopback(&mut setting);
     let api = APIBuilder::new()
         .with_media_engine(me)
         .with_setting_engine(setting)

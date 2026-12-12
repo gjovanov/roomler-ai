@@ -17,8 +17,17 @@
 //! socket ended.
 
 use axum::extract::ws::CloseFrame;
+use bson::oid::ObjectId;
+use roomler_ai_remote_control::ws_close::UNUSED_HANDOVER_PROBE;
+use roomler_core::ws::writer::WriteEnd;
+use tracing::{debug, warn};
 
 use crate::hub::CancelReason;
+
+/// The target of the two lines [`SocketEnd::log_before_hello`] writes: the
+/// socket module's. The warning was written there until FR-22 P5a, and a
+/// filter set on that module must go on reading it.
+const BEFORE_HELLO_TARGET: &str = concat!(env!("CARGO_CRATE_NAME"), "::socket");
 
 /// How one agent socket's read loop ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +53,26 @@ pub(crate) enum SocketEnd {
     CloseNoFrame,
     /// The read failed: [`error_kind`]'s word for it, and the error's text.
     Error { kind: &'static str, detail: String },
+    /// FR-22 P5a — the socket said no hello in the time it has for one
+    /// (`HELLO_WAIT` in the socket module), and did not end either. Nothing
+    /// was registered for it, so only the line before a hello ever says this.
+    NoHello { waited_s: u64 },
+    /// #4675 — the socket's writer ended, with its end: a write that failed
+    /// or did not complete within its send deadline (each a lost link), a
+    /// full queue, the server's end or a closed queue. `None` if the writer
+    /// panicked. The agent socket's queue drops a message that does not fit,
+    /// so a full queue does not end it.
+    Writer(Option<WriteEnd>),
+    /// #4685 — the registration's read of the device's row, after its admit,
+    /// found the row removed, quarantined or gone. The connection's own entry
+    /// left the Hub, its writer was given the typed goodbye and the close
+    /// frame, and the read loop never ran.
+    Refused,
+    /// FR-162 P1 — the socket budget ended it: its device held more sockets
+    /// that had said no hello than its number, and this was the oldest of
+    /// them. Only a socket before its hello ends so, and nothing was
+    /// registered for it, so only the line before a hello ever says this.
+    Budget,
 }
 
 impl SocketEnd {
@@ -76,6 +105,15 @@ impl SocketEnd {
             SocketEnd::Close { .. } => "close",
             SocketEnd::CloseNoFrame => "close_no_frame",
             SocketEnd::Error { .. } => "error",
+            SocketEnd::NoHello { .. } => "no_hello",
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: false })) => "write_error",
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: true })) => "send_deadline",
+            SocketEnd::Writer(Some(WriteEnd::Full)) => "queue_full",
+            SocketEnd::Writer(Some(WriteEnd::Ended)) => "writer_ended",
+            SocketEnd::Writer(Some(WriteEnd::QueueClosed)) => "queue_closed",
+            SocketEnd::Writer(None) => "writer_panicked",
+            SocketEnd::Refused => "refused",
+            SocketEnd::Budget => "budget",
         }
     }
 
@@ -111,10 +149,12 @@ impl SocketEnd {
         }
     }
 
-    /// `elapsed_s`: how long the reaped socket had been silent.
+    /// `elapsed_s`: how long the reaped socket had been silent, or how long
+    /// one that said no hello was given to say it.
     pub(crate) fn elapsed_s(&self) -> Option<u64> {
         match self {
             SocketEnd::LivenessDeadline { elapsed_s } => Some(*elapsed_s),
+            SocketEnd::NoHello { waited_s } => Some(*waited_s),
             _ => None,
         }
     }
@@ -125,6 +165,61 @@ impl SocketEnd {
             SocketEnd::Cancelled(reason) => Some(reason.map_or("unknown", CancelReason::label)),
             _ => None,
         }
+    }
+
+    /// FR-22 P5a — a close frame with the reason of a hand-over probe the
+    /// device did not use. Equality, never a prefix: any other text is some
+    /// other end.
+    pub(crate) fn is_unused_handover_probe(&self) -> bool {
+        self.reason() == Some(UNUSED_HANDOVER_PROBE)
+    }
+
+    /// The line for a socket that ended before its `rc:agent.hello` (#3517).
+    /// Nothing registered for it, so no disconnect line follows, and this one
+    /// says how it ended, with the same fields.
+    ///
+    /// FR-22 P5a — one such end is expected: a hand-over probe the device did
+    /// not need, which every device sends at a network change. It is written
+    /// at debug. Every other end is the warning it has been, byte for byte,
+    /// and a socket that ran out its time for a hello adds `elapsed_s` to it.
+    ///
+    /// FR-162 P1 — a socket the socket budget ended is at debug too. That end
+    /// is the server's own doing, and the table has said and counted it: its
+    /// line names the device at the 1st, 2nd, 4th, 8th... time in an hour, so
+    /// a device that stays over its number does not fill the log with
+    /// warnings. A warning here for each socket would undo that.
+    pub(crate) fn log_before_hello(&self, agent_id: ObjectId) {
+        if matches!(self, SocketEnd::Budget) {
+            debug!(
+                target: BEFORE_HELLO_TARGET,
+                %agent_id,
+                cause = %self.cause(),
+                "agent WS closed before its hello: ended by the socket budget"
+            );
+            return;
+        }
+        if self.is_unused_handover_probe() {
+            debug!(
+                target: BEFORE_HELLO_TARGET,
+                %agent_id,
+                cause = %self.cause(),
+                code = self.code(),
+                reason = self.reason(),
+                "agent WS closed before its hello: an unused hand-over probe"
+            );
+            return;
+        }
+        warn!(
+            target: BEFORE_HELLO_TARGET,
+            %agent_id,
+            cause = %self.cause(),
+            code = self.code(),
+            reason = self.reason(),
+            kind = self.kind().map(tracing::field::display),
+            error = self.error(),
+            elapsed_s = self.elapsed_s(),
+            "agent opened WS without rc:agent.hello — closing"
+        );
     }
 }
 
@@ -192,6 +287,15 @@ mod tests {
                 kind: "reset",
                 detail: "IO error: Connection reset by peer (os error 104)".into(),
             },
+            SocketEnd::NoHello { waited_s: 120 },
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: false })),
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: true })),
+            SocketEnd::Writer(Some(WriteEnd::Full)),
+            SocketEnd::Writer(Some(WriteEnd::Ended)),
+            SocketEnd::Writer(Some(WriteEnd::QueueClosed)),
+            SocketEnd::Writer(None),
+            SocketEnd::Refused,
+            SocketEnd::Budget,
         ];
         let rendered: Vec<String> = ends.iter().map(fields).collect();
         assert_eq!(
@@ -204,6 +308,15 @@ mod tests {
                 "cause=close code=1000 reason=\"bye\"",
                 "cause=close_no_frame",
                 "cause=error kind=reset error=\"IO error: Connection reset by peer (os error 104)\"",
+                "cause=no_hello elapsed_s=120",
+                "cause=write_error",
+                "cause=send_deadline",
+                "cause=queue_full",
+                "cause=writer_ended",
+                "cause=queue_closed",
+                "cause=writer_panicked",
+                "cause=refused",
+                "cause=budget",
             ]
         );
     }
@@ -241,6 +354,9 @@ mod tests {
         assert_eq!(by(Some(CancelReason::IdleNudge)), Some("idle_nudge"));
         assert_eq!(by(Some(CancelReason::Renumber)), Some("renumber"));
         assert_eq!(by(Some(CancelReason::Shutdown)), Some("shutdown"));
+        assert_eq!(by(Some(CancelReason::Rotated)), Some("rotated"));
+        assert_eq!(by(Some(CancelReason::Removed)), Some("removed"));
+        assert_eq!(by(Some(CancelReason::Quarantined)), Some("quarantined"));
         assert_eq!(by(None), Some("unknown"));
     }
 
@@ -313,5 +429,34 @@ mod tests {
                 detail: e.to_string(),
             }
         );
+    }
+
+    /// FR-22 P5a — the probe is told by its reason, whole. A reason that only
+    /// starts like it, a close with no frame and a stream's end are other ends.
+    #[test]
+    fn an_unused_handover_probe_is_told_by_its_whole_reason() {
+        let close = |reason: &str| {
+            SocketEnd::of_close(Some(CloseFrame {
+                code: 1000,
+                reason: reason.into(),
+            }))
+        };
+        assert!(close(UNUSED_HANDOVER_PROBE).is_unused_handover_probe());
+        for other in [
+            String::new(),
+            format!("{UNUSED_HANDOVER_PROBE}-x"),
+            UNUSED_HANDOVER_PROBE[..UNUSED_HANDOVER_PROBE.len() - 1].to_owned(),
+            UNUSED_HANDOVER_PROBE.to_uppercase(),
+        ] {
+            assert!(!close(&other).is_unused_handover_probe(), "{other:?}");
+        }
+        assert!(!SocketEnd::of_close(None).is_unused_handover_probe());
+        assert!(!SocketEnd::StreamEnd.is_unused_handover_probe());
+    }
+
+    /// The two lines before a hello keep the socket module's target.
+    #[test]
+    fn the_lines_before_a_hello_keep_the_socket_modules_target() {
+        assert_eq!(format!("{BEFORE_HELLO_TARGET}_end::tests"), module_path!());
     }
 }

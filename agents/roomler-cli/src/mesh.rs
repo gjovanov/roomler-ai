@@ -16,13 +16,16 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bson::oid::ObjectId;
+use roomler_node_core::http::Bound;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
+use tunnel_core::refusal::Refused;
 
 use crate::config::TunnelConfig;
 use crate::forward::{self, TransportPref};
@@ -59,7 +62,32 @@ impl RosterData {
     }
 }
 
-type Roster = Arc<Mutex<RosterData>>;
+/// #4869 — the bound of a roster fetch (`GET /api/tunnel-client/agents`), 10 s
+/// for the whole and its connect phase. The shortest of the CLI's bounds: a
+/// connection that names a device by name, or a LAN address with no route
+/// yet, waits for one fetch. The answer is one small page (at most 500
+/// devices, from one query), so 10 s holds a slow proxy's connect and that
+/// answer. Before it the fetch had no bound at all, and the mesh's start
+/// waited for it.
+const ROSTER: Bound = Bound::new(Duration::from_secs(10), Duration::from_secs(10));
+
+/// The tenant's routing table, and the bound of each fetch that refreshes it
+/// ([`ROSTER`], or a test's).
+#[derive(Clone)]
+struct Roster {
+    data: Arc<Mutex<RosterData>>,
+    bound: Bound,
+}
+
+impl Roster {
+    /// An empty table: a raw 24-hex agent id needs none.
+    fn new(bound: Bound) -> Roster {
+        Roster {
+            data: Arc::new(Mutex::new(RosterData::default())),
+            bound,
+        }
+    }
+}
 
 /// Where a resolved mesh target should be dialed. A NAME/id target reaches
 /// the agent's OWN host (`127.0.0.1`); a SUBNET (LAN-IP) target reaches the
@@ -96,23 +124,29 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
         ?transport,
         "roomler SOCKS5 mesh listening (address an agent by its name or 24-hex id as the SOCKS hostname)"
     );
+    serve(listener, cfg, transport, ROSTER).await
+}
+
+/// #4869 — the mesh on `listener`, each roster fetch within `bound`
+/// ([`ROSTER`], or a test's).
+async fn serve(
+    listener: TcpListener,
+    cfg: TunnelConfig,
+    transport: TransportPref,
+    bound: Bound,
+) -> Result<()> {
     let ports: ProxyPorts = Arc::new(Mutex::new(HashMap::new()));
 
     // Agent roster (friendly-name → agent-id). Best-effort at startup — if it
     // fails (older server, transient), addressing by raw 24-hex agent-id still
-    // works, and an unknown name triggers a lazy re-fetch below.
-    let roster: Roster = Arc::new(Mutex::new(RosterData::default()));
-    match fetch_roster(&cfg).await {
-        Ok(r) => {
-            info!(
-                names = r.names.len(),
-                routes = r.routes.len(),
-                "mesh: fetched agent roster (name → agent-id + subnet routes)"
-            );
-            *roster.lock().await = r;
-        }
-        Err(e) => warn!(%e, "mesh: roster fetch failed; agent-id addressing still works"),
-    }
+    // works, and an unknown name triggers a lazy re-fetch below. #4869: the
+    // first fetch runs beside the accept loop, so the start waits for nothing.
+    let roster = Roster::new(bound);
+    tokio::spawn({
+        let cfg = cfg.clone();
+        let roster = roster.clone();
+        async move { first_fetch(&cfg, &roster).await }
+    });
 
     loop {
         let (mut tcp, peer_addr) = match listener.accept().await {
@@ -125,7 +159,7 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
         let _ = tcp.set_nodelay(true);
         let cfg = cfg.clone();
         let ports = Arc::clone(&ports);
-        let roster = Arc::clone(&roster);
+        let roster = roster.clone();
         tokio::spawn(async move {
             // SOCKS server handshake → CONNECT target or UDP ASSOCIATE.
             let (host, port) = match socks5::accept_request(&mut tcp).await {
@@ -178,6 +212,28 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
                 warn!(%peer_addr, %agent_id, %e, "mesh flow ended with error");
             }
         });
+    }
+}
+
+/// #4869 — the mesh's first roster fetch, within the roster's bound. It runs
+/// beside the accept loop, never before it: a raw 24-hex agent id needs no
+/// roster, and a lookup by name or LAN address fetches for itself when the
+/// table cannot answer it. A fetch that fails is logged with its causes, so
+/// one that ran out of time says so.
+async fn first_fetch(cfg: &TunnelConfig, roster: &Roster) {
+    match fetch_roster(cfg, roster.bound).await {
+        Ok(r) => {
+            info!(
+                names = r.names.len(),
+                routes = r.routes.len(),
+                "mesh: fetched agent roster (name → agent-id + subnet routes)"
+            );
+            *roster.data.lock().await = r;
+        }
+        Err(e) => warn!(
+            error = %format!("{e:#}"),
+            "mesh: roster fetch failed; agent-id addressing still works"
+        ),
     }
 }
 
@@ -315,7 +371,7 @@ async fn open_udp_chain(
     );
     sock.connect(proxy_relay)
         .await
-        .context("connect to agent proxy relay")?;
+        .context("connect to the device's proxy relay")?;
     debug!(%agent_id, %proxy_relay, "mesh: udp chain to agent proxy open");
 
     let sock_rx = Arc::clone(&sock);
@@ -382,10 +438,17 @@ async fn get_or_spawn_proxy(
     let cfg = cfg.clone();
     let agent_hex = agent_id.to_hex();
     tokio::spawn(async move {
-        // `run_socks5` reconnects internally (v1.1); it only returns on a fatal
-        // setup error (e.g. a bad config), in which case this agent's proxy is
-        // gone until re-requested.
-        if let Err(e) = forward::run_socks5(cfg, &agent_hex, port, transport).await {
+        // `run_agent_proxy` reconnects internally (v1.1); it only returns on a
+        // fatal setup error (e.g. a bad config) or a refusal that cannot heal
+        // (#4639), in which case this agent's proxy is gone.
+        if let Err(e) = forward::run_agent_proxy(cfg, &agent_hex, port, transport).await {
+            // #4639 — the server refused this tunnel client itself for good:
+            // every device's open would be refused, so the mesh ends as
+            // `roomler socks5 --agent` does. A refused device (`cross_tenant`,
+            // a foreign id named as the SOCKS host) ends its own proxy only.
+            if let Some(Refused::Origin) = tunnel_core::refusal::refused_for_good(&e) {
+                forward::exit_refused(&e, Refused::Origin);
+            }
             warn!(%agent_hex, %e, "per-agent proxy exited");
         }
     });
@@ -406,7 +469,7 @@ async fn connect_tcp(proxy_port: u16) -> Result<TcpStream> {
             Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            Err(e) => return Err(e).context("connect to agent proxy"),
+            Err(e) => return Err(e).context("connect to the device's proxy"),
         }
     }
 }
@@ -439,7 +502,9 @@ struct AgentInfo {
 /// agent dials the real IP; else a friendly name → that agent's own host. A
 /// literal IP NEVER falls through to name resolution, so an agent named like
 /// an IP can't shadow the route table. Refreshes the roster once on an
-/// IP-route miss or a name miss (picks up a newly-added route / renamed agent).
+/// IP-route miss or a name miss (picks up a newly-added route / renamed agent):
+/// #4869, one fetch within the roster's bound, so a lookup that needs the
+/// roster waits for one bounded fetch at most, and a raw id for none.
 async fn resolve_target(host: &str, cfg: &TunnelConfig, roster: &Roster) -> Option<MeshTarget> {
     // 1. Raw agent-id.
     if let Ok(id) = ObjectId::parse_str(host) {
@@ -450,42 +515,47 @@ async fn resolve_target(host: &str, cfg: &TunnelConfig, roster: &Roster) -> Opti
     }
     // 2. Literal IP → subnet route table (never falls through to name).
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if let Some(id) = roster.lock().await.match_route(ip) {
+        if let Some(id) = roster.data.lock().await.match_route(ip) {
             return Some(MeshTarget {
                 agent_id: id,
                 dial_host: host.to_string(),
             });
         }
         // Route miss — refresh once (a new route may have been added).
-        if let Ok(fresh) = fetch_roster(cfg).await {
-            let id = fresh.match_route(ip);
-            *roster.lock().await = fresh;
-            return id.map(|agent_id| MeshTarget {
-                agent_id,
-                dial_host: host.to_string(),
-            });
-        }
-        return None;
+        return match fetch_roster(cfg, roster.bound).await {
+            Ok(fresh) => {
+                let id = fresh.match_route(ip);
+                *roster.data.lock().await = fresh;
+                id.map(|agent_id| MeshTarget {
+                    agent_id,
+                    dial_host: host.to_string(),
+                })
+            }
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "mesh: roster refresh failed");
+                None
+            }
+        };
     }
     // 3. Friendly name.
     let key = host.to_ascii_lowercase();
-    if let Some(id) = roster.lock().await.names.get(&key).copied() {
+    if let Some(id) = roster.data.lock().await.names.get(&key).copied() {
         return Some(MeshTarget {
             agent_id: id,
             dial_host: "127.0.0.1".to_string(),
         });
     }
-    match fetch_roster(cfg).await {
+    match fetch_roster(cfg, roster.bound).await {
         Ok(fresh) => {
             let id = fresh.names.get(&key).copied();
-            *roster.lock().await = fresh;
+            *roster.data.lock().await = fresh;
             id.map(|agent_id| MeshTarget {
                 agent_id,
                 dial_host: "127.0.0.1".to_string(),
             })
         }
         Err(e) => {
-            warn!(%e, "mesh: roster refresh failed");
+            warn!(error = %format!("{e:#}"), "mesh: roster refresh failed");
             None
         }
     }
@@ -496,12 +566,19 @@ async fn resolve_target(host: &str, cfg: &TunnelConfig, roster: &Roster) -> Opti
 /// route table. The route table is built independently of the name filter so
 /// an unnamed, route-only agent still routes. Unparseable CIDRs are skipped
 /// with a warning; equal-length overlaps log a warning (tiebreak = lowest id).
-async fn fetch_roster(cfg: &TunnelConfig) -> Result<RosterData> {
+///
+/// #4869 — on a client of its own from the one builder, with `bound`: a fresh
+/// connection for each fetch, never one a pool kept, which a middlebox may
+/// have left half-open.
+async fn fetch_roster(cfg: &TunnelConfig, bound: Bound) -> Result<RosterData> {
     let url = format!(
         "{}/api/tunnel-client/agents",
         cfg.server_url.trim_end_matches('/')
     );
-    let resp = reqwest::Client::new()
+    let client = roomler_node_core::http::builder(bound)
+        .build()
+        .context("build http client")?;
+    let resp = client
         .get(&url)
         .bearer_auth(&cfg.tunnel_client_token)
         .send()
@@ -541,6 +618,10 @@ async fn fetch_roster(cfg: &TunnelConfig) -> Result<RosterData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::silent::{SHORT, SLACK};
+    use roomler_node_core::http::RanOut;
+    use std::time::Instant;
+    use tokio::io::AsyncWriteExt;
 
     fn net(s: &str) -> ipnet::IpNet {
         s.parse().unwrap()
@@ -580,5 +661,112 @@ mod tests {
         };
         assert_eq!(r1.match_route(ip("192.168.0.5")), Some(a));
         assert_eq!(r2.match_route(ip("192.168.0.5")), Some(a));
+    }
+
+    /// A tunnel client's config whose server is `base`.
+    fn config_at(base: String) -> TunnelConfig {
+        TunnelConfig {
+            server_url: base,
+            tunnel_client_token: "a-clients-token".to_string(),
+            machine_name: "a-laptop".to_string(),
+            allow_plaintext_server: false,
+        }
+    }
+
+    /// #4869 — a roster fetch that gets no answer ends at its bound, as a
+    /// timeout. Before it the fetch had none.
+    #[tokio::test]
+    async fn a_roster_fetch_that_gets_no_answer_ends_at_its_bound() {
+        let silent = crate::silent::server().await;
+        let cfg = config_at(silent.base("http"));
+        let started = Instant::now();
+        let fetched = tokio::time::timeout(SHORT.total() + SLACK * 2, fetch_roster(&cfg, SHORT))
+            .await
+            .expect("the roster fetch is still waiting past every bound");
+        let took = started.elapsed();
+        let Err(err) = fetched else {
+            panic!("a server that never answers sent a roster");
+        };
+        println!("after {took:?}: {err:#}");
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
+        assert!(
+            took >= SHORT.total() && took < SHORT.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            SHORT.total()
+        );
+    }
+
+    /// #4869 — the mesh's start does not wait on the roster. While its first
+    /// fetch gets no answer, the mesh takes a connection and answers its
+    /// SOCKS greeting: a connection that names a raw agent id needs no
+    /// roster. Before it the mesh fetched the roster before its accept loop,
+    /// and a fetch that never ended left the port open and unserved.
+    #[tokio::test]
+    async fn the_mesh_serves_while_its_first_roster_fetch_hangs() {
+        let silent = crate::silent::server().await;
+        let cfg = config_at(silent.base("http"));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let mesh = listener.local_addr().expect("its address");
+        // A bound no wait in this test reaches: the first fetch is still
+        // waiting for its answer while the mesh serves.
+        let patient = Bound::new(Duration::from_secs(60), Duration::from_secs(60));
+        tokio::spawn(serve(listener, cfg, TransportPref::default(), patient));
+        let sent_by = Instant::now() + SLACK;
+        while silent.taken() == 0 {
+            assert!(
+                Instant::now() < sent_by,
+                "the mesh never sent its first roster fetch"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut app = TcpStream::connect(mesh).await.expect("the mesh's port");
+        app.write_all(&[5, 1, 0])
+            .await
+            .expect("a SOCKS5 greeting, no authentication");
+        let mut chosen = [0u8; 2];
+        tokio::time::timeout(SLACK, app.read_exact(&mut chosen))
+            .await
+            .expect("the mesh answers while its first roster fetch hangs")
+            .expect("the mesh's answer");
+        assert_eq!(chosen, [5, 0], "SOCKS5, no authentication");
+    }
+
+    /// #4869 — a raw agent id resolves with no roster and no fetch; a name,
+    /// and a LAN address no route of the table covers, each wait for one
+    /// fetch, which ends at its bound.
+    #[tokio::test]
+    async fn a_lookup_waits_for_one_bounded_roster_fetch_at_most() {
+        let silent = crate::silent::server().await;
+        let cfg = config_at(silent.base("http"));
+        let roster = Roster::new(SHORT);
+        let started = Instant::now();
+        let target = resolve_target("0123456789abcdef01234567", &cfg, &roster)
+            .await
+            .expect("a raw agent id resolves");
+        assert_eq!(target.dial_host, "127.0.0.1");
+        assert!(
+            started.elapsed() < SHORT.connect(),
+            "a raw agent id waits for nothing"
+        );
+        assert_eq!(silent.taken(), 0, "a raw agent id fetches nothing");
+        for host in ["devbox", "10.1.2.3"] {
+            let started = Instant::now();
+            let looked = tokio::time::timeout(
+                SHORT.total() + SLACK * 2,
+                resolve_target(host, &cfg, &roster),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{host}: still waiting past every bound"));
+            let took = started.elapsed();
+            assert!(looked.is_none(), "{host}: no roster, no target");
+            assert!(
+                took >= SHORT.total() && took < SHORT.total() + SLACK,
+                "{host}: ended after {took:?}, a fetch's bound is {:?}",
+                SHORT.total()
+            );
+        }
+        assert_eq!(silent.taken(), 2, "one fetch for each lookup");
     }
 }

@@ -16,9 +16,9 @@
 //! | a REMOTE candidate on a mesh address, when the controller's browser runs on an overlay node; the agent's srflx and relay sockets are bound to `0.0.0.0`, so a check to it routes into the TUN no matter which candidates the agent offered | [`RcOverlay::keeps_remote_candidate`] on every trickled candidate, [`RcOverlay::strip_sdp`] on the offer |
 //! | an ICE SERVER on a mesh address — the loopback-TURN relay the Hub appends for a corp controller | [`RcOverlay::ice_servers`] (the Hub also withholds it) |
 //!
-//! "Overlay address" is exact: the blocks this daemon's overlay routes
-//! ([`tunnel_core::overlay_footprint`]) and the derived-v6 ULA — never the
-//! whole CGNAT `/10`, which LTE modems, cloud VPCs and other meshes use too.
+//! "Overlay address" is exact: the blocks this process's footprint holds as they stand when a
+//! filter judges the address (#3359; #4591: [`tunnel_core::overlay_footprint`]), and the
+//! derived-v6 ULA — never the whole CGNAT `/10`, which LTE modems, cloud VPCs and other meshes use.
 //!
 //! On, nothing is filtered beyond the name rule: the behaviour from before
 //! the switch existed.
@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use tunnel_core::localapi::{ConnectionType, PeerInfo};
 use tunnel_core::overlay_footprint as footprint;
 use webrtc::api::setting_engine::SettingEngine;
-use webrtc::ice::agent::agent_config::{CarrierRank, MeshAddrFn};
+use webrtc::ice::agent::agent_config::{CarrierRank, MeshAddrFn, ROUTE_HOLD, RouteRank};
 
 /// The overlay decision for ONE session, resolved when it is requested.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -68,9 +68,9 @@ pub struct RcOverlay {
     /// Decided at the offer, in the process that builds the peer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<IpAddr>,
-    /// The overlay's v4 blocks, snapshotted by the DAEMON when the session is
-    /// requested. Carried rather than re-read so a delegated session's GUI
-    /// worker, which runs no overlay of its own, filters the same addresses.
+    /// The overlay's v4 blocks, snapshotted by the DAEMON when the session is requested: its
+    /// footprint (#4591 for a daemon with no overlay). Carried so a delegated session's GUI worker
+    /// filters by them too; the filters read them unioned with the footprint ([`Self::blocks`]).
     /// In rank mode they are carried when the mesh is allowed too: the rank
     /// needs them to know a mesh address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +110,12 @@ pub enum RankMode {
     /// ` network-cost 999`, Chrome's own lever.
     #[serde(rename = "1")]
     Cost,
+    /// `route` (FR-148 P4 step 2): `1`, and the pair's route is the rank's
+    /// unit (`CarrierRank::route`): no pair from a local candidate off the mesh
+    /// to a remote on it, and the agent holds its mesh-route pairs while a
+    /// relay off the mesh can still come, [`ROUTE_HOLD`] at most.
+    #[serde(rename = "route")]
+    Route,
 }
 
 impl RankMode {
@@ -119,13 +125,19 @@ impl RankMode {
         Self::parse(tunnel_core::env::node_env("RC_CARRIER_RANK").as_deref())
     }
 
-    /// `0`, `prio` or `1`; anything else, unset included, reads `0`.
+    /// `0`, `prio`, `1` or `route`; anything else, unset included, reads `0`.
     pub fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("prio") => Self::Prio,
             Some("1") => Self::Cost,
+            Some(v) if v.eq_ignore_ascii_case("route") => Self::Route,
             _ => Self::Off,
         }
+    }
+
+    /// Does a ranked-last candidate's line carry ` network-cost 999`?
+    pub fn signals_cost(self) -> bool {
+        matches!(self, Self::Cost | Self::Route)
     }
 
     pub fn is_off(&self) -> bool {
@@ -138,6 +150,7 @@ impl RankMode {
             Self::Off => "0",
             Self::Prio => "prio",
             Self::Cost => "1",
+            Self::Route => "route",
         }
     }
 }
@@ -296,15 +309,26 @@ impl RcOverlay {
     /// follow; with `mesh_last`, every local candidate on the mesh's own
     /// blocks or the derived-v6 ULA ([`footprint::is_overlay_addr`], never the
     /// whole CGNAT `/10`) ranks last.
+    ///
+    /// FR-148 P4 step 2 (D49): under `route` alone, the route rank too, with
+    /// the same addresses whatever the link ([`RouteRank::mesh`]): its one
+    /// predicate is what the follow gate, the checks above the selection, the
+    /// opening and the carrier record read. It refuses and holds pairs only
+    /// with `mesh_last` set as well.
     pub fn ice_rank(&self) -> Option<CarrierRank> {
         if self.carrier_rank.is_off() {
             return None;
         }
-        let mesh_last = self.mesh_last.then(|| {
+        let mesh = || {
             let nets = self.v4_nets.clone();
             Box::new(move |ip: IpAddr| footprint::is_overlay_addr(&nets, ip)) as MeshAddrFn
+        };
+        let mesh_last = self.mesh_last.then(mesh);
+        let route = (self.carrier_rank == RankMode::Route).then(|| RouteRank {
+            hold: ROUTE_HOLD,
+            mesh: mesh(),
         });
-        Some(CarrierRank { mesh_last })
+        Some(CarrierRank { mesh_last, route })
     }
 
     /// [`Self::ice_rank`], set on the session's `SettingEngine`.
@@ -400,7 +424,7 @@ impl RcOverlay {
     }
 
     fn blocks(&self, ip: IpAddr) -> bool {
-        (!self.allow && footprint::is_overlay_addr(&self.v4_nets, ip)) || self.exclude.contains(&ip)
+        (!self.allow && self.is_overlay_now(ip)) || self.exclude.contains(&ip)
     }
 
     /// Nothing to filter at all: `on`, or an `auto` session that rides the
@@ -787,6 +811,71 @@ fn url_host_ip(url: &str) -> Option<IpAddr> {
         hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
     };
     host.parse().ok()
+}
+
+/// #3359 — the footprint as it stands, for the four filters.
+impl RcOverlay {
+    /// Is `ip` an overlay address for this session's filters
+    /// ([`Self::blocks`])? By the footprint AS IT STANDS when the filter
+    /// judges the address ([`footprint::is_overlay_addr_now`]), unioned with
+    /// the copy the session carried (`v4_nets`, all a delegated worker held
+    /// before the daemon's first push). A session requested before the first
+    /// netmap carries an empty copy for its whole life, and still filters by
+    /// every block recorded after it. The footprint only grows, so a later
+    /// judgement can only keep more out, and neither side is ever the CGNAT
+    /// `/10`.
+    ///
+    /// ⚠️ Called from the ICE agent's gather (the `SettingEngine` IP filter):
+    /// the registry's lock is a std one, never held across an `.await`.
+    fn is_overlay_now(&self, ip: IpAddr) -> bool {
+        footprint::is_overlay_addr(&self.v4_nets, ip) || footprint::is_overlay_addr_now(ip)
+    }
+
+    /// The v4 blocks this session's filters judge by, counted for its
+    /// `rc ICE` line (`overlay_blocks`): kept off the mesh, the footprint as
+    /// it stands now unioned with the session's copy; allowed, the copy, as
+    /// before (empty, or the carrier rank's blocks). The footprint only
+    /// grows, so the gather that follows can only hold more.
+    pub fn overlay_blocks(&self) -> usize {
+        if self.allow {
+            return self.v4_nets.len();
+        }
+        let mut held = footprint::v4_nets();
+        for net in &self.v4_nets {
+            if !held.contains(net) {
+                held.push(*net);
+            }
+        }
+        held.len()
+    }
+}
+
+/// #3359 — what each of a session's four filters does with `addr`, in order:
+/// a host candidate on it ([`RcOverlay::keeps_local`]), a trickled remote
+/// candidate ([`RcOverlay::keeps_remote_candidate`]), a candidate in the offer
+/// ([`RcOverlay::strip_sdp`]) and a TURN server on it
+/// ([`RcOverlay::ice_servers`]). `true` where the filter lets it through.
+#[cfg(test)]
+pub(crate) fn four_filters(p: &RcOverlay, addr: &str) -> [bool; 4] {
+    let ip: IpAddr = addr.parse().expect("an address");
+    let candidate = format!("candidate:1 1 udp 2122260223 {addr} 54321 typ host");
+    let sdp = format!("v=0\r\na={candidate}\r\na=end-of-candidates\r\n");
+    let turn = if ip.is_ipv6() {
+        format!("turn:[{addr}]:47989")
+    } else {
+        format!("turn:{addr}:47989")
+    };
+    let servers = [IceServer {
+        urls: vec![turn],
+        username: Some("u".into()),
+        credential: Some("c".into()),
+    }];
+    [
+        p.keeps_local(ip),
+        p.keeps_remote_candidate(&candidate),
+        p.strip_sdp(&sdp).contains(addr),
+        !p.ice_servers(&servers).is_empty(),
+    ]
 }
 
 #[cfg(test)]
@@ -1200,6 +1289,77 @@ mod tests {
         }
     }
 
+    // ---- #3359: the footprint as it stands, not as it was requested ----
+
+    /// #3359 — a session requested while the daemon starts is resolved before
+    /// any block is recorded, so its own copy is empty for its whole life. The
+    /// device's block is then recorded before the host candidates are
+    /// gathered, and from that moment every filter keeps the overlay address
+    /// out. A 100.64/10 address in no recorded block (an LTE modem, another
+    /// mesh) still passes all four: the rule never widens to the CGNAT `/10`.
+    #[test]
+    fn a_session_resolved_before_its_blocks_keeps_the_overlay_out_once_they_are_recorded() {
+        // Process-global: asserts only on a block this test owns.
+        let session = RcOverlay::resolve_ranked(false, None, RankMode::Off, Vec::new());
+        assert!(session.v4_nets.is_empty(), "resolved before any block");
+        footprint::note_v4_blocks(&[(Ipv4Addr::new(100, 72, 4, 0), 22)]);
+        assert_eq!(
+            four_filters(&session, "100.72.4.34"),
+            [false; 4],
+            "the device's overlay address, in keeps_local, keeps_remote_candidate, strip_sdp and ice_servers"
+        );
+        for not_ours in ["100.73.9.9", "100.80.1.2", "192.168.1.20"] {
+            assert_eq!(
+                four_filters(&session, not_ours),
+                [true; 4],
+                "{not_ours} is in no recorded block"
+            );
+        }
+    }
+
+    /// #3359 — `auto`, decided "stays off the mesh" at its offer, filters the
+    /// way `off` does: by the footprint as it stands when an address is
+    /// judged, whatever its copy held when it was requested.
+    #[tokio::test]
+    async fn an_auto_session_that_stays_off_filters_as_off_does() {
+        // Process-global: asserts only on a block this test owns.
+        let hints = RcOverlayAutoWire {
+            viewers: vec!["100.65.4.33".into()],
+            far_turn: Some(true),
+        };
+        let requested = RcOverlay::resolve_ranked(false, Some(&hints), RankMode::Off, Vec::new());
+        assert!(requested.auto && !requested.allow && requested.v4_nets.is_empty());
+        // A relayed mesh while the far TURN answers over UDP: the session
+        // stays off the mesh (FR-128 §3.1).
+        let stays_off = requested
+            .decide_with(
+                "s",
+                |_| async { vec![MeshCarrier::Relayed] },
+                || async { Some(true) },
+            )
+            .await;
+        assert!(stays_off.auto && !stays_off.allow, "{stays_off:?}");
+        footprint::note_v4_blocks(&[(Ipv4Addr::new(100, 72, 8, 0), 22)]);
+        assert_eq!(
+            four_filters(&stays_off, "100.72.8.21"),
+            [false; 4],
+            "the device's overlay address, in each of the four"
+        );
+        let off = RcOverlay::resolve_ranked(false, None, RankMode::Off, Vec::new());
+        for addr in [
+            "100.72.8.21",
+            "fd72:6f6f:6d6c::6448:815",
+            "100.73.9.9",
+            "192.168.1.20",
+        ] {
+            assert_eq!(
+                four_filters(&stays_off, addr),
+                four_filters(&off, addr),
+                "{addr}"
+            );
+        }
+    }
+
     // ---- FR-148 P4: the carrier rank ----
 
     use tunnel_core::localapi::ConnectionType as C;
@@ -1252,8 +1412,92 @@ mod tests {
         assert_eq!(RankMode::parse(Some("prio")), RankMode::Prio);
         assert_eq!(RankMode::parse(Some(" PRIO ")), RankMode::Prio);
         assert_eq!(RankMode::parse(Some("1")), RankMode::Cost);
-        for m in [RankMode::Off, RankMode::Prio, RankMode::Cost] {
+        assert_eq!(RankMode::parse(Some(" Route ")), RankMode::Route);
+        for m in [
+            RankMode::Off,
+            RankMode::Prio,
+            RankMode::Cost,
+            RankMode::Route,
+        ] {
             assert_eq!(RankMode::parse(Some(m.as_str())), m);
+        }
+    }
+
+    /// FR-148 P4 step 2: the route rank reaches ICE under `route` alone, with
+    /// the mesh's blocks ranked last as under `1`, and with its cost lever.
+    #[test]
+    fn only_route_hands_ice_the_route_rank() {
+        for mode in [RankMode::Prio, RankMode::Cost, RankMode::Route] {
+            let mut d = RcOverlay::resolve_ranked(true, None, mode, blocks());
+            d.mesh_last = true;
+            let rank = d.ice_rank().expect("rank mode");
+            assert!(rank.mesh_last.is_some(), "{mode}");
+            assert_eq!(rank.route.is_some(), mode == RankMode::Route, "{mode}");
+            if let Some(route) = rank.route {
+                assert_eq!(route.hold, ROUTE_HOLD);
+                assert!((route.mesh)(ip("100.65.4.34")), "the mesh's own block");
+            }
+            assert_eq!(mode.signals_cost(), mode != RankMode::Prio, "{mode}");
+        }
+        assert!(
+            RcOverlay::resolve_ranked(true, None, RankMode::Off, blocks())
+                .ice_rank()
+                .is_none()
+        );
+    }
+
+    /// FR-148 P4 step 2, A2: the route rank's addresses are the mesh's own
+    /// blocks and the ULA, on a direct link too, so its one predicate (which
+    /// the follow gate, the checks above the selection, the opening and the
+    /// carrier record read) takes an address of 100.64.0.0/10 outside them, a
+    /// carrier's CGNAT or a corporate VPN's, for a real path. Under `prio` and
+    /// `1` there is no route rank: the follow gate reads the whole range, as
+    /// built.
+    #[test]
+    fn a2_the_route_ranks_predicate_reads_the_mesh_blocks_not_the_whole_range() {
+        use webrtc::ice::agent::agent_config::rides_the_mesh;
+        // A relay allocated over UDP, off the mesh.
+        const UDP_RELAY: u32 = (1 << 8) * 65535 + 255;
+        let relay = |address| (UDP_RELAY, address);
+        for mesh_last in [true, false] {
+            let mut d = RcOverlay::resolve_ranked(true, None, RankMode::Route, blocks());
+            d.mesh_last = mesh_last;
+            let rank = d.ice_rank().expect("rank mode");
+            assert_eq!(rank.mesh_last.is_some(), mesh_last);
+            let route = rank.route.expect("route");
+            let rides = |(priority, local): (u32, &str), remote: &str| {
+                rides_the_mesh(&*route.mesh, priority, 1, local, remote)
+            };
+            let link = if mesh_last { "relayed" } else { "direct" };
+            assert!(
+                !rides(relay("203.0.113.7"), "100.80.1.2"),
+                "{link}: a carrier's CGNAT is a real path"
+            );
+            assert!(
+                rides(relay("203.0.113.7"), "100.65.4.33"),
+                "{link}: a mesh remote"
+            );
+            assert!(
+                rides(relay("203.0.113.7"), "fd72:6f6f:6d6c::6441:421"),
+                "{link}: the ULA"
+            );
+            assert!(
+                rides((255, "203.0.113.7"), "198.51.100.4"),
+                "{link}: ranked last"
+            );
+            assert!(
+                rides((0, "100.65.4.34"), "198.51.100.4"),
+                "{link}: a mesh local"
+            );
+            assert!(
+                !rides(relay("203.0.113.7"), "4a5b6c7d.local"),
+                "{link}: a name is no mesh address"
+            );
+        }
+        for mode in [RankMode::Prio, RankMode::Cost] {
+            let mut d = RcOverlay::resolve_ranked(true, None, mode, blocks());
+            d.mesh_last = true;
+            assert!(d.ice_rank().expect("rank mode").route.is_none(), "{mode}");
         }
     }
 
@@ -1513,30 +1757,12 @@ mod tests {
     /// What `f` logs, as the daemon's log file writes it: the same capture as
     /// `media_delivery`'s cells.
     fn logged(f: impl FnOnce()) -> String {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+        roomler_log_capture::with_default(subscriber, f);
+        log.text()
     }
 
     /// `wants`, in this order, on the one line `out` holds.

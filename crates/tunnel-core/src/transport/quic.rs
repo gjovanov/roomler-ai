@@ -386,6 +386,23 @@ fn build_client_config_insecure() -> Result<ClientConfig> {
     Ok(client_config)
 }
 
+/// The UDP socket a [`QuicPeer::server_with`] or [`QuicPeer::client_with`]
+/// endpoint sends and receives on (#4548).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicSocket {
+    /// quinn's own socket, through quinn-udp: production. quinn-udp probes the
+    /// host's GSO, and on Linux its GRO, on a socket of its own bound to
+    /// `[::]:0`: on Windows once a process, at a connection's first send, and on
+    /// Linux for every endpoint's socket.
+    #[default]
+    Quinn,
+    /// A test's endpoint: a socket on a loopback address that never enters
+    /// quinn-udp, so nothing it does binds off loopback (#4500, docs/testing.md,
+    /// "How tests bind"). One datagram a send, no GSO, no GRO, no ECN. A bind
+    /// off loopback is refused.
+    Loopback,
+}
+
 /// One QUIC endpoint (server or client side). Connections + per-flow
 /// streams are opened off this.
 pub struct QuicPeer {
@@ -397,8 +414,18 @@ impl QuicPeer {
     /// self-signed cert. Returns the peer plus the cert fingerprint to
     /// advertise over signaling so the dialing client can pin it.
     pub fn server(bind: SocketAddr) -> Result<(Self, String)> {
+        Self::server_with(bind, QuicSocket::default())
+    }
+
+    /// [`server`](Self::server) on the socket `socket` names. Production calls
+    /// `server`, which passes [`QuicSocket::Quinn`]. A test passes
+    /// [`QuicSocket::Loopback`] (#4548).
+    pub fn server_with(bind: SocketAddr, socket: QuicSocket) -> Result<(Self, String)> {
         let (cfg, fingerprint) = build_server_config()?;
-        let endpoint = Endpoint::server(cfg, bind).context("quic server endpoint")?;
+        let endpoint = match socket {
+            QuicSocket::Quinn => Endpoint::server(cfg, bind).context("quic server endpoint")?,
+            QuicSocket::Loopback => loopback_endpoint(bind, Some(cfg))?,
+        };
         Ok((Self { endpoint }, fingerprint))
     }
 
@@ -418,7 +445,21 @@ impl QuicPeer {
     /// whose cert SHA-256 fingerprint equals `pinned_fingerprint_hex`
     /// (the value the agent sent over signaling).
     pub fn client(bind: SocketAddr, pinned_fingerprint_hex: &str) -> Result<Self> {
-        let mut endpoint = Endpoint::client(bind).context("quic client endpoint")?;
+        Self::client_with(bind, pinned_fingerprint_hex, QuicSocket::default())
+    }
+
+    /// [`client`](Self::client) on the socket `socket` names. Production calls
+    /// `client`, which passes [`QuicSocket::Quinn`]. A test passes
+    /// [`QuicSocket::Loopback`] (#4548).
+    pub fn client_with(
+        bind: SocketAddr,
+        pinned_fingerprint_hex: &str,
+        socket: QuicSocket,
+    ) -> Result<Self> {
+        let mut endpoint = match socket {
+            QuicSocket::Quinn => Endpoint::client(bind).context("quic client endpoint")?,
+            QuicSocket::Loopback => loopback_endpoint(bind, None)?,
+        };
         endpoint.set_default_client_config(build_client_config(pinned_fingerprint_hex)?);
         Ok(Self { endpoint })
     }
@@ -561,6 +602,12 @@ impl QuicPeer {
         let incoming = self.endpoint.accept().await?;
         Some(incoming.await.context("quic accept handshake"))
     }
+
+    /// Close every connection on this endpoint with the application
+    /// `code` and `reason`, and accept no more ([`quinn::Endpoint::close`]).
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        self.endpoint.close(code.into(), reason);
+    }
 }
 
 impl Transport for QuicPeer {
@@ -573,6 +620,136 @@ impl Transport for QuicPeer {
             supports_udp: false, // v1 forwards TCP only
             l3: false,
         }
+    }
+}
+
+/// [`QuicSocket::Loopback`]'s endpoint: `bind` bound by a plain socket,
+/// handed to quinn as a [`LoopbackUdpSocket`] with the config
+/// [`Endpoint::server`] and [`Endpoint::client`] use. Refuses a bind off
+/// loopback.
+fn loopback_endpoint(bind: SocketAddr, server_config: Option<ServerConfig>) -> Result<Endpoint> {
+    if !bind.ip().is_loopback() {
+        bail!("quic: the loopback test socket binds a loopback address only, not {bind}");
+    }
+    let runtime = quinn::default_runtime().context("no async runtime for quinn endpoint")?;
+    let socket = UdpSocket::bind(bind).with_context(|| format!("quic test socket: bind {bind}"))?;
+    socket
+        .set_nonblocking(true)
+        .context("quic test socket: non-blocking")?;
+    let io = tokio::net::UdpSocket::from_std(socket).context("quic test socket: register")?;
+    Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        server_config,
+        Arc::new(LoopbackUdpSocket { io }),
+        runtime,
+    )
+    .context("quic endpoint on the loopback test socket")
+}
+
+/// [`QuicSocket::Loopback`]'s socket. quinn reaches the host's UDP stack
+/// through it with no quinn-udp state: nothing probes GSO or GRO, so nothing
+/// binds beside it. One datagram a send and a receive, no ECN.
+#[derive(Debug)]
+struct LoopbackUdpSocket {
+    io: tokio::net::UdpSocket,
+}
+
+impl quinn::AsyncUdpSocket for LoopbackUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(LoopbackWritable {
+            socket: self,
+            wait: None,
+        })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        // `max_transmit_segments` is 1, so `contents` is one datagram.
+        match self.io.try_send_to(transmit.contents, transmit.destination) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(e),
+            // quinn-udp drops a datagram whose send fails for any other
+            // reason, as UDP may, and so does this socket: a lost datagram,
+            // not a dead connection.
+            Err(e) => {
+                tracing::debug!(
+                    destination = %transmit.destination,
+                    error = %e,
+                    "quic test socket: a send failed, the datagram is dropped"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let (Some(buf), Some(meta)) = (bufs.first_mut(), meta.first_mut()) else {
+            return std::task::Poll::Ready(Ok(0));
+        };
+        let mut read = tokio::io::ReadBuf::new(buf);
+        let addr = std::task::ready!(self.io.poll_recv_from(cx, &mut read))?;
+        let len = read.filled().len();
+        *meta = quinn::udp::RecvMeta {
+            addr,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: None,
+        };
+        std::task::Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    /// Loopback carries any datagram QUIC sends whole, so quinn keeps its
+    /// path MTU discovery on, as on production's socket, which forbids
+    /// fragmenting. The trait's default, `true`, would turn it off.
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
+
+/// A [`quinn::UdpPoller`] for [`LoopbackUdpSocket`]: one task's wait for the
+/// socket to turn writable, made again after each wake, as quinn's own
+/// poller does.
+struct LoopbackWritable {
+    socket: Arc<LoopbackUdpSocket>,
+    wait: Option<WritableWait>,
+}
+
+type WritableWait =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + Sync>>;
+
+impl std::fmt::Debug for LoopbackWritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoopbackWritable")
+            .field("waiting", &self.wait.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl quinn::UdpPoller for LoopbackWritable {
+    fn poll_writable(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let socket = &this.socket;
+        let wait = this.wait.get_or_insert_with(|| {
+            let socket = Arc::clone(socket);
+            Box::pin(async move { socket.io.writable().await })
+        });
+        let ready = wait.as_mut().poll(cx);
+        if ready.is_ready() {
+            this.wait = None;
+        }
+        ready
     }
 }
 
@@ -590,13 +767,27 @@ pub async fn open_flow(conn: &Connection, flow_id: u32) -> Result<(SendStream, R
 
 /// Accept the next bidirectional flow stream and read its `flow_id`
 /// preamble. Returns `(flow_id, send, recv)`.
+///
+/// Its error does not tell one stream's failure from the connection's end:
+/// a stream reset or finished before its preamble fails it as a closed
+/// connection does. A loop that serves many flows on one connection awaits
+/// only `accept_bi` and reads each preamble on its own with
+/// [`read_flow_id`], as the exit's accept loop does (#4501).
 pub async fn accept_flow(conn: &Connection) -> Result<(u32, SendStream, RecvStream)> {
     let (send, mut recv) = conn.accept_bi().await.context("quic accept_bi")?;
+    let flow_id = read_flow_id(&mut recv).await?;
+    Ok((flow_id, send, recv))
+}
+
+/// Read the 4-byte `flow_id` preamble [`open_flow`] writes at the start of a
+/// flow stream. Its error is that stream's: reset or finished before its
+/// preamble arrived, or its connection ended.
+pub async fn read_flow_id(recv: &mut RecvStream) -> Result<u32> {
     let mut hdr = [0u8; 4];
     recv.read_exact(&mut hdr)
         .await
         .context("quic read flow_id preamble")?;
-    Ok((u32::from_le_bytes(hdr), send, recv))
+    Ok(u32::from_le_bytes(hdr))
 }
 
 /// Upper bound on the auth token length (a JWT is ~200–800 bytes; this
@@ -808,6 +999,10 @@ mod tests {
     /// tolerate an empty result (CI sandboxes with no egress route),
     /// asserting only the shape of whatever it does return.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, host_candidates, finds the egress address with a connect() on a socket bound on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     fn host_candidates_are_dialable_or_empty() {
         let port = 51820;
         for addr in host_candidates(port) {
@@ -828,6 +1023,10 @@ mod tests {
     /// round-trip a flow on loopback. Proves quinn's
     /// `Endpoint::new(socket, ..)` path + the shared config builders.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject gathers host candidates, whose egress query binds on 0.0.0.0, and hands quinn-udp the sockets, which probes GSO on a socket it binds to [::]:0; both raise a firewall prompt on Windows (#4500, #4548)"
+    )]
     async fn quic_from_socket_loopback_roundtrips() {
         use std::time::Duration;
 
@@ -887,9 +1086,11 @@ mod tests {
     /// on this platform and that the flow_id preamble correlates.
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_loopback_flow_roundtrips_4mib() {
-        let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+        let (server, fingerprint) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fingerprint).expect("client endpoint");
+        let client = QuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback)
+            .expect("client endpoint");
 
         let srv = tokio::spawn(async move {
             let conn = server.accept().await.expect("incoming").expect("handshake");
@@ -915,6 +1116,85 @@ mod tests {
         conn.close(0u32.into(), b"done");
         let _ = srv.await;
     }
+
+    /// Connect `client` to `server`, open flow 9 and send `payload` on it. The
+    /// server echoes it back on the same stream, and what came back is returned.
+    async fn echo_one_stream(server: QuicPeer, client: QuicPeer, payload: &[u8]) -> Vec<u8> {
+        let server_addr = server.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let conn = server.accept().await.expect("incoming").expect("handshake");
+            let (flow_id, mut send, mut recv) = accept_flow(&conn).await.expect("accept_flow");
+            assert_eq!(flow_id, 9, "flow_id preamble must survive");
+            let echoed = read_to_end(&mut recv).await;
+            send.write_all(&echoed).await.expect("echo write");
+            send.finish().expect("echo finish");
+            conn.closed().await;
+        });
+        let conn = client.connect(server_addr).await.expect("connect");
+        let (mut send, mut recv) = open_flow(&conn, 9).await.expect("open_flow");
+        send.write_all(payload).await.expect("write");
+        send.finish().expect("finish");
+        let got = read_to_end(&mut recv).await;
+        conn.close(0u32.into(), b"done");
+        srv.await.expect("the server side");
+        got
+    }
+
+    /// #4548 — production's two constructors, `server` and `client`, take
+    /// quinn's own socket. The loopback test socket is only ever asked for.
+    #[test]
+    fn production_endpoints_default_to_quinns_own_socket() {
+        assert_eq!(QuicSocket::default(), QuicSocket::Quinn);
+    }
+
+    /// #4548 — the loopback test socket carries a connection and a 1 MiB stream
+    /// both ways, many datagrams each way, and its endpoints sit on loopback.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loopback_test_socket_carries_a_stream_both_ways() {
+        let (server, fingerprint) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
+        let client = QuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback)
+            .expect("client endpoint");
+        assert!(server.local_addr().unwrap().ip().is_loopback());
+        assert!(client.local_addr().unwrap().ip().is_loopback());
+
+        let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let got = echo_one_stream(server, client, &payload).await;
+        assert_eq!(got.len(), payload.len(), "echo length");
+        assert_eq!(got, payload, "echo bytes");
+    }
+
+    /// #4548 — the loopback test socket refuses a bind off loopback before it
+    /// binds anything, so no test can reach the audit's failure through it.
+    #[tokio::test]
+    async fn the_loopback_test_socket_refuses_a_bind_off_loopback() {
+        for bind in ["0.0.0.0:0", "[::]:0"] {
+            let bind: SocketAddr = bind.parse().unwrap();
+            let server = QuicPeer::server_with(bind, QuicSocket::Loopback);
+            assert!(server.is_err(), "a server on {bind} is refused");
+            let client =
+                QuicPeer::client_with(bind, &hex::encode([0x11u8; 32]), QuicSocket::Loopback);
+            assert!(client.is_err(), "a client on {bind} is refused");
+        }
+    }
+
+    /// #4548 — production's socket, quinn's own through quinn-udp: a connection
+    /// and one stream, both ways, through the constructors production calls.
+    /// The QUIC cells that are not about the socket run on the loopback test
+    /// socket, so they run on Windows; this one keeps production's socket
+    /// under test.
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO on a socket it binds to [::]:0 (#4548); this cell's subject is production's socket, so it runs on Linux"
+    )]
+    async fn the_production_socket_carries_a_stream_both_ways() {
+        let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+        let client = QuicPeer::client(loopback(), &fingerprint).expect("client endpoint");
+        let got = echo_one_stream(server, client, b"over quinn's own socket").await;
+        assert_eq!(got, b"over quinn's own socket");
+    }
+
     /// FR-46 P4, proven rather than reasoned: the server answers BOTH names.
     /// Written at step 1 to show step 2 would be a flip and not a leap; kept
     /// after step 2 because it is now the only place a client offering the
@@ -928,7 +1208,8 @@ mod tests {
             ("new", vec![ALPN.to_vec()]),
             ("legacy", vec![ALPN_LEGACY.to_vec()]),
         ] {
-            let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+            let (server, fingerprint) =
+                QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
             let server_addr = server.local_addr().unwrap();
             let srv = tokio::spawn(async move {
                 server
@@ -938,7 +1219,7 @@ mod tests {
                     .expect("handshake must complete")
             });
 
-            let mut endpoint = Endpoint::client(loopback()).expect("client endpoint");
+            let mut endpoint = loopback_endpoint(loopback(), None).expect("client endpoint");
             endpoint.set_default_client_config(
                 build_client_config_with_alpn(&fingerprint, offered).expect("client config"),
             );
@@ -964,7 +1245,8 @@ mod tests {
     /// this by name; so would a server that quietly preferred its legacy arm.
     #[tokio::test]
     async fn the_default_client_settles_on_the_current_alpn() {
-        let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+        let (server, fingerprint) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
         let server_addr = server.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             server
@@ -974,7 +1256,8 @@ mod tests {
                 .expect("handshake must complete")
         });
 
-        let client = QuicPeer::client(loopback(), &fingerprint).expect("client endpoint");
+        let client = QuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback)
+            .expect("client endpoint");
         let conn = client.connect(server_addr).await.expect("connect");
         assert_eq!(negotiated_alpn(&conn), "roomlerd-quic-v1", "client side");
 
@@ -992,11 +1275,13 @@ mod tests {
     /// thing standing between us and trusting an impostor at that IP).
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_wrong_fingerprint_is_rejected() {
-        let (server, _real_fp) = QuicPeer::server(loopback()).expect("server endpoint");
+        let (server, _real_fp) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
         let server_addr = server.local_addr().unwrap();
         // Pin a bogus (but well-formed) fingerprint.
         let bogus = hex::encode([0x11u8; 32]);
-        let client = QuicPeer::client(loopback(), &bogus).expect("client endpoint");
+        let client = QuicPeer::client_with(loopback(), &bogus, QuicSocket::Loopback)
+            .expect("client endpoint");
 
         tokio::spawn(async move {
             // Server may or may not see the attempt; just keep it alive.
@@ -1023,9 +1308,9 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         // QUIC connection (client dials, agent accepts).
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let agent_accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
         let client_conn = client.connect(server_addr).await.unwrap();
         let agent_conn = agent_accept.await.unwrap();
@@ -1078,6 +1363,76 @@ mod tests {
         assert_eq!(got, payload, "A→B payload corrupted through QUIC");
     }
 
+    /// #4501: a flow whose local side fails before its first byte finishes
+    /// its stream instead of resetting it, so the exit still reads the
+    /// stream's `flow_id` preamble. A reset discards what the exit has not
+    /// read yet, the preamble with it, and an exit on an older release takes
+    /// a stream that fails before its preamble for the end of the session.
+    /// The local app here resets its connection before it sends a byte, as
+    /// one that aborts right after the SOCKS reply does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_whose_local_side_fails_before_its_first_byte_finishes_its_stream() {
+        use crate::forward::{FlowStats, run_flow_quic};
+        use roomler_ai_remote_control::signaling::CloseReason;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
+        let exit_accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
+        let client_conn = client.connect(server_addr).await.unwrap();
+        let exit_conn = exit_accept.await.unwrap();
+
+        // The local app's connection, reset by the app before its first byte.
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let app = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (into_tunnel, _) = listener.accept().await.unwrap();
+        socket2::SockRef::from(&app)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(app);
+
+        let (send, recv) = open_flow(&client_conn, 4).await.unwrap();
+        let flow = tokio::spawn(run_flow_quic(
+            into_tunnel,
+            send,
+            recv,
+            4,
+            Arc::new(FlowStats::default()),
+        ));
+
+        // The exit reads the whole stream: the preamble, then a finish.
+        let (exit_send, mut exit_recv) =
+            tokio::time::timeout(Duration::from_secs(5), exit_conn.accept_bi())
+                .await
+                .expect("the flow's stream reaches the exit within 5 s")
+                .expect("accept_bi");
+        let read = tokio::time::timeout(Duration::from_secs(5), exit_recv.read_to_end(64))
+            .await
+            .expect("the flow's stream ends within 5 s");
+        assert_eq!(
+            read.as_deref().map_err(|e| e.to_string()),
+            Ok(&4u32.to_le_bytes()[..]),
+            "a flow whose local side fails before its first byte must finish its stream \
+             after its preamble, not reset it"
+        );
+
+        // The exit's half ends too, and the flow reads its local failure.
+        drop((exit_send, exit_recv));
+        let reason = tokio::time::timeout(Duration::from_secs(5), flow)
+            .await
+            .expect("the flow ends within 5 s")
+            .expect("the flow's task");
+        assert!(
+            matches!(reason, CloseReason::IoError),
+            "the flow ends on its local side's failure: {reason:?}"
+        );
+    }
+
     /// End-to-end UDP ASSOCIATE pump over QUIC: the agent side runs
     /// [`crate::forward::run_flow_udp_quic`] against a loopback UDP echo
     /// target; the "client" writes a length-prefixed datagram on the
@@ -1103,9 +1458,9 @@ mod tests {
         });
 
         // QUIC pair + one flow stream.
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let agent_accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
         let client_conn = client.connect(server_addr).await.unwrap();
         let agent_conn = agent_accept.await.unwrap();
@@ -1145,9 +1500,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_token_auth_accepts_matching() {
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let srv = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().unwrap();
             server_authenticate(&conn, "sekret-token").await
@@ -1163,9 +1518,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_token_auth_rejects_mismatch() {
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let srv = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().unwrap();
             server_authenticate(&conn, "the-right-token").await

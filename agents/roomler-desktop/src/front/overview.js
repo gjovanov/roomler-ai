@@ -100,14 +100,16 @@
         : ip,
     );
     paintExit(st.exit_node);
-    paintDns(st.dns);
+    paintDns(st.dns, dv.dns_health);
     paintCounts(dv);
   }
 
   // S2 — MagicDNS status: hidden unless the overlay publishes a magic
-  // domain; the two failure states (resolver down / OS steer failed) are
-  // spelled out so name-resolution complaints never need log spelunking.
-  function paintDns(dns) {
+  // domain; its states are spelled out so name-resolution complaints never
+  // need log spelunking. #1363: `health` is the app's own words for the
+  // state (`DnsStatus::health`, the same `roomler status` prints), and it
+  // says `active` only when the OS was measured to reach the resolver.
+  function paintDns(dns, health) {
     const label = $('ov-dns-label');
     const dd = $('ov-dns');
     if (!label || !dd) return;
@@ -118,22 +120,22 @@
     }
     label.hidden = false;
     dd.hidden = false;
-    // FR-97 P3h — a steer the host's own resolver never asks is not active.
-    const health = !dns.resolver_bound
-      ? 'resolver DOWN'
-      : !dns.os_steer_active
-        ? 'OS steer failed'
-        : dns.os_steer_bypassed
-          ? 'steered but bypassed: ' + dns.os_steer_bypassed
-          : 'active';
     dd.textContent =
-      dns.magic_domain + ' · ' + health + (dns.answer_aaaa ? '' : ' · AAAA off');
+      dns.magic_domain +
+      ' · ' +
+      (health || 'state unknown') +
+      (dns.answer_aaaa ? '' : ' · AAAA off');
   }
 
+  // #4367: while a control socket is down the daemon keeps listing the
+  // peers its mesh still holds, each marked `control_down`; their `online`
+  // is the server's word from before the outage, so the count says so.
   function paintCounts(dv) {
     const peers = (dv && dv.peers) || [];
     const online = peers.filter((p) => p.online).length;
+    const kept = peers.filter((p) => p.control_down).length;
     let text = online + ' of ' + peers.length + ' devices online';
+    if (kept) text += kept === peers.length ? ' (last known)' : ' (' + kept + ' last known)';
     if (routesActive !== null) text += ' · ' + routesActive + ' routes active';
     setText('ov-counts', peers.length ? text : '—');
   }

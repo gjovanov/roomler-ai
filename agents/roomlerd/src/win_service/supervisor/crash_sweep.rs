@@ -442,24 +442,31 @@ mod tests {
 
     /// Every worker start in the supervisor waits for the sweep first: both
     /// arms, the person's and the SystemContext one, ask for it before they
-    /// spawn.
+    /// spawn. The person's arm spawns one of two ways, with the service's
+    /// live-work switches handed on or today's, and a failed hand-on is
+    /// followed by today's in the same attempt (FR-156 P1c,
+    /// `tunnel_core::env::start_handing_on`). Both calls are closures written
+    /// after the sweep, and every place a spawn call is written is checked, not
+    /// only its first.
     #[test]
     fn every_worker_start_asks_for_the_sweep_first() {
         let source = include_str!("../supervisor.rs");
         let spawns = [
             "unsafe { spawn_in_session(spawn_handle,",
+            "spawn_in_session_env(spawn_handle,",
             "winlogon_token::spawn_system_in_session(&token,",
         ];
         for spawn in spawns {
-            let at = source
-                .find(spawn)
-                .unwrap_or_else(|| panic!("the spawn {spawn:?} is in supervisor.rs"));
-            let arm = &source[..at];
-            let arm = &arm[arm.rfind("SpawnDecision::").unwrap_or(0)..];
-            assert!(
-                arm.contains("crash_sweep::before_start("),
-                "the arm that spawns with {spawn:?} asks for the sweep first"
-            );
+            let found: Vec<usize> = source.match_indices(spawn).map(|(at, _)| at).collect();
+            assert!(!found.is_empty(), "the spawn {spawn:?} is in supervisor.rs");
+            for at in found {
+                let arm = &source[..at];
+                let arm = &arm[arm.rfind("SpawnDecision::").unwrap_or(0)..];
+                assert!(
+                    arm.contains("crash_sweep::before_start("),
+                    "the arm that spawns with {spawn:?} asks for the sweep first"
+                );
+            }
         }
     }
 }

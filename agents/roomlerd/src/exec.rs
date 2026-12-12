@@ -142,9 +142,12 @@ pub struct ExecRequest {
     pub start_in_home: bool,
     /// #3303 — the command belongs to a Roomler SSH session and ends with it.
     /// On Windows it runs in a kill-on-close job, so that holds whichever way
-    /// this process leaves (`session_job`). Roomler SSH's exec channel sets it;
-    /// Fleet RPC never does, because a command there may stop this very daemon
-    /// and has to outlive it (`roomler exec … self-update`).
+    /// this process leaves (`session_job`). On Linux and macOS its container is
+    /// the process group it leads (#3361): a client gone ends that, the
+    /// command's exit included, and the daemon's leaving ends it only as far
+    /// as the service manager does. Roomler SSH's exec channel sets it; Fleet
+    /// RPC never does, because a command there may stop this very daemon and
+    /// has to outlive it (`roomler exec … self-update`).
     pub session_owned: bool,
 }
 
@@ -2084,6 +2087,9 @@ mod unix_priv {
 pub struct ExecEngine {
     sem: Arc<Semaphore>,
     inflight: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// FR-163 P2 — the Fleet RPC requests a cancel withdraws before they run
+    /// ([`Withdrawal`]), by request id.
+    withdrawals: Arc<Withdrawals>,
 }
 
 impl Default for ExecEngine {
@@ -2097,6 +2103,7 @@ impl ExecEngine {
         Self {
             sem: Arc::new(Semaphore::new(exec_limits::MAX_CONCURRENT_PER_AGENT)),
             inflight: Mutex::new(HashMap::new()),
+            withdrawals: Arc::default(),
         }
     }
 
@@ -2111,6 +2118,46 @@ impl ExecEngine {
             }
             None => false,
         }
+    }
+
+    /// FR-163 P2 — make the Fleet RPC request `request_id` withdrawable from
+    /// now until the returned [`Withdrawal`] drops: a cancel for it
+    /// ([`Self::withdraw`]) then ends it at whatever point it has reached.
+    /// Taken before the device's person is asked, and held until the request
+    /// is answered.
+    pub fn withdrawable(&self, request_id: &str) -> Withdrawal {
+        let token = tokio_util::sync::CancellationToken::new();
+        self.withdrawals
+            .map()
+            .insert(request_id.to_string(), token.clone());
+        Withdrawal {
+            withdrawals: self.withdrawals.clone(),
+            request_id: request_id.to_string(),
+            token,
+        }
+    }
+
+    /// FR-163 P2 — `rc:rpc.cancel`'s first step: withdraw `request_id` if it
+    /// has not run yet. Synchronous, so it is done before anything the cancel
+    /// spawns: a run that registers after the cancel looked for it still
+    /// sees the withdrawal ([`Self::run_fed`]). Returns whether the request
+    /// was withdrawable.
+    pub fn withdraw(&self, request_id: &str) -> bool {
+        match self.withdrawals.map().get(request_id) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `request_id` was withdrawn ([`Self::withdraw`]).
+    fn withdrawn(&self, request_id: &str) -> bool {
+        self.withdrawals
+            .map()
+            .get(request_id)
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
     }
 
     /// Run one command to completion (or timeout / cancel). Its stdin is
@@ -2165,6 +2212,12 @@ impl ExecEngine {
             .lock()
             .await
             .insert(req.request_id.clone(), cancel_tx);
+        // FR-163 P2 — a cancel that looked for the run before the insert above
+        // withdrew it first ([`Self::withdraw`]): nothing starts.
+        if self.withdrawn(&req.request_id) {
+            self.inflight.lock().await.remove(&req.request_id);
+            return ExecOutcome::failed("cancelled by the caller");
+        }
 
         info!(
             request_id = %req.request_id,
@@ -2342,6 +2395,9 @@ impl ExecEngine {
         cancel: impl std::future::Future<Output = ()>,
         stdin: Option<StdinFeed>,
     ) -> ExecOutcome {
+        // #3429 — a Fleet RPC run is live work the periodic update waits for,
+        // until it returns; an SSH session's command is its connection's.
+        let _run = crate::busy::exec_run(req);
         #[cfg(windows)]
         let command = utf8_wrapped(program, &req.command);
         #[cfg(not(windows))]
@@ -2450,7 +2506,8 @@ impl ExecEngine {
         let pid = child.id();
 
         // `kill_on_drop` ends a child that never ran, on the failure's return.
-        #[cfg(windows)]
+        // A session's container (#3303, #3361): a job on Windows, the process
+        // group the command leads on Linux and macOS.
         let job = if req.session_owned {
             match session_job::start(&child) {
                 Ok(job) => job,
@@ -2492,24 +2549,26 @@ impl ExecEngine {
         tokio::pin!(timeout);
         tokio::pin!(cancel);
 
+        // On Unix a session's shell is left uncollected here, its status
+        // `None`, and collected below, after `finish` (`session_job::exited`).
         let (status, error) = tokio::select! {
-            res = child.wait() => match res {
-                Ok(s) => (Some(s), None),
+            res = session_job::exited(&mut child, job.as_ref()) => match res {
+                Ok(s) => (s, None),
                 Err(e) => (None, Some(format!("waiting for the command failed: {e}"))),
             },
             _ = &mut timeout => {
-                #[cfg(windows)]
                 session_job::end(job.as_ref());
                 kill_tree(&mut child, pid).await;
                 (None, Some(format!("timed out after {}ms", timeout_ms.unwrap_or_default())))
             }
             _ = &mut cancel => {
-                #[cfg(windows)]
                 session_job::end(job.as_ref());
                 kill_tree(&mut child, pid).await;
                 (None, Some("cancelled by the caller".to_string()))
             }
         };
+        #[cfg(unix)]
+        let exited_by_itself = error.is_none();
         // The command is gone. A feeder still waiting on a client that has
         // not sent EOF has nothing left to write to: end it here rather than
         // leaving it parked until the session drops its sender.
@@ -2517,17 +2576,29 @@ impl ExecEngine {
             feeder.abort();
         }
 
-        let readers = async {
+        // #3361 — on Unix a session's readers stop when `finish` stops
+        // waiting on them, past a process that left the group.
+        #[cfg(unix)]
+        let stop = job
+            .as_ref()
+            .map(|_| session_job::StopReaders([out_task.abort_handle(), err_task.abort_handle()]));
+        let readers = async move {
+            #[cfg(unix)]
+            let _stop = stop;
             (
                 out_task.await.unwrap_or_default(),
                 err_task.await.unwrap_or_default(),
             )
         };
-        #[cfg(windows)]
         let (readers, error) = session_job::finish(job, readers, &mut cancel, error).await;
-        #[cfg(not(windows))]
-        let readers = readers.await;
         let ((stdout_bytes, out_trunc), (stderr_bytes, err_trunc)) = readers;
+        // #3361 — the shell `exited` left uncollected, collected now that
+        // nothing signals its group any more.
+        #[cfg(unix)]
+        let status = match status {
+            None if exited_by_itself => child.wait().await.ok(),
+            status => status,
+        };
 
         // The text views are filled after redaction (`run_fed`).
         ExecOutcome {
@@ -2540,6 +2611,44 @@ impl ExecEngine {
             duration_ms: 0,
             error,
         }
+    }
+}
+
+/// FR-163 P2 — the Fleet RPC requests a cancel may still withdraw, by request
+/// id: each with the token [`ExecEngine::withdraw`] fires.
+#[derive(Default)]
+struct Withdrawals(std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>);
+
+impl Withdrawals {
+    /// The map, held for one operation at a time, never across an await.
+    fn map(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, tokio_util::sync::CancellationToken>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// FR-163 P2 — a Fleet RPC request a cancel may withdraw, from before the
+/// device's person is asked until it is answered
+/// ([`ExecEngine::withdrawable`]). Dropping it ends that.
+pub struct Withdrawal {
+    withdrawals: Arc<Withdrawals>,
+    request_id: String,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl Withdrawal {
+    /// Whether a cancel withdrew the request.
+    pub fn is_withdrawn(&self) -> bool {
+        self.token.is_cancelled()
+    }
+}
+
+impl Drop for Withdrawal {
+    fn drop(&mut self) {
+        self.withdrawals.map().remove(&self.request_id);
     }
 }
 
@@ -2808,8 +2917,8 @@ mod tests {
             RunAs::ConsoleUser
         );
         assert_eq!(
-            RunAs::from_wire("named", Some("goran")).unwrap(),
-            RunAs::Named("goran".into())
+            RunAs::from_wire("named", Some("casey")).unwrap(),
+            RunAs::Named("casey".into())
         );
 
         // A newer server naming a mode this agent has never heard of must not
@@ -2829,7 +2938,7 @@ mod tests {
         assert!(RunAs::Daemon.is_privileged());
         assert!(!RunAs::Named("nobody".into()).is_privileged());
         assert!(!RunAs::ConsoleUser.is_privileged());
-        assert_eq!(RunAs::Named("goran".into()).label(), "named:goran");
+        assert_eq!(RunAs::Named("casey".into()).label(), "named:casey");
     }
 
     /// A command that cannot be run as the requested identity must FAIL, and
@@ -2980,6 +3089,38 @@ mod tests {
         );
     }
 
+    /// #3429 — a Fleet RPC command is live work for as long as it runs, so the
+    /// periodic update waits for it (`busy::exec_run`, taken by the engine).
+    /// The command waits for its input, so it runs until the feed ends. This
+    /// thread's count, so no other test's command is read here.
+    #[tokio::test]
+    async fn a_fleet_rpc_command_is_live_work_while_it_runs() {
+        use std::time::Duration;
+        let runs = crate::power::new_activity_counter();
+        crate::busy::EXEC_RUNS_HERE.with(|h| *h.borrow_mut() = Some(runs.clone()));
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (engine, redactor) = (engine(), Redactor::default());
+        let run = engine.run_fed(req(cat_stdin()), &redactor, Some(rx));
+        tokio::pin!(run);
+        let counted = async {
+            while runs.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let seen = tokio::select! {
+            out = &mut run => panic!("the command ended before its input did: {out:?}"),
+            seen = tokio::time::timeout(Duration::from_secs(20), counted) => seen,
+        };
+        let during = runs.load(Ordering::Relaxed);
+        drop(tx); // end-of-input: the command ends
+        let out = run.await;
+        crate::busy::EXEC_RUNS_HERE.with(|h| *h.borrow_mut() = None);
+        assert!(seen.is_ok(), "the running command was never counted");
+        assert_eq!(during, 1);
+        assert_eq!(out.error, None, "stderr was: {}", out.stderr);
+        assert_eq!(runs.load(Ordering::Relaxed), 0, "counted after it ended");
+    }
+
     /// A command keeps its standard streams and nothing else: a descriptor
     /// the daemon holds without close-on-exec does not reach it.
     #[cfg(unix)]
@@ -3032,6 +3173,48 @@ mod tests {
             }
             assert!(fds.starts_with(&[0, 1, 2]), "{}", out.stdout);
         }
+        drop(stray);
+    }
+
+    /// #3361 — the same for a Roomler SSH session's command, whose shell leads
+    /// the session's process group and is collected only after `finish`
+    /// (`session_job::exited` waits with `WNOWAIT`): its output and its own
+    /// exit status still come back. The name extends the test above on
+    /// purpose: the macOS lane's filter (`exec::tests::a_command_keeps_only_its_standard_streams`
+    /// in ci.yml) runs both, and no other test runs this path on a Mac.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_keeps_only_its_standard_streams_in_its_session() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: a NUL-terminated path; the result is checked before use.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(
+            fd >= 0,
+            "open /dev/null: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `fd` was just returned by open and is owned by nothing else.
+        let stray = unsafe { OwnedFd::from_raw_fd(fd) };
+        let n = stray.as_raw_fd();
+
+        let out = engine()
+            .run(
+                ExecRequest {
+                    session_owned: true,
+                    ..req(&format!(
+                        "if [ -e /dev/fd/{n} ]; then echo FD-OPEN; else echo FD-CLOSED; fi; exit 7"
+                    ))
+                },
+                &Redactor::default(),
+            )
+            .await;
+        assert_eq!(out.error, None, "stderr was: {}", out.stderr);
+        assert_eq!(out.stdout.trim(), "FD-CLOSED", "the command held fd {n}");
+        assert_eq!(
+            out.exit_code,
+            Some(7),
+            "the shell's own status, collected after its group was settled"
+        );
         drop(stray);
     }
 
@@ -3148,6 +3331,51 @@ mod tests {
         );
         assert!(out.duration_ms < 10_000, "took {}ms", out.duration_ms);
         assert!(!eng.cancel("cancel-me").await, "should be deregistered");
+    }
+
+    /// FR-163 P2 — a request a cancel withdrew before its run registered
+    /// never starts: the run answers that the caller cancelled it, and
+    /// nothing ran. After its answer, a cancel withdraws nothing.
+    #[tokio::test]
+    async fn a_withdrawn_request_never_starts() {
+        let eng = engine();
+        let mut r = req(echo_hello());
+        r.request_id = "withdrawn-first".into();
+        let withdrawal = eng.withdrawable("withdrawn-first");
+        assert!(eng.withdraw("withdrawn-first"));
+        assert!(withdrawal.is_withdrawn());
+
+        let out = eng.run(r, &Redactor::default()).await;
+        assert_eq!(out.error.as_deref(), Some("cancelled by the caller"));
+        assert!(
+            out.stdout.is_empty() && out.exit_code.is_none(),
+            "nothing ran: {out:?}"
+        );
+        assert!(
+            !eng.cancel("withdrawn-first").await,
+            "nothing is left in flight"
+        );
+        drop(withdrawal);
+        assert!(
+            !eng.withdraw("withdrawn-first"),
+            "answered: nothing to withdraw"
+        );
+    }
+
+    /// FR-163 P2 — a withdrawable request that no cancel withdrew runs as
+    /// any other, and a name that is no request's withdraws nothing.
+    #[tokio::test]
+    async fn a_request_no_cancel_withdrew_runs() {
+        let eng = engine();
+        let mut r = req(echo_hello());
+        r.request_id = "kept".into();
+        let withdrawal = eng.withdrawable("kept");
+        assert!(!eng.withdraw("someone-else"));
+
+        let out = eng.run(r, &Redactor::default()).await;
+        assert!(out.error.is_none(), "error was {:?}", out.error);
+        assert!(out.stdout.contains("hello"), "stdout was {:?}", out.stdout);
+        assert!(!withdrawal.is_withdrawn());
     }
 
     #[tokio::test]
@@ -4402,6 +4630,15 @@ mod session_job {
         }
     }
 
+    /// The command's exit. A job changes nothing about collecting it; the Unix
+    /// side is where it does (#3361).
+    pub(super) async fn exited(
+        child: &mut tokio::process::Child,
+        _job: Option<&JobObject>,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        child.wait().await.map(Some)
+    }
+
     /// The command is over: wait for its output, and settle what it left.
     ///
     /// Something it started may hold its output pipes, and the run waits on
@@ -4441,32 +4678,753 @@ mod session_job {
     }
 }
 
+/// #3361 — the same lifecycle on Linux and macOS. A Roomler SSH one-shot that
+/// its client leaves is ended, and the run stops waiting, even after the
+/// command's own process has exited while something it started holds its
+/// pipes: what Windows' job gives in its `finish`. The container is the process
+/// group the command leads (`process_group(0)` in `spawn_and_wait`). What the
+/// command starts stays in it unless it leaves (`setsid`), and one `killpg`
+/// ends it.
+///
+/// What a group does not do is what the kernel does for a job: nothing ends it
+/// as this daemon goes. Under systemd the unit's cgroup does; launchd and a
+/// daemon nobody supervises reach no group (`docs/roomler-ssh.md` § What
+/// outlives a session). A command that ENDS by itself keeps what it started, as
+/// on Windows: nothing signals its group after that.
+///
+/// The shell is not collected while its group may still be signalled. An
+/// unreaped zombie keeps its pid reserved, and the group's id with it, so a
+/// `killpg` cannot land on a group the kernel has since handed to someone else
+/// (the rule `virtual_desktop.rs`'s teardown keeps). [`exited`] waits without
+/// collecting, and `spawn_and_wait` collects the shell after [`finish`].
+#[cfg(unix)]
+mod session_job {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use tracing::warn;
+
+    /// Worded as Windows' `NO_JOB`, so a fleet log search finds both.
+    const NO_GROUP: &str = "ssh: the session's command does not lead its own process group — descendants may outlive it";
+
+    /// How long the output may take to reach its end once the group is ended.
+    /// What was in the group is gone within milliseconds of a SIGKILL. A
+    /// process that left it (`setsid`) may hold the pipes for as long as it
+    /// lives, and the run stops waiting on it here.
+    pub(super) const DRAIN_WITHIN: Duration = Duration::from_millis(500);
+
+    /// The session's process group, by the id of the shell that leads it.
+    pub(super) struct Group {
+        pgid: i32,
+    }
+
+    /// The group the command leads. `process_group(0)` made it at the spawn; a
+    /// command in any other group runs without the guarantee, as a Windows
+    /// command whose job could not be made does, and says so.
+    pub(super) fn start(child: &tokio::process::Child) -> Result<Option<Group>, String> {
+        let Some(pid) = child.id() else {
+            return Err("the process is gone before it ran".to_string());
+        };
+        let pid = pid as i32;
+        // SAFETY: `getpgid(2)` only reads, on our own child, not yet collected.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pid <= 1 || pgid != pid {
+            warn!(pid, pgid, "{NO_GROUP}");
+            return Ok(None);
+        }
+        Ok(Some(Group { pgid }))
+    }
+
+    /// End every process in the group. Called only while its leader is not
+    /// collected: by the arms of `spawn_and_wait`'s wait, before `kill_tree`
+    /// collects the shell, and by [`finish`], while the shell is the zombie
+    /// [`exited`] left.
+    pub(super) fn end(group: Option<&Group>) {
+        let Some(group) = group else {
+            return;
+        };
+        // SAFETY: `killpg(2)` on the group this run's command leads. Its
+        // leader is not collected yet (above), so the id is still this group's.
+        if unsafe { libc::killpg(group.pgid, libc::SIGKILL) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                warn!(%e, "ssh: could not end the session's process group");
+            }
+        }
+    }
+
+    /// The command's exit. With a group the shell is left uncollected
+    /// (`WNOWAIT`) and the answer is `Ok(None)`: `spawn_and_wait` collects it
+    /// after [`finish`]. With none this is `Child::wait`, as ever.
+    pub(super) async fn exited(
+        child: &mut tokio::process::Child,
+        group: Option<&Group>,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let Some(group) = group else {
+            return child.wait().await.map(Some);
+        };
+        let pid = group.pgid;
+        tokio::task::spawn_blocking(move || wait_exit(pid))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(None)
+    }
+
+    /// Block until our child `pid` has exited, and leave it waitable. The
+    /// thread is the command's for its whole run, as `win_console`'s waiter
+    /// is, and the per-device permit bounds how many there are.
+    fn wait_exit(pid: i32) -> std::io::Result<()> {
+        loop {
+            // SAFETY: `siginfo_t` is plain data that `waitid` fills in;
+            // all-zero is a valid value for it.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `waitid(2)` on our own child, with a live out-pointer.
+            // `WNOWAIT` leaves it waitable, so `Child::wait` collects it later.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                return Err(e);
+            }
+        }
+    }
+
+    /// Stops the run's two readers when the run stops waiting on them
+    /// ([`drained`]). A pipe held past that point is read by nobody, as when
+    /// an OpenSSH session's reader goes, and its holder's next write fails.
+    pub(super) struct StopReaders(pub(super) [tokio::task::AbortHandle; 2]);
+
+    impl Drop for StopReaders {
+        fn drop(&mut self) {
+            for reader in &self.0 {
+                reader.abort();
+            }
+        }
+    }
+
+    /// The command is over: wait for its output, and settle what it left, as
+    /// Windows' `finish` does with the job.
+    ///
+    /// A command that ended by itself, its output at its end, keeps what it
+    /// left running: nothing signals its group after this. A client gone ends
+    /// the group. After that the run waits for its output at most
+    /// [`DRAIN_WITHIN`]: what left the group may hold the pipes past it, and
+    /// is not the session's to end. With no group the wait is as it always
+    /// was.
+    ///
+    /// `cancel` is polled only with `error` empty, as on Windows. An `error`
+    /// here is a run whose wait has already ended the group (`end`, then
+    /// `kill_tree`) while its leader held the id; it is not signalled again.
+    pub(super) async fn finish<T: Default>(
+        group: Option<Group>,
+        readers: impl Future<Output = T>,
+        cancel: impl Future<Output = ()>,
+        error: Option<String>,
+    ) -> (T, Option<String>) {
+        let Some(group) = group else {
+            return (readers.await, error);
+        };
+        if error.is_some() {
+            return (drained(readers).await, error);
+        }
+        tokio::pin!(readers);
+        tokio::select! {
+            out = &mut readers => (out, None),
+            _ = cancel => {
+                end(Some(&group));
+                (drained(readers).await, Some("cancelled by the caller".to_string()))
+            }
+        }
+    }
+
+    /// The output once every writer of its pipes is gone, or nothing once
+    /// [`DRAIN_WITHIN`] has passed. Dropping `readers` stops the readers
+    /// ([`StopReaders`]), so the run's redaction stage sees its end too.
+    async fn drained<T: Default>(readers: impl Future<Output = T>) -> T {
+        match tokio::time::timeout(DRAIN_WITHIN, readers).await {
+            Ok(out) => out,
+            Err(_) => {
+                warn!(
+                    "ssh: a process outside the session's process group holds its output; the run stops waiting on it"
+                );
+                T::default()
+            }
+        }
+    }
+}
+
+/// #3361 — what a Roomler SSH one-shot leaves when it ends, on Linux. The
+/// session's container is its process group: the engine makes the shell lead
+/// one (`process_group(0)` in `spawn_and_wait`), and what the shell starts in
+/// the background stays in it unless it leaves (`setsid`).
+///
+/// Signal safety: every group these tests signal is one the engine made for
+/// the test's own command. Its id is the shell's pid, which the shell wrote
+/// itself; it is never the test process's own group, nor 0 or 1; and it is
+/// signalled only while a process the test watches is still in it, so the id
+/// cannot have been handed to anyone else (a group's id stays reserved while
+/// it has a member).
+#[cfg(all(test, target_os = "linux"))]
+mod session_group_tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// How long a command may take to start and say who it is, on a busy
+    /// runner.
+    const STARTS_WITHIN: Duration = Duration::from_secs(30);
+    /// How long the engine is given to see its shell's exit before the
+    /// client goes: the run is then in its final wait, on the pipes.
+    const SETTLE: Duration = Duration::from_secs(2);
+    /// AC1: how long the test waits for a run that should end at once. A run
+    /// still waiting this long after its client left is the bug.
+    const STILL_WAITING_AFTER: Duration = Duration::from_secs(10);
+    /// AC2: how soon after its client left the run ends.
+    const ENDS_WITHIN: Duration = Duration::from_secs(1);
+    /// How long a process that must survive is watched for (the Windows
+    /// tests' bar).
+    const STILL_THERE_FOR: Duration = Duration::from_secs(3);
+
+    /// Roomler SSH's request (`ssh.rs`): the host's own shell, in a session.
+    fn session(command: String, request_id: &str) -> ExecRequest {
+        ExecRequest {
+            request_id: request_id.into(),
+            shell: String::new(),
+            command,
+            timeout_ms: 300_000,
+            max_output_bytes: 0,
+            cwd: None,
+            caller: "test".into(),
+            run_as: RunAs::Daemon,
+            start_in_home: false,
+            session_owned: true,
+        }
+    }
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "roomlerd-3361-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A one-shot that starts `start` in the background, writes "<its own
+    /// pid> <the background pid>" to `pids`, and exits at once.
+    fn leaves(dir: &Path, start: &str) -> String {
+        let tmp = dir.join("pids.tmp");
+        format!(
+            "{start} & echo \"$$ $!\" > '{tmp}' && mv '{tmp}' '{pids}'",
+            tmp = tmp.display(),
+            pids = dir.join("pids").display()
+        )
+    }
+
+    /// A process, by its pid and its start time, so a recycled pid is never
+    /// taken for it.
+    #[derive(Debug, Clone, Copy)]
+    struct Proc {
+        pid: i32,
+        start: u64,
+    }
+
+    /// The state letter and the start time in `/proc/<pid>/stat`.
+    fn stat(pid: i32) -> Option<(char, u64)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Past the command's name, which may hold anything but ends at the
+        // last ')': the state is field 3, the start time field 22.
+        let rest: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
+        let state = rest.first()?.chars().next()?;
+        let start = rest.get(19)?.parse().ok()?;
+        Some((state, start))
+    }
+
+    impl Proc {
+        fn of(pid: i32) -> Self {
+            Self::seen(pid).unwrap_or_else(|| panic!("process {pid} is gone before it was watched"))
+        }
+
+        /// `None` once it has been collected: a shell that exits at once may
+        /// be, before the test first looks.
+        fn seen(pid: i32) -> Option<Self> {
+            stat(pid).map(|(_, start)| Self { pid, start })
+        }
+
+        /// Here, the same process, and not a zombie: a zombie has exited and
+        /// waits only to be collected.
+        fn running(&self) -> bool {
+            matches!(stat(self.pid), Some((state, start))
+                if start == self.start && !matches!(state, 'Z' | 'X'))
+        }
+
+        async fn gone_within(&self, within: Duration) -> bool {
+            let deadline = Instant::now() + within;
+            loop {
+                if !self.running() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    fn pgid_of(pid: i32) -> Option<i32> {
+        // SAFETY: `getpgid(2)` only reads; a pid that is gone answers -1.
+        let g = unsafe { libc::getpgid(pid) };
+        (g > 0).then_some(g)
+    }
+
+    fn own_group() -> i32 {
+        // SAFETY: `getpgrp(2)` cannot fail.
+        unsafe { libc::getpgrp() }
+    }
+
+    /// The group the engine made the test's shell lead, and a process of the
+    /// test's in it. Whatever the verdict, what is left in it ends with the
+    /// test.
+    struct Group {
+        leader: i32,
+        member: Proc,
+    }
+
+    impl Group {
+        fn new(leader: i32, member: Proc) -> Self {
+            let own = own_group();
+            assert!(
+                leader > 1 && leader != own,
+                "the shell {leader} must lead a group of its own (the test's is {own})"
+            );
+            assert_eq!(
+                pgid_of(member.pid),
+                Some(leader),
+                "process {} is not in the group its shell {leader} leads",
+                member.pid
+            );
+            Self { leader, member }
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            // While the member is in it, the group's id is still this group's.
+            if self.member.running() && pgid_of(self.member.pid) == Some(self.leader) {
+                // SAFETY: `killpg(2)` on the group the engine made for this
+                // test's command, checked above.
+                unsafe {
+                    libc::killpg(self.leader, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// A process that left the session's group: `setsid` made it lead a
+    /// session and a group of its own. It is ended by its own pid, and only
+    /// while it is still that process.
+    struct Lone(Proc);
+
+    impl Lone {
+        fn new(p: Proc) -> Self {
+            // SAFETY: `getsid(2)` only reads.
+            let sid = unsafe { libc::getsid(p.pid) };
+            assert!(
+                p.pid > 1 && sid == p.pid && pgid_of(p.pid) == Some(p.pid) && p.pid != own_group(),
+                "process {} should lead a session and a group of its own (sid {sid})",
+                p.pid
+            );
+            Self(p)
+        }
+    }
+
+    impl Drop for Lone {
+        fn drop(&mut self) {
+            if self.0.running() {
+                // SAFETY: `kill(2)` on one process the test started, checked
+                // by its start time to still be that process.
+                unsafe {
+                    libc::kill(self.0.pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// The numbers the shell wrote to `file`, once it has.
+    async fn said<T>(file: &Path, n: usize, run: &tokio::task::JoinHandle<T>) -> Vec<i32> {
+        let deadline = Instant::now() + STARTS_WITHIN;
+        loop {
+            // Read the run's state first: a shell writes before it exits.
+            let finished = run.is_finished();
+            if let Ok(text) = std::fs::read_to_string(file) {
+                let got: Vec<i32> = text
+                    .split_whitespace()
+                    .filter_map(|w| w.parse().ok())
+                    .collect();
+                if got.len() == n {
+                    return got;
+                }
+            }
+            assert!(
+                !finished,
+                "the run ended before its shell wrote {}",
+                file.display()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "nothing in {} within {STARTS_WITHIN:?}",
+                file.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait for the shell to have exited, then let the engine see it.
+    async fn exited<T>(shell: i32, run: &tokio::task::JoinHandle<T>) {
+        if let Some(shell) = Proc::seen(shell) {
+            assert!(
+                shell.gone_within(STARTS_WITHIN).await,
+                "the shell {} did not exit within {STARTS_WITHIN:?}",
+                shell.pid
+            );
+        }
+        tokio::time::sleep(SETTLE).await;
+        assert!(
+            !run.is_finished(),
+            "the run ended with its shell, so nothing held its pipes: the test proves nothing"
+        );
+    }
+
+    /// The run, which its client has just left: how long it took to end, and
+    /// what it said.
+    async fn ends<T>(run: &mut tokio::task::JoinHandle<T>) -> (Duration, T) {
+        let left = Instant::now();
+        match tokio::time::timeout(STILL_WAITING_AFTER, run).await {
+            Ok(outcome) => (left.elapsed(), outcome.unwrap()),
+            Err(_) => panic!(
+                "the run was still waiting {STILL_WAITING_AFTER:?} after its client left, on a \
+                 background process that holds its pipes (#3361)"
+            ),
+        }
+    }
+
+    /// AC1 and AC2 — `ssh node 'sleep 1000 & exit'`: the shell has exited,
+    /// and what it started holds its output pipes, so the run waits on them.
+    /// A client gone ends that wait, and the session's process group with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_gone_after_the_command_exited_ends_its_group() {
+        let dir = folder();
+        let (sink, mut chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
+        tokio::spawn(async move { while chunks.recv().await.is_some() {} });
+        let abort = tokio_util::sync::CancellationToken::new();
+        let mut run = {
+            let req = session(leaves(&dir, "sleep 1000"), "t3361-streamed");
+            let abort = abort.clone();
+            tokio::spawn(async move {
+                ExecEngine::new()
+                    .run_streamed(req, &Redactor::default(), None, sink, abort)
+                    .await
+            })
+        };
+        let pids = said(&dir.join("pids"), 2, &run).await;
+        let (shell, left) = (pids[0], Proc::of(pids[1]));
+        let _group = Group::new(shell, left);
+        exited(shell, &run).await;
+
+        abort.cancel();
+        let (took, outcome) = ends(&mut run).await;
+        assert!(
+            took < ENDS_WITHIN,
+            "the run ended {took:?} after its client left, past {ENDS_WITHIN:?}"
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cancelled"),
+            "{outcome:?}"
+        );
+        assert!(
+            left.gone_within(ENDS_WITHIN).await,
+            "the background process outlived the client"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same one-shot on the buffered path (`ssh_exec_streaming = false`,
+    /// `run_fed`): its final wait hears the run's cancel too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_after_the_command_exited_ends_its_group_on_the_buffered_path() {
+        let dir = folder();
+        let eng = Arc::new(ExecEngine::new());
+        let mut run = {
+            let req = session(leaves(&dir, "sleep 1000"), "t3361-buffered");
+            let eng = eng.clone();
+            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None).await })
+        };
+        let pids = said(&dir.join("pids"), 2, &run).await;
+        let (shell, left) = (pids[0], Proc::of(pids[1]));
+        let _group = Group::new(shell, left);
+        exited(shell, &run).await;
+
+        assert!(
+            eng.cancel("t3361-buffered").await,
+            "the run is not in flight"
+        );
+        let (took, outcome) = ends(&mut run).await;
+        assert!(
+            took < ENDS_WITHIN,
+            "the run ended {took:?} after its cancel, past {ENDS_WITHIN:?}"
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cancelled"),
+            "{outcome:?}"
+        );
+        assert!(
+            left.gone_within(ENDS_WITHIN).await,
+            "the background process outlived the cancel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that left the session's group (`setsid`) is out of the
+    /// session's reach, as a process another service started is out of a
+    /// job's on Windows. It holds the pipes, and still does not hold the run
+    /// past its client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_process_that_left_the_group_does_not_hold_the_run_past_its_client() {
+        let dir = folder();
+        let (tmp, away) = (dir.join("away.tmp"), dir.join("away"));
+        let start = format!(
+            "setsid sh -c 'echo $$ > {tmp} && mv {tmp} {away}; exec sleep 1000'",
+            tmp = tmp.display(),
+            away = away.display()
+        );
+        let (sink, mut chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
+        tokio::spawn(async move { while chunks.recv().await.is_some() {} });
+        let abort = tokio_util::sync::CancellationToken::new();
+        let mut run = {
+            let req = session(leaves(&dir, &start), "t3361-setsid");
+            let abort = abort.clone();
+            tokio::spawn(async move {
+                ExecEngine::new()
+                    .run_streamed(req, &Redactor::default(), None, sink, abort)
+                    .await
+            })
+        };
+        let shell = said(&dir.join("pids"), 2, &run).await[0];
+        let away = Proc::of(said(&away, 1, &run).await[0]);
+        let _away = Lone::new(away);
+        exited(shell, &run).await;
+
+        abort.cancel();
+        let (took, outcome) = ends(&mut run).await;
+        // It waits out the drain by design: nothing ends what holds the pipes.
+        let bound = session_job::DRAIN_WITHIN + ENDS_WITHIN;
+        assert!(
+            took < bound,
+            "the run ended {took:?} after its client left, past {bound:?}"
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cancelled"),
+            "{outcome:?}"
+        );
+        // What a session cannot promise (`docs/roomler-ssh.md`).
+        assert!(
+            away.running(),
+            "a process outside the session's group ended with it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC3 — a one-shot that ENDS by itself lost nothing: what it started in
+    /// the background stays, through the command's end and a client that
+    /// leaves after it. The counterpart of the Windows
+    /// `what_a_command_left_running_when_it_ended_stays`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_a_command_left_running_when_it_ended_stays() {
+        let dir = folder();
+        let (sink, mut chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
+        tokio::spawn(async move { while chunks.recv().await.is_some() {} });
+        let abort = tokio_util::sync::CancellationToken::new();
+        let mut run = {
+            let req = session(leaves(&dir, "sleep 1000 > /dev/null 2>&1"), "t3361-ended");
+            let abort = abort.clone();
+            tokio::spawn(async move {
+                ExecEngine::new()
+                    .run_streamed(req, &Redactor::default(), None, sink, abort)
+                    .await
+            })
+        };
+        let pids = said(&dir.join("pids"), 2, &run).await;
+        let left = Proc::of(pids[1]);
+        let _group = Group::new(pids[0], left);
+        let outcome = tokio::time::timeout(STARTS_WITHIN, &mut run)
+            .await
+            .expect(
+                "a command whose background process holds none of its pipes ends with its shell",
+            )
+            .unwrap();
+        assert_eq!(outcome.error, None, "{outcome:?}");
+        assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+        assert!(
+            !left.gone_within(STILL_THERE_FOR).await,
+            "it ended with the command"
+        );
+        abort.cancel();
+        assert!(
+            !left.gone_within(STILL_THERE_FOR).await,
+            "it ended with a client that left after the command had ended"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other side of the line: a Fleet RPC command has no container, and
+    /// its final wait is as it always was. A cancel after it exited ends
+    /// nothing it left, and the run waits on the holder of its pipes, which
+    /// the test then ends itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fleet_rpc_commands_final_wait_is_as_it_was() {
+        let dir = folder();
+        let eng = Arc::new(ExecEngine::new());
+        let mut run = {
+            let mut req = session(leaves(&dir, "sleep 1000"), "t3361-fleet");
+            req.session_owned = false;
+            let eng = eng.clone();
+            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None).await })
+        };
+        let pids = said(&dir.join("pids"), 2, &run).await;
+        let (shell, left) = (pids[0], Proc::of(pids[1]));
+        let group = Group::new(shell, left);
+        exited(shell, &run).await;
+
+        assert!(eng.cancel("t3361-fleet").await, "the run is not in flight");
+        assert!(
+            !left.gone_within(STILL_THERE_FOR).await,
+            "a cancel after a Fleet RPC command exited ended what it left"
+        );
+        assert!(
+            !run.is_finished(),
+            "a Fleet RPC command's final wait heard its cancel"
+        );
+        // Ends the holder, through the group the engine made for this command.
+        drop(group);
+        let outcome = tokio::time::timeout(STILL_WAITING_AFTER, &mut run)
+            .await
+            .expect("the run ends once the holder of its pipes is gone")
+            .unwrap();
+        assert_eq!(outcome.error, None, "{outcome:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// #3303 — nothing outlives a Roomler SSH session, on Windows. A daemon that
 /// leaves runs none of its destructors for certain (a crash, the service host's
 /// terminate, the watchdog's `exit(2)`), so these tests leave the way those do:
 /// a copy of this test binary plays the daemon, starts the session, and calls
 /// `exit`. What the session started is watched from outside it.
+///
+/// #4444 — a cell that goes red says where it stopped. Each step of its chain
+/// leaves a mark in the cell's folder, the stand-in's own output goes there
+/// too, and the message reads them back beside what of it still runs.
 #[cfg(all(test, windows))]
 pub(crate) mod session_lifetime {
+    use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        GetExitCodeProcess, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+        WaitForSingleObject,
     };
 
     use super::*;
 
     const STAND_IN: &str = "ROOMLERD_TEST_STAND_IN_DAEMON";
     /// Under the whole Windows suite a PowerShell one-liner took 8-10+ s on the
-    /// 4-core runner (#3002).
+    /// 4-core runner (#3002). It counts from the cell's [`Turn`], never from
+    /// its wait for one (#4444). A green cell reports in about 1.5 s on CI, so
+    /// a red at this deadline is a stall, not a slow start: its message says
+    /// where.
     const COMMAND_STARTS_WITHIN: Duration = Duration::from_secs(120);
     /// How long a process of the session may take to be gone, on a loaded
     /// runner. The kernel ends a job's processes as its last handle closes.
     pub(crate) const GONE_WITHIN: Duration = Duration::from_secs(15);
     /// How long a process that must survive is watched for.
     const STILL_THERE_FOR: Duration = Duration::from_secs(3);
+
+    /// #4444 — the marks a cell leaves in its folder. The stand-in's own
+    /// output, and the lines [`said`] writes, which name its steps:
+    const OWN_OUT: &str = "stand-in.out";
+    const OWN_ERR: &str = "stand-in.err";
+    const UP: &str = "up: the";
+    pub(crate) const RUNTIME_BUILT: &str = "its runtime is built";
+    pub(crate) const PTY_UP: &str = "its pty is up";
+    const RUN_RETURNED: &str = "the run returned";
+    /// The shell's pid, written by its first line; a nested shell's, by its.
+    const SHELL_RAN: &str = "shell";
+    const INNER_RAN: &str = "inner";
+    /// The pids the command reports, the last thing it does.
+    const STARTED: &str = "started";
+    /// What the command wrote, as the session's client got it.
+    const OUTPUT: &str = "output";
+    /// How much of the end of each file a red shows.
+    const SHOWN: usize = 4096;
+
+    /// #4444 — one cell at a time runs a PowerShell that calls `Start-Process`.
+    /// Twice on CI (2026-11-19 and 11-25) the four such cells here started
+    /// theirs within 4 s of each other, and all four stalled to their deadline
+    /// together, while a cmd cell beside them and the PowerShells started as
+    /// they failed ran in seconds. Taking turns removes that start, and a red
+    /// then names the one cell it stopped in. A cell holds its turn from before
+    /// its first process to after its last look. Tokio's mutex: the tokio
+    /// cells hold it across `.await`, and it does not poison, so a red leaves
+    /// the next cell its turn.
+    static TURNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A cell's turn ([`TURNS`]).
+    pub(crate) struct Turn {
+        _held: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Turn {
+        /// In a plain `#[test]`, which runs no runtime: `blocking_lock` panics
+        /// inside one.
+        pub(crate) fn wait() -> Self {
+            Self {
+                _held: TURNS.blocking_lock(),
+            }
+        }
+
+        /// In a tokio test.
+        pub(crate) async fn wait_async() -> Self {
+            Self {
+                _held: TURNS.lock().await,
+            }
+        }
+    }
 
     /// One process, held by a handle, so a reused pid cannot answer for it. A
     /// test leaves none running, whatever it found.
@@ -4512,14 +5470,276 @@ pub(crate) mod session_lifetime {
         std::process::exit(0)
     }
 
-    /// PowerShell that starts a long `ping` and writes this shell's pid and its
-    /// to `<dir>\started`, the last thing it does before `then`. No double
-    /// quote in it: the pty's command line does not quote what it is given.
+    /// In the stand-in, first: say it is up, on its stderr, with the daemon's
+    /// own log beside it there (#4444).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test stand-in's own stderr, read by its test (root clippy.toml, #3938)"
+    )]
+    pub(crate) fn up(mode: &str) {
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::stderr)
+            .finish()
+            .try_init();
+        said(&format!("{UP} {mode} stand-in, pid {}", std::process::id()));
+    }
+
+    /// In the stand-in: a line of how far it has got, on its stderr, which its
+    /// cell reads back only on a red (#4444).
+    pub(crate) fn said(what: &str) {
+        eprintln!("{} {what}", clock(SystemTime::now()));
+    }
+
+    /// `t` as UTC `HH:MM:SS.mmm`, the clock a CI log's lines carry.
+    fn clock(t: SystemTime) -> String {
+        let since = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let s = since.as_secs() % 86_400;
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            s / 3600,
+            s / 60 % 60,
+            s % 60,
+            since.subsec_millis()
+        )
+    }
+
+    /// In the stand-in: what the command writes, kept in `<dir>\output` for a
+    /// red to show. Holding `chunks` open, as `mem::forget` did, also keeps the
+    /// run's forwarder reading: a sink nobody holds stops it.
+    async fn keep_output(mut chunks: tokio::sync::mpsc::Receiver<Chunk>, dir: PathBuf) {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(dir.join(OUTPUT)).ok();
+        while let Some(chunk) = chunks.recv().await {
+            if let Some(file) = file.as_mut() {
+                let _ = file.write_all(&chunk.bytes);
+            }
+        }
+    }
+
+    /// PowerShell that writes its pid to `<dir>\shell` with its first line, a
+    /// .NET call that loads no module (#4444), then starts a long `ping` and
+    /// writes this shell's pid and its to `<dir>\started`, the last thing it
+    /// does before `then`. No double quote in it: the pty's command line does
+    /// not quote what it is given.
     pub(crate) fn starts_a_child_then(dir: &Path, then: &str) -> String {
         format!(
-            "$p = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -WindowStyle Hidden \
+            "[IO.File]::WriteAllText('{}', [string]$PID); \
+             $p = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -WindowStyle Hidden \
              -PassThru; Set-Content -LiteralPath '{}' -Value ('{{0}} {{1}}' -f $PID, $p.Id); {then}",
-            dir.join("started").display()
+            dir.join(SHELL_RAN).display(),
+            dir.join(STARTED).display()
+        )
+    }
+
+    /// The pids written to `path`; none while it is missing or half written.
+    fn pids_in(path: &Path) -> Vec<u32> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    }
+
+    /// A live process below one of a cell's, from a snapshot of them all.
+    struct Below {
+        pid: u32,
+        parent: u32,
+        name: String,
+        depth: usize,
+    }
+
+    /// Every live process below `roots`, the roots too, parents first; `None`
+    /// when Windows refuses the snapshot. A parent is the pid the snapshot
+    /// lists, so a process whose parent has left still shows below that pid.
+    fn processes_below(roots: &[u32]) -> Option<Vec<Below>> {
+        let all = crate::win_service::companion_procs::snapshot()?;
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next: Vec<(u32, usize)> = roots.iter().rev().map(|&pid| (pid, 0)).collect();
+        while let Some((pid, depth)) = next.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Some(p) = all.iter().find(|p| p.pid == pid) {
+                found.push(Below {
+                    pid,
+                    parent: p.parent,
+                    name: p.name.clone(),
+                    depth,
+                });
+            }
+            next.extend(
+                all.iter()
+                    .filter(|p| p.parent == pid && p.pid != pid)
+                    .map(|p| (p.pid, depth + 1)),
+            );
+        }
+        Some(found)
+    }
+
+    /// The first process named `name` (any case) whose parent is `parent`.
+    fn child_named(below: &[Below], parent: u32, name: &str) -> Option<u32> {
+        below
+            .iter()
+            .find(|p| p.parent == parent && p.name.eq_ignore_ascii_case(name))
+            .map(|p| p.pid)
+    }
+
+    /// How far a [`starts_a_child_then`] command got, from its marks in `dir`
+    /// and what runs in `below` (#4444): its shell's start, then its first
+    /// line, then `Start-Process`, then the pid file's write, then its run's
+    /// return.
+    fn how_far_the_command_got(dir: &Path, below: &[Below]) -> String {
+        let Some(&shell) = pids_in(&dir.join(SHELL_RAN)).first() else {
+            return match below
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case("powershell.exe"))
+            {
+                Some(p) => format!(
+                    "PowerShell's start: powershell.exe {} runs, and has not run its first line",
+                    p.pid
+                ),
+                None => "PowerShell's start: no shell ran its first line, and no powershell.exe \
+                         runs below the cell's processes"
+                    .to_string(),
+            };
+        };
+        if pids_in(&dir.join(STARTED)).len() == 2 {
+            return "after the report: the command reported its pids, and its run has not \
+                    returned"
+                .to_string();
+        }
+        match child_named(below, shell, "ping.exe") {
+            Some(ping) => format!(
+                "the pid file's write: ping.exe {ping} runs under the shell ({shell}), and \
+                 `{STARTED}` was never written"
+            ),
+            None => format!(
+                "PowerShell's Start-Process: the shell ({shell}) ran its first line, and no \
+                 ping.exe runs under it"
+            ),
+        }
+    }
+
+    /// `dir`'s files, with their sizes and when each was last written.
+    fn listing(dir: &Path) -> String {
+        let mut entries: Vec<_> = match std::fs::read_dir(dir) {
+            Ok(entries) => entries.flatten().collect(),
+            Err(e) => return format!("  (not read: {e})\n"),
+        };
+        entries.sort_by_key(|e| e.file_name());
+        let mut shown = String::new();
+        for e in entries {
+            let (size, at) = e
+                .metadata()
+                .map(|m| (m.len(), m.modified().ok()))
+                .unwrap_or((0, None));
+            let _ = writeln!(
+                shown,
+                "  {:<14} {size:>7} B  {}",
+                e.file_name().to_string_lossy(),
+                at.map(clock).unwrap_or_default()
+            );
+        }
+        if shown.is_empty() {
+            shown.push_str("  (empty)\n");
+        }
+        shown
+    }
+
+    /// The end of `dir\name`, indented.
+    fn tail(dir: &Path, name: &str) -> String {
+        match std::fs::read(dir.join(name)) {
+            Ok(bytes) if bytes.is_empty() => "  (empty)\n".to_string(),
+            Ok(bytes) => String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(SHOWN)..])
+                .lines()
+                .map(|line| format!("  {line}\n"))
+                .collect(),
+            Err(e) => format!("  ({e})\n"),
+        }
+    }
+
+    /// `below`, one process a line, indented by depth.
+    fn show(below: Option<&[Below]>) -> String {
+        match below {
+            None => "  (Windows refused the snapshot)\n".to_string(),
+            Some([]) => "  nothing\n".to_string(),
+            Some(below) => below
+                .iter()
+                .map(|p| {
+                    format!(
+                        "  {}{} {} (parent {})\n",
+                        "  ".repeat(p.depth),
+                        p.pid,
+                        p.name,
+                        p.parent
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// #4444 — what a cell whose shell is not a stand-in's left: where its
+    /// [`starts_a_child_then`] command stopped, its folder, and what runs
+    /// below the shell that marked its first line. Roomler SSH's quiet-shell
+    /// cells call it, which only `ssh-server` builds.
+    #[cfg_attr(not(feature = "ssh-server"), allow(dead_code))]
+    pub(crate) fn where_a_command_stopped(dir: &Path) -> String {
+        let below = processes_below(&pids_in(&dir.join(SHELL_RAN)));
+        format!(
+            "where it stopped: {}\nits folder {}:\n{}what of it runs now:\n{}",
+            how_far_the_command_got(dir, below.as_deref().unwrap_or_default()),
+            dir.display(),
+            listing(dir),
+            show(below.as_deref())
+        )
+    }
+
+    /// #4444 — the nested cell's red: how far its two shells got, the run's
+    /// outcome when it has returned (`ran`), its folder and what of it runs.
+    fn how_far_the_nested_command_got(dir: &Path, ran: Option<String>) -> String {
+        let shell = pids_in(&dir.join(SHELL_RAN)).first().copied();
+        let inner = pids_in(&dir.join(INNER_RAN)).first().copied();
+        let roots: Vec<u32> = shell.into_iter().chain(inner).collect();
+        let below = processes_below(&roots);
+        let seen = below.as_deref().unwrap_or_default();
+        let stopped = match (&ran, shell, inner) {
+            (Some(ran), _, _) => format!("the run: it returned before the command reported: {ran}"),
+            (None, None, _) => {
+                "PowerShell's start: the outer shell never ran its first line".into()
+            }
+            (None, Some(s), None) => match child_named(seen, s, "powershell.exe") {
+                Some(p) => format!(
+                    "the nested PowerShell's start: powershell.exe {p} runs under the outer shell \
+                     ({s}), and has not run its first line"
+                ),
+                None => format!(
+                    "the nested PowerShell's start: the outer shell ({s}) ran its first line, and \
+                     no powershell.exe runs under it"
+                ),
+            },
+            (None, Some(_), Some(i)) => match child_named(seen, i, "ping.exe") {
+                Some(ping) => format!(
+                    "the pid file's write: ping.exe {ping} runs under the inner shell ({i}), and \
+                     `{STARTED}` was never written"
+                ),
+                None => format!(
+                    "PowerShell's Start-Process: the inner shell ({i}) ran its first line, and no \
+                     ping.exe runs under it"
+                ),
+            },
+        };
+        format!(
+            "the command reported no process (#4444)\nwhere it stopped: {stopped}\n\
+             now {}\nits folder {}:\n{}what of it runs now:\n{}{OUTPUT}:\n{}",
+            clock(SystemTime::now()),
+            dir.display(),
+            listing(dir),
+            show(below.as_deref()),
+            tail(dir, OUTPUT)
         )
     }
 
@@ -4527,45 +5747,123 @@ pub(crate) mod session_lifetime {
     pub(crate) struct StandIn {
         child: std::process::Child,
         dir: PathBuf,
+        mode: String,
+        spawned_at: SystemTime,
+        spawn_took: Duration,
     }
 
     impl StandIn {
         /// `stand_in_test` is the full name of the test that plays the part.
-        pub(crate) fn start(stand_in_test: &str, mode: &str) -> Self {
+        /// Its stdout and stderr go to its folder, read back only on a red
+        /// (#4444). A [`Turn`] is held for it.
+        pub(crate) fn start(_turn: &Turn, stand_in_test: &str, mode: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "roomlerd-3303-{}-{:016x}",
                 std::process::id(),
                 rand::random::<u64>()
             ));
             std::fs::create_dir_all(&dir).unwrap();
+            let own = |name| std::fs::File::create(dir.join(name)).unwrap();
+            let (out, err) = (own(OWN_OUT), own(OWN_ERR));
+            let spawned_at = SystemTime::now();
+            let spawning = Instant::now();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([stand_in_test, "--exact", "--nocapture", "--test-threads=1"])
                 .env(STAND_IN, format!("{mode}|{}", dir.display()))
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stdout(out)
+                .stderr(err)
                 .spawn()
                 .expect("a copy of this test binary");
-            Self { child, dir }
+            Self {
+                child,
+                dir,
+                mode: mode.to_string(),
+                spawned_at,
+                spawn_took: spawning.elapsed(),
+            }
+        }
+
+        /// The stand-in's exit code; `None` while it runs.
+        fn exit_code(&self) -> Option<u32> {
+            use std::os::windows::io::AsRawHandle as _;
+            let mut code = 0u32;
+            // SAFETY: the child's own handle, live while `self` is; `code` is
+            // a valid out-param.
+            let read =
+                unsafe { GetExitCodeProcess(self.child.as_raw_handle() as HANDLE, &mut code) };
+            (read != 0 && code != STILL_ACTIVE as u32).then_some(code)
+        }
+
+        /// #4444 — a red's message: `what` failed, and where the stand-in and
+        /// its command got to, from its folder and what of it still runs.
+        /// `stopped` names the step when the caller knows it.
+        fn where_it_stopped(&self, what: &str, stopped: Option<String>) -> String {
+            let exit = self.exit_code();
+            let said = std::fs::read_to_string(self.dir.join(OWN_ERR)).unwrap_or_default();
+            let wrote = std::fs::metadata(self.dir.join(OWN_OUT)).map_or(0, |m| m.len());
+            let mut roots = vec![self.child.id()];
+            roots.extend(pids_in(&self.dir.join(SHELL_RAN)));
+            let below = processes_below(&roots);
+            let stopped = stopped.unwrap_or_else(|| {
+                if let Some(code) = exit {
+                    format!("the stand-in itself: it left with {code:#x} (101 is a panic)")
+                } else if !said.contains(UP) && wrote == 0 {
+                    "the stand-in's start: the copy of this test binary runs, and has written \
+                     nothing"
+                        .to_string()
+                } else if !said.contains(UP) {
+                    "the stand-in's harness: it never reached the stand-in test".to_string()
+                } else if !said.contains(RUNTIME_BUILT) {
+                    "the stand-in's runtime: it was never built".to_string()
+                } else if self.mode == "pty" && !said.contains(PTY_UP) {
+                    "the pty: its spawn never returned".to_string()
+                } else if let Some(line) = said.lines().find(|l| l.contains(RUN_RETURNED)) {
+                    format!("the run: it returned before the command reported ({line})")
+                } else {
+                    how_far_the_command_got(&self.dir, below.as_deref().unwrap_or_default())
+                }
+            });
+            let mut m = format!("{what} (#4444)\nwhere it stopped: {stopped}\n");
+            let _ = writeln!(
+                m,
+                "the {} stand-in: pid {}, {}; spawned {} (the spawn took {:?}), now {}",
+                self.mode,
+                self.child.id(),
+                exit.map_or("still running".to_string(), |c| format!("left with {c:#x}")),
+                clock(self.spawned_at),
+                self.spawn_took,
+                clock(SystemTime::now())
+            );
+            let _ = write!(
+                m,
+                "its folder {}:\n{}",
+                self.dir.display(),
+                listing(&self.dir)
+            );
+            let _ = write!(m, "what of it runs now:\n{}", show(below.as_deref()));
+            for name in [OWN_ERR, OWN_OUT, OUTPUT] {
+                let _ = write!(m, "{name}:\n{}", tail(&self.dir, name));
+            }
+            m
         }
 
         /// The shell's pid and its child's, once the session has reported them.
+        /// A stand-in that has left reports nothing more, so it fails at once.
         fn reported_pids(&self) -> Vec<u32> {
-            let started = self.dir.join("started");
+            let started = self.dir.join(STARTED);
             let deadline = Instant::now() + COMMAND_STARTS_WITHIN;
             loop {
-                let pids: Vec<u32> = std::fs::read_to_string(&started)
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
+                let pids = pids_in(&started);
                 if pids.len() == 2 {
                     return pids;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "the session reported no processes: did the stand-in run?"
-                );
+                if Instant::now() >= deadline || self.exit_code().is_some() {
+                    panic!(
+                        "{}",
+                        self.where_it_stopped("the session reported no processes", None)
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -4585,19 +5883,32 @@ pub(crate) mod session_lifetime {
         }
 
         /// Tell the stand-in to leave, and see it gone.
-        pub(crate) fn exit(mut self) {
+        pub(crate) fn exit(self) {
             std::fs::write(self.dir.join("go"), b"").unwrap();
             let deadline = Instant::now() + GONE_WITHIN;
-            while self.child.try_wait().unwrap().is_none() {
-                assert!(Instant::now() < deadline, "the stand-in did not leave");
+            while self.exit_code().is_none() {
+                if Instant::now() >= deadline {
+                    let stopped = "its leaving: it was told to go, and still runs".to_string();
+                    panic!(
+                        "{}",
+                        self.where_it_stopped("the stand-in did not leave", Some(stopped))
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
 
+        /// `name` in the stand-in's folder. A stand-in that has left writes
+        /// nothing more, so it fails at once.
         fn wait_for(&self, name: &str) {
             let deadline = Instant::now() + COMMAND_STARTS_WITHIN;
             while !self.dir.join(name).exists() {
-                assert!(Instant::now() < deadline, "the stand-in never wrote {name}");
+                if Instant::now() >= deadline || self.exit_code().is_some() {
+                    panic!(
+                        "{}",
+                        self.where_it_stopped(&format!("the stand-in never wrote {name}"), None)
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -4635,10 +5946,12 @@ pub(crate) mod session_lifetime {
         let Some((mode, dir)) = stand_in_args() else {
             return;
         };
+        up(&mode);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
+        said(RUNTIME_BUILT);
         let hold = "Start-Sleep -Seconds 300";
         let redactor = Redactor::default();
         let engine = ExecEngine::new();
@@ -4646,10 +5959,10 @@ pub(crate) mod session_lifetime {
             // Roomler SSH's path, with the session open.
             "session" => {
                 let (sink, chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
-                std::mem::forget(chunks);
+                rt.spawn(keep_output(chunks, dir.clone()));
                 let req = req(starts_a_child_then(&dir, hold), true);
                 rt.spawn(async move {
-                    engine
+                    let outcome = engine
                         .run_streamed(
                             req,
                             &redactor,
@@ -4657,18 +5970,25 @@ pub(crate) mod session_lifetime {
                             sink,
                             tokio_util::sync::CancellationToken::new(),
                         )
-                        .await
+                        .await;
+                    said(&format!("{RUN_RETURNED}: {outcome:?}"));
                 });
             }
             // Fleet RPC's path, with the command running.
             "fleet" => {
                 let req = req(starts_a_child_then(&dir, hold), false);
-                rt.spawn(async move { engine.run(req, &redactor).await });
+                rt.spawn(async move {
+                    let o = engine.run(req, &redactor).await;
+                    said(&format!(
+                        "{RUN_RETURNED}: exit {:?}, error {:?}, stdout {:?}, stderr {:?}",
+                        o.exit_code, o.error, o.stdout, o.stderr
+                    ));
+                });
             }
             // Roomler SSH's path, a command that left a child and ended.
             "ended" => {
                 let (sink, chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
-                std::mem::forget(chunks);
+                rt.spawn(keep_output(chunks, dir.clone()));
                 let outcome = rt.block_on(engine.run_streamed(
                     req(starts_a_child_then(&dir, "exit 0"), true),
                     &redactor,
@@ -4676,6 +5996,7 @@ pub(crate) mod session_lifetime {
                     sink,
                     tokio_util::sync::CancellationToken::new(),
                 ));
+                said(&format!("{RUN_RETURNED}: {outcome:?}"));
                 assert_eq!(outcome.error, None);
                 std::fs::write(dir.join("returned"), b"").unwrap();
             }
@@ -4688,7 +6009,8 @@ pub(crate) mod session_lifetime {
     /// started end with it, with no code of the daemon's running to do it.
     #[test]
     fn a_sessions_command_and_what_it_started_end_with_the_daemon() {
-        let daemon = StandIn::start(STAND_IN_TEST, "session");
+        let turn = Turn::wait();
+        let daemon = StandIn::start(&turn, STAND_IN_TEST, "session");
         let processes = daemon.wait_for_its_processes();
         daemon.exit();
         for (what, p) in ["the session's shell", "what it started"]
@@ -4704,7 +6026,8 @@ pub(crate) mod session_lifetime {
     /// control for the test above: a process it says is gone would be here.
     #[test]
     fn a_fleet_rpc_command_and_what_it_started_outlive_the_daemon() {
-        let daemon = StandIn::start(STAND_IN_TEST, "fleet");
+        let turn = Turn::wait();
+        let daemon = StandIn::start(&turn, STAND_IN_TEST, "fleet");
         let processes = daemon.wait_for_its_processes();
         daemon.exit();
         for (what, p) in ["the command's shell", "what it started"]
@@ -4723,7 +6046,8 @@ pub(crate) mod session_lifetime {
     /// has to go on. It stays through the command's end and the daemon's leaving.
     #[test]
     fn what_a_command_left_running_when_it_ended_stays() {
-        let daemon = StandIn::start(STAND_IN_TEST, "ended");
+        let turn = Turn::wait();
+        let daemon = StandIn::start(&turn, STAND_IN_TEST, "ended");
         let left = daemon.wait_for_what_it_started();
         daemon.wait_for("returned");
         assert!(
@@ -4741,26 +6065,32 @@ pub(crate) mod session_lifetime {
     /// parent has already exited is in no tree the shell leads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_client_gone_ends_a_process_whose_parent_already_left() {
+        let _turn = Turn::wait_async().await;
         let dir = std::env::temp_dir().join(format!(
             "roomlerd-3303-{}-{:016x}",
             std::process::id(),
             rand::random::<u64>()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let started = dir.join("started");
-        // The inner shell starts `ping` and leaves; this one stays.
+        let started = dir.join(STARTED);
+        // The inner shell starts `ping` and leaves; this one stays. Each marks
+        // its first line with its pid (#4444).
         let inner = format!(
-            "$p = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -WindowStyle Hidden \
+            "[IO.File]::WriteAllText('{}', [string]$PID); \
+             $p = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -WindowStyle Hidden \
              -PassThru; Set-Content -LiteralPath '{}' -Value $p.Id",
+            dir.join(INNER_RAN).display(),
             started.display()
         );
         let command = format!(
-            "$inner = @'\n{inner}\n'@\npowershell.exe -NoProfile -NonInteractive -Command $inner\n\
-             Start-Sleep -Seconds 300"
+            "[IO.File]::WriteAllText('{}', [string]$PID)\n$inner = @'\n{inner}\n'@\n\
+             powershell.exe -NoProfile -NonInteractive -Command $inner\nStart-Sleep -Seconds 300",
+            dir.join(SHELL_RAN).display()
         );
-        let (sink, _chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
+        let (sink, chunks) = tokio::sync::mpsc::channel::<Chunk>(8);
+        tokio::spawn(keep_output(chunks, dir.clone()));
         let abort = tokio_util::sync::CancellationToken::new();
-        let run = {
+        let mut run = {
             let abort = abort.clone();
             tokio::spawn(async move {
                 ExecEngine::new()
@@ -4770,13 +6100,18 @@ pub(crate) mod session_lifetime {
         };
         let deadline = Instant::now() + COMMAND_STARTS_WITHIN;
         let left = loop {
-            let pid = std::fs::read_to_string(&started)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            if let Some(pid) = pid {
+            if let Some(&pid) = pids_in(&started).first() {
                 break Watched::open(pid);
             }
-            assert!(Instant::now() < deadline, "the command reported no process");
+            // A run that has returned reports nothing more: it fails at once.
+            if Instant::now() >= deadline || run.is_finished() {
+                let ran = if run.is_finished() {
+                    Some(format!("{:?}", (&mut run).await))
+                } else {
+                    None
+                };
+                panic!("{}", how_far_the_nested_command_got(&dir, ran));
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         abort.cancel();
@@ -4850,6 +6185,11 @@ mod console_lookup_tests {
     const RUNS_WITHIN: Duration = Duration::from_secs(10);
     /// How late "on time" may be on a busy runner: #3836's bar.
     const AT_ONCE: Duration = Duration::from_millis(500);
+    /// How long a test waits for the lookups it started to begin (#4138):
+    /// far longer than a busy runner takes to schedule a thread. A count
+    /// already there returns at once, so only a lookup that never begins
+    /// waits this out.
+    const BEGINS: Duration = Duration::from_secs(10);
 
     /// Lookups, counted as they begin, each held until the gate opens, as a
     /// stopped logind holds `loginctl`. One let go finds nobody at the screen,
@@ -4900,6 +6240,27 @@ mod console_lookup_tests {
 
         fn began(&self) -> usize {
             self.0.began.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The lookups begun, once `want` of them have, waited for `within`
+        /// at most. A lookup counts when its own thread runs it, and an ask
+        /// can answer before that thread has run: once its wait is out. So a
+        /// count read straight after the asks can miss a lookup they started
+        /// (#4138). The caller asserts the exact count, so one lookup more
+        /// than `want` still fails.
+        fn began_within(&self, want: usize, within: Duration) -> usize {
+            let deadline = Instant::now() + within;
+            loop {
+                let began = self.began();
+                if began >= want {
+                    return began;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{began} of {want} lookups began within {within:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -5169,7 +6530,11 @@ mod console_lookup_tests {
             );
             assert_eq!(marks.left_by(way), None, "{way:?} ran something");
         }
-        assert_eq!(held.began(), 1, "one lookup in flight, however many asked");
+        assert_eq!(
+            held.began_within(1, BEGINS),
+            1,
+            "one lookup in flight, however many asked"
+        );
     }
 
     /// #3822 — a held seat0 lookup holds no async worker. On a two-worker
@@ -5373,6 +6738,12 @@ mod console_lookup_tests {
         use super::*;
         use crate::exec::unix_priv::account_stand_in as database;
 
+        /// How long a test waits for the lookups it started to begin (#4274):
+        /// far longer than a busy runner takes to schedule a thread. A count
+        /// already there returns at once, so only a lookup that never begins
+        /// waits this out.
+        const BEGINS: Duration = Duration::from_secs(10);
+
         /// The account database: every lookup recorded as it begins, by the
         /// account it is for, and held until the database is let go, as a
         /// stalled SSSD holds `getpwnam_r`. A lookup let go fails, so nothing
@@ -5448,6 +6819,27 @@ mod console_lookup_tests {
                     .iter()
                     .filter(|asked| *asked == account)
                     .count()
+            }
+
+            /// Lookups begun for `account`, once `want` of them have, waited
+            /// for `within` at most. A lookup counts when its own thread runs
+            /// it, and an ask can answer before that thread has run: once its
+            /// wait is out. So a count read straight after the asks can miss
+            /// a lookup they started (#4274). The caller asserts the exact
+            /// count, so one lookup more than `want` still fails.
+            fn began_for_within(&self, account: &str, want: usize, within: Duration) -> usize {
+                let deadline = Instant::now() + within;
+                loop {
+                    let began = self.began_for(account);
+                    if began >= want {
+                        return began;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{began} of {want} lookups for {account:?} began within {within:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
 
@@ -5645,12 +7037,12 @@ mod console_lookup_tests {
                 );
             }
             assert_eq!(
-                stalled.began_for(&person.name),
+                stalled.began_for_within(&person.name, 1, BEGINS),
                 1,
                 "one lookup for the person's account, however many asked"
             );
             assert_eq!(
-                stalled.began_for(another),
+                stalled.began_for_within(another, 1, BEGINS),
                 1,
                 "another account's own lookup"
             );
@@ -5979,18 +7371,18 @@ mod console_lookup_tests {
                     );
                 }
                 assert_eq!(
-                    stalled.began_for(&person.name),
+                    stalled.began_for_within(&person.name, 1, BEGINS),
                     1,
                     "one lookup for the person's account, however many asked"
                 );
                 assert_eq!(
-                    stalled.began_for(another),
+                    stalled.began_for_within(another, 1, BEGINS),
                     1,
                     "another account's own lookup"
                 );
                 #[cfg(feature = "recording")]
                 assert_eq!(
-                    stalled.began_for(&format!("uid {}", person.uid)),
+                    stalled.began_for_within(&format!("uid {}", person.uid), 1, BEGINS),
                     1,
                     "one lookup for the person's uid, however many asked"
                 );

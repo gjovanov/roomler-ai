@@ -9,9 +9,12 @@
 //! also share where their credential is found and the challenge a refusal of
 //! it carries (#3656): [`native_credential`], [`with_challenge`].
 
+use std::time::Duration;
+
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
+use futures::{Sink, SinkExt};
 use roomler_ai_remote_control::upgrade_auth::{self, Carrier};
 use serde::Deserialize;
 use tracing::{debug, warn};
@@ -66,6 +69,30 @@ pub struct WsParams {
     /// Absent = legacy client → accepted (the LB pins those to pod 1).
     #[serde(default)]
     pub tid: Option<String>,
+    /// FR-162 P2 — the page this dial comes from: an id the page makes when
+    /// it loads and sends with every dial, so a pod knows a page's next
+    /// socket from another page's ([`page_named`]). It is no credential and
+    /// grants nothing: it is matched within one person, on one pod. Absent
+    /// from a client that is no page, and from a page loaded earlier.
+    #[serde(default)]
+    pub page: Option<String>,
+}
+
+/// The fewest and the most characters a page's id has ([`page_named`]). A
+/// page sends 22: sixteen random bytes as unpadded base64url.
+pub const PAGE_ID_LEN: std::ops::RangeInclusive<usize> = 16..=64;
+
+/// FR-162 P2 — the page a dial names, or `None` for a dial that names none.
+/// An id is [`PAGE_ID_LEN`] characters of the base64url alphabet. Anything
+/// else is read as no id: the dial is let in as one that names no page, and
+/// is never refused for it.
+pub fn page_named(page: Option<&str>) -> Option<&str> {
+    page.filter(|id| {
+        PAGE_ID_LEN.contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 /// Validate a claimed affinity `tid` against a token-derived tenant id.
@@ -131,50 +158,108 @@ pub fn with_challenge(mut resp: Response, presented: bool) -> Response {
 /// rc.53: push a server-initiated close frame WITH a structured
 /// `ServerMsg` text frame in front of it, so the agent / tunnel-client
 /// learns WHY the connection is being closed before the socket
-/// drops. Used at the WS-handler refusal sites (the agent and
-/// tunnel-client upgrades) when the row is deleted or quarantined.
+/// drops. Used at the WS-handler refusal sites: the agent upgrade on a deleted
+/// or quarantined row, the tunnel-client upgrade on any admission-rule refusal.
 ///
 /// Tungstenite serialises both frames into the same outbound TCP
 /// buffer; the OS delivers them in order. No `sleep` guard is needed
 /// — the `.await` on `send(Close)` completes the underlying flush.
 /// On send-error we still attempt the close so the agent at least
 /// gets the TCP FIN; on close-send-error we just drop (the socket
-/// is already dead, nothing further to do).
+/// is already dead, nothing further to do). #4662 — both frames go out
+/// within [`GOODBYE_WITHIN`]; past it the socket drops without them.
 pub async fn send_goodbye_and_close<M: serde::Serialize>(
     socket: WebSocket,
     msg: &M,
     close_code: u16,
     close_reason: &str,
 ) {
-    let mut socket = socket;
-    let json = match serde_json::to_string(msg) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(%e, "failed to serialise Goodbye payload; closing without it");
-            let _ = socket.send(Message::Close(None)).await;
-            return;
+    goodbye(socket, msg, close_code, close_reason, GOODBYE_WITHIN).await;
+}
+
+/// #4662 — how long a goodbye's two frames have to go out
+/// ([`send_goodbye_and_close`]): 5 s, what a tunnel client's socket gives its
+/// write side for what is queued and the close at the server's end
+/// (`END_CLOSE_WITHIN`, in `network`). The two frames are small.
+const GOODBYE_WITHIN: Duration = Duration::from_secs(5);
+
+/// [`send_goodbye_and_close`] onto `sink`, both frames within `within`.
+async fn goodbye<S, M>(mut sink: S, msg: &M, close_code: u16, close_reason: &str, within: Duration)
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+    M: serde::Serialize,
+{
+    let frames = async {
+        let json = match serde_json::to_string(msg) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(%e, "failed to serialise Goodbye payload; closing without it");
+                let _ = sink.send(Message::Close(None)).await;
+                return;
+            }
+        };
+        if let Err(e) = sink.send(Message::Text(json.into())).await {
+            warn!(%e, "Goodbye text-send failed; attempting close anyway");
+        }
+        if let Err(e) = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code,
+                reason: close_reason.to_string().into(),
+            })))
+            .await
+        {
+            debug!(%e, "Goodbye close-send failed (socket may already be dropped)");
         }
     };
-    if let Err(e) = socket.send(Message::Text(json.into())).await {
-        warn!(%e, "Goodbye text-send failed; attempting close anyway");
+    if tokio::time::timeout(within, frames).await.is_err() {
+        debug!(
+            within_s = within.as_secs(),
+            "Goodbye frames did not go out within their bound; dropping the socket"
+        );
     }
-    if let Err(e) = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: close_code,
-            reason: close_reason.to_string().into(),
-        })))
-        .await
-    {
-        debug!(%e, "Goodbye close-send failed (socket may already be dropped)");
-    }
-    // socket drops here; tungstenite has flushed both frames into
-    // the outbound TCP buffer before the close-send `.await`
-    // returned.
+    // The sink drops here: tungstenite has flushed both frames into the
+    // outbound TCP buffer before the close-send `.await` returned, or the
+    // bound has passed.
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-162 P2 — a page's id is read when it is one, and a dial is never
+    /// refused for what it sends there.
+    #[test]
+    fn a_page_is_named_by_an_id_of_its_alphabet_and_length_and_by_nothing_else() {
+        // What a page sends: sixteen bytes as unpadded base64url.
+        let sent = "q83vEjRWeJCrze8SNFZ4kA";
+        assert_eq!(sent.len(), 22);
+        assert_eq!(page_named(Some(sent)), Some(sent));
+        assert_eq!(
+            page_named(Some("a-b_c-d_e-f_g-h_")),
+            Some("a-b_c-d_e-f_g-h_")
+        );
+        let longest = "x".repeat(64);
+        assert_eq!(page_named(Some(&longest)), Some(longest.as_str()));
+        for other in [
+            String::new(),
+            "x".repeat(15),
+            "x".repeat(65),
+            "q83vEjRWeJCrze8SNFZ4k=".to_string(),
+            "q83vEjRWeJCrze8SNFZ4k+".to_string(),
+            "q83vEjRWeJCrze8 NFZ4kA".to_string(),
+            "q83vEjRWeJCrze8SNFZ4k\u{e9}".to_string(),
+        ] {
+            assert_eq!(page_named(Some(&other)), None, "{other:?}");
+        }
+        assert_eq!(page_named(None), None);
+
+        // The query reads with it and without it.
+        let with: WsParams = serde_json::from_value(serde_json::json!({ "page": sent })).unwrap();
+        assert_eq!(page_named(with.page.as_deref()), Some(sent));
+        let without: WsParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(without.page, None);
+    }
 
     fn authorization(value: &[u8]) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -258,5 +343,79 @@ mod tests {
             assert_eq!(resp.status().as_u16(), status);
             assert_eq!(challenge(&resp), None, "{status}");
         }
+    }
+
+    // ─── #4662: the goodbye's bound ──
+
+    /// A sink whose writes never complete.
+    struct NeverWrites;
+
+    impl Sink<Message> for NeverWrites {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A goodbye onto a sink whose writes never complete returns once its
+    /// bound has passed.
+    #[tokio::test]
+    async fn a_goodbye_returns_within_its_bound() {
+        let bound = Duration::from_millis(200);
+        let started = tokio::time::Instant::now();
+
+        tokio::time::timeout(
+            bound + Duration::from_secs(1),
+            goodbye(NeverWrites, &"why", 4003, "refused", bound),
+        )
+        .await
+        .expect("the goodbye returns within its bound");
+
+        assert!(started.elapsed() >= bound, "the frames had their bound");
+    }
+
+    /// A goodbye onto a sink that takes its frames sends the text, then the
+    /// close, within a deployment's bound.
+    #[tokio::test]
+    async fn a_goodbye_sends_its_text_then_the_close() {
+        use futures::StreamExt;
+        let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
+
+        goodbye(sink, &"why", 4003, "refused", GOODBYE_WITHIN).await;
+
+        let written: Vec<Message> = read.collect().await;
+        assert_eq!(
+            written,
+            vec![
+                Message::Text(String::from("\"why\"").into()),
+                Message::Close(Some(CloseFrame {
+                    code: 4003,
+                    reason: String::from("refused").into(),
+                })),
+            ]
+        );
+        assert_eq!(GOODBYE_WITHIN, Duration::from_secs(5));
     }
 }

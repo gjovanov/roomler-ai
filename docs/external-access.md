@@ -112,7 +112,7 @@ admin. A `PUT` for someone with no row is a 404.
 `find_one_and_update`, upsert, returning the row as it stood. `None` means this is
 their first, and the unique `{agent_id, user_id}` index arbitrates two firsts on two
 pods. It runs behind the session, in `session_opened`
-(`crates/modules/remote/src/extauth.rs:1390`), so a failure here never costs the session.
+(`crates/modules/remote/src/extauth.rs:1409`), so a failure here never costs the session.
 
 | Notice | Fires when | How often |
 |---|---|---|
@@ -180,7 +180,7 @@ A bar reads in `gates` (`extauth.rs:396`), so it holds at `start`, at `finish` a
 `session`, and a login in flight dies with the rest. ⚠️ `standing` (`extauth.rs:447`)
 opens only on an answer it has seen: a read that fails refuses.
 
-`terminate_external_of` (`crates/modules/fleet/src/hub.rs:2680`) ends what the person
+`terminate_external_of` (`crates/modules/fleet/src/hub.rs:2910`) ends what the person
 opened **through an external login**. A session the same account holds as a member came
 through the other door, with gates of its own, and it stands (`LiveSession.external`).
 
@@ -207,7 +207,7 @@ ends the session, because the first may have raced one.
 
 **Gates 1 and 2 can cross a session the same way**, and nothing else reads them once it
 exists. So `session_opened` reads both again, from fresh rows, ahead of everything else
-it does (`org_gates_open`, `extauth.rs:1443`). A gate closed before that read ends the
+it does (`org_gates_open`, `extauth.rs:1462`). A gate closed before that read ends the
 session there, and one closed after it finds the session in the Hub. A read that fails
 leaves the session running, as a failed `note_session` does. `set_enabled` and
 `set_policy` end sessions on a repeat too, for a bar's reason.
@@ -255,11 +255,11 @@ bar them and change the password on the device. For guessing, rotate the connect
 | What | Where |
 |---|---|
 | The gates, the login relay, the session step | `crates/modules/remote/src/extauth.rs`: `gates` `:396`, `start` `:593`, `finish` `:775`, `open_session` `:1082` |
-| What follows a session | `session_opened`, `extauth.rs:1390` |
+| What follows a session | `session_opened`, `extauth.rs:1409` |
 | The notices | `crates/modules/remote/src/extauth_notice.rs` |
 | Gates 1 and 2, the code, the log, the people | `crates/modules/fleet/src/external_access.rs`: `decide_revocation` `:138`, `set_enabled` `:443`, `set_policy` `:496`, `audit` `:743`, `principals` `:778`, `set_principal` `:844` |
 | Ending external sessions | `crates/modules/fleet/src/hub.rs`: a person's `:2493`, a device's `:2506`, an org's `:2512`. From another pod, `ctrl.rs`: `:122`, `:142`, `:156` |
-| The two collections | `crates/remote_control/src/models.rs:4538`, `:4613`; indexes `crates/modules/fleet/src/lib.rs:810`, `:823` |
+| The two collections | `crates/remote_control/src/models.rs:5051`, `:5126`; indexes `crates/modules/fleet/src/lib.rs:873`, `:886` |
 | The device's half | `agents/roomlerd/src/extauth.rs`, `agents/roomlerd/src/external_logins.rs` |
 | The page | `ui/src/views/remote/ConnectView.vue`, `ui/src/composables/useExternalLogin.ts` |
 | The audit page | `ui/src/components/admin/ExternalAuditSection.vue`, `ExternalPeopleCard.vue`, `ui/src/utils/externalAudit.ts` |

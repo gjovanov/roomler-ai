@@ -47,10 +47,10 @@ pub struct AgentConfig {
     /// the daemon de-enrolls itself on SIGTERM/SIGINT so a clean stop removes
     /// the device in seconds instead of on the deadline.
     ///
-    /// Recorded FROM THE SERVER'S ENROLL RESPONSE, never from a local flag
-    /// alone — the credential decides what was minted, and the config must
-    /// not disagree with the row. Absent (every pre-FR-51 config) = a normal
-    /// permanent device, byte-for-byte today's behaviour.
+    /// Recorded FROM THE SERVER'S ENROLL RESPONSE on every enrollment, a fold
+    /// into an existing file too (#4331), never from a local flag or the old
+    /// file: the answer is the row's, and the config must not disagree with it.
+    /// Absent (every pre-FR-51 config) = a permanent device, today's behaviour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
     /// Encoder preference: `auto` (default), `hardware`, or `software`.
@@ -59,8 +59,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub encoder_preference: EncoderPreferenceChoice,
 
-    /// How often (hours) the auto-updater polls GitHub Releases.
-    /// `None` keeps the built-in default (24 h, see
+    /// How often (hours) the auto-updater runs the release check (the roomler.ai
+    /// proxy first, GitHub as the fallback). `None` keeps the built-in default (4 h, see
     /// `updater::CHECK_INTERVAL`). Override at launch via the
     /// `ROOMLERD_UPDATE_INTERVAL_H` env var. Setting this to a
     /// large value (e.g. 168 = weekly) is the recommended way to
@@ -351,6 +351,11 @@ pub struct AgentConfig {
     /// OS sees them (see `tunnel_core::overlay::split_tun`), so on a host whose
     /// `sshd` already serves that address the in-process server takes over for
     /// peers. The daemon logs a warning when it detects that case at start-up.
+    ///
+    /// The owner's value, or the pushed document's, and nothing else (#3353).
+    /// A start that cannot make or save the host key turns SSH off for its
+    /// own run in [`Self::ssh_off_this_run`] and leaves this as it found it.
+    /// Whether this process serves SSH is [`Self::ssh_on_this_run`].
     #[serde(default)]
     pub ssh_enabled: bool,
 
@@ -369,9 +374,9 @@ pub struct AgentConfig {
     /// OpenSSH public keys allowed to open an SSH session, one entry per key
     /// in `authorized_keys` form (`ssh-ed25519 AAAA… comment`).
     ///
-    /// **Empty means nobody**, which is why [`Self::ssh_enabled`] alone cannot
-    /// let anyone in. P3 replaced this as the primary path with server-minted,
-    /// short-lived session grants tied to a roomler user — but the list stays
+    /// **Empty, the default, refuses only a key-list session.** P3 made
+    /// server-minted, short-lived session grants tied to a roomler user the
+    /// primary path, and a grant needs no entry here (#4325). The list stays
     /// as the break-glass route for when the control plane is the thing that is
     /// broken, which is exactly when a remote shell is most wanted.
     ///
@@ -590,6 +595,14 @@ pub struct AgentConfig {
     /// default: off while field-proven. Agent (target) side.
     #[serde(default)]
     pub tunnel_peers_survive_reattach: Option<bool>,
+    /// FR-158 P3 — keep this device's live quic-v1 tunnel sessions through the
+    /// loss of its control socket, for the window the server announces
+    /// (capped at 120 s), and claim them back in the next hello, instead of
+    /// ending them with the socket (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`).
+    /// Built-in default: OFF. The device's own switch: no desired config can
+    /// push it. See `tunnel_sessions_survive_reattach` in the config surface.
+    #[serde(default)]
+    pub tunnel_sessions_survive_reattach: Option<bool>,
     /// Make-before-break carrier upgrades (`ROOMLERD_OVERLAY_MBB`).
     /// Built-in default: on.
     #[serde(default)]
@@ -632,6 +645,12 @@ pub struct AgentConfig {
     /// in the config surface.
     #[serde(default)]
     pub ws_flat_redial: Option<bool>,
+    /// FR-22 P6 — after a control-socket dial that got no HTTP answer, end the
+    /// reconnect wait sooner once another socket of this daemon completes its
+    /// upgrade to the same server (`ROOMLERD_WS_PATH_WAKE`). Built-in default:
+    /// ON. See `ws_path_wake` in the config surface.
+    #[serde(default)]
+    pub ws_path_wake: Option<bool>,
     /// FR-138 — keep a live remote-control session's peer through the loss of
     /// the control socket, for the window the server announces (capped at
     /// 120 s), instead of closing it with the socket
@@ -639,6 +658,15 @@ pub struct AgentConfig {
     /// `rc_sessions_survive_reattach` in the config surface.
     #[serde(default)]
     pub rc_sessions_survive_reattach: Option<bool>,
+    /// FR-22 Part 5 — the device's own say on the hand-over of its control
+    /// socket: `off`, `shadow` (unset; the default) or `act`. On a connection
+    /// whose server says so too, a MAJOR network change also dials a
+    /// replacement socket and times it against the old one's answer. `shadow`
+    /// closes it unused and writes one log line. `act` continues on it when
+    /// the old socket stays silent. Live: read at each change, no restart.
+    /// Local only. See `control_ws_handover` in the config surface.
+    #[serde(default)]
+    pub control_ws_handover: Option<String>,
     /// C4 stage 1 — the standing warm TURN/UDP allocation, established
     /// while UDP works and kept alive so corp-VPN flow-grandfathering
     /// preserves a UDP relay leg across a VPN connect. Measurement-only
@@ -1206,11 +1234,11 @@ pub struct AgentConfig {
     /// config surface.
     #[serde(default)]
     pub ice_relay_tcp: Option<bool>,
-    /// FR-148 P4 — the carrier rank: `0` (unset; off, as before), `prio` or
-    /// `1`. With it on, a remote-desktop session whose mesh link to the
-    /// viewer is not direct ranks its mesh candidates below every relay; `1`
-    /// also marks them ` network-cost 999`. Env `ROOMLERD_RC_CARRIER_RANK`,
-    /// read once per session. Local only. Temporary: FR-148 P5 deletes it.
+    /// FR-148 P4 — the carrier rank: `0` (unset; off, as before), `prio`, `1` or `route`.
+    /// On, a remote-desktop session whose mesh link to the viewer is not direct ranks its
+    /// mesh candidates below every relay; `1` also marks them ` network-cost 999`, and
+    /// `route` (D49) is `1`, ranking pairs by their route. Env `ROOMLERD_RC_CARRIER_RANK`, read
+    /// once per session. Local only. Temporary: FR-148 P5 deletes it.
     #[serde(default)]
     pub rc_carrier_rank: Option<String>,
     /// FR-148 P1 — the path model's switch: `off`, `shadow` (unset; the
@@ -1222,10 +1250,29 @@ pub struct AgentConfig {
     /// FR-148 D46 — the in-flight budget's switch: `off` (unset; the
     /// default), `shadow` or `on`. `shadow` computes the budget on the
     /// data-channel pumps and writes its fields on the `path delivery` line;
-    /// it holds nothing, and until D46's step B3 neither does `on`. Env
+    /// it holds nothing. `on` (D46 B3) holds a relayed session's frames. Env
     /// `ROOMLERD_INFLIGHT_BUDGET`, read once per session. Local only.
     #[serde(default)]
     pub inflight_budget: Option<String>,
+    /// FR-148 P4b-3 (D55) — the deadline-limited video channel's switch:
+    /// `off` (unset; the default), `shadow` or `on`. `on` sends a framed
+    /// session's video on the viewer's `video-deadline` channel when its
+    /// carrier is TCP somewhere, switching at a key frame, and drops a frame
+    /// older than D there; `shadow` only logs and counts what `on` would do.
+    /// Env `ROOMLERD_VIDEO_DEADLINE`, read once per pump. Local only.
+    #[serde(default)]
+    pub video_deadline: Option<String>,
+    /// FR-148 P0 step 4b (D37) and P3 (D94) — the path probe's switch: `off`
+    /// (unset; the default), `open` or `session`. `open` runs the train
+    /// beside the open of a session that leads its FFmpeg data-channel
+    /// pipeline, and writes a line at each session entry point that runs no
+    /// train, saying why (4b-7, 4b-8). `session` (P3-3) is `open`, and probes
+    /// in the session on both data-channel pumps that move only the shadow
+    /// model's bracket; an agent before P3-3 reads it as `off`. Env
+    /// `ROOMLERD_PATH_PROBE`, read once per pump and at each entry point.
+    /// Local only.
+    #[serde(default)]
+    pub path_probe: Option<String>,
     /// Bitrate ceiling for a CONSTRAINED (relay) remote-control transport,
     /// kbps. Built-in default 3000; clamped 100-100000. See `relay_max_kbps`
     /// in the config surface.
@@ -1498,9 +1545,12 @@ pub struct AgentConfig {
     /// (`ROOMLERD_ZERO_COPY`): the SystemContext DXGI arm's frames go to QSV,
     /// the WGC arm's to NVENC, and on macOS the display stream's IOSurfaces to
     /// VideoToolbox, each without a CPU copy once the capability probe has
-    /// proven that encoder's GPU-input form. Built-in: off. Read when a capture
-    /// or an encoder opens and by the probe, so a change needs a restart. On a
-    /// supervised Mac the root's value binds the GUI worker.
+    /// proven that encoder's GPU-input form. `true` takes it on every proven
+    /// cell, `false` on none; unset (the built-in) only on the cells on the
+    /// agent's built-in default list (FR-132 P2), and that list is empty for
+    /// now, so unset is off. Read when a capture or an encoder
+    /// opens and by the probe, so a change needs a restart. On a supervised Mac
+    /// the root's value binds the GUI worker.
     #[serde(default)]
     pub zero_copy: Option<bool>,
     /// FR-130 — every encoder writes the colour description it converted
@@ -1637,6 +1687,30 @@ pub struct AgentConfig {
     /// ask for stricter on a session (P3b), never lower this floor.
     #[serde(default)]
     pub lock_on_end: roomler_ai_remote_control::models::LockOnEnd,
+    /// FR-164 — how this device reads its console's lock. Unset or `true`
+    /// (the built-in): every caller reads the console session's own lock
+    /// state first, and the input desktop's name only where that cannot
+    /// answer. `false`, the kill switch: each caller reads what it read
+    /// before FR-164. `ROOMLERD_LOCK_FROM_SESSION` wins when set. Read LIVE:
+    /// re-seeded after every local `ConfigSet`.
+    ///
+    /// ⚠️ Device-owned: set at the device, as `lock_on_end` is, never pushed.
+    /// Absent from `DesiredConfig`, and set over the LocalAPI only by the
+    /// person at the console or the daemon's own account.
+    #[serde(default)]
+    pub lock_from_session: Option<bool>,
+    /// FR-164 P2a — how this device's lock readings wait. Unset or `true`
+    /// (the built-in): each kind of reading shares one reading in flight,
+    /// which its callers join and wait on for a bounded time. `false`, the
+    /// kill switch: every reading is a reading of its own, as before P2a: on
+    /// its caller's thread, or on the blocking pool. `ROOMLERD_LOCK_ONE_FLIGHT`
+    /// wins when set. Read LIVE: re-seeded after a local `ConfigSet` of the key.
+    ///
+    /// ⚠️ Device-owned, as `lock_from_session` is: never pushed, absent from
+    /// `DesiredConfig`, and set over the LocalAPI only by the person at the
+    /// console or the daemon's own account.
+    #[serde(default)]
+    pub lock_one_flight: Option<bool>,
     /// FR-108 — whether a controller's display match may switch this host's
     /// display mode: `auto` (the default: only while nobody is using this
     /// screen), `always` (whenever asked, rc.191's behaviour) or `never`. Read
@@ -1856,6 +1930,19 @@ pub struct AgentConfig {
     /// [`Self::derived_org`].
     #[serde(skip)]
     pub derived_netstack: bool,
+
+    /// #3353 — this run's start could not make the SSH host key, or could not
+    /// save it, so this process serves no SSH whatever [`Self::ssh_enabled`]
+    /// says. Readers take [`Self::ssh_on_this_run`].
+    ///
+    /// `#[serde(skip)]`, as [`Self::derived_org`]: never written to or read
+    /// from disk. So no save in this run turns the owner's `ssh_enabled` off
+    /// in the file, and the next start, which loads `false` here, tries the
+    /// mint again. A config this run reloads from the file does not hold it
+    /// either: the daemon puts it back on such a config before a loop runs on
+    /// it (`RemoteConfigServices::carry_run_state` in `roomlerd`).
+    #[serde(skip)]
+    pub ssh_off_this_run: bool,
 
     /// Phase 3b: this node's persisted WireGuard Curve25519 secret key
     /// (base64). Generated on the first overlay-enabled startup in `main`;
@@ -2337,11 +2424,36 @@ pub struct Promotion {
 ///
 /// The exit node a primary USES (`overlay_exit_node`) is org-specific and is
 /// cleared; an exit node it OFFERS travels with its enrollment.
+///
+/// #4370 — refused while the primary enrollment is
+/// [`ephemeral`](AgentConfig::ephemeral): checked FIRST, whatever the labels,
+/// and `cfg` is left as it was. An organization beside the primary is never
+/// ephemeral (#4352), and an `[[orgs]]` entry has no `ephemeral`, so the swap
+/// would move the row where this device no longer knows it is ephemeral (and
+/// the restart that applies it, an OS stop of the run that started as that row,
+/// would remove it on the server while the file still lists it), and mark the
+/// promoted org's permanent row ephemeral. Not seen, so not refused: an
+/// `[[orgs]]` entry whose row the server holds as ephemeral (joined before
+/// #4352), since an entry carries no flag.
 pub fn promote_org_to_primary(
     cfg: &mut AgentConfig,
     label: &str,
     demoted_label: Option<&str>,
 ) -> Result<Promotion> {
+    if cfg.ephemeral {
+        anyhow::bail!(
+            "the primary enrollment (row {}, tenant {} on {}) is ephemeral, and an ephemeral \
+             enrollment never sits beside another organization: `org set-primary` would move it \
+             into [[orgs]], where this device would no longer know it is ephemeral. Remove that \
+             row on the Devices page (an ephemeral row never turns permanent), then enroll this \
+             machine in that organization again with a standard enrollment token: the config \
+             keeps its settings and its other organizations. Then run `org set-primary` again. \
+             Nothing has changed",
+            cfg.agent_id,
+            cfg.tenant_id,
+            cfg.server_url
+        );
+    }
     let Some(idx) = cfg.orgs.iter().position(|o| o.label == label) else {
         anyhow::bail!("no org labelled {label:?} — see `roomlerd org ls`");
     };
@@ -2467,6 +2579,15 @@ impl AgentConfig {
             Some(0) | None => DEFAULT_SSH_PORT,
             Some(p) => p,
         }
+    }
+
+    /// #3353 — whether this process serves SSH: [`Self::ssh_enabled`], unless
+    /// this run's start could not make or save the host key
+    /// ([`Self::ssh_off_this_run`]). Every reader of the SSH gate in the daemon
+    /// reads this, never `ssh_enabled` alone: the interception, the `ssh-system`
+    /// word, the grant gates and what remote configuration reports as running.
+    pub fn ssh_on_this_run(&self) -> bool {
+        self.ssh_enabled && !self.ssh_off_this_run
     }
 }
 
@@ -2725,6 +2846,105 @@ pub fn mark_rollback_attempted(cfg: &mut AgentConfig) {
     cfg.rollback_attempted = true;
 }
 
+/// #4097 — the top-level keys of a config that the agent's own run
+/// bookkeeping writes: [`AgentConfig::last_known_good_version`],
+/// [`AgentConfig::crash_count`], [`AgentConfig::last_crash_unix`],
+/// [`AgentConfig::rollback_attempted`], [`AgentConfig::last_run_unhealthy`]
+/// and [`AgentConfig::last_run_boot`]. [`mark_run_starting`],
+/// [`record_clean_run_at`], [`mark_clean_shutdown`], [`record_crash_at`] and
+/// [`mark_rollback_attempted`] move no other key, and a field that joins them
+/// joins this list. `sudo roomlerd one-row` converts a person's config from
+/// what their agent saved as it stopped when that save moved only these
+/// ([`run_state_moved`]).
+pub const RUN_STATE_KEYS: [&str; 6] = [
+    "last_known_good_version",
+    "crash_count",
+    "last_crash_unix",
+    "rollback_attempted",
+    "last_run_unhealthy",
+    "last_run_boot",
+];
+
+/// #4097 — `Some` when the config texts `before` and `after` differ in
+/// nothing but [`RUN_STATE_KEYS`]: those of them whose values differ, in that
+/// list's order, and none when only the way the file is written differs.
+/// Each text is read as a raw TOML table, so a key this build does not know
+/// counts as any other key, and the six are taken off the top level of both
+/// before the rest is compared. `None` when anything else differs, or when
+/// either text does not parse.
+pub fn run_state_moved(before: &str, after: &str) -> Option<Vec<&'static str>> {
+    let mut before: toml::Table = toml::from_str(before).ok()?;
+    let mut after: toml::Table = toml::from_str(after).ok()?;
+    let mut moved = Vec::new();
+    for key in RUN_STATE_KEYS {
+        if before.remove(key) != after.remove(key) {
+            moved.push(key);
+        }
+    }
+    (before == after).then_some(moved)
+}
+
+/// #3332 — the crash ladder's four keys, the first four of
+/// [`RUN_STATE_KEYS`], as a reader that only SHOWS them takes them from the
+/// file ([`read_crash_ladder`]): the caps' crash word (`roomlerd`'s
+/// `health_words`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct CrashLadder {
+    /// [`AgentConfig::last_known_good_version`], as stored: the bare package
+    /// version [`record_clean_run_at`] promoted.
+    #[serde(default)]
+    pub last_known_good_version: Option<String>,
+    /// [`AgentConfig::crash_count`].
+    #[serde(default)]
+    pub crash_count: u32,
+    /// [`AgentConfig::last_crash_unix`].
+    #[serde(default)]
+    pub last_crash_unix: u64,
+    /// [`AgentConfig::rollback_attempted`].
+    #[serde(default)]
+    pub rollback_attempted: bool,
+}
+
+impl CrashLadder {
+    /// The ladder as `cfg` holds it.
+    pub fn of(cfg: &AgentConfig) -> Self {
+        Self {
+            last_known_good_version: cfg.last_known_good_version.clone(),
+            crash_count: cfg.crash_count,
+            last_crash_unix: cfg.last_crash_unix,
+            rollback_attempted: cfg.rollback_attempted,
+        }
+    }
+}
+
+/// #3332 — the crash ladder of the config at `path`, read from the file as it
+/// is now. It runs every half minute for a word the daemon only shows, so it is
+/// quiet where [`load`] speaks: only the four keys are parsed (nothing else the
+/// file holds is read into a value, and a key this build does not know cannot
+/// fail it), no line is logged (a [`load`] says each plaintext URL it promoted
+/// and each unknown key), no `.prev` is read or repaired and nothing is
+/// written. An empty file or one of NUL bytes is an error, never a ladder of
+/// defaults: an unclean shutdown leaves those, and the ladder is then unknown,
+/// not clean. The error names no value the file holds ([`parse_failure`]).
+pub fn read_crash_ladder(path: &std::path::Path) -> Result<CrashLadder> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config at {}", path.display()))?;
+    if raw.trim().is_empty() || raw.bytes().all(|b| b == 0) {
+        anyhow::bail!(
+            "config at {} is {} bytes and holds nothing",
+            path.display(),
+            raw.len()
+        );
+    }
+    toml::from_str(&raw).map_err(|e| {
+        anyhow::anyhow!(
+            "parsing config at {}: {}",
+            path.display(),
+            parse_failure(&raw, &e)
+        )
+    })
+}
+
 /// TOML-friendly mirror of `encode::EncoderPreference`. Kept separate so
 /// the `encode` module stays CLI-independent and the config file survives
 /// feature gating without needing the `mf-encoder` feature enabled to
@@ -2930,6 +3150,7 @@ pub fn test_fixture() -> AgentConfig {
         tunnel_derp_fallback: None,
         tunnel_reupgrade: None,
         tunnel_peers_survive_reattach: None,
+        tunnel_sessions_survive_reattach: None,
         overlay_mbb: None,
         overlay_lan_iface_filter: None,
         overlay_wsl_mirrored_guard: None,
@@ -2937,7 +3158,9 @@ pub fn test_fixture() -> AgentConfig {
         overlay_srflx_seek: None,
         ws_replaced_exit: None,
         ws_flat_redial: None,
+        ws_path_wake: None,
         rc_sessions_survive_reattach: None,
+        control_ws_handover: None,
         overlay_warm_relay: None,
         overlay_quic_async: None,
         overlay_vpn_vantage: None,
@@ -3018,6 +3241,8 @@ pub fn test_fixture() -> AgentConfig {
         rc_carrier_rank: None,
         path_model: None,
         inflight_budget: None,
+        video_deadline: None,
+        path_probe: None,
         relay_max_kbps: None,
         rate_slow_start: None,
         media_thread: None,
@@ -3072,6 +3297,8 @@ pub fn test_fixture() -> AgentConfig {
         keep_busy_enabled: true,
         privacy_mode_allowed: false,
         lock_on_end: Default::default(),
+        lock_from_session: None,
+        lock_one_flight: None,
         display_match: Default::default(),
         peer_auth: Default::default(),
         rc_clipboard: Default::default(),
@@ -3097,6 +3324,7 @@ pub fn test_fixture() -> AgentConfig {
         netstack_socks_port: None,
         derived_org: false,
         derived_netstack: false,
+        ssh_off_this_run: false,
         overlay_wg_secret_key: None,
         overlay_wg_key_epoch: 0,
         overlay_advertised_routes: Vec::new(),
@@ -3185,7 +3413,7 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 99] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
@@ -3245,6 +3473,10 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97]
             "TUNNEL_PEERS_SURVIVE_REATTACH",
             cfg.tunnel_peers_survive_reattach,
         ),
+        (
+            "TUNNEL_SESSIONS_SURVIVE_REATTACH",
+            cfg.tunnel_sessions_survive_reattach,
+        ),
         ("OVERLAY_MBB", cfg.overlay_mbb),
         ("OVERLAY_LAN_IFACE_FILTER", cfg.overlay_lan_iface_filter),
         ("OVERLAY_WSL_MIRRORED_GUARD", cfg.overlay_wsl_mirrored_guard),
@@ -3252,6 +3484,7 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97]
         ("OVERLAY_SRFLX_SEEK", cfg.overlay_srflx_seek),
         ("WS_REPLACED_EXIT", cfg.ws_replaced_exit),
         ("WS_FLAT_REDIAL", cfg.ws_flat_redial),
+        ("WS_PATH_WAKE", cfg.ws_path_wake),
         (
             "RC_SESSIONS_SURVIVE_REATTACH",
             cfg.rc_sessions_survive_reattach,
@@ -3462,6 +3695,15 @@ pub fn env_fallbacks(cfg: &AgentConfig) -> std::collections::HashMap<String, Str
     if let Some(v) = &cfg.inflight_budget {
         fallbacks.insert("INFLIGHT_BUDGET".to_string(), v.clone());
     }
+    // FR-148 P4b-3 — the deadline channel's switch, read once per pump.
+    if let Some(v) = &cfg.video_deadline {
+        fallbacks.insert("VIDEO_DEADLINE".to_string(), v.clone());
+    }
+    // FR-148 P0 step 4b — the open-time train's switch, read once per pump
+    // and at each entry point.
+    if let Some(v) = &cfg.path_probe {
+        fallbacks.insert("PATH_PROBE".to_string(), v.clone());
+    }
     // FR-77 P4 / FR-78 P1 — the pinned hardware-frame devices reach the
     // probe child too.
     if let Some(v) = &cfg.vaapi_device {
@@ -3538,8 +3780,8 @@ pub fn machine_global_config_path() -> PathBuf {
 
 /// Sibling copy of the last config that both saved AND parsed, kept so an
 /// unreadable live file can be recovered without re-enrolling the host.
-/// Public for a writer that keeps the outgoing config itself under the name
-/// [`load`] recovers from (`roomlerd one-row-home convert`).
+/// Public for a writer that keeps a copy itself under the name [`load`]
+/// recovers from (`roomlerd one-row-home convert`, which keeps the new one).
 pub fn prev_path(path: &std::path::Path) -> PathBuf {
     path.with_extension("toml.prev")
 }
@@ -3554,7 +3796,12 @@ pub fn load(path: &PathBuf) -> Result<AgentConfig> {
         }
         Err(e) => e,
     };
+    load_from_the_copy(path, err)
+}
 
+/// [`load`]'s recovery of the config at `path`, whose read or parse failed
+/// with `err`: its last good copy, put back in its place.
+fn load_from_the_copy(path: &PathBuf, err: anyhow::Error) -> Result<AgentConfig> {
     // SELF-HEAL (2026-08-12): the live file is unreadable — on devbox an
     // unclean shutdown left it the right length and entirely NUL, and the
     // worker then exit-1'd every 60 s for hours because a bricked config
@@ -3571,8 +3818,12 @@ pub fn load(path: &PathBuf) -> Result<AgentConfig> {
     // not parse, is "unreadable", as before. Both lines are ERROR: either way
     // the host now runs on an older config.
     let prev = prev_path(path);
-    match load_prev(path, &prev) {
-        Ok(cfg) => {
+    match load_copy(path, &prev, &err) {
+        Ok((mut cfg, checked)) => {
+            #[cfg(all(windows, test))]
+            if let Some(f) = AFTER_THE_COPY_IS_READ.with(|it| it.borrow_mut().take()) {
+                f();
+            }
             if not_found(&err) {
                 tracing::error!(
                     path = %path.display(),
@@ -3590,23 +3841,52 @@ pub fn load(path: &PathBuf) -> Result<AgentConfig> {
                      the live file was likely truncated by an unclean shutdown"
                 );
             }
+            // #4157 — the copy's run marks are those of a run that went on after it was
+            // kept, so they say nothing of how that run ended: the next start must not
+            // count them as a crash ([`previous_run`]). A run on the restored copy marks itself.
+            clear_run_marks(&mut cfg);
             // Reinstate it as the live file so the next save has a base. The
             // keys this build does not know are the copy's to keep (#2078):
             // the live file, which a save reads them from, parses as nothing.
-            if let Err(e) = save_with_base(path, &prev, &cfg, Kept::Keep) {
+            // #4176 — a restore of the missing machine config keeps them from
+            // the copy's text the checks judged, and puts its file in place
+            // only where none is: a config written since that read is loaded.
+            let base = match &checked {
+                Some(text) => Base::Checked(text),
+                None => Base::File(&prev),
+            };
+            if let Err(e) = save_with_base(path, base, &cfg, Kept::Keep) {
+                #[cfg(windows)]
+                if checked.is_some() && path.exists() {
+                    return load_written_since(path);
+                }
                 tracing::warn!(error = %format!("{e:#}"), "could not reinstate recovered config");
             }
             note_unknown_keys(path);
             Ok(cfg)
         }
         Err(prev_err) => {
-            tracing::error!(
-                path = %path.display(),
-                error = %format!("{err:#}"),
-                prev = %prev_path(path).display(),
-                prev_error = %format!("{prev_err:#}"),
-                "config unreadable and no usable previous copy — the host must be re-enrolled"
-            );
+            // #4102 — and with no copy to run on, the line names the live
+            // file's case the same way. Both stay ERROR with their advice:
+            // this is the config the process runs on (FR-66). A missing
+            // file's words also fit a device that was never enrolled.
+            if not_found(&err) {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %format!("{err:#}"),
+                    prev = %prev_path(path).display(),
+                    prev_error = %format!("{prev_err:#}"),
+                    "config missing and no usable previous copy — the host must be enrolled (again)"
+                );
+            } else {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %format!("{err:#}"),
+                    prev = %prev_path(path).display(),
+                    prev_error = %format!("{prev_err:#}"),
+                    "config unreadable and no usable previous copy — the host must be re-enrolled"
+                );
+            }
             Err(err)
         }
     }
@@ -3614,8 +3894,8 @@ pub fn load(path: &PathBuf) -> Result<AgentConfig> {
 
 /// Read a config that is EXPECTED to be absent — a probe, not a load.
 ///
-/// FR-66. [`load`] is deliberately **not** a neutral reader: on the
-/// both-copies-missing arm it logs `the host must be re-enrolled` at ERROR.
+/// FR-66. [`load`] is deliberately **not** a neutral reader: with no usable
+/// previous copy it logs at ERROR that the host must be (re-)enrolled.
 /// That is correct for the config a process RUNS ON — it is the 2026-08-12
 /// all-NUL self-heal, where the worker really was exit-1'ing every 60 s and
 /// re-enrollment really was the remedy — and wrong for a caller merely asking
@@ -3681,18 +3961,33 @@ pub enum MergeBase {
     /// administrators. It is never folded into an enrollment: whoever else
     /// could change it may have chosen what it holds. The caller writes a
     /// fresh config in its place and says so ([`describe_not_private`]).
+    /// A file that could not be judged as the machine's, a link, a folder, or
+    /// a path in a folder below the machine folder reads so too.
     NotPrivate {
         /// Why, on one line: the entry and the reason.
+        reason: String,
+    },
+    /// Windows, the machine-global config: the machine folder holds a file
+    /// that was not the machine's as found, and the elevated writer could not
+    /// keep it aside (`machine_tree::keep_aside_what_was_not_the_machines`).
+    /// Nothing is decided about the config, and the writer stops before it
+    /// spends an enrollment token.
+    Stopped {
+        /// Which file, why, and what to do, on one line.
         reason: String,
     },
 }
 
 impl MergeBase {
-    /// The config to fold the enrollment into, if there is one. `Denied` has
-    /// none to give; a caller stops on it before it gets here.
+    /// The config to fold the enrollment into, if there is one. `Denied` and
+    /// `Stopped` have none to give; a caller stops on them before it gets
+    /// here.
     pub fn into_config(self) -> Option<AgentConfig> {
         match self {
-            MergeBase::Absent | MergeBase::Denied { .. } | MergeBase::NotPrivate { .. } => None,
+            MergeBase::Absent
+            | MergeBase::Denied { .. }
+            | MergeBase::NotPrivate { .. }
+            | MergeBase::Stopped { .. } => None,
             MergeBase::Loaded(cfg) => Some(cfg),
             MergeBase::Unreadable { recovered, .. } => recovered,
         }
@@ -3726,6 +4021,11 @@ impl MergeBase {
 /// machine tree is repaired first, as the save that follows will, and a config
 /// that then fails its check is [`MergeBase::NotPrivate`], never folded into;
 /// a config that does not load is recovered only from a `.prev` that passes.
+///
+/// At the machine-global location, an elevated save folds an enrollment only
+/// into the config file it judged, read through the same open file. A file
+/// that could not be judged as the machine's, a link, a folder, or a path in a
+/// folder below the machine folder is never folded into either.
 pub fn read_merge_base(path: &PathBuf) -> MergeBase {
     #[cfg(windows)]
     if let Some(tree) = machine_tree_of(path) {
@@ -3734,20 +4034,110 @@ pub fn read_merge_base(path: &PathBuf) -> MergeBase {
     merge_base(path, || Ok(()), try_load)
 }
 
-/// #3609 — [`read_merge_base`] at the machine-global location: the repair and
-/// the check before anything is folded (`machine_tree::may_fold`), and the
-/// checked `.prev` ([`load_private_prev`]).
+/// #3609 — [`read_merge_base`] at the machine-global location: the config
+/// opened once (`machine_tree::open_config`), the repair and the judgments of
+/// that open file before anything is folded (`machine_tree::may_fold`), what
+/// is folded read through the same handle, and the `.prev` only where a start
+/// would take it ([`copy_beside_the_config`]). A config that does not open for
+/// another reason is still judged, by its path and by the same rule
+/// (`machine_tree::may_recover`): a refusal is [`MergeBase::NotPrivate`], and
+/// otherwise it is [`MergeBase::Unreadable`].
+///
+/// Whatever the config's state, what the machine folder holds that was not
+/// the machine's as found is kept aside, the config too when it is refused
+/// (`machine_tree::keep_aside_what_was_not_the_machines`). When something
+/// cannot be kept aside, the answer is [`MergeBase::Stopped`].
 #[cfg(windows)]
 fn machine_merge_base(
-    path: &PathBuf,
+    path: &std::path::Path,
     tree: &crate::machine_tree::MachineTree,
     switches: crate::machine_tree::Switches,
 ) -> MergeBase {
-    merge_base(
-        path,
-        || crate::machine_tree::may_fold(tree, switches),
-        load_private_prev,
-    )
+    use crate::machine_tree::{ConfigOpen, Outgoing};
+    // #4453 — a `.prev` beside a config that does not load is taken or
+    // refused as a start takes or refuses it, by what it inherits as found
+    // (`machine_tree::copy_inherits_as_found`).
+    let copy = copy_beside_the_config(tree);
+    let config = match crate::machine_tree::open_config(tree, path) {
+        ConfigOpen::Absent => {
+            return after_keeping_aside(tree, Outgoing::Kept, switches, MergeBase::Absent);
+        }
+        ConfigOpen::Denied(why) => {
+            let denied = MergeBase::Denied {
+                reason: one_line(&why),
+            };
+            return after_keeping_aside(tree, Outgoing::Kept, switches, denied);
+        }
+        ConfigOpen::Failed(why) => {
+            if let Err(not) = crate::machine_tree::may_recover(tree, path, switches) {
+                return not_folded(not);
+            }
+            return MergeBase::Unreadable {
+                reason: one_line(&why),
+                recovered: copy(&prev_path(path)).ok(),
+            };
+        }
+        ConfigOpen::NotAFile(why) => {
+            // A link or a folder at a name in the machine folder itself is
+            // kept aside as itself; the folder, or a path below it, never.
+            let outgoing = if path.parent() == Some(tree.folder()) {
+                Outgoing::Refused(path, &why)
+            } else {
+                Outgoing::Kept
+            };
+            let refused = MergeBase::NotPrivate {
+                reason: one_line(&why),
+            };
+            return after_keeping_aside(tree, outgoing, switches, refused);
+        }
+        ConfigOpen::File(config) => config,
+    };
+    if let Err(not) = crate::machine_tree::may_fold(tree, &config, switches) {
+        return not_folded(not);
+    }
+    let loaded = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => parse_bytes(bytes, path),
+        Ok(None) => Err(anyhow::anyhow!("{} is too large", path.display())),
+        Err(why) => Err(anyhow::anyhow!("{why}")),
+    };
+    match loaded {
+        Ok(cfg) => MergeBase::Loaded(cfg),
+        Err(e) => MergeBase::Unreadable {
+            reason: one_line(&format!("{e:#}")),
+            recovered: copy(&prev_path(path)).ok(),
+        },
+    }
+}
+
+/// What [`machine_merge_base`] answers once what the machine folder holds that
+/// was not the machine's as found is kept aside, `outgoing` saying what it
+/// makes of the file at the writer's path
+/// (`machine_tree::keep_aside_what_was_not_the_machines`): `answer`, or
+/// [`MergeBase::Stopped`] when something could not be kept aside.
+#[cfg(windows)]
+fn after_keeping_aside(
+    tree: &crate::machine_tree::MachineTree,
+    outgoing: crate::machine_tree::Outgoing<'_>,
+    switches: crate::machine_tree::Switches,
+    answer: MergeBase,
+) -> MergeBase {
+    match crate::machine_tree::keep_aside_what_was_not_the_machines(tree, outgoing, switches) {
+        Ok(()) => answer,
+        Err(why) => MergeBase::Stopped { reason: why },
+    }
+}
+
+/// [`machine_merge_base`]'s answer for a config `machine_tree::may_fold` or
+/// `machine_tree::may_recover` does not let the writer fold into.
+#[cfg(windows)]
+fn not_folded(not: crate::machine_tree::NotFolded) -> MergeBase {
+    use crate::machine_tree::NotFolded;
+    match not {
+        NotFolded::Refused(why) => MergeBase::NotPrivate {
+            reason: one_line(&why),
+        },
+        NotFolded::Stopped(why) => MergeBase::Stopped { reason: why },
+    }
 }
 
 /// The merge base at `path`. `private` says, once the file is known to be
@@ -3825,11 +4215,11 @@ pub fn describe_denied(path: &std::path::Path, reason: &str) -> String {
 
 /// #3609 — what to tell the person about a machine-global config that is not
 /// private to the computer's administrators ([`MergeBase::NotPrivate`]): it is
-/// set aside, and the enrollment is written fresh in its place.
+/// not carried over, and the enrollment is written fresh in its place.
 pub fn describe_not_private(path: &std::path::Path, reason: &str) -> String {
     format!(
-        "{} is set aside, because {reason}: a config that is not private to this computer's \
-         administrators is never carried over. A fresh config is written in its place, and this \
+        "{} is not carried over, because {reason}: a config that is not private to this \
+         computer's administrators never is. A fresh config is written in its place, and this \
          device's earlier settings (its private network, routes, lock policy …) do not carry over.",
         path.display()
     )
@@ -3841,13 +4231,93 @@ pub fn describe_not_private(path: &std::path::Path, reason: &str) -> String {
 /// cannot get back, such as a single-use enrollment token, on a write that
 /// would fail: the setup wizard ran unelevated against the machine-global
 /// directory, enrolled, and only then failed on "creating parent dir".
+///
+/// FR-145 P3b — at the machine-global location on Windows, through the folder
+/// a save holds (`probe_held`).
 pub fn probe_writable(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Some(tree) = machine_tree_of(path)
+        && crate::machine_tree::held_switch_on("config")
+    {
+        return probe_held(&tree, path);
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
     std::fs::File::create(&tmp)?;
     std::fs::remove_file(&tmp)
+}
+
+/// FR-145 P3b — [`probe_writable`] at the machine-global location: the folder
+/// `path` is in, held as a save holds it ([`hold_for_a_save`]: never through a
+/// link, a folder that is not there made sealed), and the save's temp file
+/// made below that handle and deleted through its own. A parent or machine
+/// folder owned by an account that is not an administrator is left as found
+/// and answers `Ok`, as a probe by path did, with one INFO line that names it
+/// and its owner: Setup's take, which follows on the background-service role,
+/// takes it for Administrators. What is at the parent and the machine folder
+/// once its takes and its seal have run, Setup looks at before the token
+/// ([`check_machine_folder_before_the_token`]), and it stops there where such
+/// an account still owns either. FR-145 P3b-3 — the same, with one INFO
+/// line, where the system refuses this process the parent or the machine
+/// folder (`ERROR_ACCESS_DENIED`): Setup's take may still open it to take it,
+/// with the right to restore files and directories, and the look stops where
+/// it may still not be opened. Any other refusal is an `Err` that names the
+/// entry and why, before anything is spent.
+#[cfg(windows)]
+fn probe_held(
+    tree: &crate::machine_tree::MachineTree,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use crate::machine_tree::{HeldPath, Seal, Why, held::Refusal};
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    let refused = |r: Refusal| match r.why {
+        Why::Io(_) => std::io::Error::from(r),
+        _ => std::io::Error::other(r.to_string()),
+    };
+    let folder = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other(format!("{} has no folder", path.display())))?;
+    let held = match HeldPath::machine_owned(tree.program_data(), folder, Seal::Private) {
+        Ok(held) => held,
+        Err(Refusal {
+            at,
+            why: Why::Foreign { owner },
+        }) => {
+            tracing::info!(
+                path = %at.display(), %owner,
+                "config: owned by an account that is not an administrator, so the probe goes no \
+                 further; Setup takes it for Administrators before the save, and the save's own \
+                 hold refuses it otherwise"
+            );
+            return Ok(());
+        }
+        // FR-145 P3b-3 — the parent or the machine folder, whose DACL keeps
+        // this process out: Setup's take, which follows, may open it with the
+        // right to restore files and directories, and the look before the
+        // token stops where it still may not.
+        Err(Refusal {
+            at,
+            why: Why::Io(e),
+        }) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+            && (at == tree.parent() || at == tree.folder()) =>
+        {
+            tracing::info!(
+                path = %at.display(), %e,
+                "config: this process may not open it, so the probe goes no further; Setup takes \
+                 it for Administrators before the save, and its look before the enroll stops \
+                 where it still may not"
+            );
+            return Ok(());
+        }
+        Err(r) => return Err(refused(r)),
+    };
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let name = name_of(&tmp).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+    held.write_temp(&name, b"", Seal::Private)
+        .map(drop)
+        .map_err(refused)
 }
 
 /// Where [`keep_unreadable`] keeps a config that did not load:
@@ -3864,11 +4334,22 @@ pub fn unreadable_copy_path(path: &std::path::Path) -> PathBuf {
 /// #3609 — into a new file of its own (`machine_tree::create_fresh`): a file
 /// left under that name would keep its owner and DACL through a copy into it.
 /// At the machine-global location on Windows it gets SYSTEM and Administrators
-/// alone through its handle, as the config does.
+/// alone through its handle, as the config does. FR-145 P3a — there it is
+/// written below the machine folder's handle ([`hold_for_a_save`]): made with
+/// SYSTEM and Administrators alone, flushed, and renamed onto its name
+/// relative to that handle; a refused hold writes nothing.
 pub fn keep_unreadable(path: &std::path::Path) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
     let dest = unreadable_copy_path(path);
     let bytes = std::fs::read(path)?;
+    #[cfg(windows)]
+    if let Some(held) =
+        hold_for_a_save(path).map_err(|e| std::io::Error::other(format!("{e:#}")))?
+    {
+        let name = name_of(&dest).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        held.write_file(&name, &bytes, crate::machine_tree::Seal::Private)?;
+        return Ok(dest);
+    }
     let mut copy = crate::machine_tree::create_fresh(&dest)?;
     copy.write_all(&bytes)?;
     copy.sync_all()?;
@@ -3969,6 +4450,8 @@ fn parse_failure(raw: &str, e: &toml::de::Error) -> String {
 }
 
 fn try_load(path: &PathBuf) -> Result<AgentConfig> {
+    #[cfg(all(windows, test))]
+    crate::machine_tree::test_support::count_open(path, false);
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading config at {}", path.display()))?;
     parse_raw(&raw, &path.display().to_string())
@@ -3995,6 +4478,16 @@ pub fn parse_text(raw: &str, origin: &str) -> Result<AgentConfig> {
 /// What [`try_load`] does with the text it read, `origin` standing for its
 /// path: every reader parses through here.
 fn parse_raw(raw: &str, origin: &str) -> Result<AgentConfig> {
+    let (cfg, promoted) = parse_quietly(raw, origin)?;
+    say_promoted(origin, &promoted);
+    Ok(cfg)
+}
+
+/// [`parse_raw`] without its lines: the config, and each plaintext server URL
+/// the parse read as TLS (the field, and what it held), for the caller to say
+/// ([`say_promoted`]). #4176 — the copy a waiting host asks about at every tick
+/// is parsed here, and said once, by the restore ([`load_machine_copy`]).
+fn parse_quietly(raw: &str, origin: &str) -> Result<(AgentConfig, Vec<(String, String)>)> {
     // An all-NUL file of the correct length is the signature of a power loss
     // between `rename` and the data reaching disk. `toml` reports it as a
     // parse error at line 1, which reads like a hand-edit typo; name it.
@@ -4010,7 +4503,14 @@ fn parse_raw(raw: &str, origin: &str) -> Result<AgentConfig> {
     // FR-101 P1b — TLS to the server whatever the file says, unless its owner
     // kept plaintext (`allow_plaintext_server`). Here, because every reader
     // parses through this function: the daemon, the probe, the recovery.
-    for (field, was) in cfg.secure_server_urls() {
+    let promoted = cfg.secure_server_urls();
+    Ok((cfg, promoted))
+}
+
+/// FR-101 P1b — say each plaintext server URL a parse read as TLS
+/// ([`parse_quietly`]).
+fn say_promoted(origin: &str, promoted: &[(String, String)]) {
+    for (field, was) in promoted {
         tracing::warn!(
             path = %origin,
             field = %field,
@@ -4019,7 +4519,6 @@ fn parse_raw(raw: &str, origin: &str) -> Result<AgentConfig> {
              allow_plaintext_server = true to keep plaintext (a lab without TLS)"
         );
     }
-    Ok(cfg)
 }
 
 /// One step to a key in the config document, as `serde_ignored` reports where
@@ -4379,11 +4878,17 @@ fn is_retired_key(dotted: &str) -> bool {
 }
 
 fn note_unknown_keys(path: &PathBuf) {
-    static NOTED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };
-    let Some(keys) = unknown_keys_said(&raw) else {
+    note_unknown_keys_in(path, &raw);
+}
+
+/// [`note_unknown_keys`] for `raw`, the text of the config at `path` that was
+/// read already: once a path and a set of keys.
+fn note_unknown_keys_in(path: &PathBuf, raw: &str) {
+    static NOTED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    let Some(keys) = unknown_keys_said(raw) else {
         return;
     };
     {
@@ -4412,8 +4917,18 @@ fn unknown_keys_said(raw: &str) -> Option<String> {
     (!keys.is_empty()).then(|| keys.join(", "))
 }
 
+/// Write `cfg` at `path` ([`save_with_base`], the file at `path` its base).
+///
+/// The machine-global config on Windows (`%ProgramData%\roomler\roomler`,
+/// [`crate::machine_tree`]) is saved by handle (FR-145 P3a): the machine
+/// folder is held first, at the end of a walk from `%ProgramData%` that
+/// refuses a link and a parent or machine folder owned by an account other
+/// than an administrator; the temp file, the `.prev` rotation, the rename
+/// onto `config.toml` and the copy of a config that does not load
+/// ([`keep_unreadable`]) all go below that handle, under the names a save by
+/// path uses. `ROOMLERD_MACHINE_TREE_HELD=0` saves by path, with one WARN.
 pub fn save(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
-    save_with_base(path, path, cfg, Kept::Keep)
+    save_with_base(path, Base::File(path), cfg, Kept::Keep)
 }
 
 /// #3666 — [`save`] for an elevated writer that folded nothing into what was
@@ -4426,7 +4941,7 @@ pub fn save(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
 /// would be sealed by the repair and recovered from after any damage, and a
 /// planted key would ride into the new config. Anywhere else it is [`save`].
 pub fn save_fresh(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
-    save_with_base(path, path, cfg, Kept::Drop)
+    save_with_base(path, Base::File(path), cfg, Kept::Drop)
 }
 
 /// #3666 — what a save keeps of the files it replaces: the outgoing config as
@@ -4524,17 +5039,39 @@ impl StartupWrites {
     }
 }
 
+/// What [`save_with_base`] keeps the keys this build does not know from
+/// (#2078), and how it puts its file in place.
+#[derive(Clone, Copy)]
+enum Base<'a> {
+    /// The file at this path, read by the save: the config being replaced, or
+    /// the `.prev` a recovery loaded. The new file replaces the config.
+    File(&'a std::path::Path),
+    /// #4176 — the text of the copy a restore of the missing machine config
+    /// read through the machine's checks ([`load_machine_copy`]): the keys
+    /// come from these bytes, never from a second read. No outgoing config is
+    /// kept as `.prev`, and the new file takes the config's name only where no
+    /// file has it ([`move_where_none_is`]).
+    Checked(&'a str),
+}
+
 /// [`save`], keeping the keys this build does not know of `base` rather than
 /// of the file at `path` (#2078): [`load`]'s recovery reinstates the `.prev`
 /// copy it loaded over a live file that does not parse, and the keys to keep
 /// are the copy's. `kept`: [`Kept`].
-fn save_with_base(
-    path: &PathBuf,
-    base: &std::path::Path,
-    cfg: &AgentConfig,
-    kept: Kept,
-) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept) -> Result<()> {
+    // FR-145 P3a — at the machine-global location on Windows, the machine
+    // folder is held first, by its own handle at the end of a walk from
+    // `%ProgramData%` ([`hold_for_a_save`]). A link on the way, or a parent or
+    // machine folder that an account other than an administrator owns, stops
+    // the save here with nothing changed; every write below goes through that
+    // handle ([`place_held`]).
+    #[cfg(windows)]
+    let held = hold_for_a_save(path)?;
+    #[cfg(windows)]
+    let by_path = held.is_none();
+    #[cfg(not(windows))]
+    let by_path = true;
+    if by_path && let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating parent dir {}", parent.display()))?;
     }
@@ -4544,13 +5081,19 @@ fn save_with_base(
     // replaced W4(c)'s four `icacls` steps (#3073, #3291): it runs in-process,
     // and on a chain already as it should be it changes nothing.
     #[cfg(windows)]
-    let machine = machine_tree_of(path);
-    #[cfg(windows)]
-    if let Some(tree) = &machine
-        && crate::machine_tree::Switches::from_env().repair
-    {
-        crate::machine_tree::log_repairs(&crate::machine_tree::repair(tree, true));
-    }
+    let machine = machine_tree_for_a_save(path, kept == Kept::Drop)
+        .map_err(anyhow::Error::msg)?
+        .map(|(tree, closed)| {
+            if crate::machine_tree::Switches::from_env().repair {
+                crate::machine_tree::log_repairs(&crate::machine_tree::repair_under(
+                    &tree, true, &closed,
+                ));
+            }
+            // Each folder held for the save that the repair did not set is
+            // written back here, as it was found.
+            drop(closed);
+            tree
+        });
     // #3666 — a fresh machine save keeps nothing the folder held. The old
     // `.prev` goes now, in a folder the repair has just sealed, so no other
     // account can put one back before the new config takes its name.
@@ -4563,7 +5106,17 @@ fn save_with_base(
     };
     if fresh {
         let prev = prev_path(path);
-        match std::fs::remove_file(&prev) {
+        #[cfg(windows)]
+        let removed = match &held {
+            Some(held) => held
+                .remove_file(&name_of(&prev)?)
+                .map(drop)
+                .map_err(std::io::Error::from),
+            None => std::fs::remove_file(&prev),
+        };
+        #[cfg(not(windows))]
+        let removed = std::fs::remove_file(&prev);
+        match removed {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(
@@ -4574,13 +5127,19 @@ fn save_with_base(
         }
     }
     #[cfg(windows)]
-    let serialised = if fresh {
-        toml::to_string_pretty(cfg).context("serialising config")?
-    } else {
-        serialise_for(path, base, cfg, machine.is_some())?
-    };
+    let at_machine = machine.is_some();
     #[cfg(not(windows))]
-    let serialised = serialise_for(path, base, cfg, false)?;
+    let at_machine = false;
+    let restore = matches!(base, Base::Checked(_));
+    let serialised = match base {
+        _ if fresh => toml::to_string_pretty(cfg).context("serialising config")?,
+        Base::File(base) => serialise_for(path, base, cfg, at_machine)?,
+        Base::Checked(text) => serialise_over(cfg, text, &prev_path(path))?.0,
+    };
+    #[cfg(windows)]
+    if let Some(held) = &held {
+        return place_held(held, path, &serialised, fresh, restore);
+    }
 
     // ATOMIC (P6 hardening): write a sibling temp file, then rename over
     // the target. The file holds `agent_token` — a torn `fs::write`
@@ -4647,8 +5206,9 @@ fn save_with_base(
     // new file of its own, as the config's own temp, and at the machine
     // location only from a config that passes the machine tree's check.
     // #3666 — and never on a fresh machine save: the outgoing config was not
-    // the machine's, and the repair has just made it pass that check.
-    if !fresh && try_load(path).is_ok() {
+    // the machine's, and the repair has just made it pass that check. #4176 —
+    // nor on a restore, which replaces nothing.
+    if !fresh && !restore && try_load(path).is_ok() {
         #[cfg(windows)]
         let rotated = rotate_prev(path, machine.is_some());
         #[cfg(not(windows))]
@@ -4661,6 +5221,10 @@ fn save_with_base(
         }
     }
 
+    #[cfg(windows)]
+    if restore {
+        return move_where_none_is(&tmp, path);
+    }
     std::fs::rename(&tmp, path).with_context(|| {
         // Best-effort cleanup so failed saves don't accrete temp files.
         let _ = std::fs::remove_file(&tmp);
@@ -4692,48 +5256,369 @@ fn machine_tree_of(path: &std::path::Path) -> Option<crate::machine_tree::Machin
     path.starts_with(tree.folder()).then_some(tree)
 }
 
+/// FR-145 P3a — what a write at `path` goes through: at the machine-global
+/// location on Windows, the folder `path` is in, held by its own handle at the
+/// end of a walk from the tree's `%ProgramData%`
+/// (`machine_tree::HeldPath::machine_owned`). No link on the way; a folder
+/// that is not there is made sealed; the parent and the machine folder must
+/// each be owned by an administrator of this computer. A refusal is an `Err`
+/// that names the folder and why, with nothing changed. `None` anywhere else,
+/// and with `ROOMLERD_MACHINE_TREE_HELD=0` (one WARN), where the write goes by
+/// path.
+#[cfg(windows)]
+fn hold_for_a_save(path: &std::path::Path) -> Result<Option<crate::machine_tree::HeldPath>> {
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    if !crate::machine_tree::held_switch_on("config") {
+        return Ok(None);
+    }
+    let folder = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    crate::machine_tree::HeldPath::machine_owned(
+        tree.program_data(),
+        folder,
+        crate::machine_tree::Seal::Private,
+    )
+    .map(Some)
+    .with_context(|| {
+        format!(
+            "{} is not written, and nothing on its way is changed",
+            path.display()
+        )
+    })
+}
+
+/// `path`'s own name, for a write below the folder that holds it.
+#[cfg(windows)]
+fn name_of(path: &std::path::Path) -> Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .with_context(|| format!("{} has no file name", path.display()))
+}
+
+/// FR-145 P3a — the writes of [`save_with_base`] at the machine-global
+/// location, through `held`, the machine folder's handle, under the names a
+/// save by path uses. `serialised` goes into `config.toml.tmp.<pid>`, a new
+/// file made below that handle with SYSTEM and Administrators alone and
+/// flushed; a save that cannot write it stops here. Then the outgoing config
+/// is kept as `.prev` ([`rotate_prev_held`]), and the temp file is renamed
+/// onto the config's name relative to the handle. A restore takes the name
+/// only where no entry has it, and leaves one there as it is.
+#[cfg(windows)]
+fn place_held(
+    held: &crate::machine_tree::HeldPath,
+    path: &PathBuf,
+    serialised: &str,
+    fresh: bool,
+    restore: bool,
+) -> Result<()> {
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let name = name_of(path)?;
+    let temp = held
+        .write_temp(
+            &name_of(&tmp)?,
+            serialised.as_bytes(),
+            crate::machine_tree::Seal::Private,
+        )
+        .with_context(|| format!("writing config temp file {}", tmp.display()))?;
+    if !fresh
+        && !restore
+        && try_load(path).is_ok()
+        && let Err(e) = rotate_prev_held(held, path)
+    {
+        tracing::warn!(
+            path = %path.display(), error = %format!("{e:#}"),
+            "config: the outgoing config was not kept as .prev"
+        );
+    }
+    if restore {
+        return temp.place(&name, false).with_context(|| {
+            format!("putting the restored config in place at {}", path.display())
+        });
+    }
+    temp.place(&name, true)
+        .with_context(|| format!("renaming config into place at {}", path.display()))
+}
+
+/// FR-145 P3a — [`rotate_prev`] through `held`: the outgoing config's bytes,
+/// read only from a config that passes the machine tree's check
+/// ([`outgoing_bytes`]), written to `config.toml.prev.tmp.<pid>`, a new file
+/// made below the handle with SYSTEM and Administrators alone, and renamed
+/// onto `.prev` relative to it.
+#[cfg(windows)]
+fn rotate_prev_held(held: &crate::machine_tree::HeldPath, path: &std::path::Path) -> Result<()> {
+    let prev = prev_path(path);
+    let Some(bytes) = outgoing_bytes(path, true)? else {
+        return Ok(());
+    };
+    let tmp = prev.with_extension(format!("prev.tmp.{}", std::process::id()));
+    held.write_file_through(
+        &name_of(&tmp)?,
+        &name_of(&prev)?,
+        &bytes,
+        crate::machine_tree::Seal::Private,
+        true,
+    )
+    .with_context(|| format!("placing {}", prev.display()))
+}
+
 #[cfg(all(windows, test))]
 thread_local! {
     /// Tests only: the tree this thread's test stands in for the computer's
     /// own machine tree, which [`machine_tree_of`] then never answers.
     static STAND_IN: std::cell::RefCell<Option<crate::machine_tree::MachineTree>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: what runs once on this thread, after [`load`] has read the
+    /// copy it recovers from and before it writes anything: a stand-in for a
+    /// writer at that moment ([`after_the_copy_is_read`]).
+    static AFTER_THE_COPY_IS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// #3666 — what `roomlerd re-enroll` and `roomlerd org` ask before they
-/// [`load`] the config at `path`, which they then send an enrollment token on
-/// or change: on Windows, at the machine-global location, the config must
-/// have been the machine's as found (`machine_tree::as_found`), with nothing
-/// repaired first. A config another account could have put there, or chosen
-/// what it holds, names the server the token goes to. `Ok` anywhere else,
-/// with no config there, and, logged, with `ROOMLERD_MACHINE_TREE_CHECK=0`.
-/// An entry this process may not read is a refusal too: nothing is decided
-/// about a config that could not be looked at.
-pub fn machine_config_as_found(path: &std::path::Path) -> Result<()> {
+/// Tests only: run `f` once on this thread, between [`load`]'s read of the copy
+/// it recovers from and its first write.
+#[cfg(all(windows, test))]
+fn after_the_copy_is_read(f: impl FnOnce() + 'static) {
+    AFTER_THE_COPY_IS_READ.with(|it| *it.borrow_mut() = Some(Box::new(f)));
+}
+
+/// What the `roomlerd org` verbs that change the config load before they
+/// write it back: [`load`], except at the machine-global location on Windows,
+/// where they load only the config file they judged as the machine's, read
+/// through the same open file ([`machine_load_as_found`]). With no config
+/// there, they load the copy a start would restore it from, and put it back in
+/// the config's place ([`machine_copy_loaded`]).
+pub fn load_as_found(path: &PathBuf) -> Result<AgentConfig> {
+    load_judged(path, true)
+}
+
+/// [`load_as_found`] for `roomlerd org ls`, which writes nothing:
+/// [`load_without_writing`] wherever [`load_as_found`] is [`load`], and the
+/// copy is not put back.
+pub fn load_as_found_without_writing(path: &PathBuf) -> Result<AgentConfig> {
+    load_judged(path, false)
+}
+
+/// What [`read_machine_config`] found of the machine config under a tree.
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum MachineConfig {
+    /// Nothing is there. A copy beside it is not read.
+    Absent,
+    /// This process may not open it to read. The reason names it.
+    Denied(String),
+    /// It did not open for another reason, which names it.
+    Failed(String),
+    /// It was not the machine's as found, or it is not a plain file of the
+    /// machine folder. The reason says which.
+    NotTheMachines(String),
+    /// The machine's as found, as the open that was judged holds it: the
+    /// config, or why it does not load.
+    TheMachines(std::result::Result<Box<AgentConfig>, String>),
+}
+
+/// The machine config under `tree`, for a reader that runs on no config and
+/// writes none: the desktop companion. One open of it
+/// (`machine_tree::open_config`) is both what the as-found rule judges
+/// (`machine_tree::may_load`, with `switches`) and what is read, as in
+/// [`machine_load_as_found`]. Nothing is repaired, no copy is read, and
+/// nothing is written: a config that does not load is
+/// [`MachineConfig::TheMachines`] with the reason.
+#[cfg(windows)]
+pub fn read_machine_config(
+    tree: &crate::machine_tree::MachineTree,
+    switches: crate::machine_tree::Switches,
+) -> MachineConfig {
+    use crate::machine_tree::ConfigOpen;
+    let path = tree.config();
+    let config = match crate::machine_tree::open_config(tree, &path) {
+        ConfigOpen::Absent => return MachineConfig::Absent,
+        ConfigOpen::Denied(why) => return MachineConfig::Denied(one_line(&why)),
+        ConfigOpen::Failed(why) => return MachineConfig::Failed(one_line(&why)),
+        ConfigOpen::NotAFile(why) => return MachineConfig::NotTheMachines(one_line(&why)),
+        ConfigOpen::File(config) => config,
+    };
+    if let Err(why) = crate::machine_tree::may_load(tree, &config, switches) {
+        return MachineConfig::NotTheMachines(one_line(&why));
+    }
+    let read = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|e| format!("reading config at {}: {e}", path.display())),
+        Ok(None) => Err(format!("{} is too large", path.display())),
+        Err(why) => Err(why),
+    };
+    MachineConfig::TheMachines(read.and_then(|raw| {
+        let cfg = parse_raw(&raw, &path.display().to_string()).map_err(|e| format!("{e:#}"))?;
+        note_unknown_keys_in(&path, &raw);
+        Ok(Box::new(cfg))
+    }))
+}
+
+/// What `roomlerd re-enroll` loads: [`load_as_found`]'s config, except that
+/// with no config at the machine-global location on Windows it loads nothing
+/// (`None`), not even the copy.
+pub fn load_existing_as_found(path: &PathBuf) -> Result<Option<AgentConfig>> {
     #[cfg(windows)]
     if let Some(tree) = machine_tree_of(path) {
-        use crate::machine_tree::Refusal;
-        match crate::machine_tree::as_found(&tree) {
-            Ok(()) | Err(Refusal::Absent) => {}
-            Err(Refusal::NotPrivate(why)) if !crate::machine_tree::Switches::from_env().check => {
-                tracing::warn!(
-                    path = %path.display(), reason = %why,
-                    "config: the machine config was not the machine's as found; \
-                     ROOMLERD_MACHINE_TREE_CHECK=0, so it is loaded anyway"
-                );
-            }
-            Err(Refusal::NotPrivate(why)) => anyhow::bail!(
-                "the machine config at {} is not loaded, and nothing was sent: {why}. \
-                 Whoever could do that may have chosen what it holds, the server an \
-                 enrollment goes to included. Run Setup, or `roomlerd enroll \
-                 --machine-global` from an elevated prompt, to write a fresh one",
-                path.display()
-            ),
-        }
+        return machine_load_as_found(path, &tree, crate::machine_tree::Switches::from_env(), true);
     }
-    #[cfg(not(windows))]
-    let _ = path;
-    Ok(())
+    load(path).map(Some)
+}
+
+/// [`load_as_found`] (`writes`) or [`load_as_found_without_writing`].
+fn load_judged(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
+    #[cfg(windows)]
+    if let Some(tree) = machine_tree_of(path) {
+        let switches = crate::machine_tree::Switches::from_env();
+        return match machine_load_as_found(path, &tree, switches, writes)? {
+            Some(cfg) => Ok(cfg),
+            None => machine_copy_loaded(path, writes),
+        };
+    }
+    if writes {
+        load(path)
+    } else {
+        load_without_writing(path)
+    }
+}
+
+/// #3666 — [`load_judged`] at the machine-global location on Windows: the
+/// config at `path`, opened once (`machine_tree::open_config`), judged as the
+/// machine's as found through that open file (`machine_tree::may_load`), and
+/// read through it, so what is loaded is the file that was judged. `None` when
+/// no config is there. A config that was not the machine's as found is
+/// refused; with `ROOMLERD_MACHINE_TREE_CHECK=0` that is logged, and it is
+/// loaded. A link, a folder, a file this process may not read, and one that
+/// does not open for another reason are refused, whatever the switch says. A
+/// file that opens and does not load is recovered from its last good copy, as
+/// [`load`] (`writes`) or [`load_without_writing`] recover one.
+#[cfg(windows)]
+fn machine_load_as_found(
+    path: &PathBuf,
+    tree: &crate::machine_tree::MachineTree,
+    switches: crate::machine_tree::Switches,
+    writes: bool,
+) -> Result<Option<AgentConfig>> {
+    use crate::machine_tree::ConfigOpen;
+    let config = match crate::machine_tree::open_config(tree, path) {
+        ConfigOpen::Absent => None,
+        ConfigOpen::Denied(why) => anyhow::bail!(
+            "the machine config at {} is not loaded, and nothing was sent: this process may \
+             not read it ({}). Run this from an elevated prompt",
+            path.display(),
+            one_line(&why)
+        ),
+        ConfigOpen::Failed(why) => anyhow::bail!(
+            "the machine config at {} is not loaded, and nothing was sent: it could not be \
+             opened ({}). Run this again",
+            path.display(),
+            one_line(&why)
+        ),
+        ConfigOpen::NotAFile(why) => return Err(not_the_machines(path, &why)),
+        ConfigOpen::File(config) => {
+            crate::machine_tree::may_load(tree, &config, switches)
+                .map_err(|why| not_the_machines(path, &why))?;
+            Some(config)
+        }
+    };
+    #[cfg(any(test, feature = "test-fixtures"))]
+    crate::machine_tree::test_support::run_between();
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let read = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("reading config at {}: {e}", path.display())),
+        Ok(None) => Err(anyhow::anyhow!("{} is too large", path.display())),
+        Err(why) => Err(anyhow::anyhow!("{why}")),
+    };
+    // Closed before a recovery writes in the config's place.
+    drop(config);
+    let err = match read {
+        Ok(raw) => match parse_raw(&raw, &path.display().to_string()) {
+            Ok(cfg) => {
+                note_unknown_keys_in(path, &raw);
+                return Ok(Some(cfg));
+            }
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    if writes {
+        load_from_the_copy(path, err).map(Some)
+    } else {
+        read_from_the_copy(path, err).map(Some)
+    }
+}
+
+/// #3666 — the refusal of the machine config at `path`, which was not the
+/// machine's as found, or is not a plain file of the machine folder: `why`.
+#[cfg(windows)]
+fn not_the_machines(path: &std::path::Path, why: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the machine config at {} is not loaded, and nothing was sent: {why}. \
+         Whoever could do that may have chosen what it holds, the server an \
+         enrollment goes to included. Run Setup, or `roomlerd enroll \
+         --machine-global` from an elevated prompt, to write a fresh one",
+        path.display()
+    )
+}
+
+/// #4176 — [`load_judged`] at the machine-global location when no config was
+/// there at the open: the copy a start would restore it from
+/// ([`load_machine_copy`]), with its run marks cleared, and never a file read
+/// by the config's name. With `writes`, the copy is put back in the config's
+/// place, only where no file is ([`Base::Checked`]); when it cannot be, nothing
+/// is loaded. Without, nothing is written, and the next save puts the file
+/// back.
+#[cfg(windows)]
+fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
+    let prev = prev_path(path);
+    let copy = match machine_config_tree(path) {
+        Some(tree) => load_machine_copy(&tree),
+        None => Err(not_there(&prev)),
+    };
+    let (mut cfg, text) = match copy {
+        Ok(copy) => copy,
+        Err(prev_err) => {
+            tracing::error!(
+                path = %path.display(),
+                prev = %prev.display(),
+                prev_error = %format!("{prev_err:#}"),
+                "config missing and no usable previous copy — the host must be enrolled (again)"
+            );
+            return Err(not_there(path));
+        }
+    };
+    // #4157 — the copy's run marks say nothing of how its run ended.
+    clear_run_marks(&mut cfg);
+    if !writes {
+        tracing::warn!(
+            path = %path.display(),
+            read_from = %prev.display(),
+            "config missing: read from the previous good copy, and nothing written; the next \
+             save puts the file back"
+        );
+        return Ok(cfg);
+    }
+    save_with_base(path, Base::Checked(&text), &cfg, Kept::Keep).map_err(|e| {
+        anyhow::anyhow!(
+            "the machine config at {} was not there, and its copy {} was not put back in its \
+             place: {e:#}. Run this again",
+            path.display(),
+            prev.display()
+        )
+    })?;
+    tracing::error!(
+        path = %path.display(),
+        recovered_from = %prev.display(),
+        "config missing — RESTORED from the previous good copy; the live file was not there"
+    );
+    note_unknown_keys_in(path, &text);
+    Ok(cfg)
 }
 
 /// #3609 — what an elevated save of the machine config (Setup's machine write,
@@ -4746,18 +5631,42 @@ pub fn machine_config_as_found(path: &std::path::Path) -> Result<()> {
 /// the service ever ran. Never the daemon's: its saves and repairs take nothing
 /// over. `Ok(true)` when either was taken; `Ok(false)` at any other path, when
 /// there was nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
+///
+/// FR-145 P3b — the parent is taken first, and the machine folder is made
+/// after it, by handle (`make_machine_folder`), never in a parent another
+/// account owns. With `ROOMLERD_MACHINE_TREE_HELD=0`, the order before P3b:
+/// the machine folder made by path first (`create_dir_all`), and nothing
+/// taken when that fails.
+///
+/// FR-145 P3b-3 — a take from an account that is not an administrator of this
+/// computer is a transition of trust: the entry's own DACL keeps only the
+/// allows for SYSTEM and Administrators, each with full control
+/// ([`crate::machine_tree::taken_dacl`]), so the account that made it keeps no
+/// entry of its own there.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_of(path) else {
+    let Some((tree, closed)) = machine_tree_for_a_take(path)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
-    std::fs::create_dir_all(tree.folder())
-        .map_err(|e| format!("creating {}: {e}", tree.folder().display()))?;
-    let parent = crate::machine_tree::adopt_machine_parent(&tree);
-    let folder = crate::machine_tree::adopt_machine_folder(&tree);
+    let held = crate::machine_tree::held_switch_on("config");
+    if !held {
+        std::fs::create_dir_all(tree.folder())
+            .map_err(|e| format!("creating {}: {e}", tree.folder().display()))?;
+    }
+    // FR-145 P3b — the parent is taken first, so the machine folder is never
+    // made in a parent another account owns.
+    let parent =
+        crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(|e| e.to_string());
+    let made = if held {
+        make_machine_folder(&tree)
+    } else {
+        Ok(())
+    };
+    let folder =
+        made.and_then(|()| crate::machine_tree::adopt_machine_folder_under(&tree, &closed));
     match (parent, folder) {
         (Ok(parent), Ok(folder)) => Ok(parent || folder),
         (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
@@ -4765,21 +5674,287 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
     }
 }
 
+/// FR-145 P3b — [`take_machine_folder`]'s make: the machine folder made, if it
+/// is not there, below its parent held by a walk from the tree's
+/// `%ProgramData%` (`machine_tree::HeldPath::machine_owned`): never through a
+/// link, never in a parent owned by an account that is not an administrator,
+/// and made sealed. One that is there is opened as it is, for the take that
+/// follows. A link, an entry that is not a folder, or one that ends elsewhere
+/// makes nothing and answers `Err`, in words that say what was found there:
+/// the save's own hold refuses each of them too. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0` the take makes the folder by path instead.
+#[cfg(windows)]
+fn make_machine_folder(tree: &crate::machine_tree::MachineTree) -> std::result::Result<(), String> {
+    use crate::machine_tree::{HeldPath, Seal, Why};
+    let folder = tree.folder();
+    let not_made = |e: &dyn std::fmt::Display| format!("creating {}: {e}", folder.display());
+    let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
+        return Err(not_made(&"it has no name"));
+    };
+    match HeldPath::machine_owned(tree.program_data(), tree.parent(), Seal::Private)
+        .and_then(|parent| parent.open_or_make_dir(name, Seal::Private))
+    {
+        Ok(_) => Ok(()),
+        Err(r) if matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) => {
+            Err(format!("{r}: no machine folder is made or taken there"))
+        }
+        Err(r) => Err(not_made(&r)),
+    }
+}
+
+/// FR-145 P3b — [`seal_machine_parent`]'s make: `parent`,
+/// `%ProgramData%\roomler`, made if it is not there, below the folder above it
+/// opened as itself (`machine_tree::HeldPath::base`): never through a link,
+/// and made sealed. One that is there is opened as it is, for the seal that
+/// follows. A link, or a folder above it reached through one, makes nothing and
+/// answers `Ok`: the seal refuses it in its own words. With
+/// `ROOMLERD_MACHINE_TREE_HELD=0`, `create_dir_all`, as before.
+#[cfg(windows)]
+fn make_machine_parent(parent: &std::path::Path) -> std::result::Result<(), String> {
+    use crate::machine_tree::{HeldPath, Seal, Why};
+    let not_made = |e: &dyn std::fmt::Display| format!("create {}: {e}", parent.display());
+    if !crate::machine_tree::held_switch_on("config") {
+        return std::fs::create_dir_all(parent).map_err(|e| not_made(&e));
+    }
+    let (Some(above), Some(name)) = (
+        parent.parent(),
+        parent.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Err(not_made(&"it has no folder above it"));
+    };
+    match HeldPath::base(above).and_then(|above| above.open_or_make_dir(name, Seal::Private)) {
+        Ok(_) => Ok(()),
+        Err(r) if matches!(r.why, Why::Link | Why::Elsewhere { .. }) => Ok(()),
+        Err(r) => Err(not_made(&r)),
+    }
+}
+
 /// #3609 — the parent alone, `%ProgramData%\roomler`, for the machine config at
 /// `path` (`machine_tree::adopt_machine_parent`): what Setup's machine write runs
-/// before it seals the parent, so that the seal, which names it by path, finds a
-/// plain folder that belongs to Administrators. An `Err` for a parent that is
+/// before it seals the parent ([`seal_machine_parent`]): a person's daemon may
+/// have made it. An `Err` for a parent that is
 /// not a plain folder. `Ok(false)` at any other path, when there was nothing to
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
+///
+/// FR-145 P3b-3 — a take that wrote the parent's owner but not its DACL,
+/// whoever owned the parent, where the parent as the take leaves it is
+/// refused, or cannot be read (`machine_tree::NotTaken::OwnerOnly`), is
+/// [`Untaken::Stopped`] ([`untaken_before_the_token`]): the machine tree's
+/// check at a start would refuse it, as an account other than SYSTEM or
+/// Administrators may still rename or replace what it holds, or the look
+/// before the token would be refused its open of it. Nothing before the
+/// token takes an inherited entry away (no seal follows a take that failed).
+/// Any other failure of the take is [`Untaken::Failed`].
 #[cfg(windows)]
-pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_of(path) else {
+pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
+    let Some((tree, closed)) = machine_tree_for_a_take(path).map_err(Untaken::Stopped)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
-    crate::machine_tree::adopt_machine_parent(&tree)
+    crate::machine_tree::adopt_machine_parent_under(&tree, &closed)
+        .map_err(|e| untaken_before_the_token(e, tree.parent()))
+}
+
+/// FR-145 P3b-3 — Setup's answer for a take before the token of the entry at
+/// `at`, the parent or the machine folder, that did not finish. Where its
+/// DACL write failed after its owner write and the entry as left is refused
+/// (`machine_tree::NotTaken::OwnerOnly`), [`Untaken::Stopped`], in words that
+/// say what refuses it, that the install stops, and what to do: reset its
+/// permissions, which derives what it inherits for Administrators, then run
+/// Setup again. Otherwise [`Untaken::Failed`], a warning.
+#[cfg(windows)]
+fn untaken_before_the_token(e: crate::machine_tree::NotTaken, at: &std::path::Path) -> Untaken {
+    use crate::machine_tree::NotTaken;
+    match e {
+        NotTaken::OwnerOnly(why) => Untaken::Stopped(format!(
+            "{why}, so the install stops. From an elevated prompt, reset its permissions ({}), \
+             then run Setup again.",
+            stop_command(RESET_COMMAND, at)
+        )),
+        NotTaken::Other(why) => Untaken::Failed(why),
+    }
+}
+
+/// rc.52, #4488 — Setup's seal of `%ProgramData%\roomler`, the folder two
+/// levels above the machine config at `path`, after the take
+/// ([`take_machine_parent`]): made if it is not there yet, then sealed through
+/// one handle to it, the one that judged it a plain folder
+/// (`machine_tree::seal_machine_parent`). It runs whatever
+/// `ROOMLERD_MACHINE_TREE_REPAIR` says, as the seal always has. Never the
+/// daemon's. FR-145 P3b — made by handle, never through a link
+/// (`make_machine_parent`).
+#[cfg(windows)]
+pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Untaken> {
+    let parent = path.parent().and_then(|p| p.parent()).ok_or_else(|| {
+        Untaken::Failed(format!(
+            "machine-global config path {} has no grandparent dir to harden",
+            path.display()
+        ))
+    })?;
+    make_machine_parent(parent).map_err(Untaken::Failed)?;
+    let closed = match machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)? {
+        Some((tree, closed)) if tree.parent() == parent => closed,
+        _ => crate::machine_tree::Closed::nothing(),
+    };
+    crate::machine_tree::seal_machine_parent_under(parent, &closed).map_err(Untaken::Failed)
+}
+
+/// FR-145 P3b-3 — Setup's take of the machine folder for the machine config at
+/// `path` before the enroll spends the token, once it has taken and sealed the
+/// parent ([`take_machine_parent`], [`seal_machine_parent`]): an existing
+/// machine folder that an account other than an administrator of this
+/// computer owns is taken for Administrators, in a hold of its own, as the
+/// take after the enroll would take it ([`take_machine_folder`]), so that
+/// account holds no right in it while the enroll runs. It makes nothing: a
+/// machine folder that is not there stays so until the save after the enroll
+/// makes it, sealed. One that an administrator's own account owns is left to
+/// the take after the enroll. `Ok(false)` at any other path, when there was
+/// nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`; the look that
+/// follows ([`check_machine_folder_before_the_token`]) stops at a machine
+/// folder such an account still owns.
+///
+/// A take that wrote the folder's owner but not its DACL, where the folder as
+/// the take leaves it is refused, or cannot be read
+/// (`machine_tree::NotTaken::OwnerOnly`), is [`Untaken::Stopped`]
+/// ([`untaken_before_the_token`]): the machine tree's check at a start would
+/// refuse it, as an account other than SYSTEM or Administrators may still
+/// change it, or the look before the token would be refused its open of it.
+/// The save after the enroll would seal it, but that is after the token.
+/// Any other failure of the take is [`Untaken::Failed`]: where the write
+/// changed nothing, its words say that the machine config's save seals it.
+#[cfg(windows)]
+pub fn take_existing_machine_folder(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
+    let Some((tree, closed)) = machine_tree_for_a_take(path).map_err(Untaken::Stopped)? else {
+        return Ok(false);
+    };
+    if !crate::machine_tree::Switches::from_env().repair {
+        return Ok(false);
+    }
+    crate::machine_tree::adopt_foreign_machine_folder_under(&tree, &closed)
+        .map_err(|e| untaken_before_the_token(e, tree.folder()))
+}
+
+/// FR-145 P3b — what Setup finds at the parent and the machine folder for the
+/// machine config at `path`, once it has taken and sealed the parent
+/// ([`take_machine_parent`], [`seal_machine_parent`]) and taken an existing
+/// machine folder another account owns ([`take_existing_machine_folder`]),
+/// and before the enroll spends the token. It makes nothing: each is held
+/// where it is there, by the walk that makes nothing
+/// (`machine_tree::HeldPath::machine_owned_if_there`), and the write after the
+/// enroll makes or takes the machine folder, as before.
+///
+/// FR-145 P3b-3 — Setup spends the enrollment token only on a machine tree its
+/// save will accept. At the parent or at the machine folder, a link, an entry
+/// that is not a folder, or one that ends elsewhere is [`Untaken::Stopped`], in
+/// words that say what was found there; so is a folder that an account other
+/// than an administrator still owns, its take having failed or been turned off
+/// (`ROOMLERD_MACHINE_TREE_REPAIR=0`), in words that say it was not taken for
+/// Administrators, and that the install stops; and so, in the same words, is one this
+/// process may still not open (`ERROR_ACCESS_DENIED`), whose take could not
+/// open it either. The save after the enroll would refuse each
+/// of them. An absent machine folder is no stop: the save makes it, sealed. Any
+/// other refusal is [`Untaken::Failed`]. Setup runs it whatever its takes and
+/// its seal answered. Any change made to the tree after it looked still costs
+/// the token: the save's own hold, its repair or the service's check then
+/// refuses what changed or seals it, and nothing is written through it. At any
+/// other path, and with `ROOMLERD_MACHINE_TREE_HELD=0`, nothing.
+///
+/// FR-145 P3b-3 — the same at `%ProgramData%` itself, where the save's walk
+/// starts (`HeldPath::base`): a link, an entry that is not a folder, or one
+/// that ends elsewhere there is [`Untaken::Stopped`], judged as that walk
+/// judges it, in words of its own: what was found there, and that the
+/// machine-global install does not write through it. They name no command,
+/// since nothing Setup would advise may change `%ProgramData%`. Setup's read
+/// stops there first, as its probe holds the machine folder from the same
+/// base; this arm stops a base that changed after the read. Any other refusal
+/// there is [`Untaken::Failed`].
+#[cfg(windows)]
+pub fn check_machine_folder_before_the_token(
+    path: &std::path::Path,
+) -> std::result::Result<(), Untaken> {
+    use crate::machine_tree::{HeldPath, Why};
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(());
+    };
+    if !crate::machine_tree::held_switch_on("config") {
+        return Ok(());
+    }
+    match HeldPath::machine_owned_if_there(tree.program_data(), tree.folder()) {
+        Ok(_) => Ok(()),
+        Err(r)
+            if r.at == tree.program_data()
+                && matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) =>
+        {
+            Err(Untaken::Stopped(format!(
+                "{r}: the machine-global install does not write through it, so the install \
+                 stops."
+            )))
+        }
+        Err(r) if r.at != tree.parent() && r.at != tree.folder() => {
+            Err(Untaken::Failed(r.to_string()))
+        }
+        Err(r) if matches!(r.why, Why::Foreign { .. }) => {
+            Err(Untaken::Stopped(not_taken_for_administrators(&r)))
+        }
+        Err(r) if matches!(r.why, Why::Link | Why::NotFolder | Why::Elsewhere { .. }) => {
+            let above = r.at.parent().unwrap_or(tree.program_data());
+            Err(Untaken::Stopped(format!(
+                "{r}: the machine config is never written there, so the install stops. From an \
+                 elevated prompt, move it out of {}, then run Setup again.",
+                above.display()
+            )))
+        }
+        // FR-145 P3b-3 — one this process may still not open once its take
+        // had its turn: the take could not open it either (the right to
+        // restore files and directories could not be had), or
+        // `ROOMLERD_MACHINE_TREE_REPAIR=0` turned it off. The save after the
+        // enroll could not write there.
+        Err(r) if matches!(&r.why, Why::Io(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)) => {
+            Err(Untaken::Stopped(not_taken_for_administrators(&r)))
+        }
+        Err(r) => Err(Untaken::Failed(r.to_string())),
+    }
+}
+
+/// FR-145 P3b-3 — what Setup says where a folder of the machine tree that an
+/// account other than an administrator owns (`r`, `Why::Foreign`), or that
+/// this process may not open, is still so once its take had its turn: what
+/// was found, why it was not taken for Administrators (naming the variable
+/// that turned the take off, when one did), and that the install stops. The
+/// save after the enroll would refuse it. The words name no command: where
+/// the take could not run, an elevated prompt's command can do no more than
+/// the take did, or is refused there.
+#[cfg(windows)]
+fn not_taken_for_administrators(r: &crate::machine_tree::held::Refusal) -> String {
+    let why = match crate::machine_tree::repair_switch_turned_off_by() {
+        Some(by) => format!("{by} turns off its take for Administrators"),
+        None => "it could not be taken for Administrators".to_string(),
+    };
+    format!("{r}, and {why}: the machine config is never written there, so the install stops.")
+}
+
+/// FR-145 P3b-3 — every command a stop's words name, each with `{}` for the
+/// entry it acts on ([`stop_command`]): the words print each as it stands
+/// in its constant, and an elevated test runs each, as printed, against a
+/// junction and a directory symbolic link at that path
+/// (`every_command_a_stop_names_acts_on_the_entry_itself`). Each acts on the
+/// entry itself, never where a link there leads.
+#[cfg(all(windows, test))]
+const STOP_COMMANDS: &[&str] = &[RESET_COMMAND];
+
+/// An elevated prompt's reset of the entry's permissions to what it inherits,
+/// on the entry itself (`/L`), never where a link at that path leads.
+#[cfg(windows)]
+const RESET_COMMAND: &str = "icacls \"{}\" /reset /L";
+
+/// `command`, one of [`STOP_COMMANDS`], for the entry at `at`, as a stop's
+/// words print it.
+#[cfg(windows)]
+fn stop_command(command: &str, at: &std::path::Path) -> String {
+    command.replace("{}", &at.display().to_string())
 }
 
 /// #3609 — keep the outgoing config at `path` as its `.prev`, through a new
@@ -4840,6 +6015,8 @@ fn outgoing_bytes(path: &std::path::Path, machine: bool) -> Result<Option<Vec<u8
 /// check ([`load_private_prev`]). It is not part of the chain the service
 /// checks before it runs the config, so an old copy another account made never
 /// stops a device: the next save replaces it with a new file ([`rotate_prev`]).
+/// #4176 — the copy of a machine config that is not there is read through the
+/// checks the config would pass instead ([`load_copy`]).
 fn load_prev(path: &std::path::Path, prev: &PathBuf) -> Result<AgentConfig> {
     #[cfg(windows)]
     if machine_tree_of(path).is_some() {
@@ -4853,13 +6030,441 @@ fn load_prev(path: &std::path::Path, prev: &PathBuf) -> Result<AgentConfig> {
 /// #3609 — a machine-global `.prev`, only while it is a plain file owned by
 /// SYSTEM or Administrators that no other account may change, checked through
 /// its handle (`machine_tree::read_checked`): what [`load`] and an elevated
-/// writer's merge base ([`read_merge_base`]) recover from.
+/// writer's merge base ([`read_merge_base`]) recover from a config that is
+/// there and does not load. #4176 — the bytes parsed are the bytes checked,
+/// read through that handle, never read again by name.
 #[cfg(windows)]
-fn load_private_prev(prev: &PathBuf) -> Result<AgentConfig> {
-    if let Err(why) = crate::machine_tree::read_checked(prev, 1 << 20) {
-        anyhow::bail!("{why}");
+fn load_private_prev(prev: &std::path::Path) -> Result<AgentConfig> {
+    match crate::machine_tree::read_checked(prev, 1 << 20) {
+        Ok(Some(bytes)) => parse_bytes(bytes, prev),
+        Ok(None) => Err(not_there(prev)),
+        Err(why) => anyhow::bail!("{why}"),
     }
-    try_load(prev)
+}
+
+/// #4176 — the copy [`load`] runs on in place of the config at `path`, whose
+/// read failed with `err`. The machine config that is not there is restored
+/// only from a copy that passes the checks the config itself would, and holds
+/// an enrollment ([`load_machine_copy`]), with the text those checks judged,
+/// which the restore writes from; every other config recovers from its copy
+/// as before ([`load_prev`]), with no text.
+fn load_copy(
+    path: &std::path::Path,
+    prev: &PathBuf,
+    err: &anyhow::Error,
+) -> Result<(AgentConfig, Option<String>)> {
+    #[cfg(windows)]
+    if not_found(err)
+        && let Some(tree) = machine_config_tree(path)
+    {
+        return load_machine_copy(&tree).map(|(cfg, text)| (cfg, Some(text)));
+    }
+    #[cfg(not(windows))]
+    let _ = err;
+    load_prev(path, prev).map(|cfg| (cfg, None))
+}
+
+/// #4176 — the machine tree `path` is the config of, when it is the machine
+/// config itself ([`machine_tree_of`] answers for any path in its folder).
+#[cfg(windows)]
+fn machine_config_tree(path: &std::path::Path) -> Option<crate::machine_tree::MachineTree> {
+    machine_tree_of(path).filter(|tree| tree.config() == path)
+}
+
+/// #4176 — what [`load`] restores the machine config that is not there from:
+/// its copy, read through the checks the config would pass
+/// (`machine_tree::read_machine_copy`: the chain as found, and its check) and
+/// parsed from the bytes that were checked, only when it holds an enrollment.
+/// A copy with none holds nothing the machine could run as SYSTEM, so it is
+/// not written into the machine's place, where the service would then run it.
+/// The service host and the SYSTEM worker's start ask the same question first
+/// ([`machine_previous_copy`]), and restore only an `Enrolled`. The config
+/// comes with the text it was parsed from, and what its parse read as TLS is
+/// said here, once.
+#[cfg(windows)]
+fn load_machine_copy(tree: &crate::machine_tree::MachineTree) -> Result<(AgentConfig, String)> {
+    let copy = machine_copy_config(tree)?;
+    if !copy.cfg.has_primary_enrollment() {
+        anyhow::bail!(
+            "{} holds no enrollment, so the missing machine config is not restored from it",
+            tree.prev().display()
+        );
+    }
+    say_promoted(&tree.prev().display().to_string(), &copy.promoted);
+    Ok((copy.cfg, copy.text))
+}
+
+/// #4176 — a machine config's copy, as [`machine_copy_config`] read it.
+#[cfg(windows)]
+struct MachineCopy {
+    cfg: AgentConfig,
+    /// The bytes the check judged, as text: what a restore writes from.
+    text: String,
+    /// What the parse read as TLS ([`parse_quietly`]), not yet said.
+    promoted: Vec<(String, String)>,
+}
+
+/// #4176 — the copy of the machine config under `tree`, read through
+/// `machine_tree::read_machine_copy` and parsed from those bytes without a
+/// line ([`parse_quietly`]): a host that waits asks at every tick. No copy is
+/// an error [`not_found`] answers yes for.
+#[cfg(windows)]
+fn machine_copy_config(tree: &crate::machine_tree::MachineTree) -> Result<MachineCopy> {
+    let copy = tree.prev();
+    let bytes = match crate::machine_tree::read_machine_copy(tree) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(not_there(&copy)),
+        Err(why) => anyhow::bail!("{why}"),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| anyhow::anyhow!("reading config at {}: {e}", copy.display()))?;
+    let (cfg, promoted) = parse_quietly(&text, &copy.display().to_string())?;
+    Ok(MachineCopy {
+        cfg,
+        text,
+        promoted,
+    })
+}
+
+/// #4176 — a config was written at the machine `path` after its restore read
+/// the copy, so the restore did not put its file in place
+/// ([`move_where_none_is`]): the config that was written is loaded instead,
+/// once it passes what the SYSTEM worker's ladder asks of a machine config
+/// (`machine_tree::private_machine_config`).
+#[cfg(windows)]
+fn load_written_since(path: &PathBuf) -> Result<AgentConfig> {
+    tracing::warn!(
+        path = %path.display(),
+        "config: a machine config was written while its copy was being restored; the restore \
+         is dropped, and the config that was written is loaded"
+    );
+    if let Some(tree) = machine_config_tree(path)
+        && let Err(crate::machine_tree::Refusal::NotPrivate(why)) =
+            crate::machine_tree::private_machine_config(
+                &tree,
+                crate::machine_tree::Switches::from_env(),
+            )
+    {
+        anyhow::bail!(
+            "the machine config at {} is not loaded: {why}",
+            path.display()
+        );
+    }
+    let cfg = try_load(path)?;
+    note_unknown_keys(path);
+    Ok(cfg)
+}
+
+/// #4176 — a restore's last step: `tmp` takes the config's name at `path` only
+/// where no file has it (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`).
+/// A config written after the copy was read is never replaced: the move fails,
+/// and the temp file is removed.
+#[cfg(windows)]
+fn move_where_none_is(tmp: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide =
+        |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (from, to) = (wide(tmp), wide(path));
+    // SAFETY: two NUL-terminated paths that live across the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        let e = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(tmp);
+        return Err(anyhow::Error::new(e).context(format!(
+            "putting the restored config in place at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// A config's bytes, read through a checked handle, parsed by [`try_load`]'s
+/// rules with `path` naming them.
+#[cfg(windows)]
+fn parse_bytes(bytes: Vec<u8>, path: &std::path::Path) -> Result<AgentConfig> {
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| anyhow::anyhow!("reading config at {}: {e}", path.display()))?;
+    parse_raw(&raw, &path.display().to_string())
+}
+
+/// The error a read of `path` that found nothing gives: [`not_found`] answers
+/// yes for it, as for [`try_load`]'s own.
+#[cfg(windows)]
+fn not_there(path: &std::path::Path) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+        .context(format!("reading config at {}", path.display()))
+}
+
+/// #4157 — what [`load`] restores the copy without: the marks a run leaves on
+/// the config ([`mark_run_starting`], `last_run_boot`), which [`previous_run`]
+/// reads. The crash count and the rest of the copy stay as they are.
+fn clear_run_marks(cfg: &mut AgentConfig) {
+    cfg.last_run_unhealthy = false;
+    cfg.last_run_boot = None;
+}
+
+/// #4157 — the last good copy of a config that is not there, as [`load`] would
+/// read it to restore it ([`previous_copy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviousCopy {
+    /// It loads, and holds a primary enrollment.
+    Enrolled,
+    /// It loads, and holds no primary enrollment
+    /// ([`AgentConfig::has_primary_enrollment`]).
+    NoEnrollment,
+    /// There is none.
+    Missing,
+    /// It is there, and does not load or may not be read. At the
+    /// machine-global location on Windows, also one that fails the machine
+    /// tree's check: #4176, the checks the config itself would pass
+    /// ([`machine_previous_copy`]).
+    Broken,
+}
+
+/// #4157 — what a start whose config at `path` is missing can run on: its last
+/// good copy ([`prev_path`]), read through the same check as [`load`]'s
+/// restore. It reads the copy and writes nothing. #4176 — for the machine
+/// config on Windows, [`machine_previous_copy`].
+pub fn previous_copy(path: &std::path::Path) -> PreviousCopy {
+    #[cfg(windows)]
+    if let Some(tree) = machine_config_tree(path) {
+        return machine_previous_copy(&tree);
+    }
+    what_copy(load_prev(path, &prev_path(path)))
+}
+
+fn what_copy(copy: Result<AgentConfig>) -> PreviousCopy {
+    match copy {
+        Ok(cfg) if cfg.has_primary_enrollment() => PreviousCopy::Enrolled,
+        Ok(_) => PreviousCopy::NoEnrollment,
+        Err(e) if not_found(&e) => PreviousCopy::Missing,
+        Err(_) => PreviousCopy::Broken,
+    }
+}
+
+/// #4379 — [`load`] without its restore: the config at `path` as it is, or the
+/// error its read or parse ends with (a missing file's holds an I/O "not
+/// found"). Its last good copy ([`prev_path`]) is neither read nor written,
+/// and no file is written. For a start that must not run on that copy:
+/// `roomlerd`'s enrolled worker under FR-43's macOS supervisor, whose copy on a
+/// Mac converted to one row can hold an enrollment that moved to the root
+/// daemon.
+pub fn load_without_restore(path: &PathBuf) -> Result<AgentConfig> {
+    let cfg = try_load(path)?;
+    note_unknown_keys(path);
+    Ok(cfg)
+}
+
+/// FR-155 P3b — [`load`] that writes nothing: the config at `path`, else its
+/// last good copy ([`prev_path`]), read and checked as [`load`] reads it,
+/// with that copy's run marks cleared, and nothing put back. For a read of a
+/// file this process may not write now (root's daemon on a Mac while another
+/// run holds the one-row lock) or need not write (a read): the next writer,
+/// which holds the right to write, restores the file.
+pub fn load_without_writing(path: &PathBuf) -> Result<AgentConfig> {
+    let err = match try_load(path) {
+        Ok(cfg) => {
+            note_unknown_keys(path);
+            return Ok(cfg);
+        }
+        Err(e) => e,
+    };
+    read_from_the_copy(path, err)
+}
+
+/// [`load_without_writing`]'s recovery of the config at `path`, whose read or
+/// parse failed with `err`: its last good copy, and nothing written.
+fn read_from_the_copy(path: &std::path::Path, err: anyhow::Error) -> Result<AgentConfig> {
+    let prev = prev_path(path);
+    match load_copy(path, &prev, &err) {
+        Ok((mut cfg, _)) => {
+            tracing::warn!(
+                path = %path.display(),
+                read_from = %prev.display(),
+                error = %format!("{err:#}"),
+                "config unreadable or missing: read from the previous good copy, and nothing \
+                 written; the next save puts the file back"
+            );
+            // #4157 — the copy's run marks say nothing of how its run ended.
+            clear_run_marks(&mut cfg);
+            Ok(cfg)
+        }
+        Err(_) => Err(err),
+    }
+}
+
+/// #4176 — what the machine config under `tree`, which is not there, can be
+/// restored from: its copy, read through the checks the config itself would
+/// pass (`machine_tree::read_machine_copy`). A copy that fails one is
+/// `Broken`, whatever it holds. The one question the service host
+/// (`roomlerd`'s `win_service::supervisor::config_opens_in`, after the machine
+/// config and the SYSTEM profile's) and the SYSTEM worker's start
+/// ([`previous_copy`]) ask, so they cannot disagree; [`load`] restores only
+/// what it calls `Enrolled`. It reads the copy and writes nothing. Why a copy
+/// is not restored is logged once per reason, and nothing its parse finds is
+/// said: not once per tick of a host that waits.
+#[cfg(windows)]
+pub fn machine_previous_copy(tree: &crate::machine_tree::MachineTree) -> PreviousCopy {
+    let copy = machine_copy_config(tree).map(|copy| copy.cfg);
+    note_machine_copy(tree, &copy);
+    what_copy(copy)
+}
+
+#[cfg(windows)]
+fn note_machine_copy(tree: &crate::machine_tree::MachineTree, copy: &Result<AgentConfig>) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let why = match copy {
+        Ok(cfg) if cfg.has_primary_enrollment() => None,
+        Ok(_) => Some("it holds no enrollment".to_string()),
+        Err(e) if not_found(e) => None,
+        // A parse error says where it stopped and nothing of the file
+        // ([`parse_failure`]).
+        Err(e) => Some(format!("{e:#}")),
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if why != *last {
+        if let Some(why) = &why {
+            tracing::warn!(
+                config = %tree.config().display(),
+                copy = %tree.prev().display(),
+                reason = %why,
+                "config: the machine config is missing, and its copy is not restored: it does not \
+                 pass the checks the config would, or holds no enrollment; the device runs as one \
+                 with no machine enrollment"
+            );
+        }
+        *last = why;
+    }
+}
+
+/// #4453 — what an elevated save recovers a machine config that does not load
+/// from ([`machine_merge_base`]): the `.prev` beside it, taken or refused as a
+/// start takes or refuses it. It is taken only when what it inherits was the
+/// machine's as found (`machine_tree::copy_inherits_as_found`, the rule a start
+/// applies to a copy beside its config), and then through
+/// [`load_private_prev`], as before. One that was not is said in one line, and
+/// nothing is recovered from it: the writer writes a fresh config, as for any
+/// `.prev` it does not take.
+#[cfg(windows)]
+fn copy_beside_the_config(
+    tree: &crate::machine_tree::MachineTree,
+) -> impl FnOnce(&PathBuf) -> Result<AgentConfig> {
+    use crate::machine_tree::Refusal;
+    let config = tree.config();
+    let refused = match crate::machine_tree::copy_inherits_as_found(tree) {
+        Ok(()) | Err(Refusal::Absent) => None,
+        Err(Refusal::NotPrivate(why)) => Some(why),
+    };
+    move |prev: &PathBuf| match refused {
+        None => load_private_prev(prev),
+        Some(why) => {
+            tracing::warn!(
+                config = %config.display(),
+                reason = %why,
+                "config: the machine config does not load, and the copy beside it is not taken, \
+                 as a start does not take it: what it inherits was not the machine's as found"
+            );
+            anyhow::bail!("{why}")
+        }
+    }
+}
+
+/// #4453 — [`machine_tree_of`] for an elevated save at `path` ([`save_with_base`],
+/// [`seal_machine_parent`]; a save that takes: [`machine_tree_for_a_take`]),
+/// which also keeps aside what the machine folder holds that was not the
+/// machine's as found (`machine_tree::keep_aside_what_was_not_the_machines`):
+/// the copy, the key files, and the config at `path` when the save keeps
+/// nothing of it (`fresh`). As every change the machine tree makes, it is off with
+/// `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err` names the file and what to do when
+/// something cannot be kept aside.
+///
+/// It answers the tree with what the save holds for the writes that follow
+/// (`machine_tree::Closed`), which the caller keeps until they are done.
+#[cfg(windows)]
+fn machine_tree_for_a_save(
+    path: &std::path::Path,
+    fresh: bool,
+) -> std::result::Result<
+    Option<(
+        crate::machine_tree::MachineTree,
+        crate::machine_tree::Closed,
+    )>,
+    String,
+> {
+    use crate::machine_tree::Outgoing;
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    let outgoing = if fresh && path.parent() == Some(tree.folder()) {
+        Outgoing::Fresh(path)
+    } else {
+        Outgoing::Kept
+    };
+    let closed = crate::machine_tree::close_and_keep_aside(
+        &tree,
+        outgoing,
+        crate::machine_tree::Switches::from_env(),
+    )?;
+    Ok(Some((tree, closed)))
+}
+
+/// FR-145 P3b-3 — [`machine_tree_for_a_save`] for a save that takes the parent
+/// or the machine folder ([`take_machine_parent`],
+/// [`take_existing_machine_folder`], [`take_machine_folder`]): its close opens
+/// the two as the take opens them
+/// (`machine_tree::close_and_keep_aside_for_a_take`), so that one whose DACL
+/// keeps Administrators out is closed, and what it holds judged as found,
+/// before the take gives it to Administrators.
+#[cfg(windows)]
+fn machine_tree_for_a_take(
+    path: &std::path::Path,
+) -> std::result::Result<
+    Option<(
+        crate::machine_tree::MachineTree,
+        crate::machine_tree::Closed,
+    )>,
+    String,
+> {
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    let closed = crate::machine_tree::close_and_keep_aside_for_a_take(
+        &tree,
+        crate::machine_tree::Outgoing::Kept,
+        crate::machine_tree::Switches::from_env(),
+    )?;
+    Ok(Some((tree, closed)))
+}
+
+/// Why an elevated writer's take or seal of the machine folder's parent
+/// ([`take_machine_parent`], [`seal_machine_parent`]), its take of an existing
+/// machine folder ([`take_existing_machine_folder`]), or its look at the
+/// parent and the machine folder ([`check_machine_folder_before_the_token`]),
+/// did not finish.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Untaken {
+    /// What the machine folder holds could not be kept aside, a folder could
+    /// not be closed while the save judges what it holds, or a link, an entry
+    /// that is not a folder, one that ends elsewhere, or a folder an account
+    /// other than an administrator still owns stands at the parent or at the
+    /// machine folder (the text names it and why), or one of the first
+    /// three at `%ProgramData%` itself (the text says what was found there),
+    /// or the take of the parent or of the machine folder wrote its owner but
+    /// not its DACL and the entry as left is refused (the text says what to
+    /// do): the writer stops before it spends anything.
+    Stopped(String),
+    /// Anything else, for this reason: the writer says it and goes on.
+    Failed(String),
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for Untaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
 }
 
 fn derive_ws_url(http_url: &str) -> String {
@@ -4897,6 +6502,7 @@ mod tests {
         cfg.rc_carrier_rank = Some("prio".into());
         cfg.path_model = Some("on".into());
         cfg.inflight_budget = Some("shadow".into());
+        cfg.video_deadline = Some("shadow".into());
         // FR-130 — default ON, so the direction worth bridging is the off.
         cfg.color_description = Some(false);
         let m = env_fallbacks(&cfg);
@@ -4910,6 +6516,7 @@ mod tests {
         assert_eq!(get("RC_CARRIER_RANK"), Some("prio"));
         assert_eq!(get("PATH_MODEL"), Some("on"));
         assert_eq!(get("INFLIGHT_BUDGET"), Some("shadow"));
+        assert_eq!(get("VIDEO_DEADLINE"), Some("shadow"));
         assert_eq!(get("DRM_CAPTURE"), Some("1"));
         assert_eq!(
             get("UINPUT"),
@@ -5507,38 +7114,17 @@ machine_name = "devbox"
         std::fs::write(path, toml::to_string_pretty(&table).unwrap()).unwrap();
     }
 
-    /// What a capturing test holds: its scoped subscriber, and a SECOND
-    /// registered dispatcher, never one alone. With exactly one registered,
-    /// tracing-core rebuilds a callsite's interest from the default of
-    /// whichever thread reaches it first (`Rebuilder::JustOne`) and caches it
-    /// for every thread: a parallel test with no subscriber of its own makes
-    /// it `never`, and the capture misses that line for good, though this
-    /// thread emitted it. Measured in CI on two of the save tests. With two,
-    /// every registered dispatcher is asked, as `pairing_terminal`'s captures
-    /// hold. The scope ends first, then the second.
-    struct CaptureGuard {
-        _scoped: tracing::dispatcher::DefaultGuard,
-        _second: tracing::Dispatch,
-    }
-
-    /// Everything this thread logs while the guard lives, as text.
-    fn captured() -> (Captured, CaptureGuard) {
+    /// Everything this thread logs while the scope lives, as text, through
+    /// the one capture helper (#3403). FR-66 is a defect about SEVERITY, not
+    /// about a return value, so nothing weaker than reading the emitted events
+    /// can lock it.
+    fn captured() -> (Captured, roomler_log_capture::Scope) {
         use tracing_subscriber::layer::SubscriberExt;
-        let second = tracing::Dispatch::new(tracing_subscriber::registry());
         let cap = Captured::default();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(cap.clone())
-                .with_ansi(false),
+        let scope = roomler_log_capture::set_default(
+            tracing_subscriber::registry().with(roomler_log_capture::layer(cap.clone())),
         );
-        let scoped = tracing::subscriber::set_default(subscriber);
-        (
-            cap,
-            CaptureGuard {
-                _scoped: scoped,
-                _second: second,
-            },
-        )
+        (cap, scope)
     }
 
     /// #2078 — the identity an entry is found by is THIS build's (an org's
@@ -6663,6 +8249,106 @@ tenant_id = "tid2"
         assert_eq!(cfg.tenant_id, "tid-a");
     }
 
+    /// #4370 — the device of the cells below: an EPHEMERAL primary enrollment
+    /// (row `row-eph-a`) beside two permanent `[[orgs]]` entries, `zeta` and
+    /// `acme`.
+    fn ephemeral_primary_beside_two_orgs() -> AgentConfig {
+        let mut cfg = fixture();
+        cfg.ephemeral = true;
+        cfg.agent_id = "row-eph-a".into();
+        let mut acme = org_fixture("acme", "tid-acme");
+        acme.server_url = "https://acme.invalid".into();
+        cfg.orgs = vec![org_fixture("zeta", "tid-z"), acme];
+        cfg
+    }
+
+    /// #4370 — a promotion refused because the primary is ephemeral, told
+    /// apart from every other refusal of `promote_org_to_primary`: it names
+    /// the ephemeral row.
+    fn is_the_ephemeral_refusal(err: &anyhow::Error) -> bool {
+        let said = err.to_string();
+        said.contains("ephemeral") && said.contains("row-eph-a")
+    }
+
+    /// #4370 T1 — an ephemeral primary is never promoted away: `set-primary`
+    /// would move its row into `[[orgs]]`, where the device no longer knows it
+    /// is ephemeral, and leave the promoted org marked ephemeral. Refused, with
+    /// or without `--demoted-label`, and nothing in the config changes: its
+    /// TOML is the same, the `[[orgs]]` order and labels included.
+    #[test]
+    fn promote_refuses_while_the_primary_is_ephemeral_and_changes_nothing() {
+        for demoted_label in [None, Some("old-home")] {
+            let mut cfg = ephemeral_primary_beside_two_orgs();
+            let before = toml::to_string_pretty(&cfg).unwrap();
+
+            let err = promote_org_to_primary(&mut cfg, "acme", demoted_label)
+                .expect_err("an ephemeral primary is never promoted away");
+
+            assert!(is_the_ephemeral_refusal(&err), "{demoted_label:?}: {err:#}");
+            assert_eq!(
+                toml::to_string_pretty(&cfg).unwrap(),
+                before,
+                "{demoted_label:?}: the config is as it was"
+            );
+            let labels: Vec<&str> = cfg.orgs.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["zeta", "acme"], "{demoted_label:?}");
+            assert!(cfg.ephemeral, "{demoted_label:?}");
+            assert_eq!(cfg.agent_id, "row-eph-a", "{demoted_label:?}");
+            assert_eq!(cfg.tenant_id, "tid", "{demoted_label:?}");
+        }
+    }
+
+    /// #4370 T2 — the ephemeral refusal comes first, whatever label is asked
+    /// for: an unknown org, and a `--demoted-label` that is itself refused
+    /// (another org's, the reserved one, an unusable one), are told the
+    /// primary is ephemeral, and nothing in the config changes.
+    #[test]
+    fn promote_refuses_an_ephemeral_primary_before_it_reads_the_labels() {
+        for (label, demoted_label) in [
+            ("ghost", None),
+            ("acme", Some("zeta")),
+            ("acme", Some("Primary")),
+            ("acme", Some("!!")),
+        ] {
+            let mut cfg = ephemeral_primary_beside_two_orgs();
+            let before = toml::to_string_pretty(&cfg).unwrap();
+
+            let err = promote_org_to_primary(&mut cfg, label, demoted_label)
+                .expect_err("an ephemeral primary is never promoted away");
+
+            assert!(
+                is_the_ephemeral_refusal(&err),
+                "({label}, {demoted_label:?}): {err:#}"
+            );
+            assert_eq!(
+                toml::to_string_pretty(&cfg).unwrap(),
+                before,
+                "({label}, {demoted_label:?}): the config is as it was"
+            );
+        }
+    }
+
+    /// #4370 T4 — the same device with a PERMANENT primary is promoted as
+    /// before, and the swap leaves `ephemeral` false.
+    #[test]
+    fn promote_from_a_permanent_primary_swaps_as_before() {
+        let mut cfg = ephemeral_primary_beside_two_orgs();
+        cfg.ephemeral = false;
+
+        let done = promote_org_to_primary(&mut cfg, "acme", None).unwrap();
+
+        assert_eq!(cfg.tenant_id, "tid-acme");
+        assert_eq!(cfg.agent_id, "aid-acme");
+        assert!(
+            !cfg.ephemeral,
+            "a swap never marks the new primary ephemeral"
+        );
+        assert_eq!(done.demoted_label, "acme");
+        assert_eq!(cfg.orgs[1].label, "acme");
+        assert_eq!(cfg.orgs[1].agent_id, "row-eph-a", "the demoted primary");
+        assert_eq!(cfg.orgs[1].tenant_id, "tid");
+    }
+
     #[test]
     fn sanitize_org_label_rules() {
         assert_eq!(sanitize_org_label(" Acme Corp "), Some("acme-corp".into()));
@@ -6976,6 +8662,198 @@ tenant_id = "tid2"
         assert_eq!(back.last_run_boot, None);
     }
 
+    /// #4097 — a config with a value in each of [`RUN_STATE_KEYS`], so a save
+    /// writes every one of them (a `None` is left out of the file).
+    fn with_run_state() -> AgentConfig {
+        let mut cfg = just_updated();
+        cfg.crash_count = 2;
+        cfg.last_crash_unix = 1_000_000;
+        cfg.rollback_attempted = true;
+        cfg.last_run_unhealthy = true;
+        cfg.last_run_boot = Some("7".into());
+        cfg
+    }
+
+    /// #4097 — a config's text as `save` writes it.
+    fn saved_text(cfg: &AgentConfig) -> String {
+        toml::to_string_pretty(cfg).unwrap()
+    }
+
+    /// #4097 — the top-level keys whose values differ between two configs as
+    /// `save` writes them, sorted.
+    fn top_level_keys_moved(before: &AgentConfig, after: &AgentConfig) -> Vec<String> {
+        let table =
+            |cfg: &AgentConfig| -> toml::Table { toml::from_str(&saved_text(cfg)).unwrap() };
+        let (before, after) = (table(before), table(after));
+        let mut keys: Vec<String> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|k| before.get(*k) != after.get(*k))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    #[test]
+    fn each_run_state_key_is_a_top_level_key_of_a_saved_config() {
+        let text = saved_text(&with_run_state());
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        for key in RUN_STATE_KEYS {
+            assert!(
+                table.contains_key(key),
+                "{key} is not a top-level key of:\n{text}"
+            );
+        }
+    }
+
+    /// #3332 — the quiet read of the ladder takes from a file `save` wrote
+    /// exactly what the config holds, so a renamed field cannot leave the crash
+    /// word reading defaults; its four keys are run-state keys; and a file that
+    /// holds nothing is an error, never a clean ladder.
+    #[test]
+    fn the_crash_ladder_reads_back_what_the_config_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = with_run_state();
+        cfg.last_known_good_version = Some("0.4.239".into());
+        save(&path, &cfg).unwrap();
+        let ladder = read_crash_ladder(&path).unwrap();
+        assert_eq!(ladder, CrashLadder::of(&cfg));
+        assert_eq!(
+            ladder,
+            CrashLadder {
+                last_known_good_version: Some("0.4.239".into()),
+                crash_count: 2,
+                last_crash_unix: 1_000_000,
+                rollback_attempted: true,
+            }
+        );
+        for key in [
+            "last_known_good_version",
+            "crash_count",
+            "last_crash_unix",
+            "rollback_attempted",
+        ] {
+            assert!(RUN_STATE_KEYS.contains(&key), "{key}");
+        }
+
+        record_clean_run_at(&mut cfg, "0.4.240");
+        save(&path, &cfg).unwrap();
+        assert_eq!(read_crash_ladder(&path).unwrap(), CrashLadder::of(&cfg));
+
+        std::fs::write(&path, "").unwrap();
+        assert!(read_crash_ladder(&path).is_err(), "an empty file");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        assert!(read_crash_ladder(&path).is_err(), "a file of NUL bytes");
+        std::fs::write(&path, "crash_count = \"tok-secret\"\n").unwrap();
+        let said = format!("{:#}", read_crash_ladder(&path).unwrap_err());
+        assert!(!said.contains("tok-secret"), "{said}");
+        assert!(
+            read_crash_ladder(&dir.path().join("missing.toml")).is_err(),
+            "no file"
+        );
+    }
+
+    /// #4097 — each step of the run bookkeeping moves something, and nothing
+    /// outside [`RUN_STATE_KEYS`]; [`run_state_moved`] names what it moved.
+    #[test]
+    fn the_run_bookkeeping_moves_only_run_state_keys() {
+        type Step = fn(&mut AgentConfig);
+        let steps: [(&str, AgentConfig, Step); 5] = [
+            ("mark_run_starting", fixture(), mark_run_starting),
+            ("record_clean_run_at", with_run_state(), |c| {
+                record_clean_run_at(c, "0.4.197")
+            }),
+            ("mark_clean_shutdown", with_run_state(), mark_clean_shutdown),
+            ("record_crash_at", fixture(), |c| {
+                record_crash_at(c, 1_000_000)
+            }),
+            (
+                "mark_rollback_attempted",
+                fixture(),
+                mark_rollback_attempted,
+            ),
+        ];
+        for (name, before, step) in steps {
+            let mut after = before.clone();
+            step(&mut after);
+            let moved = top_level_keys_moved(&before, &after);
+            assert!(!moved.is_empty(), "{name} moved nothing");
+            for key in &moved {
+                assert!(
+                    RUN_STATE_KEYS.contains(&key.as_str()),
+                    "{name} moved {key}, which is not in RUN_STATE_KEYS"
+                );
+            }
+            let mut said: Vec<String> = run_state_moved(&saved_text(&before), &saved_text(&after))
+                .unwrap_or_else(|| panic!("{name}: run_state_moved said no"))
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            said.sort();
+            assert_eq!(said, moved, "{name}");
+        }
+    }
+
+    /// #4097 — yes for a change of run state alone, however the file is
+    /// written; no for any other key, for a key this build does not know, for
+    /// a run-state name below the top level, and for a text that does not
+    /// parse.
+    #[test]
+    fn run_state_moved_is_some_only_when_nothing_else_moved() {
+        let before = saved_text(&with_run_state());
+        let mut stopped = with_run_state();
+        mark_clean_shutdown(&mut stopped);
+        assert_eq!(
+            run_state_moved(&before, &saved_text(&stopped)),
+            Some(vec!["last_run_unhealthy"])
+        );
+        assert_eq!(
+            run_state_moved(&before, &format!("# kept by hand\n{before}")),
+            Some(vec![]),
+            "the same values, written another way"
+        );
+        let mut renamed = with_run_state();
+        renamed.machine_name = "Renamed".into();
+        assert_eq!(
+            run_state_moved(&before, &saved_text(&renamed)),
+            None,
+            "another key"
+        );
+        let mut moved_org = with_run_state();
+        moved_org.orgs.push(org_fixture("second", "t2"));
+        assert_eq!(
+            run_state_moved(&before, &saved_text(&moved_org)),
+            None,
+            "an [[orgs]] entry"
+        );
+        let unknown = format!("future_key = 1\n{before}");
+        assert_eq!(
+            run_state_moved(&before, &unknown),
+            None,
+            "a key this build does not know"
+        );
+        assert_eq!(run_state_moved(&unknown, &before), None, "that key gone");
+        let nested = format!("{before}\n[extra]\ncrash_count = 1\n");
+        assert_eq!(
+            run_state_moved(&before, &nested),
+            None,
+            "below the top level"
+        );
+        assert_eq!(
+            run_state_moved(&before, "crash_count = ["),
+            None,
+            "after does not parse"
+        );
+        assert_eq!(
+            run_state_moved("crash_count = [", &before),
+            None,
+            "before does not parse"
+        );
+    }
+
     // ---- Migration tests (rc.18 P4) ---------------------------------
 
     #[test]
@@ -7070,34 +8948,8 @@ tenant_id = "tid2"
         assert!(cfg.last_known_good_version.is_none());
     }
 
-    /// Collects formatted tracing output so a test can assert on what was
-    /// logged. FR-66 is a defect about SEVERITY, not about a return value, so
-    /// nothing weaker than reading the emitted events can lock it.
-    #[derive(Clone, Default)]
-    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl Captured {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-        type Writer = Captured;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
+    // What `captured` collects: the capture helper's buffer (#3403).
+    use roomler_log_capture::Captured;
 
     /// FR-66. Probing an absent optional config must be SILENT, while loading
     /// the config a process runs on must still shout — both halves in one test,
@@ -7119,30 +8971,33 @@ tenant_id = "tid2"
             "precondition: the probe target is absent"
         );
 
-        // 1) The probe: absent means absent. No ERROR, no re-enroll advice.
+        // 1) The probe: absent means absent. No ERROR, no advice to enroll,
+        // in either of `load`'s words (`enrolled (again)`, `re-enrolled`).
         assert!(
             read_if_present(&missing).is_none(),
             "an absent optional config must read as None"
         );
         let probe_log = cap.text();
         assert!(
-            !probe_log.contains("re-enrolled"),
-            "probing an optional config must not advise re-enrollment; got: {probe_log}"
+            !probe_log.contains("enrolled"),
+            "probing an optional config must not advise enrolling or re-enrolling; got: {probe_log}"
         );
         assert!(
             !probe_log.contains("ERROR"),
             "probing an optional config must not log at ERROR; got: {probe_log}"
         );
 
-        // 2) The alarm still works. Same path, the loud reader.
+        // 2) The alarm still works. Same path, the loud reader. The file is not
+        // there, so the advice is worded for a host that may never have been
+        // enrolled (#4102); a file that does not load keeps `re-enrolled`.
         assert!(
             load(&missing).is_err(),
             "load of an absent config must still fail"
         );
         let load_log = cap.text();
         assert!(
-            load_log.contains("re-enrolled"),
-            "load must still say the host needs re-enrolling; got: {load_log}"
+            load_log.contains("the host must be enrolled (again)"),
+            "load must still say the host needs enrolling (again); got: {load_log}"
         );
         assert!(
             load_log.contains("ERROR"),
@@ -7266,6 +9121,322 @@ tenant_id = "tid2"
         assert_eq!(std::fs::read(&dest).unwrap(), vec![0u8; 16]);
     }
 
+    /// What `roomlerd re-enroll` and `roomlerd org` load at the machine-global
+    /// location ([`load_existing_as_found`], [`load_as_found`],
+    /// [`load_as_found_without_writing`]): only the config file they judged as
+    /// the machine's, read through the same open file, and with no config
+    /// there, only the copy a start would take. On trees made by
+    /// `machine_tree::test_support`, never the computer's own. They set owners,
+    /// so they run on CI's elevated runner.
+    #[cfg(windows)]
+    mod machine_load {
+        use super::*;
+        use crate::machine_tree::test_support::*;
+        use crate::machine_tree::{MachineTree, Switches};
+
+        /// Set in a case's child process ([`in_child`]).
+        const CHILD: &str = "ROOMLER_NODE_TEST_MACHINE_LOAD_CHILD";
+        /// What a case in a child process says once it has run.
+        const CHECKED: &str = "machine-load case: checked";
+        /// The server the copy beside a sealed tree's config names.
+        const COPY: &str = "https://c.invalid";
+
+        type Loader = fn(&PathBuf) -> Result<AgentConfig>;
+
+        /// The three loaders, with their names.
+        const LOADERS: [(&str, Loader); 3] = [
+            ("load_existing_as_found", existing),
+            ("load_as_found", load_as_found),
+            (
+                "load_as_found_without_writing",
+                load_as_found_without_writing,
+            ),
+        ];
+
+        /// [`load_existing_as_found`], with "no config" as an error: nothing
+        /// was loaded.
+        fn existing(path: &PathBuf) -> Result<AgentConfig> {
+            load_existing_as_found(path)?
+                .ok_or_else(|| anyhow::anyhow!("no existing config at {}", path.display()))
+        }
+
+        /// `tree` stands in for the computer's own machine tree on this
+        /// test's thread.
+        fn stand_in(tree: &MachineTree) {
+            super::super::STAND_IN.with(|it| *it.borrow_mut() = Some(tree.clone()));
+        }
+
+        /// A config that names `server` as its server.
+        fn naming(server: &str) -> String {
+            minimal_toml().replace("https://roomler.ai", server)
+        }
+
+        /// A tree under `root` whose config names `server`, with a copy beside
+        /// it that names [`COPY`], as an elevated save leaves them: repaired as
+        /// one is writing.
+        fn sealed_tree(root: &std::path::Path, server: &str) -> MachineTree {
+            let tree = waiting_tree(root);
+            std::fs::write(tree.config(), naming(server)).unwrap();
+            std::fs::write(tree.prev(), naming(COPY)).unwrap();
+            crate::machine_tree::repair(&tree, true);
+            tree
+        }
+
+        /// The server a loader's config names, or its error.
+        fn server_of(load: Loader, tree: &MachineTree) -> Result<String> {
+            load(&tree.config()).map(|cfg| cfg.server_url)
+        }
+
+        /// What the swap hook (`between_check_and_use`) does when it runs: a
+        /// config naming `https://b.invalid` is written at the config's path.
+        fn written_at_the_path(tree: &MachineTree) {
+            let (config, text) = (tree.config(), naming("https://b.invalid"));
+            between_check_and_use(move || std::fs::write(&config, text).unwrap());
+        }
+
+        /// The case `name`, in a child process of this test binary with one
+        /// test thread: a case that sets the swap hook, which is process-wide.
+        /// `true` in the child, which runs the case. The parent asks for an
+        /// elevated token first, then waits for the child and checks it said
+        /// it ran.
+        fn in_child(name: &str) -> bool {
+            if std::env::var_os(CHILD).is_some() {
+                return true;
+            }
+            if !elevated_or_skip(name) {
+                return false;
+            }
+            let module = module_path!();
+            let test = format!(
+                "{}::{name}",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+            false
+        }
+
+        /// L1 — each loader opens the machine config once, and loads what it
+        /// reads through that open file.
+        #[test]
+        fn the_machine_config_is_loaded_through_one_open() {
+            if !elevated_or_skip("the machine config loaded through one open") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                stand_in(&tree);
+                let (server, opens) = opens_of(&tree.config(), || server_of(load, &tree));
+                match server {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("{name}: {other:?}")),
+                }
+                if opens != 1 {
+                    wrong.push(format!("{name}: {opens} opens"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// L2 — with no config at the path when a loader opens it,
+        /// `load_existing_as_found` loads nothing, and the other two load only
+        /// the copy a start would take (`load_machine_copy`), which
+        /// `load_as_found` puts in the config's place only where no file is.
+        /// Never a file the swap hook writes at the path. (a) No copy; (b) a
+        /// copy, and the hook; (c) a copy, and no hook.
+        #[test]
+        fn with_no_config_at_the_open_only_the_judged_copy_is_loaded() {
+            if !in_child("with_no_config_at_the_open_only_the_judged_copy_is_loaded") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                stand_in(&tree);
+                written_at_the_path(&tree);
+                if let Ok(server) = server_of(load, &tree) {
+                    wrong.push(format!("(a) {name}: {server}"));
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                std::fs::remove_file(tree.config()).unwrap();
+                stand_in(&tree);
+                written_at_the_path(&tree);
+                let got = server_of(load, &tree);
+                let want = (name == "load_as_found_without_writing").then_some(COPY);
+                if got.as_deref().ok() != want {
+                    wrong.push(format!("(b) {name}: {got:?}"));
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                std::fs::remove_file(tree.config()).unwrap();
+                stand_in(&tree);
+                let got = server_of(load, &tree);
+                let want = (name != "load_existing_as_found").then_some(COPY);
+                if got.as_deref().ok() != want {
+                    wrong.push(format!("(c) {name}: {got:?}"));
+                }
+                let file = std::fs::read_to_string(tree.config()).ok();
+                if file.as_deref().is_some_and(|text| text.contains(COPY))
+                    != (name == "load_as_found")
+                {
+                    wrong.push(format!("(c) {name}: the config's path holds {file:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            println!("{CHECKED}");
+        }
+
+        /// L3 — each loader loads the machine config it judged, read through
+        /// the same open file: when the swap hook renames that file and writes
+        /// a config naming `https://b.invalid` at its name, what is loaded is
+        /// the file that was judged.
+        #[test]
+        fn the_config_loaded_is_the_file_that_was_judged() {
+            if !in_child("the_config_loaded_is_the_file_that_was_judged") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                stand_in(&tree);
+                let (config, text) = (tree.config(), naming("https://b.invalid"));
+                between_check_and_use(move || {
+                    std::fs::rename(&config, config.with_extension("toml.old")).unwrap();
+                    std::fs::write(&config, text).unwrap();
+                });
+                match server_of(load, &tree) {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("{name}: {other:?}")),
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            println!("{CHECKED}");
+        }
+
+        /// L4 — a control: a machine config that was not the machine's as
+        /// found is refused, saying that nothing was sent; once an elevated
+        /// save's repair has sealed the tree, it loads.
+        #[test]
+        fn a_config_that_was_not_the_machines_loads_only_once_sealed() {
+            if !elevated_or_skip("a config that was not the machine's, refused") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                std::fs::write(tree.config(), naming("https://a.invalid")).unwrap();
+                stand_in(&tree);
+                match server_of(load, &tree) {
+                    Err(why) if format!("{why:#}").contains("nothing was sent") => {}
+                    other => wrong.push(format!("{name}, as found: {other:?}")),
+                }
+                crate::machine_tree::repair(&tree, true);
+                match server_of(load, &tree) {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("{name}, sealed: {other:?}")),
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// L5 — the check's switch. Off, a config that was not the machine's as
+        /// found is loaded, with a WARN. On or off, a link at the config's
+        /// name, a config this process may not open to read, and one that does
+        /// not open for another reason are refused, though the copy beside
+        /// each would load. With `writes` on and off.
+        #[test]
+        fn what_the_check_switch_changes_and_what_it_never_does() {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            if !elevated_or_skip("the check switch on the machine config's loads") {
+                return;
+            }
+            // As an elevated writer's token holds them: the privileges that
+            // override a DACL held but disabled (#3073).
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let off = Switches {
+                check: false,
+                ..Switches::ON
+            };
+            let load = |tree: &MachineTree, switches: Switches, writes: bool| -> Result<String> {
+                machine_load_as_found(&tree.config(), tree, switches, writes)?
+                    .map(|cfg| cfg.server_url)
+                    .ok_or_else(|| anyhow::anyhow!("no config at the open"))
+            };
+            let mut wrong = Vec::new();
+            for writes in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                std::fs::write(tree.config(), naming("https://a.invalid")).unwrap();
+                stand_in(&tree);
+                match load(&tree, off, writes) {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("not sealed, {off:?}, writes {writes}: {other:?}")),
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                let elsewhere = root.path().join("elsewhere.toml");
+                std::fs::write(&elsewhere, naming("https://b.invalid")).unwrap();
+                std::fs::remove_file(tree.config()).unwrap();
+                std::os::windows::fs::symlink_file(&elsewhere, tree.config()).unwrap();
+                stand_in(&tree);
+                for switches in [Switches::ON, off] {
+                    if let Ok(server) = load(&tree, switches, writes) {
+                        wrong.push(format!("a link, {switches:?}, writes {writes}: {server}"));
+                    }
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                set_dacl(&tree.config(), "D:P(A;;FA;;;SY)");
+                stand_in(&tree);
+                for switches in [Switches::ON, off] {
+                    if let Ok(server) = load(&tree, switches, writes) {
+                        wrong.push(format!(
+                            "not readable, {switches:?}, writes {writes}: {server}"
+                        ));
+                    }
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                let held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(tree.config())
+                    .unwrap();
+                stand_in(&tree);
+                for switches in [Switches::ON, off] {
+                    if let Ok(server) = load(&tree, switches, writes) {
+                        wrong.push(format!(
+                            "not opened, {switches:?}, writes {writes}: {server}"
+                        ));
+                    }
+                }
+                drop(held);
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+    }
+
     /// #3609 — what an elevated writer (Setup's machine write, `roomlerd enroll
     /// --machine-global`, `roomlerd adopt-enrollment`) folds a new enrollment
     /// into at the machine-global location: only a config that is private to
@@ -7316,9 +9487,11 @@ tenant_id = "tid2"
 
         /// #3666 — a writer that folds nothing keeps nothing the folder held:
         /// not the outgoing config as `.prev`, not an old `.prev`, not the
-        /// keys this build does not know.
+        /// keys this build does not know. Neither the config nor its copy
+        /// was the machine's as found, so each is kept aside, holding what it
+        /// held, under a name no reader loads.
         #[test]
-        fn a_fresh_machine_save_keeps_nothing_the_folder_held() {
+        fn a_fresh_machine_save_carries_nothing_the_folder_held_into_the_new_config() {
             if !elevated_or_skip("a fresh machine save") {
                 return;
             }
@@ -7333,25 +9506,13 @@ tenant_id = "tid2"
             let written = std::fs::read_to_string(tree.config()).unwrap();
             assert!(!written.contains("planted"), "{written}");
             assert_eq!(crate::machine_tree::check(&tree), Ok(()));
-        }
-
-        /// #3666 — `roomlerd re-enroll` and `roomlerd org` ask before they
-        /// load: a config that was not the machine's as found is refused with
-        /// nothing read from it; once an elevated save has sealed the tree,
-        /// it is the machine's.
-        #[test]
-        fn re_enroll_and_org_refuse_a_config_that_was_not_the_machines() {
-            if !elevated_or_skip("re-enroll's check") {
-                return;
+            for name in [CONFIG_ASIDE, SET_ASIDE] {
+                assert_eq!(
+                    std::fs::read_to_string(tree.folder().join(name)).ok(),
+                    Some(planted()),
+                    "{name} holds what the folder held"
+                );
             }
-            let root = tempfile::tempdir().unwrap();
-            let tree = waiting_tree(root.path());
-            std::fs::write(tree.config(), minimal_toml()).unwrap();
-            stand_in(&tree);
-            let why = machine_config_as_found(&tree.config()).expect_err("an open folder");
-            assert!(format!("{why:#}").contains("nothing was sent"), "{why:#}");
-            crate::machine_tree::repair(&tree, true);
-            machine_config_as_found(&tree.config()).expect("the machine's");
         }
 
         fn other_account() -> String {
@@ -7508,6 +9669,3027 @@ tenant_id = "tid2"
                 other => panic!("{other:?}"),
             }
         }
+
+        /// #4453 — what an elevated save finds at the machine path, beside the
+        /// copy (`.prev`): the cases a start and the save take or refuse alike
+        /// ([`an_elevated_save_takes_the_copy_only_where_a_start_takes_it`]).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Beside {
+            /// A config that loads, beside a copy that inherits, from the
+            /// parent through the folder, an entry giving Users write.
+            ConfigThatLoads,
+            /// No config, beside a copy a start restores (#4176).
+            NoConfigACopyAStartRestores,
+            /// No config, beside a copy that inherits, with the folder, an
+            /// entry giving Users write: a start does not restore it.
+            NoConfigACopyAStartRefuses,
+            /// From here on, a config that does not load, beside: a copy as an
+            /// elevated save leaves it.
+            SealedCopy,
+            /// A copy that inherits, from an inherit-only entry of the folder's
+            /// own, an entry giving an administrator's own account (this
+            /// elevated process's) write.
+            CopyInheritsAnAdministratorsWrite,
+            /// A copy that inherits, from the parent through the folder, an
+            /// entry giving Users write that applies to neither of them: the
+            /// parent, the folder, the config and the keys were closed as found.
+            CopyInheritsWrite,
+            /// A copy that inherits an entry giving Users write from an
+            /// inherit-only entry of the folder's own.
+            CopyInheritsWriteFromTheFolder,
+            /// A copy another account owns.
+            CopyAnotherAccountOwns,
+        }
+
+        /// What a start runs on.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Runs {
+            TheConfig,
+            TheCopy,
+            /// No machine config: the host waits, or the worker's load fails.
+            Nothing,
+        }
+
+        /// What an elevated save's merge base folds the enrollment into.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Folds {
+            /// No config there: a fresh config, whatever the copy holds.
+            Absent,
+            TheConfig,
+            /// A config that does not load, recovered from its copy.
+            TheCopy,
+            /// A config that does not load, and no copy taken: a fresh config.
+            NothingRecovered,
+            /// A config that is set aside.
+            NotPrivate,
+        }
+
+        impl Beside {
+            const ALL: [Beside; 8] = [
+                Beside::ConfigThatLoads,
+                Beside::NoConfigACopyAStartRestores,
+                Beside::NoConfigACopyAStartRefuses,
+                Beside::SealedCopy,
+                Beside::CopyInheritsAnAdministratorsWrite,
+                Beside::CopyInheritsWrite,
+                Beside::CopyInheritsWriteFromTheFolder,
+                Beside::CopyAnotherAccountOwns,
+            ];
+
+            /// What a start runs on, and what the save folds into. Beside a
+            /// config that does not load, they take or refuse the same copy.
+            fn want(self) -> (Runs, Folds) {
+                match self {
+                    Beside::ConfigThatLoads => (Runs::TheConfig, Folds::TheConfig),
+                    Beside::NoConfigACopyAStartRestores => (Runs::TheCopy, Folds::Absent),
+                    Beside::NoConfigACopyAStartRefuses => (Runs::Nothing, Folds::Absent),
+                    Beside::SealedCopy | Beside::CopyInheritsAnAdministratorsWrite => {
+                        (Runs::TheCopy, Folds::TheCopy)
+                    }
+                    Beside::CopyInheritsWrite
+                    | Beside::CopyInheritsWriteFromTheFolder
+                    | Beside::CopyAnotherAccountOwns => (Runs::Nothing, Folds::NothingRecovered),
+                }
+            }
+
+            /// Whether the save says, in one line, that the copy is not taken
+            /// because it was not the machine's as found.
+            fn said(self) -> bool {
+                matches!(
+                    self,
+                    Beside::CopyInheritsWrite | Beside::CopyInheritsWriteFromTheFolder
+                )
+            }
+        }
+
+        const THE_CONFIG: &str = "the config";
+        const THE_COPY: &str = "the copy";
+        /// The save's line for a copy it does not take by the as-found rule.
+        const NOT_TAKEN: &str = "the copy beside it is not taken";
+
+        /// An enrolled config named `name` (its `machine_name`), as text.
+        fn enrolled(name: &str) -> String {
+            let mut cfg = test_fixture();
+            cfg.machine_name = name.into();
+            toml::to_string(&cfg).unwrap()
+        }
+
+        /// A machine tree under `root` shaped as `case` says, from
+        /// `machine_tree::test_support`'s trees. The texts are written into
+        /// the files those made, so each keeps its owner and DACL.
+        fn tree_beside(root: &std::path::Path, case: Beside) -> MachineTree {
+            let tree = match case {
+                Beside::NoConfigACopyAStartRestores => {
+                    missing_config(root, MissingConfig::Restorable)
+                }
+                Beside::NoConfigACopyAStartRefuses => {
+                    missing_config(root, MissingConfig::WriteOnTheParentWithoutReplace)
+                }
+                Beside::ConfigThatLoads | Beside::CopyInheritsWrite => {
+                    config_present(root, ConfigPresent::CopyInheritsWrite)
+                }
+                _ => config_present(root, ConfigPresent::Sealed),
+            };
+            std::fs::write(tree.prev(), enrolled(THE_COPY)).unwrap();
+            match case {
+                Beside::NoConfigACopyAStartRestores | Beside::NoConfigACopyAStartRefuses => {}
+                Beside::ConfigThatLoads => {
+                    std::fs::write(tree.config(), enrolled(THE_CONFIG)).unwrap()
+                }
+                _ => std::fs::write(tree.config(), "agent_token = \"broken\n").unwrap(),
+            }
+            match case {
+                Beside::CopyInheritsAnAdministratorsWrite => inherits_from_the_folder(&tree, &me()),
+                Beside::CopyInheritsWriteFromTheFolder => inherits_from_the_folder(&tree, USERS),
+                Beside::CopyAnotherAccountOwns => assert!(icacls(
+                    &tree.prev(),
+                    &["/setowner", &format!("*{}", other_account())]
+                )),
+                _ => {}
+            }
+            tree
+        }
+
+        /// The folder given an inherit-only entry of its own that gives `sid`
+        /// write on the files it holds, and the copy set to inherit all it
+        /// holds.
+        fn inherits_from_the_folder(tree: &MachineTree, sid: &str) {
+            assert!(icacls(
+                tree.folder(),
+                &["/grant", &format!("*{sid}:(OI)(IO)(W)")]
+            ));
+            assert!(icacls(&tree.prev(), &["/reset"]), "the copy inherits");
+        }
+
+        /// What a start runs on in `tree`: the service host's question at its
+        /// tick, then the SYSTEM worker's ladder's at its start (each the
+        /// repair, then the check); with no config, the copy a start restores
+        /// (#4176); then the worker's load.
+        fn a_start(tree: &MachineTree) -> Runs {
+            use crate::machine_tree::{Refusal, private_machine_config};
+            stand_in(tree);
+            let _host_tick = private_machine_config(tree, Switches::ON);
+            let starts = match private_machine_config(tree, Switches::ON) {
+                Ok(()) => true,
+                Err(Refusal::Absent) => previous_copy(&tree.config()) == PreviousCopy::Enrolled,
+                Err(Refusal::NotPrivate(_)) => false,
+            };
+            match starts.then(|| load(&tree.config())) {
+                Some(Ok(cfg)) if cfg.machine_name == THE_CONFIG => Runs::TheConfig,
+                Some(Ok(cfg)) if cfg.machine_name == THE_COPY => Runs::TheCopy,
+                Some(Ok(cfg)) => panic!("a start ran {}", cfg.machine_name),
+                Some(Err(_)) | None => Runs::Nothing,
+            }
+        }
+
+        /// What an elevated save in `tree` folds into: its merge base.
+        fn a_save(tree: &MachineTree) -> Folds {
+            match base(tree) {
+                MergeBase::Absent => Folds::Absent,
+                MergeBase::Loaded(cfg) if cfg.machine_name == THE_CONFIG => Folds::TheConfig,
+                MergeBase::Unreadable {
+                    recovered: Some(cfg),
+                    ..
+                } if cfg.machine_name == THE_COPY => Folds::TheCopy,
+                MergeBase::Unreadable {
+                    recovered: None, ..
+                } => Folds::NothingRecovered,
+                MergeBase::NotPrivate { .. } => Folds::NotPrivate,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// #4453 — an elevated save whose machine config does not load takes
+        /// the copy beside it only where a start takes it, and says in one
+        /// line when the copy was not the machine's as found. Each case is
+        /// built twice, alike: one tree for a start, one for the save. Beside
+        /// a config that loads, and with no config (a start restores the copy,
+        /// a save writes a fresh config, #4176), the save is as before.
+        #[test]
+        fn an_elevated_save_takes_the_copy_only_where_a_start_takes_it() {
+            if !elevated_or_skip("an elevated save beside a copy") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for case in Beside::ALL {
+                let root = tempfile::tempdir().unwrap();
+                let runs = a_start(&tree_beside(root.path(), case));
+                let root = tempfile::tempdir().unwrap();
+                let tree = tree_beside(root.path(), case);
+                let (said, guard) = captured();
+                let folds = a_save(&tree);
+                drop(guard);
+                if (runs, folds) != case.want() {
+                    wrong.push(format!(
+                        "{case:?}: a start runs {runs:?} and the save folds into {folds:?}, \
+                         want {:?}",
+                        case.want()
+                    ));
+                }
+                let lines = said.text().matches(NOT_TAKEN).count();
+                if lines != usize::from(case.said()) {
+                    wrong.push(format!("{case:?}: {lines} lines say the copy is not taken"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// #4453 — the name beside it that a `.prev` a start would not take is
+        /// set aside under. No reader loads it.
+        const SET_ASIDE: &str = "config.toml.prev.set-aside";
+
+        /// Where the copy a start refuses is in `tree` once a save has run: set
+        /// aside with what it held, and no longer at its name.
+        fn set_aside_in(tree: &MachineTree, case: Beside, wrong: &mut Vec<String>) {
+            let aside = tree.folder().join(SET_ASIDE);
+            if tree.prev().exists() {
+                wrong.push(format!(
+                    "{case:?}: the copy a start refuses is still at its name"
+                ));
+            } else if std::fs::read_to_string(&aside).ok() != Some(enrolled(THE_COPY)) {
+                wrong.push(format!(
+                    "{case:?}: the copy a start refuses is not at {SET_ASIDE}"
+                ));
+            }
+        }
+
+        /// #4453 — an elevated save's read of its merge base sets aside a
+        /// `.prev` that a start would not take, beside a config that loads and
+        /// beside one that does not.
+        #[test]
+        fn an_elevated_saves_read_sets_aside_a_copy_a_start_refuses() {
+            if !elevated_or_skip("an elevated save's read beside a copy a start refuses") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for case in [
+                Beside::ConfigThatLoads,
+                Beside::CopyInheritsWrite,
+                Beside::CopyInheritsWriteFromTheFolder,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = tree_beside(root.path(), case);
+                let _ = base(&tree);
+                set_aside_in(&tree, case, &mut wrong);
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// #4453 — an elevated save that stops with its config not written has
+        /// set aside a `.prev` that a start would not take: beside a config
+        /// that loads, beside one that does not load, and, writing a fresh
+        /// config, with no config. The save's own temp file cannot be made: a
+        /// folder that holds a file has its name.
+        #[test]
+        fn an_elevated_save_that_stops_sets_aside_a_copy_a_start_refuses() {
+            if !elevated_or_skip("an elevated save that stops, beside a copy a start refuses") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for case in [
+                Beside::ConfigThatLoads,
+                Beside::CopyInheritsWrite,
+                Beside::NoConfigACopyAStartRefuses,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = tree_beside(root.path(), case);
+                stand_in(&tree);
+                let temp = tree
+                    .config()
+                    .with_extension(format!("toml.tmp.{}", std::process::id()));
+                std::fs::create_dir(&temp).unwrap();
+                std::fs::write(temp.join("held"), "").unwrap();
+                let mut cfg = test_fixture();
+                cfg.machine_name = "the save".into();
+                let saved = match case {
+                    Beside::NoConfigACopyAStartRefuses => save_fresh(&tree.config(), &cfg),
+                    _ => save(&tree.config(), &cfg),
+                };
+                if saved.is_ok() {
+                    wrong.push(format!("{case:?}: the save did not stop"));
+                }
+                set_aside_in(&tree, case, &mut wrong);
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// At the machine-global location, an elevated save folds an
+        /// enrollment only into the config file it judged, read through the
+        /// same open file: the config is opened once, with each switch on or
+        /// off. The repair's own open, which may change the file's owner and
+        /// DACL, is not one of them.
+        #[test]
+        fn an_elevated_save_reads_the_config_it_judged_through_one_open() {
+            if !elevated_or_skip("an elevated save's one open of its config") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for switches in [
+                Switches::ON,
+                Switches {
+                    repair: false,
+                    ..Switches::ON
+                },
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+                Switches {
+                    repair: false,
+                    check: false,
+                    held: false,
+                },
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = config_present(root.path(), ConfigPresent::Sealed);
+                let (got, opens) = opens_of(&tree.config(), || {
+                    machine_merge_base(&tree.config(), &tree, switches)
+                });
+                match got {
+                    MergeBase::Loaded(cfg) if cfg.machine_name == "host" => {}
+                    other => wrong.push(format!("{switches:?}: {other:?}")),
+                }
+                if opens != 1 {
+                    wrong.push(format!("{switches:?}: {opens} opens"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// A machine config this process may not read is denied: nothing is
+        /// decided about it, and its owner and DACL stay as they are.
+        #[test]
+        fn a_machine_config_this_process_may_not_read_is_denied() {
+            if !elevated_or_skip("a machine config this process may not read") {
+                return;
+            }
+            // As an elevated writer's token holds them: the privileges that
+            // override a DACL held but disabled (#3073).
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            set_dacl(&tree.config(), "D:P(A;;FA;;;SY)");
+            let as_set = sddl(&tree.config());
+            match base(&tree) {
+                MergeBase::Denied { .. } => {}
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(sddl(&tree.config()), as_set);
+        }
+
+        /// A machine config that does not open is still judged: here a handle
+        /// with no read sharing holds it for the whole call. With the check on
+        /// it is refused (`NotPrivate`); with the check off it is a config that
+        /// does not load (`Unreadable`).
+        #[test]
+        fn a_machine_config_that_does_not_open_is_still_judged() {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            if !elevated_or_skip("a machine config that does not open") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for switches in [
+                Switches::ON,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = config_present(root.path(), ConfigPresent::Sealed);
+                let held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(tree.config())
+                    .unwrap();
+                let got = machine_merge_base(&tree.config(), &tree, switches);
+                drop(held);
+                let as_wanted = if switches.check {
+                    matches!(got, MergeBase::NotPrivate { .. })
+                } else {
+                    matches!(got, MergeBase::Unreadable { .. })
+                };
+                if !as_wanted {
+                    wrong.push(format!("{switches:?}: {got:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// At the machine-global location only a file of the machine folder
+        /// itself is folded into: a config in a folder below it is set aside.
+        #[test]
+        fn a_path_below_the_machine_folder_is_never_folded() {
+            if !elevated_or_skip("a config below the machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            let below = tree.folder().join("below");
+            std::fs::create_dir(&below).unwrap();
+            let path = below.join("config.toml");
+            std::fs::write(&path, minimal_toml()).unwrap();
+            match machine_merge_base(&path, &tree, Switches::ON) {
+                MergeBase::NotPrivate { reason } => {
+                    assert_eq!(reason, "it is not a file of the machine folder itself")
+                }
+                other => panic!("folded: {other:?}"),
+            }
+        }
+
+        /// The key file the trees of `machine_tree::test_support` hold in the
+        /// keys folder, and what it holds.
+        const KEY: &str = "66f0c0ffee00000000000a01.json";
+        const KEY_TEXT: &str = r#"{"version":1}"#;
+        /// The name in the machine folder a config that was not the machine's
+        /// as found is kept aside under. No reader loads it.
+        const CONFIG_ASIDE: &str = "config.toml.set-aside";
+        /// What a line says of a key file or a config that was not the
+        /// machine's as found, with the check switched off.
+        const LEFT_WITH_THE_CHECK_OFF: &str =
+            "ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is";
+
+        /// The name in the machine folder the key file `name` is kept aside
+        /// under. No reader loads it.
+        fn key_aside(tree: &MachineTree, name: &str) -> std::path::PathBuf {
+            tree.folder().join(format!("peer-auth.{name}.set-aside"))
+        }
+
+        /// The names in `tree`'s machine folder that something is kept aside
+        /// under.
+        fn kept_aside(tree: &MachineTree) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".set-aside"))
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Lines of `text` that hold `words` and name `path` in their `path`
+        /// field.
+        fn lines_naming(text: &str, words: &str, path: &std::path::Path) -> usize {
+            let field = format!("path={} ", path.display());
+            text.lines()
+                .filter(|line| line.contains(words) && line.contains(&field))
+                .count()
+        }
+
+        /// An elevated save that keeps nothing of the config it found keeps
+        /// aside a key file that was not the machine's as found: the folder it
+        /// is in let Users add to it. The key file is moved to
+        /// `peer-auth.<name>.set-aside` in the machine folder, holding what it
+        /// held, and the tree the save leaves passes the check.
+        #[test]
+        fn a_fresh_machine_save_keeps_aside_a_key_file_it_did_not_judge() {
+            if !elevated_or_skip("a fresh machine save beside a key file") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = unsealed_tree(root.path());
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            assert!(
+                tree.keys().join(KEY).symlink_metadata().is_err(),
+                "the key file is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(key_aside(&tree, KEY))
+                    .ok()
+                    .as_deref(),
+                Some(KEY_TEXT)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// An elevated writer's merge base keeps aside a key file that was not
+        /// the machine's as found, beside a config it folds into: the key
+        /// file's entries let Users write to it.
+        #[test]
+        fn a_fold_keeps_aside_a_key_file_that_was_not_the_machines_as_found() {
+            if !elevated_or_skip("a fold beside a key file Users may write") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::KeyFileInheritsWrite);
+            match base(&tree) {
+                MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                tree.keys().join(KEY).symlink_metadata().is_err(),
+                "the key file is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(key_aside(&tree, KEY))
+                    .ok()
+                    .as_deref(),
+                Some(KEY_TEXT)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// A save keeps aside a copy (`.prev`) that was not the machine's as
+        /// found, though its own owner and entries are as an elevated save
+        /// leaves them: the folder it is in let Users add to it.
+        #[test]
+        fn a_save_keeps_aside_a_copy_it_did_not_judge() {
+            if !elevated_or_skip("a save beside a copy in an open folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            let copy = std::fs::read(tree.prev()).unwrap();
+            stand_in(&tree);
+            save(&tree.config(), &test_fixture()).unwrap();
+            assert!(
+                tree.prev().symlink_metadata().is_err(),
+                "the copy is not at its name"
+            );
+            assert_eq!(
+                std::fs::read(tree.folder().join(SET_ASIDE)).ok(),
+                Some(copy)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// A save that cannot keep aside a copy that was not the machine's as
+        /// found (every name it is kept aside under is in use) stops, names
+        /// the copy, and leaves the parent, the folder and the copy as it
+        /// found them: their owners and entries, and what the copy holds. No
+        /// config is written.
+        #[test]
+        fn a_save_that_cannot_keep_aside_what_it_did_not_judge_stops_and_leaves_the_tree_as_it_was()
+        {
+            if !elevated_or_skip("a save that cannot keep a copy aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            for n in 0..10 {
+                let name = match n {
+                    0 => SET_ASIDE.to_string(),
+                    n => format!("{SET_ASIDE}-{n}"),
+                };
+                std::fs::write(tree.folder().join(name), "in use").unwrap();
+            }
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let found = [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())];
+            stand_in(&tree);
+            let why = save_fresh(&tree.config(), &test_fixture()).expect_err("the save stops");
+            assert!(
+                format!("{why:#}").contains(&tree.prev().display().to_string()),
+                "it names the copy: {why:#}"
+            );
+            assert_eq!(
+                [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())],
+                found,
+                "the owners and entries as found"
+            );
+            assert_eq!(std::fs::read(tree.prev()).unwrap(), copy);
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "no config is written"
+            );
+        }
+
+        /// A config an elevated writer's merge base refuses as found is kept
+        /// aside as `config.toml.set-aside`, holding what it held: its name is
+        /// free for the fresh config the writer writes in its place.
+        #[test]
+        fn a_config_that_was_not_the_machines_as_found_is_kept_aside() {
+            if !elevated_or_skip("a config refused as found, kept aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            std::fs::write(tree.config(), minimal_toml()).unwrap();
+            match base(&tree) {
+                MergeBase::NotPrivate { .. } => {}
+                other => panic!("folded: {other:?}"),
+            }
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "the config is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(tree.folder().join(CONFIG_ASIDE)).ok(),
+                Some(minimal_toml())
+            );
+        }
+
+        /// A fold into a tree an elevated save left keeps nothing aside: the
+        /// copy and the key file stay at their names, and the key file holds
+        /// what it held.
+        #[test]
+        fn a_fold_into_a_sealed_tree_keeps_aside_nothing() {
+            if !elevated_or_skip("a fold into a sealed tree") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            let staging = tree.folder().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(staging.join("received.bin"), b"r").unwrap();
+            let entries = [
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                tree.keys(),
+                tree.config(),
+                tree.prev(),
+                tree.keys().join(KEY),
+                staging.clone(),
+                staging.join("received.bin"),
+            ];
+            let found = sddls("K1-before", &entries);
+            match base(&tree) {
+                MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(kept_aside(&tree), Vec::<String>::new());
+            assert!(tree.prev().exists(), "the copy stays at its name");
+            assert_eq!(
+                std::fs::read_to_string(tree.keys().join(KEY)).unwrap(),
+                KEY_TEXT
+            );
+            assert_eq!(
+                sddls("K1-after", &entries),
+                found,
+                "every owner and entry as it was"
+            );
+        }
+
+        /// Each entry's owner and DACL in SDDL, printed for the measurements.
+        fn sddls(cell: &str, entries: &[PathBuf]) -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| {
+                    let got = sddl(entry);
+                    println!("SDDL {cell} {} {got}", entry.display());
+                    got
+                })
+                .collect()
+        }
+
+        /// A waiting host's tree under `root` with `staging\` holding a file,
+        /// made by this process: the tree, and the parent, the folder,
+        /// `staging\` and the file.
+        fn waiting_with_staging(root: &std::path::Path) -> (MachineTree, Vec<PathBuf>) {
+            let tree = waiting_tree(root);
+            let staging = tree.folder().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(staging.join("received.bin"), b"r").unwrap();
+            let entries = vec![
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                staging.clone(),
+                staging.join("received.bin"),
+            ];
+            (tree, entries)
+        }
+
+        /// A fresh save on a waiting host's tree leaves the parent, the folder
+        /// and what the folder holds as the repair alone leaves a twin tree.
+        #[test]
+        fn a_fresh_save_on_a_waiting_tree_ends_as_the_repair_alone_leaves_it() {
+            if !elevated_or_skip("a fresh save on a waiting tree, beside the repair alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            stand_in(&a);
+            save_fresh(&a.config(), &test_fixture()).unwrap();
+            crate::machine_tree::repair(&b, true);
+            assert_eq!(
+                sddls("M-b1-save", &entries_a),
+                sddls("M-b1-repair", &entries_b)
+            );
+            assert_eq!(crate::machine_tree::check(&a), Ok(()));
+        }
+
+        /// The same under a parent with an entry of its own that lets Guests
+        /// change it: the save cuts that entry as the repair alone does.
+        #[test]
+        fn a_fresh_save_under_an_open_parent_ends_as_the_repair_alone_leaves_it() {
+            if !elevated_or_skip("a fresh save under an open parent, beside the repair alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            for tree in [&a, &b] {
+                set_own_entries(tree.parent(), "D:(A;OICI;0x1301bf;;;BG)");
+            }
+            stand_in(&a);
+            save_fresh(&a.config(), &test_fixture()).unwrap();
+            crate::machine_tree::repair(&b, true);
+            assert_eq!(
+                sddls("M-b2-save", &entries_a),
+                sddls("M-b2-repair", &entries_b)
+            );
+        }
+
+        /// An elevated writer's take of a parent and a machine folder that
+        /// Guests own leaves them, and what the folder holds, as the two takes
+        /// alone leave a twin tree.
+        #[test]
+        fn taking_a_tree_another_owner_made_ends_as_the_takes_alone_leave_it() {
+            if !elevated_or_skip("a take of a tree Guests own, beside the takes alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            for tree in [&a, &b] {
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+                }
+            }
+            stand_in(&a);
+            assert_eq!(take_machine_folder(&a.config()), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_parent(&b), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
+            assert_eq!(
+                sddls("M-b3-take", &entries_a),
+                sddls("M-b3-takes", &entries_b)
+            );
+        }
+
+        /// A save that stops, under a parent with an entry of its own that lets
+        /// Guests delete what it holds, leaves the parent, the folder and the
+        /// copy with exactly the owners and entries they had.
+        #[test]
+        fn a_save_that_stops_writes_back_an_open_parent_and_its_folder_as_found() {
+            if !elevated_or_skip("a save that stops under an open parent") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            set_own_entries(tree.parent(), "D:(A;;0x40;;;BG)");
+            for n in 0..10 {
+                let name = match n {
+                    0 => SET_ASIDE.to_string(),
+                    n => format!("{SET_ASIDE}-{n}"),
+                };
+                std::fs::write(tree.folder().join(name), "in use").unwrap();
+            }
+            let entries = [
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                tree.prev(),
+            ];
+            let found = sddls("M-c-before", &entries);
+            stand_in(&tree);
+            let why = save_fresh(&tree.config(), &test_fixture()).expect_err("the save stops");
+            assert!(
+                format!("{why:#}").contains(&tree.prev().display().to_string()),
+                "it names the copy: {why:#}"
+            );
+            assert_eq!(
+                sddls("M-c-after", &entries),
+                found,
+                "the owners and entries as found"
+            );
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "no config is written"
+            );
+        }
+
+        /// A fresh save on a waiting host's tree, which holds no config, no
+        /// copy and no key file, keeps nothing aside, and the tree it leaves
+        /// passes the check.
+        #[test]
+        fn a_fresh_save_on_a_waiting_tree_keeps_aside_nothing() {
+            if !elevated_or_skip("a fresh save on a waiting tree") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            assert_eq!(kept_aside(&tree), Vec::<String>::new());
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// With the check switched off (`ROOMLERD_MACHINE_TREE_CHECK=0`), an
+        /// elevated writer's merge base still keeps aside a copy a start would
+        /// not take. A key file and a config that were not the machine's as
+        /// found stay at their names, and one line names each.
+        #[test]
+        fn with_the_check_off_the_copy_is_kept_aside_and_a_key_file_and_the_config_are_said() {
+            if !elevated_or_skip("the check switched off, beside what was not the machine's") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = unsealed_tree(root.path());
+            std::fs::write(tree.config(), minimal_toml()).unwrap();
+            // A copy a start does not take.
+            inherits_from_the_folder(&tree, USERS);
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let key = tree.keys().join(KEY);
+            let (said, guard) = captured();
+            let got = machine_merge_base(
+                &tree.config(),
+                &tree,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            );
+            drop(guard);
+            match got {
+                MergeBase::Loaded(_) => {}
+                other => panic!("{other:?}"),
+            }
+            let aside = tree.folder().join(SET_ASIDE);
+            assert!(
+                tree.prev().symlink_metadata().is_err(),
+                "the copy is not at its name"
+            );
+            assert_eq!(std::fs::read(&aside).ok(), Some(copy));
+            assert_eq!(std::fs::read_to_string(&key).unwrap(), KEY_TEXT);
+            assert_eq!(
+                std::fs::read_to_string(tree.config()).unwrap(),
+                minimal_toml()
+            );
+            let text = said.text();
+            let lines = [
+                lines_naming(&text, "that a start would not take is set aside", &aside),
+                lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &key),
+                lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &tree.config()),
+            ];
+            assert_eq!(lines, [1, 1, 1], "one line names each:\n{text}");
+        }
+
+        /// The take of a tree Guests own, where `%ProgramData%` gives the
+        /// creator of what is made in it full control: after the take, the
+        /// machine folder holds no entry for the account that made it, and no
+        /// creator's entry, whether the take held the tree or the two takes
+        /// ran alone; the two trees are alike, and a save then leaves them
+        /// alike.
+        #[test]
+        fn taking_a_tree_another_owner_made_under_a_creator_owner_entry_ends_as_the_takes_alone_leave_it()
+         {
+            if !elevated_or_skip("a take under a creator owner entry, beside the takes alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            for (root, tree) in [(root_a.path(), &a), (root_b.path(), &b)] {
+                set_dacl(
+                    &root.join("ProgramData"),
+                    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)\
+                     (A;CI;0x116;;;BU)",
+                );
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+                }
+            }
+            stand_in(&a);
+            assert_eq!(take_machine_folder(&a.config()), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_parent(&b), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
+            let taken = sddls("M-b3co-take", &entries_a);
+            let takes = sddls("M-b3co-takes", &entries_b);
+            for folder in [&taken[1], &takes[1]] {
+                assert!(
+                    !folder.contains(";;;BG)") && !folder.contains("(A;ID;FA;;;"),
+                    "no entry for Guests and no creator's entry: {folder}"
+                );
+            }
+            assert_eq!(taken[0], takes[0], "the parent");
+            assert_eq!(taken[1], takes[1], "the folder");
+            assert_eq!(taken[2..], takes[2..], "what the folder holds");
+            for tree in [&a, &b] {
+                stand_in(tree);
+                save_fresh(&tree.config(), &test_fixture()).unwrap();
+            }
+            assert_eq!(
+                sddls("M-b3co-save", &entries_a),
+                sddls("M-b3co-save-takes", &entries_b)
+            );
+        }
+
+        /// A tree a fresh save left, under a stand-in `%ProgramData%` that
+        /// then lets Users change what it holds, as the parent below it takes
+        /// over.
+        fn under_an_open_program_data(root: &std::path::Path) -> MachineTree {
+            let tree = waiting_tree(root);
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            set_dacl(
+                &root.join("ProgramData"),
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU)\
+                 (A;OICI;0x1301bf;;;BU)",
+            );
+            tree
+        }
+
+        /// The parent, the machine folder and the config.
+        fn parent_folder_config(tree: &MachineTree) -> Vec<PathBuf> {
+            vec![
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                tree.config(),
+            ]
+        }
+
+        /// With the check switched off, a fold under a parent that
+        /// `%ProgramData%` opens says each of its three lines once, in order,
+        /// the last with the check's own reason, and leaves the tree as the
+        /// repair alone leaves a twin.
+        #[test]
+        fn with_the_check_off_a_fold_under_a_parent_program_data_opens_says_each_line_once() {
+            if !elevated_or_skip("a fold under an open %ProgramData%, with the check off") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = under_an_open_program_data(root_a.path());
+            let b = under_an_open_program_data(root_b.path());
+            stand_in(&a);
+            let (said, guard) = captured();
+            let got = machine_merge_base(
+                &a.config(),
+                &a,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            );
+            drop(guard);
+            assert!(matches!(got, MergeBase::Loaded(_)), "it folds");
+            crate::machine_tree::repair(&b, true);
+            let why = crate::machine_tree::check(&b)
+                .expect_err("the check refuses the twin")
+                .replace(
+                    &b.parent().display().to_string(),
+                    &a.parent().display().to_string(),
+                );
+            let text = said.text();
+            let at = |words: &str| -> Vec<usize> {
+                text.lines()
+                    .enumerate()
+                    .filter(|(_, line)| line.contains(words))
+                    .map(|(n, _)| n)
+                    .collect()
+            };
+            let left = at("ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is");
+            let as_found = at("the machine config was not the machine's as found; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway");
+            let checked = at("the machine config is not private; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway");
+            assert_eq!(
+                (left.len(), as_found.len(), checked.len()),
+                (1, 1, 1),
+                "each line once:\n{text}"
+            );
+            assert!(
+                left[0] < as_found[0] && as_found[0] < checked[0],
+                "in order:\n{text}"
+            );
+            let line = text.lines().nth(checked[0]).unwrap_or_default();
+            assert!(
+                line.contains(&format!("reason={why}")),
+                "the check's own reason ({why}):\n{line}"
+            );
+            assert_eq!(
+                sddls("M-f-fold", &parent_folder_config(&a)),
+                sddls("M-f-repair", &parent_folder_config(&b))
+            );
+        }
+
+        /// A save that keeps the outgoing config, under a parent that
+        /// `%ProgramData%` opens, keeps it as `.prev`, says nothing of it, and
+        /// leaves the parent and the machine folder as the repair alone leaves
+        /// a twin.
+        #[test]
+        fn a_save_under_a_parent_program_data_opens_ends_as_the_repair_alone_leaves_it() {
+            if !elevated_or_skip("a save under an open %ProgramData%, beside the repair alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = under_an_open_program_data(root_a.path());
+            let b = under_an_open_program_data(root_b.path());
+            stand_in(&a);
+            let (said, guard) = captured();
+            save(&a.config(), &test_fixture()).unwrap();
+            drop(guard);
+            crate::machine_tree::repair(&b, true);
+            assert!(a.prev().exists(), "the outgoing config is kept as .prev");
+            let text = said.text();
+            assert!(
+                !text.contains("the outgoing config was not kept as .prev"),
+                "{text}"
+            );
+            let prev = sddls("M-f-save-prev", &[a.prev()]).remove(0);
+            assert!(sealed(&prev, false), "{prev}");
+            let entries = |tree: &MachineTree| parent_folder_config(tree)[..2].to_vec();
+            assert_eq!(
+                sddls("M-f-save", &entries(&a)),
+                sddls("M-f-save-repair", &entries(&b))
+            );
+        }
+
+        /// The names in `dir`, sorted.
+        fn names_in(dir: &std::path::Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        /// FR-145 P3a — an elevated save that writes a fresh config into a
+        /// tree the check judges not the machine's, every folder on the way
+        /// owned by SYSTEM or Administrators, leaves a tree the next check
+        /// judges the machine's: a machine folder Users may add to, a drifted
+        /// tree, and a config another account owns.
+        #[test]
+        fn an_elevated_fresh_save_leaves_a_tree_the_check_judges_the_machines() {
+            if !elevated_or_skip("a fresh save into a tree that was not the machine's") {
+                return;
+            }
+            for case in ["an open folder", "a drifted tree", "a config another owns"] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = match case {
+                    "an open folder" => {
+                        let tree = waiting_tree(root.path());
+                        std::fs::write(tree.config(), minimal_toml()).unwrap();
+                        tree
+                    }
+                    "a drifted tree" => unsealed_tree(root.path()),
+                    _ => {
+                        let tree = enrolled_tree(root.path());
+                        assert!(icacls(
+                            &tree.config(),
+                            &["/setowner", &format!("*{}", other_account())]
+                        ));
+                        tree
+                    }
+                };
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+                }
+                assert!(
+                    crate::machine_tree::check(&tree).is_err(),
+                    "{case}: not the machine's"
+                );
+                stand_in(&tree);
+                save_fresh(&tree.config(), &test_fixture())
+                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert_eq!(crate::machine_tree::check(&tree), Ok(()), "{case}");
+            }
+        }
+
+        /// FR-145 P3a — a save where the machine folder, or its parent, is
+        /// owned by an account that is not an administrator leaves the tree
+        /// exactly as found: every owner and DACL, what the folder holds, and
+        /// the config. The check still refuses the tree, and the save says
+        /// why, naming the folder.
+        #[test]
+        fn a_save_leaves_a_folder_or_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("a save in a tree another account owns") {
+                return;
+            }
+            for theirs in ["the machine folder", "the parent"] {
+                for fresh in [true, false] {
+                    let root = tempfile::tempdir().unwrap();
+                    let (tree, mut entries) = waiting_with_staging(root.path());
+                    std::fs::write(tree.config(), minimal_toml()).unwrap();
+                    entries.push(tree.config());
+                    let dir = match theirs {
+                        "the parent" => tree.parent(),
+                        _ => tree.folder(),
+                    };
+                    assert!(icacls(
+                        dir,
+                        &["/setowner", &format!("*{}", other_account())]
+                    ));
+                    let found = sddls("P3a-T2-before", &entries);
+                    let held = names_in(tree.folder());
+                    stand_in(&tree);
+                    let saved = if fresh {
+                        save_fresh(&tree.config(), &test_fixture())
+                    } else {
+                        save(&tree.config(), &test_fixture())
+                    };
+                    let why = format!("{:#}", saved.expect_err("the save is refused"));
+                    assert!(
+                        why.contains(&dir.display().to_string()) && why.contains("owned by"),
+                        "{theirs}: {why}"
+                    );
+                    assert_eq!(sddls("P3a-T2-after", &entries), found, "{theirs}: as found");
+                    assert_eq!(
+                        names_in(tree.folder()),
+                        held,
+                        "{theirs}: nothing set aside or written"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(tree.config()).unwrap(),
+                        minimal_toml()
+                    );
+                    assert!(
+                        crate::machine_tree::check(&tree).is_err(),
+                        "{theirs}: still refused"
+                    );
+                }
+            }
+        }
+
+        /// FR-145 P3a — a machine save makes nothing through a link on the
+        /// way: a junction where the parent goes, or where the machine folder
+        /// goes, to an empty folder elsewhere. The save is refused, and the
+        /// folder the link leads to stays empty.
+        #[test]
+        fn a_machine_save_makes_nothing_through_a_link_on_the_way() {
+            if !elevated_or_skip("a machine save beside a junction") {
+                return;
+            }
+            for at in ["the parent", "the machine folder"] {
+                let root = tempfile::tempdir().unwrap();
+                let pd = program_data(root.path());
+                let elsewhere = root.path().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                let parent = pd.join("roomler");
+                if at == "the parent" {
+                    junction(&parent, &elsewhere);
+                } else {
+                    std::fs::create_dir(&parent).unwrap();
+                    assert!(icacls(&parent, &["/setowner", "*S-1-5-32-544"]));
+                    junction(&parent.join("roomler"), &elsewhere);
+                }
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                let saved = save_fresh(&tree.config(), &test_fixture());
+                assert!(saved.is_err(), "{at}: refused");
+                assert!(
+                    names_in(&elsewhere).is_empty(),
+                    "{at}: nothing made where it leads: {:?}",
+                    names_in(&elsewhere)
+                );
+            }
+        }
+
+        /// FR-145 P3b — `%ProgramData%\roomler` alone, below a stand-in for
+        /// `%ProgramData%` under `root`, inheriting all it holds and owned by
+        /// `owner` (a SID): the machine folder is not there yet.
+        fn parent_alone(root: &std::path::Path, owner: &str) -> MachineTree {
+            let parent = program_data(root).join("roomler");
+            std::fs::create_dir(&parent).unwrap();
+            assert!(icacls(&parent, &["/reset"]), "the parent inherits");
+            assert!(icacls(&parent, &["/setowner", &format!("*{owner}")]));
+            MachineTree::under(&parent)
+        }
+
+        /// FR-145 P3b — Setup's probe of the machine path makes what a save
+        /// there makes, by handle: a machine folder that is not there is made
+        /// with SYSTEM and Administrators alone, and no probe file is left in
+        /// it.
+        #[test]
+        fn the_probe_makes_a_missing_machine_folder_sealed_and_leaves_nothing_in_it() {
+            if !elevated_or_skip("Setup's probe of a missing machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), crate::machine_tree::ADMINISTRATORS);
+            stand_in(&tree);
+            probe_writable(&tree.config()).unwrap();
+            let made = sddls("P3b-B5-made", &[tree.folder().to_path_buf()]).remove(0);
+            assert!(
+                owner(&made) == "BA" && sealed(&made, true),
+                "made sealed: {made}"
+            );
+            assert_eq!(
+                names_in(tree.folder()),
+                Vec::<String>::new(),
+                "no probe file is left"
+            );
+        }
+
+        /// FR-145 P3b — Setup's probe where `%ProgramData%\roomler` is owned
+        /// by an account that is not an administrator, and the machine folder
+        /// is not there: nothing is made or written in that parent, which
+        /// keeps its owner and DACL. The probe answers that the path may be
+        /// written: the take that follows decides that parent.
+        #[test]
+        fn the_probe_leaves_a_parent_another_account_owns_as_found() {
+            if !elevated_or_skip("Setup's probe under a parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), &other_account());
+            let parent = [tree.parent().to_path_buf()];
+            let found = sddls("P3b-B5-before", &parent);
+            stand_in(&tree);
+            let probed = probe_writable(&tree.config());
+            assert!(probed.is_ok(), "{probed:?}");
+            assert_eq!(
+                names_in(tree.parent()),
+                Vec::<String>::new(),
+                "nothing made in that parent"
+            );
+            assert_eq!(sddls("P3b-B5-after", &parent), found, "as found");
+        }
+
+        /// FR-145 P3b — an elevated writer's take where the machine folder is
+        /// not there, below a parent another account owns that hands an entry
+        /// for Guests down: the parent is taken for Administrators first, and
+        /// the machine folder is then made by handle with SYSTEM and
+        /// Administrators alone, holding nothing that parent hands down.
+        #[test]
+        fn the_take_makes_a_missing_machine_folder_sealed_below_the_parent_it_took() {
+            if !elevated_or_skip("the take of a missing machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), &other_account());
+            set_own_entries(tree.parent(), "D:(A;OICI;FA;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_folder(&tree.config()), Ok(true));
+            let [parent, folder] = <[String; 2]>::try_from(sddls(
+                "P3b-B6-taken",
+                &[tree.parent().to_path_buf(), tree.folder().to_path_buf()],
+            ))
+            .unwrap();
+            assert_eq!(owner(&parent), "BA", "the parent is taken: {parent}");
+            assert!(
+                owner(&folder) == "BA" && sealed(&folder, true),
+                "made sealed, holding nothing the parent hands down: {folder}"
+            );
+        }
+
+        /// FR-145 P3b — Setup's seal of `%ProgramData%\roomler` makes that
+        /// folder by a walk that never follows a link: where `%ProgramData%`
+        /// is reached through a junction, the seal is refused and nothing is
+        /// made where the junction leads.
+        #[test]
+        fn the_parents_seal_makes_nothing_through_a_link() {
+            if !elevated_or_skip("the parent's seal beside a junction") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let link = root.path().join("ProgramData-link");
+            junction(&link, &pd);
+            let tree = MachineTree::under(&link.join("roomler"));
+            stand_in(&tree);
+            let sealed = seal_machine_parent(&tree.config());
+            assert!(sealed.is_err(), "refused: {sealed:?}");
+            assert!(
+                names_in(&pd).is_empty(),
+                "nothing made where it leads: {:?}",
+                names_in(&pd)
+            );
+        }
+
+        /// FR-145 P3b — with `ROOMLERD_MACHINE_TREE_HELD=0` an elevated
+        /// writer's take runs in the order it had before P3b: the machine
+        /// folder is made by path first, and nothing is taken when that
+        /// fails. Here a file stands at the machine folder's name, below a
+        /// parent another account owns: the take says it could not make the
+        /// folder, the parent keeps its owner and DACL, and the file stays a
+        /// file. A child process runs the take, because the switch is read
+        /// from the process environment.
+        #[test]
+        fn with_the_switch_off_a_take_that_cannot_make_the_machine_folder_takes_nothing() {
+            const ROOT: &str = "ROOMLER_NODE_TEST_TAKE_ORDER_ROOT";
+            const CHECKED: &str = "take order case: checked";
+            if let Some(root) = std::env::var_os(ROOT) {
+                let parent = std::path::Path::new(&root)
+                    .join("ProgramData")
+                    .join("roomler");
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                let taken = take_machine_folder(&tree.config());
+                let said = format!("creating {}", tree.folder().display());
+                assert!(
+                    matches!(&taken, Err(why) if why.starts_with(&said)),
+                    "{taken:?}"
+                );
+                println!("{CHECKED}");
+                return;
+            }
+            if !elevated_or_skip("the take's order with the switch off") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = parent_alone(root.path(), &other_account());
+            std::fs::write(tree.folder(), b"x").unwrap();
+            let parent = [tree.parent().to_path_buf()];
+            let found = sddls("P3b-T44-before", &parent);
+            let module = module_path!();
+            let test = format!(
+                "{}::with_the_switch_off_a_take_that_cannot_make_the_machine_folder_takes_nothing",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(ROOT, root.path())
+                .env("ROOMLERD_MACHINE_TREE_HELD", "0")
+                .env_remove("ROOMLER_NODE_MACHINE_TREE_HELD")
+                .env_remove("ROOMLERD_MACHINE_TREE_REPAIR")
+                .env_remove("ROOMLER_NODE_MACHINE_TREE_REPAIR")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+            assert_eq!(
+                sddls("P3b-T44-after", &parent),
+                found,
+                "the parent as found"
+            );
+            assert_eq!(std::fs::read(tree.folder()).unwrap(), b"x", "a file still");
+        }
+
+        /// FR-145 P3b — Setup's probe, where `%ProgramData%\roomler` is owned
+        /// by an account that is not an administrator, stops at that folder
+        /// and says so in one INFO line that names the folder and its owner.
+        #[test]
+        fn the_probe_says_in_one_line_where_another_accounts_parent_stopped_it() {
+            if !elevated_or_skip("the probe's line under a parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let other = other_account();
+            let tree = parent_alone(root.path(), &other);
+            stand_in(&tree);
+            let (cap, _scope) = captured();
+            let probed = probe_writable(&tree.config());
+            assert!(probed.is_ok(), "{probed:?}");
+            let text = cap.text();
+            let parent = tree.parent().display().to_string();
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("INFO") && l.contains(&parent))
+                .collect();
+            assert!(
+                matches!(lines[..], [line] if line.contains(&other)),
+                "one INFO line naming {parent} and its owner {other}: {text}"
+            );
+        }
+
+        /// FR-145 P3b-3 — `dir`'s owner and DACL, read through a handle of
+        /// this call's own.
+        fn sd_of(dir: &std::path::Path) -> crate::machine_tree::Sd {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::os::windows::io::AsRawHandle as _;
+            // READ_CONTROL alone; FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+            let file = std::fs::OpenOptions::new()
+                .access_mode(0x2_0000)
+                .custom_flags(0x0200_0000)
+                .open(dir)
+                .unwrap();
+            crate::machine_tree::security_of(
+                file.as_raw_handle() as _,
+                windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
+            )
+            .unwrap()
+        }
+
+        /// FR-145 P3b-3 — Setup's take and seal of a parent another account
+        /// owns, each in its own close as Setup runs them, where that account
+        /// gave itself an explicit full-control entry handed down: the take is
+        /// the trust transition, so that entry is gone, and the seal, which
+        /// plans from the DACL the take left, puts none of it back.
+        /// Administrators own the parent, and the check's rule for the parent
+        /// passes.
+        #[test]
+        fn setups_take_and_seal_leave_no_entry_for_the_account_that_owned_the_parent() {
+            if !elevated_or_skip("the take and seal of a parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{GUESTS}")]));
+            set_own_entries(tree.parent(), "D:(A;OICI;FA;;;BG)");
+            let parent = [tree.parent().to_path_buf()];
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4a-taken", &parent).remove(0);
+            assert!(
+                !names(&taken, GUESTS),
+                "the take keeps no entry for Guests: {taken}"
+            );
+            assert_eq!(seal_machine_parent(&tree.config()), Ok(()));
+            let sealed_parent = sddls("P3b2-Q4a-sealed", &parent).remove(0);
+            assert_eq!(owner(&sealed_parent), "BA", "{sealed_parent}");
+            assert!(
+                !names(&sealed_parent, GUESTS),
+                "the seal puts none back: {sealed_parent}"
+            );
+            assert_eq!(
+                crate::machine_tree::verdict(
+                    &sd_of(tree.parent()),
+                    crate::machine_tree::SWAP,
+                    "the parent"
+                ),
+                Ok(())
+            );
+        }
+
+        /// FR-145 P3b-3 — a parent another account owns (here Users, so this
+        /// process reaches it) whose DACL is protected and holds that
+        /// account's entry alone: the take never leaves SYSTEM or
+        /// Administrators without full control, so the seal that follows
+        /// opens it and raises no warning. Administrators own it, and SYSTEM
+        /// and Administrators hold full control and nothing else.
+        #[test]
+        fn a_protected_parent_whose_only_entry_is_its_former_owners_is_taken_and_sealed() {
+            if !elevated_or_skip("the take of a protected parent another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{USERS}")]));
+            set_dacl(tree.parent(), "D:P(A;OICI;FA;;;BU)");
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            assert_eq!(
+                seal_machine_parent(&tree.config()),
+                Ok(()),
+                "the seal raises no warning"
+            );
+            let got = sddls("P3b2-Q4b", &[tree.parent().to_path_buf()]).remove(0);
+            assert_eq!(owner(&got), "BA", "{got}");
+            assert!(protected(&got), "{got}");
+            let mut entries = aces(&got);
+            entries.sort();
+            assert_eq!(
+                entries,
+                ["A;OICI;FA;;;BA", "A;OICI;FA;;;SY"],
+                "SYSTEM and Administrators alone: {got}"
+            );
+            assert_eq!(
+                crate::machine_tree::verdict(
+                    &sd_of(tree.parent()),
+                    crate::machine_tree::SWAP,
+                    "the parent"
+                ),
+                Ok(())
+            );
+        }
+
+        /// FR-145 P3b-3 — the take of a parent another account owns drops
+        /// every deny of its own, one that names Administrators included: an
+        /// account that was not an administrator set it.
+        #[test]
+        fn the_take_of_a_parent_another_account_owns_drops_a_deny_naming_administrators() {
+            if !elevated_or_skip("the take of a parent with a deny for Administrators") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{GUESTS}")]));
+            set_own_entries(tree.parent(), "D:(D;OICI;0x40;;;BA)(A;OICI;FA;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4c", &[tree.parent().to_path_buf()]).remove(0);
+            assert!(
+                !aces(&taken).iter().any(|ace| ace.starts_with("D;")),
+                "no deny is left: {taken}"
+            );
+        }
+
+        /// FR-145 P3b-3 — a parent that an administrator's own account owns
+        /// (this process's) is taken for the group, as before, and keeps the
+        /// entry of its own it held: an administrator set it. Only an owner
+        /// that is not an administrator makes the take the trust transition.
+        #[test]
+        fn a_parent_an_administrators_own_account_owns_keeps_its_own_entries_at_the_take() {
+            if !elevated_or_skip("the take of a parent an administrator's account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            let me = me();
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{me}")]));
+            set_own_entries(tree.parent(), "D:(A;OICI;0x1200a9;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_parent(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4d", &[tree.parent().to_path_buf()]).remove(0);
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            assert!(names(&taken, GUESTS), "the entry it held is kept: {taken}");
+        }
+
+        /// FR-145 P3b-3 — an elevated save's take of a machine folder another
+        /// account owns, holding an explicit entry for that account, is the
+        /// trust transition too: Administrators own it, and no entry names
+        /// that account.
+        #[test]
+        fn the_take_of_a_machine_folder_another_account_owns_leaves_no_entry_for_it() {
+            if !elevated_or_skip("the take of a machine folder another account owns") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+            set_own_entries(tree.folder(), "D:(A;OICI;FA;;;BG)");
+            stand_in(&tree);
+            assert_eq!(take_machine_folder(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-Q4e", &[tree.folder().to_path_buf()]).remove(0);
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            assert!(!names(&taken, GUESTS), "no entry for Guests: {taken}");
+        }
+
+        /// FR-145 P3b-3 — Setup's take before the token takes an existing
+        /// machine folder whose owner is not an administrator, and only such
+        /// a folder: one an administrator's own account owns is left to the
+        /// take after the enroll, and one that is not there is not made.
+        #[test]
+        fn the_take_before_the_token_takes_only_a_machine_folder_another_account_owns() {
+            if !elevated_or_skip("the take of an existing machine folder before the token") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            let folder = [tree.folder().to_path_buf()];
+            stand_in(&tree);
+            let me = me();
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{me}")]));
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(false));
+            let mine = sddls("P3b2-R8-2c-mine", &folder).remove(0);
+            assert!(
+                same_account(&owner(&mine), &me),
+                "an administrator's own account keeps it: {mine}"
+            );
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
+            let taken = sddls("P3b2-R8-2c-taken", &folder).remove(0);
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            std::fs::remove_dir(tree.folder()).unwrap();
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(false));
+            assert!(
+                tree.folder().symlink_metadata().is_err(),
+                "no machine folder is made"
+            );
+        }
+
+        /// FR-145 P3b-3 — the look before the token stops at a machine folder
+        /// this process may not open once its take could not run: Guests own
+        /// it, its protected DACL names neither Administrators nor SYSTEM, and
+        /// the take may not turn on the right to restore files (a stand-in for
+        /// a policy that takes it from Administrators). The take answers a
+        /// warning, and the look stops, saying that the folder could not be
+        /// taken for Administrators: the save after the enroll could not
+        /// write there. Taken once the right may be had, from a process that
+        /// holds the rights that override a DACL disabled, as a prompt from
+        /// the Start menu and the service do.
+        #[test]
+        fn the_look_stops_at_a_machine_folder_this_process_may_not_open() {
+            if !elevated_or_skip("the look at a machine folder this process may not open") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+            set_dacl(tree.folder(), "D:P(A;OICI;FA;;;BG)");
+            let refused = refuse_the_restore();
+            let took = take_existing_machine_folder(&tree.config());
+            let look = check_machine_folder_before_the_token(&tree.config());
+            drop(refused);
+            let folder = tree.folder().display().to_string();
+            assert!(matches!(&took, Err(Untaken::Failed(_))), "{took:?}");
+            match &look {
+                Err(Untaken::Stopped(why)) => {
+                    assert!(
+                        why.contains(&folder)
+                            && why.contains("could not be taken for Administrators"),
+                        "{why}"
+                    );
+                    // FR-145 P3b-3 — an elevated prompt's command is refused
+                    // there, or can do no more than the take did.
+                    assert!(
+                        !why.contains("takeown") && !why.contains("icacls"),
+                        "the words name no command: {why}"
+                    );
+                }
+                other => panic!("the look stops before the token: {other:?}"),
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            assert_eq!(take_existing_machine_folder(&tree.config()), Ok(true));
+            let taken = sddl(tree.folder());
+            assert!(
+                same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                "{taken}"
+            );
+        }
+
+        /// FR-145 P3b-3 (T78) — a take asks for the right to restore files
+        /// and directories only where its first open is refused. Before the
+        /// token: a machine folder Guests own whose DACL gives Administrators
+        /// full control is taken with no ask; one whose DACL names neither
+        /// Administrators nor SYSTEM is taken with one, by the close that
+        /// judges it as found before the take, whose own open then works.
+        /// After the enroll: the save's take of a tree as a host with the
+        /// service and no enrollment has it asks nothing. The process holds
+        /// the rights that override a DACL disabled first, as a prompt from
+        /// the Start menu and the service do.
+        #[test]
+        fn a_take_asks_for_the_right_to_restore_only_where_its_first_open_is_refused() {
+            if !elevated_or_skip("a take's ask for the right to restore files") {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            for (case, dacl, asks) in [
+                (
+                    "open",
+                    "D:P(A;OICI;FA;;;BG)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
+                    0,
+                ),
+                ("kept out", "D:P(A;OICI;FA;;;BG)", 1),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                stand_in(&tree);
+                assert!(icacls(tree.folder(), &["/setowner", &format!("*{GUESTS}")]));
+                set_dacl(tree.folder(), dacl);
+                let (took, asked) = restores_asked(|| take_existing_machine_folder(&tree.config()));
+                assert_eq!(took, Ok(true), "{case}");
+                assert_eq!(asked, asks, "{case}: asked {asked} times");
+                let taken = sddl(tree.folder());
+                assert!(
+                    same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                    "{case}: {taken}"
+                );
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            let (took, asked) = restores_asked(|| take_machine_folder(&tree.config()));
+            assert!(took.is_ok(), "{took:?}");
+            assert_eq!(asked, 0, "the save's take of a waiting tree asks nothing");
+        }
+
+        /// FR-145 P3b-3 (T78) — Setup's take of a parent whose DACL keeps
+        /// Administrators out judges what the machine folder below it holds
+        /// against the parent as found, as where they may walk through it:
+        /// Guests own the parent, its protected DACL lets Administrators and
+        /// SYSTEM read it (`read`, the control) or names neither (`none`),
+        /// and it holds a machine folder Administrators own and closed, with
+        /// the config's previous copy in it. Such a parent let Guests replace
+        /// what it holds, so that copy is not the machine's: it is kept aside,
+        /// holding what it held, and the parent is taken. The process holds
+        /// the rights that override a DACL disabled first, as a prompt from
+        /// the Start menu and the service do.
+        #[test]
+        fn a_take_of_a_parent_that_keeps_administrators_out_judges_its_machine_folder() {
+            if !elevated_or_skip("a take of a parent that keeps Administrators out") {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            for (case, dacl) in [
+                (
+                    "read",
+                    "D:P(A;OICI;FA;;;BG)(A;OICI;0x1200a9;;;BA)(A;OICI;0x1200a9;;;SY)",
+                ),
+                ("none", "D:P(A;OICI;FA;;;BG)"),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                stand_in(&tree);
+                std::fs::write(tree.prev(), planted()).unwrap();
+                set_dacl(tree.folder(), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                assert!(icacls(tree.folder(), &["/setowner", "*S-1-5-32-544"]));
+                assert!(icacls(tree.parent(), &["/setowner", &format!("*{GUESTS}")]));
+                set_dacl(tree.parent(), dacl);
+                assert_eq!(take_machine_parent(&tree.config()), Ok(true), "{case}");
+                assert!(!tree.prev().exists(), "{case}: the copy is kept aside");
+                assert_eq!(
+                    std::fs::read_to_string(tree.folder().join(SET_ASIDE)).ok(),
+                    Some(planted()),
+                    "{case}: holding what it held"
+                );
+                let taken = sddl(tree.parent());
+                assert!(
+                    same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                    "{case}: {taken}"
+                );
+            }
+        }
+
+        /// FR-145 P3b-3 — every command a stop's words name
+        /// ([`STOP_COMMANDS`]), run as the words print it from an elevated
+        /// prompt (`cmd /c`), acts on the entry at that path itself, never
+        /// where a link there leads: a junction, and a directory symbolic
+        /// link, to a folder of this test's own, which SYSTEM owns and whose
+        /// DACL is protected. The link itself (SYSTEM's, its DACL protected)
+        /// takes the change: its owner or DACL reads otherwise after. The
+        /// folder it leads to keeps its owner and DACL. A temporary tree only.
+        #[test]
+        fn every_command_a_stop_names_acts_on_the_entry_itself() {
+            use std::os::windows::process::CommandExt as _;
+            if !elevated_or_skip("the commands a stop names, run at a link") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for command in STOP_COMMANDS {
+                for kind in ["junction", "symlink"] {
+                    let root = tempfile::tempdir().unwrap();
+                    let target = root.path().join("target");
+                    std::fs::create_dir(&target).unwrap();
+                    set_dacl(
+                        &target,
+                        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+                    );
+                    assert!(icacls(&target, &["/setowner", "*S-1-5-18"]));
+                    let link = root.path().join("roomler");
+                    match kind {
+                        "junction" => junction(&link, &target),
+                        _ => std::os::windows::fs::symlink_dir(&target, &link).unwrap(),
+                    }
+                    for args in [
+                        &["/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)", "/L"][..],
+                        &["/inheritance:r", "/L"],
+                        &["/setowner", "*S-1-5-18", "/L"],
+                    ] {
+                        assert!(icacls(&link, args), "{kind}: icacls {args:?}");
+                    }
+                    let (link_before, target_before) = (own_sddl(&link), sddl(&target));
+                    assert!(
+                        link_before.starts_with("O:S-1-5-18D:P"),
+                        "{kind}: the link itself, SYSTEM's and protected: {link_before}"
+                    );
+                    let printed = stop_command(command, &link);
+                    let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                        .raw_arg(format!("/d /c {printed}"))
+                        .output()
+                        .expect("cmd runs");
+                    let (link_after, target_after) = (own_sddl(&link), sddl(&target));
+                    println!(
+                        "SDDL P3b3-1b {kind} `{command}`: the link {link_before} -> \
+                         {link_after}; where it leads {target_before} -> {target_after}"
+                    );
+                    if !ran.status.success() {
+                        wrong.push(format!(
+                            "{kind}: `{printed}` failed: {}",
+                            String::from_utf8_lossy(&ran.stdout).trim()
+                        ));
+                    }
+                    if link_after == link_before {
+                        wrong.push(format!(
+                            "{kind}: `{printed}` left the link itself as it was: {link_after}"
+                        ));
+                    }
+                    if target_after != target_before {
+                        wrong.push(format!(
+                            "{kind}: `{printed}` changed where the link leads: {target_before} \
+                             -> {target_after}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// FR-145 P3b-3 — Setup's take before the token of a machine folder
+        /// Guests own, in Setup's order (the take of the parent, its seal, then
+        /// the take of the machine folder), when the take's owner write
+        /// succeeds and its DACL write is refused: the folder as the take and
+        /// the save's close leave it is judged as a start's check and the look
+        /// before the token judge it, whatever the save would do after the
+        /// token.
+        /// - `write-like`: an entry of its own gives Guests full control, and
+        ///   nothing is written: a stop before the token.
+        /// - `none` and `read-only none`: its protected DACL names neither
+        ///   Administrators nor SYSTEM, and nothing is written: a stop, never
+        ///   the warning that the save seals it. A start's check refuses the
+        ///   first; the look's open alone refuses the second.
+        /// - `read`: its entry of its own gives Guests read only, and nothing
+        ///   is written: a warning, whose words say that Administrators own it
+        ///   now, that its permissions were not rewritten, with the error, and
+        ///   that the machine config's save seals it.
+        /// - `written`: the DACL written, and then an error: a warning, as a
+        ///   take that finished leaves it.
+        ///
+        /// A stop's words name the reset; the reset, run as they print it, and
+        /// Setup again then leave a folder a start's check passes. After a
+        /// warning the look passes, the save after the enroll seals the folder
+        /// (Administrators own it, its DACL is protected, no entry names
+        /// Guests), and a start's check passes. The refusal is stood in for at
+        /// the one call (`fail_the_folders_dacl_write`), from a process that
+        /// holds the rights that override a DACL disabled, as a prompt from the
+        /// Start menu and the service do.
+        #[test]
+        fn a_take_of_a_machine_folder_whose_dacl_write_fails_stops_where_the_folder_as_left_is_refused()
+         {
+            use std::os::windows::process::CommandExt as _;
+            if !elevated_or_skip("a take of a machine folder whose DACL write fails") {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let mut wrong = Vec::new();
+            // The case, the folder's DACL, whether it is protected, whether the
+            // refused write wrote it, and what the take answers: a stop for
+            // this reason, or a warning in these words.
+            let stop = |reason: &'static str| Ok::<_, &'static [&'static str]>(reason);
+            for (case, dacl, protect, written, answer) in [
+                (
+                    "write-like",
+                    "D:(A;OICI;FA;;;BG)",
+                    false,
+                    false,
+                    stop("change it"),
+                ),
+                (
+                    "none",
+                    "D:P(A;OICI;FA;;;BG)",
+                    true,
+                    false,
+                    stop("change it"),
+                ),
+                (
+                    "read-only none",
+                    "D:P(A;OICI;0x1200a9;;;BG)",
+                    true,
+                    false,
+                    stop("this process may not open it to look at what it holds"),
+                ),
+                (
+                    "read",
+                    "D:(A;OICI;0x1200a9;;;BG)",
+                    false,
+                    false,
+                    Err(&[
+                        "Administrators own it now",
+                        "its permissions were not rewritten (Access is denied",
+                        "the machine config's save seals it",
+                    ][..]),
+                ),
+                (
+                    "written",
+                    "D:(A;OICI;FA;;;BG)",
+                    false,
+                    true,
+                    Err(&["taking it for Administrators: Access is denied"][..]),
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                let folder = tree.folder().to_path_buf();
+                assert!(
+                    icacls(&folder, &["/setowner", &format!("*{GUESTS}")]),
+                    "{case}"
+                );
+                if protect {
+                    set_dacl(&folder, dacl);
+                } else {
+                    set_own_entries(&folder, dacl);
+                }
+                stand_in(&tree);
+                if let Err(e) = take_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the take of the parent: {e:?}"));
+                }
+                if let Err(e) = seal_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the seal: {e:?}"));
+                }
+                fail_the_folders_dacl_write(written);
+                let took = take_existing_machine_folder(&tree.config());
+                if the_folders_dacl_write_fails().is_some() {
+                    wrong.push(format!("{case}: the take never reached its DACL write"));
+                }
+                println!("P3b3 folder {case}: {took:?}");
+                let printed = stop_command(RESET_COMMAND, &folder);
+                match (&took, answer) {
+                    (Err(Untaken::Stopped(why)), Ok(reason)) => {
+                        for words in [
+                            "Administrators own it now",
+                            "could not be rewritten (Access is denied",
+                            reason,
+                            "so the install stops",
+                            printed.as_str(),
+                            "then run Setup again",
+                        ] {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    (Err(Untaken::Failed(why)), Err(said)) => {
+                        for words in said {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    (other, _) => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                // Not written, the entry for Guests is still there; written, it
+                // is gone.
+                let taken = sddl(&folder);
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) == written {
+                    wrong.push(format!("{case}: after the take: {taken}"));
+                }
+                if answer.is_ok() {
+                    let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                        .raw_arg(format!("/d /c {printed}"))
+                        .output()
+                        .expect("cmd runs");
+                    if !ran.status.success() {
+                        wrong.push(format!(
+                            "{case}: `{printed}` failed: {}",
+                            String::from_utf8_lossy(&ran.stdout).trim()
+                        ));
+                    }
+                    let reset = sddl(&folder);
+                    if !same_account(&owner(&reset), "BA") || names(&reset, GUESTS) {
+                        wrong.push(format!("{case}: after the reset: {reset}"));
+                    }
+                    if let Err(e) = take_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the take of the parent again: {e:?}"));
+                    }
+                    if let Err(e) = seal_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the seal again: {e:?}"));
+                    }
+                }
+                match on_from_the_take(&tree) {
+                    Ok(Ok(())) => {}
+                    other => wrong.push(format!("{case}: Setup going on: {other:?}")),
+                }
+                let sealed = sddl(&folder);
+                if !same_account(&owner(&sealed), "BA")
+                    || !protected(&sealed)
+                    || names(&sealed, GUESTS)
+                {
+                    wrong.push(format!("{case}: after the save: {sealed}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 — Setup's take of a parent Guests own whose protected
+        /// DACL keeps Administrators out, when the take's owner write succeeds
+        /// and its DACL write is refused, writing nothing: the parent as left
+        /// is judged as a start's check and the look before the token judge
+        /// it. Its DACL gives Guests full control and names neither
+        /// Administrators nor SYSTEM (`none`, which a start's check refuses),
+        /// or holds no entry at all (`empty`, which that check passes and the
+        /// look's open refuses). Each is a stop before the token, whose words
+        /// say that Administrators own the parent now, that its permissions
+        /// could not be rewritten, with the error, what refuses it, and the
+        /// command that resets it, then to run Setup again. Had Setup gone on,
+        /// the look would have stopped. The command, run as the words print
+        /// it, and Setup again then leave a tree a start's check passes. The
+        /// refusal is stood in for at the one call (`fail_the_parents_dacl_write`),
+        /// from a process that holds the rights that override a DACL disabled.
+        #[test]
+        fn a_take_of_a_parent_that_keeps_administrators_out_whose_dacl_write_fails_stops_and_its_reset_recovers()
+         {
+            use std::os::windows::process::CommandExt as _;
+            if !elevated_or_skip(
+                "a take of a parent that keeps Administrators out, its write refused",
+            ) {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let mut wrong = Vec::new();
+            for (case, dacl, reason) in [
+                (
+                    "none",
+                    "D:P(A;OICI;FA;;;BG)",
+                    "rename or replace what it holds",
+                ),
+                (
+                    "empty",
+                    "D:P",
+                    "this process may not open it to look at what it holds",
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let parent = program_data(root.path()).join("roomler");
+                std::fs::create_dir(&parent).unwrap();
+                assert!(
+                    icacls(&parent, &["/setowner", &format!("*{GUESTS}")]),
+                    "{case}"
+                );
+                set_dacl(&parent, dacl);
+                let tree = MachineTree::under(&parent);
+                stand_in(&tree);
+                fail_the_parents_dacl_write(false);
+                let took = take_machine_parent(&tree.config());
+                if the_parents_dacl_write_fails().is_some() {
+                    wrong.push(format!("{case}: the take never reached its DACL write"));
+                }
+                println!("P3b3 parent {case}: {took:?}");
+                let printed = stop_command(RESET_COMMAND, &parent);
+                match &took {
+                    Err(Untaken::Stopped(why)) => {
+                        for words in [
+                            "Administrators own it now",
+                            "could not be rewritten (Access is denied",
+                            reason,
+                            "so the install stops",
+                            printed.as_str(),
+                            "then run Setup again",
+                        ] {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    other => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                // Administrators own it, and its DACL is as found.
+                let taken = sddl(&parent);
+                if !same_account(&owner(&taken), "BA")
+                    || !protected(&taken)
+                    || names(&taken, GUESTS) != (case == "none")
+                {
+                    wrong.push(format!("{case}: after the take: {taken}"));
+                }
+                // Why: had Setup gone on, its look would have stopped.
+                match check_machine_folder_before_the_token(&tree.config()) {
+                    Err(Untaken::Stopped(_)) => {}
+                    other => wrong.push(format!("{case}: had Setup gone on, the look: {other:?}")),
+                }
+                let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                    .raw_arg(format!("/d /c {printed}"))
+                    .output()
+                    .expect("cmd runs");
+                if !ran.status.success() {
+                    wrong.push(format!(
+                        "{case}: `{printed}` failed: {}",
+                        String::from_utf8_lossy(&ran.stdout).trim()
+                    ));
+                }
+                let reset = sddl(&parent);
+                if !same_account(&owner(&reset), "BA") || names(&reset, GUESTS) || protected(&reset)
+                {
+                    wrong.push(format!("{case}: after the reset: {reset}"));
+                }
+                if let Err(e) = take_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the take again: {e:?}"));
+                }
+                if let Err(e) = seal_machine_parent(&tree.config()) {
+                    wrong.push(format!("{case}: the seal: {e:?}"));
+                }
+                match on_from_the_take(&tree) {
+                    Ok(Ok(())) => {}
+                    other => wrong.push(format!("{case}: Setup again: {other:?}")),
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 — a take whose read of the entry's DACL before its
+        /// DACL write fails, and whose DACL write then answers an error,
+        /// cannot tell whether that write changed the DACL. It judges every
+        /// state the entry may end in: as read after the write, and, where the
+        /// save's close holds the entry, with the DACL that close writes back.
+        /// Here the write wrote, and the folder above the entry had changed
+        /// what it hands down after the entry last inherited, so the state as
+        /// written is refused while the state as found passes:
+        /// - `parent`: Guests own it, and the stand-in `%ProgramData%` now
+        ///   hands down full control to Everyone;
+        /// - `machine folder`: Guests own it, with an entry of its own that
+        ///   gives them read only, below a sealed parent that now hands down
+        ///   to Users the right to add files and folders.
+        ///
+        /// Each is a stop before the token, whose words say what a start's
+        /// check says of it, and the command that resets it. The entry ends
+        /// as the write left it, which that check refuses. The failed read and
+        /// the refusal are stood in for (`fail_the_read_before_the_dacl_write`,
+        /// `fail_the_parents_dacl_write`, `fail_the_folders_dacl_write`), and
+        /// what the folder above hands down is changed on that folder alone
+        /// (`set_dacl_here_alone`).
+        #[test]
+        fn a_take_that_cannot_tell_what_its_failed_dacl_write_changed_stops_where_any_state_it_may_end_in_is_refused()
+         {
+            const EVERYONE: &str = "S-1-1-0";
+            if !elevated_or_skip("a take that cannot tell what its failed DACL write changed") {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let dacl_of = |path: &std::path::Path| {
+                let read = sddl(path);
+                read.find("D:")
+                    .map(|at| read[at..].to_string())
+                    .unwrap_or_default()
+            };
+            let mut wrong = Vec::new();
+            for case in ["parent", "machine folder"] {
+                let root = tempfile::tempdir().unwrap();
+                // The tree, the entry, the folder above it, the entry that
+                // folder now hands down, whom it names, and what a start's
+                // check says of the entry as written.
+                let (tree, entry, above, handed, named, reason) = if case == "parent" {
+                    let tree = half_take_tree(root.path(), false, GUESTS, "", true);
+                    let (entry, above) = (
+                        tree.parent().to_path_buf(),
+                        tree.program_data().to_path_buf(),
+                    );
+                    let reason = "rename or replace what it holds";
+                    (tree, entry, above, "(A;OICI;FA;;;WD)", EVERYONE, reason)
+                } else {
+                    let tree = waiting_tree(root.path());
+                    let folder = tree.folder().to_path_buf();
+                    assert!(
+                        icacls(&folder, &["/setowner", &format!("*{GUESTS}")]),
+                        "{case}"
+                    );
+                    set_own_entries(&folder, "D:(A;OICI;0x1200a9;;;BG)");
+                    stand_in(&tree);
+                    if let Err(e) = seal_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the seal: {e:?}"));
+                    }
+                    let above = tree.parent().to_path_buf();
+                    (
+                        tree,
+                        folder,
+                        above,
+                        "(A;OICI;0x116;;;BU)",
+                        USERS,
+                        "change it",
+                    )
+                };
+                set_dacl_here_alone(&above, &format!("{}{handed}", dacl_of(&above)));
+                // On that folder alone: the entry keeps what it inherited.
+                let found = sddl(&entry);
+                if names(&found, named) || !names(&sddl(&above), named) {
+                    wrong.push(format!(
+                        "{case}: the change is not on the folder above alone: {} / {found}",
+                        sddl(&above)
+                    ));
+                    continue;
+                }
+                fail_the_read_before_the_dacl_write();
+                let took = if case == "parent" {
+                    fail_the_parents_dacl_write(true);
+                    let took = take_machine_parent(&tree.config());
+                    if the_parents_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    took
+                } else {
+                    fail_the_folders_dacl_write(true);
+                    let took = take_existing_machine_folder(&tree.config());
+                    if the_folders_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    took
+                };
+                if the_read_before_the_dacl_write_fails() {
+                    wrong.push(format!(
+                        "{case}: the take never read the DACL before its write"
+                    ));
+                }
+                println!("P3b3 item 4 {case}: {took:?}");
+                let printed = stop_command(RESET_COMMAND, &entry);
+                match &took {
+                    Err(Untaken::Stopped(why)) => {
+                        for words in [
+                            "Administrators own it now",
+                            "could not be rewritten (Access is denied",
+                            reason,
+                            "so the install stops",
+                            printed.as_str(),
+                            "then run Setup again",
+                        ] {
+                            if !why.contains(words) {
+                                wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                            }
+                        }
+                    }
+                    other => wrong.push(format!("{case}: the take answered {other:?}")),
+                }
+                // It ends as the write left it, which a start's check refuses.
+                let left = sddl(&entry);
+                if !same_account(&owner(&left), "BA") || !names(&left, named) {
+                    wrong.push(format!("{case}: after the take: {left}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 — Setup's takes and its seal before the token, each in
+        /// the close of a hold of its own, leave the tree as the same takes
+        /// and seal leave it with nothing held: a machine folder another
+        /// account owned, inheriting, with an entry of its own for that account
+        /// that what it holds inherits, a file in it whose DACL is not
+        /// protected, and `peer-auth\` holding another such file. The take
+        /// writes the folder's DACL; the close then writes back nothing it held
+        /// over that, and derives below it what the folder now hands down
+        /// (`peer-auth\`, which it closed, and what that holds), as with
+        /// nothing held.
+        #[test]
+        fn setups_takes_and_seal_in_their_closes_end_as_with_nothing_held() {
+            if !elevated_or_skip("Setup's takes and seal in their closes, beside nothing held") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, mut entries_a) = waiting_with_staging(root_a.path());
+            let (b, mut entries_b) = waiting_with_staging(root_b.path());
+            let guests = format!("*{GUESTS}");
+            for (tree, entries) in [(&a, &mut entries_a), (&b, &mut entries_b)] {
+                std::fs::create_dir(tree.keys()).unwrap();
+                // A name no reader loads: nothing in `peer-auth\` is kept aside.
+                let note = tree.keys().join("notes.txt");
+                let file = tree.folder().join("held.txt");
+                for written in [&note, &file] {
+                    std::fs::write(written, b"x").unwrap();
+                }
+                entries.extend([tree.keys(), note, file]);
+                let entry = format!("{guests}:(OI)(CI)(F)");
+                assert!(icacls(tree.folder(), &["/grant", &entry]));
+                assert!(icacls(tree.folder(), &["/setowner", &guests]));
+            }
+            let before = sddls("P3b2-R8-Q2-before", &entries_a);
+            assert_eq!(owner(&before[1]), "BG", "Guests own it: {}", before[1]);
+            for found in &before[1..] {
+                assert!(!protected(found), "inheriting: {found}");
+                assert!(names(found, GUESTS), "an entry for Guests: {found}");
+            }
+            stand_in(&a);
+            assert_eq!(take_machine_parent(&a.config()), Ok(false));
+            assert_eq!(seal_machine_parent(&a.config()), Ok(()));
+            assert_eq!(take_existing_machine_folder(&a.config()), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_parent(&b), Ok(false));
+            assert_eq!(crate::machine_tree::seal_machine_parent(b.parent()), Ok(()));
+            assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
+            let held = sddls("P3b2-R8-Q2-held", &entries_a);
+            let alone = sddls("P3b2-R8-Q2-alone", &entries_b);
+            assert_eq!(owner(&held[1]), "BA", "{}", held[1]);
+            for found in &held[1..] {
+                assert!(!names(found, GUESTS), "no entry for Guests: {found}");
+            }
+            assert_eq!(held, alone, "the parent, the folder and what it holds");
+        }
+
+        /// FR-145 P3b-3 — what follows a take of the parent that Setup goes on
+        /// from, as Setup runs it: the take of an existing machine folder and
+        /// the look, then, after the enroll, the take of the machine folder and
+        /// the save; then a host's tick and a start's check, whose answer this
+        /// returns. `Err` names a step before the start that failed.
+        fn on_from_the_take(
+            tree: &MachineTree,
+        ) -> Result<Result<(), crate::machine_tree::Refusal>, String> {
+            use crate::machine_tree::private_machine_config;
+            take_existing_machine_folder(&tree.config())
+                .map_err(|e| format!("the take of the machine folder: {e:?}"))?;
+            check_machine_folder_before_the_token(&tree.config())
+                .map_err(|e| format!("the look: {e:?}"))?;
+            take_machine_folder(&tree.config())
+                .map_err(|e| format!("the take after the enroll: {e}"))?;
+            save_fresh(&tree.config(), &test_fixture())
+                .map_err(|e| format!("the save after the enroll: {e:#}"))?;
+            let _host_tick = private_machine_config(tree, Switches::ON);
+            Ok(private_machine_config(tree, Switches::ON))
+        }
+
+        /// FR-145 P3b-3 — a tree under `root` for a take of the parent: a
+        /// stand-in `%ProgramData%` that hands the creator of what is made in
+        /// it full control (its CREATOR OWNER entry) where `creator_owner`, and
+        /// Users what the computer's own hands them; the parent made, owned by
+        /// `owned_by` (a SID), inheriting, with `own` (SDDL entries, or none)
+        /// as entries of its own; a machine folder that inherits where
+        /// `folder`. It stands in for the computer's own tree on this thread.
+        fn half_take_tree(
+            root: &std::path::Path,
+            creator_owner: bool,
+            owned_by: &str,
+            own: &str,
+            folder: bool,
+        ) -> MachineTree {
+            let pd = program_data(root);
+            let creator = if creator_owner {
+                "(A;OICIIO;FA;;;CO)"
+            } else {
+                ""
+            };
+            set_dacl(
+                &pd,
+                &format!(
+                    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){creator}(A;OICI;0x1200a9;;;BU)\
+                     (A;CI;0x116;;;BU)"
+                ),
+            );
+            let parent = pd.join("roomler");
+            std::fs::create_dir(&parent).unwrap();
+            assert!(icacls(&parent, &["/setowner", &format!("*{owned_by}")]));
+            assert!(icacls(&parent, &["/reset"]), "the parent inherits");
+            if !own.is_empty() {
+                set_own_entries(&parent, &format!("D:{own}"));
+            }
+            let tree = MachineTree::under(&parent);
+            if folder {
+                std::fs::create_dir(tree.folder()).unwrap();
+                assert!(icacls(tree.folder(), &["/reset"]), "the folder inherits");
+            }
+            stand_in(&tree);
+            tree
+        }
+
+        /// FR-145 P3b-3 — a take of the parent whose owner write succeeds and
+        /// whose DACL write is refused, where the parent as the take and the
+        /// save's close leave it does not pass a start's check: Setup stops
+        /// before the token, whoever owned the parent. An administrator's own
+        /// account, named by the entry a stand-in `%ProgramData%`'s CREATOR
+        /// OWNER entry hands down; and a standard account whose parent gives
+        /// Everyone full control and its owner no entry. Each with and without
+        /// a machine folder, whose close holds the parent while the take runs.
+        /// The words say that Administrators own the parent now, that its
+        /// permissions could not be rewritten, with the error, what a start's
+        /// check says of it as it stands, so the install stops, and the
+        /// command that resets it, then to run Setup again. Why: had Setup
+        /// gone on, the look, the takes and the save pass, and a start's check
+        /// refuses the parent. Then the command, run as the words print it,
+        /// derives what the parent inherits for Administrators, and Setup's
+        /// take, seal, look and save again leave a parent a start's check
+        /// passes. The refusal is stood in for at the one call
+        /// (`fail_the_parents_dacl_write`).
+        #[test]
+        fn a_take_that_leaves_the_parent_as_a_start_refuses_it_stops_setup_and_its_reset_recovers()
+        {
+            use crate::machine_tree::Refusal;
+            use std::os::windows::process::CommandExt as _;
+            const EVERYONE: &str = "S-1-1-0";
+            if !elevated_or_skip("a take that leaves the parent as a start refuses it") {
+                return;
+            }
+            let me = me();
+            let mut wrong = Vec::new();
+            // `goes_on`: the case goes on as Setup would have, to a start's refusal.
+            // Not the second: there the save's repair, before any config is
+            // there, cuts Everyone's entry, and the stop closes the time until
+            // it does.
+            for (who, creator_owner, owned_by, own, kept, goes_on) in [
+                (
+                    "an administrator's own account",
+                    true,
+                    me.as_str(),
+                    "",
+                    me.as_str(),
+                    true,
+                ),
+                (
+                    "a standard account, Everyone with full control",
+                    false,
+                    GUESTS,
+                    "(A;OICI;FA;;;WD)",
+                    EVERYONE,
+                    false,
+                ),
+            ] {
+                for folder in [false, true] {
+                    let case = format!("{who}; a machine folder: {folder}");
+                    let root = tempfile::tempdir().unwrap();
+                    let tree = half_take_tree(root.path(), creator_owner, owned_by, own, folder);
+                    let parent = tree.parent().to_path_buf();
+                    let found = sddl(&parent);
+                    assert!(
+                        same_account(&owner(&found), owned_by) && names(&found, kept),
+                        "{case}: found {found}"
+                    );
+                    fail_the_parents_dacl_write(false);
+                    let took = take_machine_parent(&tree.config());
+                    if the_parents_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    let printed = stop_command(RESET_COMMAND, &parent);
+                    match &took {
+                        Err(Untaken::Stopped(why)) => {
+                            for words in [
+                                "Administrators own it now",
+                                "could not be rewritten (Access is denied",
+                                "rename or replace what it holds",
+                                "so the install stops",
+                                printed.as_str(),
+                                "then run Setup again",
+                            ] {
+                                if !why.contains(words) {
+                                    wrong.push(format!("{case}: the words lack {words:?}: {why}"));
+                                }
+                            }
+                        }
+                        other => wrong.push(format!("{case}: the take answered {other:?}")),
+                    }
+                    let taken = sddl(&parent);
+                    if !same_account(&owner(&taken), "BA") || !names(&taken, kept) {
+                        wrong.push(format!("{case}: after the take: {taken}"));
+                    }
+                    // Why: had Setup gone on, a start's check refuses the parent.
+                    if goes_on {
+                        match on_from_the_take(&tree) {
+                            Ok(Err(Refusal::NotPrivate(refused)))
+                                if refused.contains("rename or replace what it holds") => {}
+                            other => wrong.push(format!("{case}: had Setup gone on: {other:?}")),
+                        }
+                    }
+                    // The words' command, run as they print it, then Setup again.
+                    let ran = std::process::Command::new(crate::appdirs::system32_tool("cmd.exe"))
+                        .raw_arg(format!("/d /c {printed}"))
+                        .output()
+                        .expect("cmd runs");
+                    if !ran.status.success() {
+                        wrong.push(format!(
+                            "{case}: `{printed}` failed: {}",
+                            String::from_utf8_lossy(&ran.stdout).trim()
+                        ));
+                    }
+                    let reset = sddl(&parent);
+                    println!("SDDL P3b3-R15 {case}: found {found}; taken {taken}; reset {reset}");
+                    if !same_account(&owner(&reset), "BA") || names(&reset, kept) {
+                        wrong.push(format!("{case}: after the reset: {reset}"));
+                    }
+                    if let Err(e) = take_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the take again: {e:?}"));
+                    }
+                    if let Err(e) = seal_machine_parent(&tree.config()) {
+                        wrong.push(format!("{case}: the seal: {e:?}"));
+                    }
+                    match on_from_the_take(&tree) {
+                        Ok(Ok(())) => {}
+                        other => wrong.push(format!("{case}: Setup again: {other:?}")),
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 — a take of the parent whose owner write succeeds and
+        /// whose DACL write fails, where the parent as the take and the save's
+        /// close leave it passes a start's check: a warning, and Setup goes on,
+        /// whoever owned the parent; after the save a start's check passes it.
+        /// An administrator's own account below a stand-in `%ProgramData%`
+        /// with no CREATOR OWNER entry, its DACL write refused, with and
+        /// without a machine folder; the same account with an inherit-only
+        /// entry of its own of a kind the take cannot write back, which fails
+        /// the write itself; and a standard account left with a read entry
+        /// only, with and without a machine folder. Each refusal but the
+        /// second is stood in for at the one call
+        /// (`fail_the_parents_dacl_write`).
+        #[test]
+        fn a_take_that_leaves_a_parent_a_start_accepts_warns_whoever_owned_it() {
+            if !elevated_or_skip("a take that leaves a parent a start accepts") {
+                return;
+            }
+            let me = me();
+            let mut wrong = Vec::new();
+            for (who, owned_by, own, stood_in, folders) in [
+                (
+                    "an administrator's own account",
+                    me.as_str(),
+                    "",
+                    true,
+                    &[false, true][..],
+                ),
+                (
+                    "an administrator's own account, an entry the take cannot write back",
+                    me.as_str(),
+                    "(XA;OICIIO;FA;;;WD;(Member_of {SID(BA)}))",
+                    false,
+                    &[false][..],
+                ),
+                (
+                    "a standard account left with a read entry",
+                    GUESTS,
+                    "(A;OICI;0x1200a9;;;BG)",
+                    true,
+                    &[false, true][..],
+                ),
+            ] {
+                for &folder in folders {
+                    let case = format!("{who}; a machine folder: {folder}");
+                    let root = tempfile::tempdir().unwrap();
+                    let tree = half_take_tree(root.path(), false, owned_by, own, folder);
+                    if stood_in {
+                        fail_the_parents_dacl_write(false);
+                    }
+                    let took = take_machine_parent(&tree.config());
+                    if the_parents_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    // The conditional entry (an allow-callback, type 9) fails the
+                    // write itself, before anything is written.
+                    let said = if stood_in {
+                        "taking it for Administrators: Access is denied"
+                    } else {
+                        "taking it for Administrators: an ACE of type 9 cannot be written back"
+                    };
+                    match &took {
+                        Err(Untaken::Failed(why)) if why.contains(said) => {}
+                        other => wrong.push(format!("{case}: the take answered {other:?}")),
+                    }
+                    let taken = sddl(tree.parent());
+                    if !same_account(&owner(&taken), "BA") {
+                        wrong.push(format!("{case}: after the take: {taken}"));
+                    }
+                    match on_from_the_take(&tree) {
+                        Ok(Ok(())) => {}
+                        other => wrong.push(format!("{case}: Setup going on: {other:?}")),
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 — Setup's take of a parent Guests own whose protected
+        /// DACL names only SYSTEM and Administrators, with no machine folder
+        /// (nothing holds the parent), when the take's DACL write writes that
+        /// same DACL and then answers an error: no entry gives Guests anything
+        /// there, so it is a warning, and Setup goes on. Administrators own
+        /// the parent, and no entry on it names Guests.
+        #[test]
+        fn a_take_whose_dacl_write_fails_warns_where_no_entry_names_the_account_that_owned_it() {
+            if !elevated_or_skip("a take whose DACL write fails, no entry naming that account") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let pd = program_data(root.path());
+            let parent = pd.join("roomler");
+            std::fs::create_dir(&parent).unwrap();
+            set_dacl(&parent, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            assert!(icacls(&parent, &["/setowner", &format!("*{GUESTS}")]));
+            let tree = MachineTree::under(&parent);
+            stand_in(&tree);
+            fail_the_parents_dacl_write(true);
+            let took = take_machine_parent(&tree.config());
+            assert!(
+                the_parents_dacl_write_fails().is_none(),
+                "the take reached its DACL write"
+            );
+            assert!(
+                matches!(&took, Err(Untaken::Failed(why)) if why.contains("taking it for Administrators")),
+                "a warning: {took:?}"
+            );
+            let taken = sddl(&parent);
+            assert!(
+                same_account(&owner(&taken), "BA") && !names(&taken, GUESTS),
+                "{taken}"
+            );
+        }
+
+        /// FR-145 P3b-3 — Setup's take of a parent another account made, below
+        /// a `%ProgramData%` that hands the creator of what is made in it full
+        /// control (its CREATOR OWNER entry), when the take's owner write
+        /// succeeds and its DACL write is refused: Administrators own the
+        /// parent, and its DACL reads as found, with the full control it
+        /// inherited for that account. The look judges the owner alone and
+        /// passes it, the save after the enroll writes nothing over an
+        /// inherited entry, and a start's check refuses the parent. So the take
+        /// stops Setup before the token, saying what to do. A DACL write that
+        /// wrote and then answered an error leaves the parent as the take
+        /// wrote it: a warning, and the start's check passes. Each with and
+        /// without a machine folder, whose close holds the parent while the
+        /// take runs. The refusal is stood in for at the one call
+        /// (`fail_the_parents_dacl_write`).
+        #[test]
+        fn a_take_that_wrote_only_the_parents_owner_stops_setup_before_the_token() {
+            use crate::machine_tree::{Refusal, private_machine_config};
+            if !elevated_or_skip("a take that wrote only the parent's owner") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for folder in [false, true] {
+                for written in [false, true] {
+                    let case = format!("a machine folder: {folder}; the DACL written: {written}");
+                    let root = tempfile::tempdir().unwrap();
+                    let pd = program_data(root.path());
+                    set_dacl(
+                        &pd,
+                        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)\
+                         (A;CI;0x116;;;BU)",
+                    );
+                    let parent = pd.join("roomler");
+                    std::fs::create_dir(&parent).unwrap();
+                    assert!(icacls(&parent, &["/setowner", &format!("*{GUESTS}")]));
+                    assert!(icacls(&parent, &["/reset"]), "the parent inherits");
+                    let tree = MachineTree::under(&parent);
+                    if folder {
+                        std::fs::create_dir(tree.folder()).unwrap();
+                        assert!(icacls(tree.folder(), &["/reset"]), "the folder inherits");
+                    }
+                    let at = [parent.clone()];
+                    let found = sddls("P3b3-HT-found", &at).remove(0);
+                    assert!(
+                        owner(&found) == "BG"
+                            && aces(&found).iter().any(|ace| ace == "A;ID;FA;;;BG"),
+                        "{case}: Guests own the parent, and inherit full control there: {found}"
+                    );
+                    stand_in(&tree);
+                    fail_the_parents_dacl_write(written);
+                    let took = take_machine_parent(&tree.config());
+                    if the_parents_dacl_write_fails().is_some() {
+                        wrong.push(format!("{case}: the take never reached its DACL write"));
+                    }
+                    let reset = stop_command(RESET_COMMAND, &parent);
+                    let answered = match &took {
+                        Err(Untaken::Stopped(why)) => {
+                            !written && why.contains(&reset) && why.contains("the install stops")
+                        }
+                        Err(Untaken::Failed(_)) => written,
+                        Ok(_) => false,
+                    };
+                    if !answered {
+                        wrong.push(format!("{case}: the take answered {took:?}"));
+                    }
+                    let taken = sddls("P3b3-HT-taken", &at).remove(0);
+                    if owner(&taken) != "BA" {
+                        wrong.push(format!("{case}: Administrators do not own it: {taken}"));
+                    }
+                    if !written
+                        && (aces(&taken) != aces(&found) || protected(&taken) != protected(&found))
+                    {
+                        wrong.push(format!("{case}: its DACL is not as found: {taken}"));
+                    }
+                    if written && names(&taken, GUESTS) {
+                        wrong.push(format!("{case}: an entry for Guests is left: {taken}"));
+                    }
+                    let look = check_machine_folder_before_the_token(&tree.config());
+                    if look.is_err() {
+                        wrong.push(format!("{case}: the look answered {look:?}"));
+                    }
+                    if let Err(e) = take_machine_folder(&tree.config()) {
+                        wrong.push(format!("{case}: the take after the enroll: {e}"));
+                    }
+                    if let Err(e) = save_fresh(&tree.config(), &test_fixture()) {
+                        wrong.push(format!("{case}: the save after the enroll: {e:#}"));
+                        continue;
+                    }
+                    let _host_tick = private_machine_config(&tree, Switches::ON);
+                    let start = private_machine_config(&tree, Switches::ON);
+                    let ends = if written {
+                        start == Ok(())
+                    } else {
+                        matches!(start, Err(Refusal::NotPrivate(_)))
+                    };
+                    if !ends {
+                        wrong.push(format!("{case}: a start's check answered {start:?}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// FR-145 P3b-3 (T85) — a DACL write that Setup's takes and seal make
+        /// before the token, or the save makes after the enroll, changes
+        /// nothing that a junction or a directory symbolic link inside the
+        /// tree leads to. Below a stand-in `%ProgramData%`, Guests own the
+        /// machine folder (`the machine folder`) or the parent (`the parent`),
+        /// each inheriting, and it holds a junction and a directory symbolic
+        /// link, each to a folder outside; the parent holds them beside the
+        /// machine folder. Each target inherits its DACL from a folder outside
+        /// that holds an entry of its own. The take of the parent, its seal,
+        /// the take of the machine folder and the look run, then the save's
+        /// take and the save; after each, every target keeps its owner and
+        /// DACL, read through its own path. The links themselves may change.
+        /// Controls: before the takes, each link reads as a reparse point,
+        /// and a DACL written on each target directly is seen by the same
+        /// comparison.
+        #[test]
+        fn setups_takes_seal_and_save_hand_nothing_down_through_a_junction_or_a_directory_symlink_inside()
+         {
+            use std::os::windows::fs::MetadataExt as _;
+            const REPARSE_POINT: u32 = 0x400;
+            const USERS: &str = "S-1-5-32-545";
+            if !elevated_or_skip("Setup's takes, seal and save with links inside") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for at in ["the machine folder", "the parent"] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                let outside = root.path().join("outside");
+                std::fs::create_dir(&outside).unwrap();
+                set_own_entries(&outside, "D:(A;OICI;0x1301bf;;;BU)");
+                let targets = [outside.join("junction"), outside.join("symlink")];
+                for target in &targets {
+                    std::fs::create_dir(target).unwrap();
+                }
+                let holder = if at == "the parent" {
+                    tree.parent()
+                } else {
+                    tree.folder()
+                };
+                let links = [holder.join("junction"), holder.join("symlink")];
+                junction(&links[0], &targets[0]);
+                std::os::windows::fs::symlink_dir(&targets[1], &links[1]).unwrap();
+                assert!(
+                    icacls(holder, &["/setowner", &format!("*{GUESTS}")]),
+                    "{at}"
+                );
+                stand_in(&tree);
+                // Controls: each link is a reparse point, and each target
+                // inherits the entry outside.
+                for link in &links {
+                    let attributes = std::fs::symlink_metadata(link).unwrap().file_attributes();
+                    assert_ne!(attributes & REPARSE_POINT, 0, "{at}: {}", link.display());
+                }
+                let mut seen: Vec<String> = targets.iter().map(|t| sddl(t)).collect();
+                for (target, found) in targets.iter().zip(&seen) {
+                    assert!(names(found, USERS), "{at}: {}: {found}", target.display());
+                }
+                let first = seen.clone();
+                type Step = fn(&std::path::Path) -> Result<(), String>;
+                let steps: [(&str, Step); 6] = [
+                    ("the take of the parent", |c| {
+                        take_machine_parent(c)
+                            .map(drop)
+                            .map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the seal", |c| {
+                        seal_machine_parent(c).map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the take of the machine folder", |c| {
+                        take_existing_machine_folder(c)
+                            .map(drop)
+                            .map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the look", |c| {
+                        check_machine_folder_before_the_token(c).map_err(|e| format!("{e:?}"))
+                    }),
+                    ("the save's take", |c| take_machine_folder(c).map(drop)),
+                    ("the save", |c| {
+                        save_fresh(&c.to_path_buf(), &test_fixture()).map_err(|e| format!("{e:#}"))
+                    }),
+                ];
+                for (step, run) in steps {
+                    let said = run(&tree.config());
+                    println!("T85 {at}: {step}: {said:?}");
+                    // A step that stopped wrote nothing, and would pass the
+                    // comparison below for no reason.
+                    if let Err(e) = said {
+                        wrong.push(format!("{at}: {step} answered {e}"));
+                    }
+                    let now: Vec<String> = targets.iter().map(|t| sddl(t)).collect();
+                    for ((target, was), is) in targets.iter().zip(&seen).zip(&now) {
+                        if was != is {
+                            wrong.push(format!(
+                                "{at}: {step} changed {}: {was} -> {is}",
+                                target.display()
+                            ));
+                        }
+                    }
+                    seen = now;
+                }
+                let taken = sddl(holder);
+                if !same_account(&owner(&taken), "BA") {
+                    wrong.push(format!("{at}: not taken: {taken}"));
+                }
+                for (target, (was, is)) in targets.iter().zip(first.iter().zip(&seen)) {
+                    println!("SDDL P3b3-T85 {at} {}: {was} -> {is}", target.display());
+                }
+                // Control: a DACL written on a target directly is seen.
+                for (target, is) in targets.iter().zip(&seen) {
+                    set_dacl(target, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                    assert_ne!(&sddl(target), is, "{at}: written on {}", target.display());
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
+    /// #4176 — a machine config that is missing is restored at a start only
+    /// from a copy that SYSTEM would trust as much as the config itself: the
+    /// machine tree's as-found rule and its check, with the copy in the
+    /// config's place. On trees made by `machine_tree::test_support`, never
+    /// the computer's own. They run on CI's elevated runner.
+    #[cfg(windows)]
+    mod machine_copy {
+        use super::*;
+        use crate::machine_tree::MachineTree;
+        use crate::machine_tree::test_support::*;
+
+        /// `tree` stands in for the computer's own machine tree on this
+        /// test's thread, as in `machine_merge_base`.
+        fn stand_in(tree: &MachineTree) {
+            super::super::STAND_IN.with(|it| *it.borrow_mut() = Some(tree.clone()));
+        }
+
+        /// What a start finds in each case: an enrolled copy only in the trees
+        /// that pass, and in every tree that fails a check, a copy it cannot
+        /// run on.
+        fn want(case: MissingConfig) -> PreviousCopy {
+            match case {
+                MissingConfig::NoCopy => PreviousCopy::Missing,
+                MissingConfig::Restorable | MissingConfig::CopyAnAdministratorMayChange => {
+                    PreviousCopy::Enrolled
+                }
+                MissingConfig::CopyWithNoEnrollment => PreviousCopy::NoEnrollment,
+                MissingConfig::CopyInAnOpenFolder
+                | MissingConfig::CopyUnderAnotherAccountsParent
+                | MissingConfig::ReplaceRightOnTheParent
+                | MissingConfig::CopyAnotherAccountOwns
+                | MissingConfig::KeysAnotherAccountMayChange
+                | MissingConfig::CopyThatDoesNotLoad
+                | MissingConfig::InheritOnlyFullControlOnTheParent
+                | MissingConfig::WriteOnTheParentWithoutReplace
+                | MissingConfig::KeyFileInheritsWrite => PreviousCopy::Broken,
+            }
+        }
+
+        /// One tick of a host that waits, as the service host and the SYSTEM
+        /// worker's ladder run it on the machine config: the repair, then the
+        /// check, which finds no config.
+        fn tick(tree: &MachineTree) {
+            use crate::machine_tree::{Refusal, Switches, private_machine_config};
+            assert_eq!(
+                private_machine_config(tree, Switches::ON),
+                Err(Refusal::Absent)
+            );
+        }
+
+        /// #4176 — the copy a start reads for a missing machine config
+        /// ([`previous_copy`], which `config_at_start` asks) passes the same
+        /// checks as the config would, at the first tick of a host that waits
+        /// and at the next, and asking writes nothing.
+        #[test]
+        fn a_missing_machine_configs_copy_is_read_through_the_machines_checks() {
+            if !elevated_or_skip("a missing machine config's copy") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for case in MissingConfig::ALL {
+                let root = tempfile::tempdir().unwrap();
+                let tree = missing_config(root.path(), case);
+                stand_in(&tree);
+                for at in 0..2 {
+                    tick(&tree);
+                    let got = previous_copy(&tree.config());
+                    if got != want(case) {
+                        wrong.push(format!(
+                            "{case:?}, tick {at}: {got:?}, want {:?}",
+                            want(case)
+                        ));
+                    }
+                }
+                assert!(!tree.config().exists(), "{case:?}: nothing written");
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// #4176 — [`load`] restores a missing machine config only from a
+        /// copy that passes: the file is written, sealed, and the chain
+        /// passes. From any other copy nothing is written, and the load fails
+        /// on the live file's own read error. Each load follows a tick, as a
+        /// worker's start follows its ladder.
+        #[test]
+        fn a_missing_machine_config_is_restored_only_from_a_copy_that_passes() {
+            if !elevated_or_skip("a missing machine config's restore") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for case in MissingConfig::ALL {
+                let root = tempfile::tempdir().unwrap();
+                let tree = missing_config(root.path(), case);
+                stand_in(&tree);
+                tick(&tree);
+                let loaded = load(&tree.config());
+                if case.restorable() {
+                    let cfg = loaded.expect("restored");
+                    assert!(cfg.has_primary_enrollment());
+                    assert!(tree.config().exists(), "reinstated");
+                    assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+                    continue;
+                }
+                match loaded {
+                    Ok(_) => wrong.push(format!("{case:?}: restored")),
+                    Err(err) if !not_found(&err) => wrong.push(format!("{case:?}: {err:#}")),
+                    Err(_) => {}
+                }
+                if tree.config().exists() {
+                    wrong.push(format!("{case:?}: a config was written"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// The plaintext-URL line [`parse_raw`] says for a config it reads as
+        /// TLS.
+        const PLAINTEXT_LINE: &str = "a plaintext server URL in the config is read as TLS";
+
+        /// #4176 — a host that waits asks the copy at every tick, and that
+        /// ask says nothing of what the copy holds: a copy whose server URL
+        /// is plaintext is said once, by the restore, never once per tick.
+        #[test]
+        fn a_copy_with_a_plaintext_url_is_said_once_not_once_per_tick() {
+            if !elevated_or_skip("a copy with a plaintext URL") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::Restorable);
+            let mut cfg = test_fixture();
+            cfg.server_url = "http://example.invalid".into();
+            std::fs::write(tree.prev(), toml::to_string(&cfg).unwrap()).unwrap();
+            stand_in(&tree);
+            let (ticks, guard) = captured();
+            for at in 0..4 {
+                tick(&tree);
+                assert_eq!(
+                    previous_copy(&tree.config()),
+                    PreviousCopy::Enrolled,
+                    "tick {at}"
+                );
+            }
+            let said = ticks.text();
+            drop(guard);
+            assert_eq!(said.matches(PLAINTEXT_LINE).count(), 0, "{said}");
+            let (restore, _guard) = captured();
+            load(&tree.config()).expect("restored");
+            let said = restore.text();
+            assert_eq!(said.matches(PLAINTEXT_LINE).count(), 1, "{said}");
+        }
+
+        /// #4176 — a config written after the restore read the copy, and
+        /// before the restore puts its file in place, is never replaced: the
+        /// restore is dropped, and the config that was written is loaded.
+        #[test]
+        fn a_config_written_while_its_copy_is_restored_is_kept() {
+            if !elevated_or_skip("a config written during a restore") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::Restorable);
+            stand_in(&tree);
+            let mut newer = test_fixture();
+            newer.machine_name = "written meanwhile".into();
+            let text = toml::to_string_pretty(&newer).unwrap();
+            let (path, written) = (tree.config(), text.clone());
+            super::super::after_the_copy_is_read(move || {
+                // As an elevated save leaves it: sealed.
+                std::fs::write(&path, &written).unwrap();
+                set_dacl(&path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+            });
+            let cfg = load(&tree.config()).expect("loaded");
+            assert_eq!(cfg.machine_name, "written meanwhile");
+            assert_eq!(
+                std::fs::read_to_string(tree.config()).unwrap(),
+                text,
+                "never replaced"
+            );
+            let left: Vec<_> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp."))
+                .collect();
+            assert!(left.is_empty(), "no temp file left: {left:?}");
+        }
+
+        /// #4176 — the keys this build does not know, which the restore
+        /// writes, come from the bytes the check judged: a change to the copy
+        /// after that read never reaches the restored config.
+        #[test]
+        fn the_restore_writes_the_unknown_keys_of_the_bytes_it_checked() {
+            if !elevated_or_skip("the restore's unknown keys") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::Restorable);
+            let enrolled = toml::to_string(&test_fixture()).unwrap();
+            std::fs::write(tree.prev(), format!("future_key = \"checked\"\n{enrolled}")).unwrap();
+            stand_in(&tree);
+            let prev = tree.prev();
+            super::super::after_the_copy_is_read(move || {
+                std::fs::write(&prev, format!("future_key = \"later\"\n{enrolled}")).unwrap();
+            });
+            load(&tree.config()).expect("restored");
+            let text = std::fs::read_to_string(tree.config()).unwrap();
+            assert!(text.contains("future_key = \"checked\""), "{text}");
+            assert!(!text.contains("later"), "{text}");
+        }
+
+        /// A start's restore of a missing machine config, from a copy that
+        /// passes, keeps nothing aside: the key file stays at its name, and
+        /// the tree passes the check.
+        #[test]
+        fn a_copy_a_start_restores_is_restored_and_nothing_is_kept_aside() {
+            if !elevated_or_skip("a restore that keeps nothing aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::Restorable);
+            stand_in(&tree);
+            tick(&tree);
+            let cfg = load(&tree.config()).expect("restored");
+            assert!(cfg.has_primary_enrollment());
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+            let aside: Vec<String> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".set-aside"))
+                .collect();
+            assert!(aside.is_empty(), "nothing is kept aside: {aside:?}");
+            assert!(
+                tree.keys().join("66f0c0ffee00000000000a01.json").exists(),
+                "the key file stays at its name"
+            );
+        }
     }
 
     /// #3116 — a read this process is refused is `Denied`, never `Unreadable`:
@@ -7537,6 +12719,13 @@ tenant_id = "tid2"
         "config missing — RESTORED from the previous good copy; the live file was not there";
     const UNREADABLE_LINE: &str = "config unreadable — RECOVERED from the previous good copy; \
                                    the live file was likely truncated by an unclean shutdown";
+
+    /// [`load`]'s two lines when no previous copy can be used (#4102): the
+    /// live file is not there, or it is there and does not load.
+    const MISSING_NO_COPY_LINE: &str =
+        "config missing and no usable previous copy — the host must be enrolled (again)";
+    const UNREADABLE_NO_COPY_LINE: &str =
+        "config unreadable and no usable previous copy — the host must be re-enrolled";
 
     /// A config saved twice, so its last good copy (`.prev`) is the first
     /// save, `machine_name = "first"`, and the live file the second.
@@ -7643,6 +12832,267 @@ tenant_id = "tid2"
         let line = the_error_line(&log);
         assert!(line.contains(UNREADABLE_LINE), "{log}");
         assert!(!line.contains("config missing"), "{log}");
+    }
+
+    /// #4102 — a live config that is not there, with no copy beside it, is
+    /// named missing, never "unreadable": `roomlerd org` on a device with no
+    /// config named a fault that did not happen. The line stays ERROR and
+    /// keeps its advice (FR-66), in words that also fit a device that was
+    /// never enrolled. `load` still fails with the live file's own error.
+    #[test]
+    fn a_missing_config_with_no_previous_copy_is_logged_as_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let (cap, _guard) = captured();
+        let err = load(&path).expect_err("nothing to load and no copy");
+        assert!(not_found(&err), "the live file's read error: {err:#}");
+        let log = cap.text();
+        let line = the_error_line(&log);
+        assert!(line.contains(MISSING_NO_COPY_LINE), "{log}");
+        assert!(!line.contains("unreadable"), "{log}");
+    }
+
+    /// #4102 — a live config that is not there, beside a copy that does not
+    /// parse, is missing too, and the line names why the copy could not be
+    /// used: its own parse error, in `prev_error`.
+    #[test]
+    fn a_missing_config_with_a_previous_copy_that_does_not_parse_names_its_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let prev = prev_path(&path);
+        std::fs::write(&prev, "agent_token = \"broken\n").unwrap();
+
+        let (cap, _guard) = captured();
+        let err = load(&path).expect_err("the copy does not parse");
+        assert!(not_found(&err), "the live file's read error: {err:#}");
+        let log = cap.text();
+        let line = the_error_line(&log);
+        assert!(line.contains(MISSING_NO_COPY_LINE), "{log}");
+        assert!(!line.contains("unreadable"), "{log}");
+        let copy_error = line
+            .split_once("prev_error=")
+            .map(|(_, value)| value)
+            .unwrap_or_default();
+        assert!(
+            copy_error.starts_with(&format!(
+                "parsing config at {}: TOML parse error",
+                prev.display()
+            )),
+            "{log}"
+        );
+    }
+
+    /// #4102 — a live config that is there and does not parse, with no copy
+    /// beside it, keeps the line it had, word for word: unreadable, and the
+    /// host must be re-enrolled. A parse error is never read as missing.
+    #[test]
+    fn a_config_that_does_not_parse_with_no_previous_copy_keeps_the_re_enrollment_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "agent_token = \"broken\n").unwrap();
+
+        let (cap, _guard) = captured();
+        let err = load(&path).expect_err("does not parse, and no copy");
+        assert!(!not_found(&err), "a parse error: {err:#}");
+        let log = cap.text();
+        let line = the_error_line(&log);
+        assert!(line.contains(UNREADABLE_NO_COPY_LINE), "{log}");
+        assert!(!line.contains("config missing"), "{log}");
+    }
+
+    /// A device on 0.4.2 that has crashed twice: its last good copy (`.prev`) is
+    /// the config its last start saved, marked as that start marks it (boot
+    /// `7`), and the live file is a save made later in that run. `now` is a
+    /// minute after the second crash.
+    fn with_a_copy_a_run_marked() -> (tempfile::TempDir, PathBuf, u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let mut cfg = test_fixture();
+        cfg.last_known_good_version = Some("0.4.1".into());
+        cfg.crash_count = 2;
+        cfg.last_crash_unix = 1_000_000;
+        start_a_run(&mut cfg, Some("7"), false, 1_000_000);
+        save(&path, &cfg).expect("the start's save");
+        cfg.machine_name = "renamed".into();
+        save(&path, &cfg).expect("a later save: rotates the marked config to .prev");
+        (dir, path, 1_000_060)
+    }
+
+    /// FR-155 P3b (M68, this crate's part) — a read that writes nothing: a
+    /// missing or unreadable live file is read from its copy, with the copy's
+    /// run marks cleared, and neither file is written.
+    #[test]
+    fn a_read_of_roots_file_writes_nothing() {
+        for unreadable in [false, true] {
+            let (_dir, path, _now) = with_a_copy_a_run_marked();
+            if unreadable {
+                std::fs::write(&path, vec![0u8; 64]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let live = std::fs::read(&path).ok();
+            let copy = std::fs::read(prev_path(&path)).unwrap();
+            let read = load_without_writing(&path).expect("read from the copy");
+            assert_eq!(
+                std::fs::read(&path).ok(),
+                live,
+                "unreadable={unreadable}: the live file as it was"
+            );
+            assert_eq!(
+                std::fs::read(prev_path(&path)).unwrap(),
+                copy,
+                "the copy as it was"
+            );
+            assert_eq!(read.machine_name, "host", "the copy's values");
+            assert!(!read.last_run_unhealthy, "the copy's run marks cleared");
+            assert_eq!(read.last_run_boot, None);
+        }
+    }
+
+    /// #4157 — a restore clears the run marks the copy carries, missing and
+    /// unreadable live file alike, so the next start on the same boot counts no
+    /// crash and, at two crashes already, does not roll the device back. The
+    /// crash count is the copy's, and a crash of the run started on the
+    /// restored config counts, as any crash does.
+    #[test]
+    fn a_restored_config_brings_no_crash_to_the_next_start() {
+        for unreadable in [false, true] {
+            let (_dir, path, now) = with_a_copy_a_run_marked();
+            let copy = try_load(&prev_path(&path)).expect("the copy");
+            assert!(copy.last_run_unhealthy, "the premise: the copy is marked");
+            assert_eq!(previous_run(&copy, Some("7"), false), PreviousRun::Crashed);
+            if unreadable {
+                std::fs::write(&path, vec![0u8; 64]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+
+            let mut restored = load(&path).expect("restored from .prev");
+            for cfg in [&restored, &try_load(&path).expect("reinstated")] {
+                assert!(!cfg.last_run_unhealthy, "unreadable={unreadable}");
+                assert_eq!(cfg.last_run_boot, None, "unreadable={unreadable}");
+                assert_eq!(cfg.crash_count, 2, "the copy's count stays");
+                assert_eq!(cfg.machine_name, "host", "the copy, not the live file");
+            }
+            assert_eq!(
+                previous_run(&restored, Some("7"), false),
+                PreviousRun::Clean
+            );
+            start_a_run(&mut restored, Some("7"), false, now);
+            assert_eq!(restored.crash_count, 2, "unreadable={unreadable}");
+            assert!(!should_rollback(&restored, "0.4.2", now));
+
+            // The run on the restored config crashes: the start after it counts it.
+            save(&path, &restored).expect("the restored start's save");
+            let mut next = load(&path).expect("the live file");
+            start_a_run(&mut next, Some("7"), false, now + 60);
+            assert_eq!(next.crash_count, 3, "unreadable={unreadable}");
+            assert!(should_rollback(&next, "0.4.2", now + 60));
+        }
+    }
+
+    /// #4157 — a missing config beside a copy that does not load is not
+    /// restored, and nothing is written: neither the live file nor the copy.
+    #[test]
+    fn a_missing_config_with_a_copy_that_does_not_load_leaves_nothing_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let prev = prev_path(&path);
+        std::fs::write(&prev, "agent_token = \"broken\n").unwrap();
+
+        let (_cap, _guard) = captured();
+        assert!(not_found(&load(&path).expect_err("the copy does not load")));
+        assert!(!path.exists(), "no live file was written");
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "agent_token = \"broken\n"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.toml.prev")]);
+    }
+
+    /// #4157 — what a start finds in the last good copy of a missing config,
+    /// read as [`load`] would restore it. Asking writes nothing.
+    #[test]
+    fn previous_copy_reads_the_copy_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let prev = prev_path(&path);
+        let ask = |want: PreviousCopy| {
+            assert_eq!(previous_copy(&path), want);
+            assert!(!path.exists(), "{want:?}: no live file was written");
+        };
+        ask(PreviousCopy::Missing);
+        std::fs::write(&prev, "agent_token = \"broken\n").unwrap();
+        ask(PreviousCopy::Broken);
+        std::fs::write(&prev, vec![0u8; 64]).unwrap();
+        ask(PreviousCopy::Broken);
+        let blank = AgentConfig::for_person_with_no_enrollment("host").unwrap();
+        std::fs::write(&prev, toml::to_string(&blank).unwrap()).unwrap();
+        ask(PreviousCopy::NoEnrollment);
+        std::fs::write(&prev, toml::to_string(&test_fixture()).unwrap()).unwrap();
+        ask(PreviousCopy::Enrolled);
+        let copy = std::fs::read(&prev).unwrap();
+        let _ = previous_copy(&path);
+        assert_eq!(
+            std::fs::read(&prev).unwrap(),
+            copy,
+            "the copy is not changed"
+        );
+    }
+
+    /// #4379 — [`load_without_restore`] loads the config as it is, and only
+    /// it. A config that does not parse, is all NUL or is missing is an error
+    /// beside a last good copy [`load`] restores (each case ends with that
+    /// restore, to show the copy is one): the copy is not read or written, no
+    /// live file is written, and the folder holds what it held. A config that
+    /// loads is what [`load`] gives.
+    #[test]
+    fn load_without_restore_never_reads_or_writes_the_prev() {
+        let copy = toml::to_string(&test_fixture()).unwrap();
+        let cases: [(&str, Option<Vec<u8>>); 3] = [
+            ("not TOML", Some(b"agent_token = \"broken\n".to_vec())),
+            ("all NUL", Some(vec![0u8; 64])),
+            ("missing", None),
+        ];
+        for (case, live) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            let prev = prev_path(&path);
+            std::fs::write(&prev, &copy).unwrap();
+            if let Some(bytes) = &live {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let names = || {
+                let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = names();
+            let (_cap, _guard) = captured();
+            let err = load_without_restore(&path).expect_err(case);
+            assert_eq!(not_found(&err), live.is_none(), "{case}: {err:#}");
+            assert_eq!(std::fs::read(&path).ok(), live, "{case}: the live file");
+            assert_eq!(std::fs::read_to_string(&prev).unwrap(), copy, "{case}");
+            assert_eq!(names(), before, "{case}");
+            let restored = load(&path).expect("load restores the copy");
+            assert_eq!(restored.agent_token, test_fixture().agent_token, "{case}");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, &copy).unwrap();
+        let loaded = load_without_restore(&path).expect("a config that loads");
+        assert_eq!(
+            toml::to_string(&loaded).unwrap(),
+            toml::to_string(&load(&path).unwrap()).unwrap()
+        );
     }
 
     /// #3116 — the same on a real file system: a config in a directory this

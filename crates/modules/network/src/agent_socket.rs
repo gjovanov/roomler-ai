@@ -36,7 +36,7 @@ use crate::agent_arms::{
 };
 use crate::overlay::NodeIdentity;
 use crate::tunnel::{
-    Originator, TunnelSession, relay_tunnel_client_msg_from_agent,
+    OriginQueue, Originator, TunnelSession, relay_tunnel_client_msg_from_agent,
     teardown_agent_originated_sessions, terminate_sessions_targeting_agent,
 };
 
@@ -54,14 +54,71 @@ struct NetConn {
 /// relay, DERP-ticket, SSH and key-rotation code.
 pub struct NetworkAgentSocket {
     state: NetworkState,
-    conns: DashMap<String, Arc<Mutex<NetConn>>>,
+    conns: Arc<DashMap<String, Arc<Mutex<NetConn>>>>,
+}
+
+/// FR-158 P2b — the connections' session maps, as a tunnel claim moves a
+/// client half's session into the claiming connection's.
+#[derive(Clone)]
+pub(crate) struct ClientSessions(Arc<DashMap<String, Arc<Mutex<NetConn>>>>);
+
+impl ClientSessions {
+    /// The claimed client half's `session` goes into `conn`'s map, out of the
+    /// map of `from` (the connection on this pod that held the half until the
+    /// claim, if any). `false` when `conn` has closed: the session is put in
+    /// no map, so that connection's teardown never sees it, and the caller
+    /// ends what that teardown would have. No map guard is held across the
+    /// awaits (R4).
+    pub(crate) async fn adopt(
+        &self,
+        conn: &str,
+        session: TunnelSession,
+        from: Option<&str>,
+    ) -> bool {
+        let sid = session.tunnel_session_id;
+        let older = from
+            .filter(|c| *c != conn)
+            .and_then(|c| self.0.get(c).map(|e| e.value().clone()));
+        if let Some(older) = older {
+            older.lock().await.sessions.remove(&sid);
+        }
+        let Some(mine) = self.0.get(conn).map(|e| e.value().clone()) else {
+            return false;
+        };
+        let mut map = mine.lock().await;
+        // Under the connection's lock: a teardown takes the connection out
+        // first and its map under this lock after, so a connection still
+        // here now has a teardown that sees the session, and one gone has a
+        // teardown that never does.
+        if !self
+            .0
+            .get(conn)
+            .is_some_and(|e| Arc::ptr_eq(e.value(), &mine))
+        {
+            return false;
+        }
+        map.sessions.insert(sid, session);
+        true
+    }
+
+    /// Whether `conn` is still open on this pod: its teardown takes it out
+    /// of these maps first.
+    pub(crate) fn holds(&self, conn: &str) -> bool {
+        self.0.contains_key(conn)
+    }
+
+    /// No connection at all (the unit cells').
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self(Arc::new(DashMap::new()))
+    }
 }
 
 impl NetworkAgentSocket {
     pub fn new(state: NetworkState) -> Self {
         Self {
             state,
-            conns: DashMap::new(),
+            conns: Arc::new(DashMap::new()),
         }
     }
 
@@ -92,8 +149,14 @@ impl AgentMsgHandler for NetworkAgentSocket {
         let msg =
             relay_tunnel_client_msg_from_agent(state, orig.as_ref(), sessions, transports, msg)
                 .await?;
-        // This agent as a tunnel TARGET.
-        let msg = relay_tunnel_msg_from_agent(state, msg).await?;
+        // This agent as a tunnel TARGET. FR-158 P2: its ready keeps a session
+        // and its own terminate ends a kept one, before the relay. Its end of
+        // a kept session whose client is away ends the session there, and
+        // with no client to tell, nothing is relayed.
+        if crate::tunnel_resume::on_exit_frame(state, ctx, &msg) {
+            return None;
+        }
+        let msg = relay_tunnel_msg_from_agent(state, ctx.agent_id, msg).await?;
         // The overlay node behind this socket.
         let msg = crate::overlay::relay_overlay_msg_from_node(
             state,
@@ -102,12 +165,32 @@ impl AgentMsgHandler for NetworkAgentSocket {
         )
         .await?;
         match msg {
+            // FR-163 P2 (D6) — a resumed session's exit names its flows:
+            // recorded for the access passes to decide, END-ONLY.
+            ClientMsg::TunnelFlows { session_id, flows } => {
+                let taken = crate::flows::take_report(
+                    state,
+                    ctx.agent_id,
+                    ctx.tenant_id,
+                    session_id,
+                    &flows,
+                );
+                debug!(agent = %ctx.agent_id, session = %session_id, reported = flows.len(), ?taken, "rc:tunnel.flows");
+                None
+            }
             ClientMsg::RelayProbeReport { results } => {
                 handle_relay_probe_report(state, ctx.agent_id, &results, last_probe_persist).await;
                 None
             }
             ClientMsg::DerpTicketRequest {} => {
-                handle_derp_ticket_request(state, ctx.agent_id, &ctx.tx).await;
+                handle_derp_ticket_request(
+                    state,
+                    ctx.agent_id,
+                    ctx.tenant_id,
+                    ctx.generation,
+                    &ctx.tx,
+                )
+                .await;
                 None
             }
             ClientMsg::SshRequest {
@@ -213,8 +296,18 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             client_version: ctx.agent_version.clone(),
             client_os: ctx.os,
             outbound_tx: ctx.tx.clone(),
+            // #4662 — a session this device originates: a full queue drops
+            // the frame, as the Hub's own sends to a device do.
+            queue: OriginQueue::device_origin(ctx.agent_id, ctx.tx.clone()),
             dialed_tid: ctx.dialed_tid.clone(),
             conn_established_ms: ctx.conn_established_ms,
+            server_ended: ctx.server_ended.clone(),
+            reply_deadline: None,
+            tunnel_window: ctx.tunnel.window.clone(),
+            conn_id: ctx.conn_id.clone(),
+            // #4749 — a device's row is judged by fleet's rule, which takes no
+            // generation.
+            admitted_gen: 0,
         };
         self.conns.insert(
             ctx.conn_id.clone(),
@@ -225,6 +318,12 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                 last_probe_persist: None,
             })),
         );
+        // FR-158 P2 — the hello's tunnel claims, each answered once before
+        // the read loop starts (R2: decided within
+        // `tunnel_resume::CLAIM_DEADLINE`). A claimed client half's session
+        // moves into this connection's map.
+        crate::tunnel_resume::answer_claims(&self.state, ctx, &ClientSessions(self.conns.clone()))
+            .await;
     }
 
     /// The device's warm-relay choice mirrored onto its overlay node.
@@ -242,7 +341,9 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
     /// Before the Hub unregistration, regardless of who owns the slot: the
     /// tunnel sessions this connection originated die with its peers (P3b-2),
     /// and every session targeting the agent is unrecoverable on a new
-    /// connection instance (P7 flap resilience).
+    /// connection instance (P7 flap resilience). FR-158 P2: a kept session
+    /// this connection holds a half of is detached for its window instead
+    /// ([`crate::tunnel_resume`]).
     async fn closing(&self, ctx: &AgentCtx) {
         if let Some((_, conn)) = self.conns.remove(&ctx.conn_id) {
             let conn = match Arc::try_unwrap(conn) {
@@ -263,6 +364,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             teardown_agent_originated_sessions(&self.state, conn.orig.as_ref(), conn.sessions)
                 .await;
         }
+        crate::tunnel_resume::on_exit_teardown(&self.state, ctx);
         terminate_sessions_targeting_agent(&self.state, ctx.agent_id).await;
     }
 

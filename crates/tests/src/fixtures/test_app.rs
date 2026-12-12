@@ -64,6 +64,10 @@ fn cap_pool(opts: &mut ClientOptions) {
     opts.min_pool_size = Some(0);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the integration tests' log, into the test writer: not a shipped console (root clippy.toml, #3938)"
+)]
 fn init_tracing() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -516,6 +520,7 @@ fn test_settings() -> Settings {
             url: "redis://127.0.0.1:6379".to_string(),
             response_timeout_ms: 3000,
             connection_timeout_ms: 3000,
+            subscriber_probe_ms: 15_000,
         },
         s3: roomler_ai_config::S3Settings {
             // Tests run on the local-disk backend — the file_tests suite
@@ -573,6 +578,10 @@ fn test_settings() -> Settings {
         // FR-129 B1-s — the setup switches OFF, as a deployment without
         // `[setup]`; `setup_features_tests` flips them per test.
         setup: roomler_ai_config::SetupSettings::default(),
+        // FR-162 — the socket budget as a deployment without `[ws]`: sockets
+        // are counted and none is ended. `socket_budget_tests` sets the
+        // level per test.
+        ws: roomler_ai_config::WsSettings::default(),
         // P2b — blocks OFF by default, exactly like a fresh deployment. The
         // renumber tests carve explicitly; the block-carve test flips the
         // flag via `spawn_with_settings`.

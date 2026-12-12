@@ -31,6 +31,14 @@ pub use devices::{
     MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView,
 };
 
+// #1363 — MagicDNS's measured outcome and the words every client prints for
+// it, in one place so the CLI and the companion cannot disagree.
+mod dns_health;
+pub use dns_health::{
+    DNS_PROBE_EVERY_MAX_MS, DNS_PROBE_EVERY_MS, DNS_PROBE_LATE_MS, DnsHealth, DnsProbeOutcome,
+    DnsProbeStatus, DnsUnreachedReason, LegacyDns,
+};
+
 /// How this node currently reaches a peer — the Tailscale-style connection
 /// type shown per device in the UI. `Tunnel` is the userspace SOCKS/forward
 /// path (used when a corp full-tunnel VPN captures the overlay's routes);
@@ -83,6 +91,12 @@ pub struct ExitNodeStatus {
     /// back-compat with a daemon/CLI that predates v6 egress.
     #[serde(default)]
     pub v6_active: bool,
+    /// #3562 — why IPv6 is fail-closed while `active`: "the exit serves IPv4
+    /// only" (the exit's own statement) or "no v6 uplink to exempt the
+    /// coordination server" (this host's). `None` while `v6_active`, while not
+    /// `active`, on a netstack node, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v6_withheld_reason: Option<String>,
     /// P5/S4b — `true` when the DEFAULT ("." catch-all) DNS namespace is steered
     /// through the exit, so every non-overlay query resolves from the exit's
     /// vantage (no DNS leak to the local ISP resolver). When `active` but this is
@@ -494,6 +508,23 @@ pub struct NodeStatus {
     /// an older CLI ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_too_old: Option<CompanionTooOld>,
+    /// #4591 — the overlay's v4 blocks this daemon's remote-desktop filters
+    /// hold (`tunnel_core::overlay_footprint::v4_cidrs`), as CIDRs
+    /// (`100.65.4.0/22`): every block of every org its overlay routes, or what
+    /// a daemon that runs no overlay was handed. Always this daemon's OWN, never
+    /// lent (`network_from` does not cover it).
+    ///
+    /// A two-row Mac's per-user half runs no overlay and has no channel from
+    /// its root half's daemon, so it asks the root half's person socket for
+    /// this status and records these blocks (`person_socket::footprint_feed`);
+    /// its sessions with `rc_overlay` off then keep the machine's mesh out.
+    ///
+    /// Additive: a daemon with no blocks sends no key, and an older reader
+    /// skips the key. Empty is "no overlay yet" or "a daemon older than the
+    /// field", which a reader cannot tell apart: that half then records the
+    /// daemon's `overlay_ip` as a `/32` instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_v4_blocks: Vec<String>,
 }
 
 /// #3781 — what [`NodeStatus::companion_too_old`] reports.
@@ -532,6 +563,18 @@ pub struct GuiWorkerStatus {
     /// The daemon runs with `macos_one_row`: its worker holds no enrollment.
     #[serde(default)]
     pub one_row: bool,
+    /// FR-157 P1 (D5) — the screen worker's state as the device's row says
+    /// it (`AgentCaps.gui_worker.state`): `unsupervised` · `attached` ·
+    /// `not-attached`. Built by the function that builds the row's word, so
+    /// the host and the server never disagree. `None` from a daemon older
+    /// than P1, and an older CLI ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// FR-157 P1 (D5) — with `not-attached`, why: `no-console-user` ·
+    /// `launchd-owns` · `starting` · `gave-up` · `supervisor-off`. The row's
+    /// `reason`, from the same function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// #3164 — what [`NodeStatus::macos_grants`] reports.
@@ -593,6 +636,45 @@ pub struct LastInstallStatus {
     /// daemon resolved no log dir at all (a checkout run with no home).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// FR-150 P1b — a Windows per-user daemon after the install, as the
+    /// watcher found it and brought it back ([`InstallDaemon`]). `None` from a
+    /// watcher that predates P1b, and on every other flavour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<InstallDaemon>,
+}
+
+/// FR-150 P1b — the post-install watcher's last act on a Windows per-user
+/// device: whether a daemon runs once the verdict is written, how it came
+/// back, and what each rung of the relaunch answered. The verdict words are
+/// unchanged: an install that went through and left no daemon is
+/// `SucceededVerified` with `running: false` here (#3507).
+///
+/// Additive in `last-install.json` and on this wire: a watcher before P1b
+/// writes no key, an older client ignores it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InstallDaemon {
+    /// A daemon for this config holds its stop event: it runs.
+    pub running: bool,
+    /// How it came back, when it did, in [`Self::BY_THE_TASK`]'s words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    /// Each rung the watcher took and its answer, in order. Empty when the
+    /// daemon came back by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rungs: Vec<String>,
+}
+
+impl InstallDaemon {
+    /// The install's own registration started it: the task's one-shot.
+    pub const BY_THE_TASK: &'static str = "by the task";
+    /// `service start`, a `/Run` of the account's task, started it.
+    pub const STARTED_THROUGH_THE_TASK: &'static str = "started through the task";
+    /// `service install` registered the task again, and its start started it.
+    pub const AFTER_THE_TASK_WAS_REGISTERED_AGAIN: &'static str =
+        "after the task was registered again";
+    /// The watcher started the launcher itself: the daemon runs outside its
+    /// task, which `rungs` says could not start it (D2).
+    pub const OUTSIDE_ITS_TASK: &'static str = "outside its task";
 }
 
 impl LastInstallStatus {
@@ -718,6 +800,31 @@ pub struct OrgStatus {
     /// readable expiry: "not reported", never "does not expire".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<i64>,
+    /// FR-155 P3 — where this enrollment's credentials stand against the re-key root's
+    /// daemon carries after a one-row conversion, as its record reads when `Status` is asked.
+    /// Absent = "not reported": a daemon older than P3-2, one that carries no re-key (any
+    /// daemon but a Mac's root daemon), a record that does not read, or nothing recorded
+    /// before the loop's first look. Never read as `current`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Credentials>,
+}
+
+/// FR-155 P3 — where one enrollment's credentials stand against the re-key
+/// root's daemon carries after a one-row conversion.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Credentials {
+    /// Nothing is left to do: no re-key is recorded for the enrollment, or
+    /// its new credentials are in root's file.
+    Current,
+    /// Recorded, or asked for, and not in root's file yet.
+    RekeyPending,
+    /// The server answered the request 401.
+    RekeyRefused,
+    /// A word this reader does not know: a newer daemon's. A daemon never
+    /// produces it.
+    #[serde(other)]
+    Unknown,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -728,14 +835,21 @@ fn is_zero_u32(v: &u32) -> bool {
 /// desktop's DNS section and `roomler status` render. Tenant-level
 /// domain administration stays server-side (web admin); these are the
 /// per-node facts.
+///
+/// #1363 — read it through [`DnsStatus::health`], never field by field:
+/// `resolver_bound` and `os_steer_active` record attempts, and only `probe`
+/// records whether the OS actually reaches the resolver.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DnsStatus {
     /// The magic domain in effect (e.g. `tenant.roomler.net`).
     pub magic_domain: String,
-    /// The local resolver bound `<overlay-ip>:53` (the split-DNS target).
+    /// The local resolver holds `<overlay-ip>:53` (the split-DNS target)
+    /// right now. #1363: it follows the resolver for the whole session, so a
+    /// resolver that lost its socket and is rebinding reads `false`.
     pub resolver_bound: bool,
-    /// The OS was successfully pointed at our resolver for the magic
-    /// domain (split-DNS steer active; reverted on daemon exit).
+    /// The OS steer for the magic domain was WRITTEN (Windows: the NRPT rule
+    /// was added; reverted on daemon exit). Not evidence that it is in
+    /// effect: a policy-managed NRPT discards a written rule (#1363).
     pub os_steer_active: bool,
     /// Upstream resolver non-overlay queries forward to.
     pub upstream: String,
@@ -749,6 +863,16 @@ pub struct DnsStatus {
     /// nothing is claimed that was never measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_steer_bypassed: Option<String>,
+    /// #1363 — the measured outcome: what the OS made of
+    /// `_roomler-probe.<magic domain>` and when. `None` from a daemon that
+    /// predates the measurement; its clients then print today's words and
+    /// never claim the resolver answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<DnsProbeStatus>,
+    /// #1363 — FR-72 P6's hosts-file rung is serving the names (the OS DNS
+    /// path was measured not to reach the resolver).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hosts_fallback: bool,
 }
 
 /// NAT-traversal: the outcome of this node's server-reflexive (STUN) gather.
@@ -943,6 +1067,29 @@ pub struct PeerInfo {
     /// the prober is off, or before it has issued a round.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<PathProbe>,
+    /// #4367 — set while THIS device's control socket for the peer's org is
+    /// down and its mesh still holds the peer. The row is then the data
+    /// plane's last known: `connection`, `stalled`, `rtt_ms` and
+    /// `last_seen_ms` stay live (the WireGuard side keeps measuring), and
+    /// `online` is the control plane's last word from before the loss.
+    ///
+    /// `None` while the socket is up, and from a daemon older than the field,
+    /// which listed no peer at all during an outage. An older CLI ignores the
+    /// key and prints the kept rows as it always printed rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_down: Option<ControlDown>,
+}
+
+/// #4367 — the mark on a peer listed while this device's control socket for
+/// the peer's org is down ([`PeerInfo::control_down`]). Its presence is the
+/// mark; the time is what the daemon knows about it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlDown {
+    /// Unix ms when this device lost that control socket. The control plane's
+    /// last frame came at most the socket's receive deadline before it.
+    /// `None` when the daemon cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
 }
 
 /// A — the disco prober's measurement of one path to this peer (C2).
@@ -1221,7 +1368,7 @@ pub enum RouteState {
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         attempts: u32,
     },
-    /// Permanent failure — requires operator re-enable (or remove).
+    /// Permanent failure — operator re-enable (or remove); an own-row refusal re-arms (#4639).
     Failed { reason: String },
     /// A `state` word this reader does not know — a newer daemon (#1685).
     /// Rendered as its word, never an error; a daemon never produces it.
@@ -1767,6 +1914,54 @@ pub enum Request {
     /// socket serves it too (#3831, [`person_may`]); a daemon older than that
     /// refuses it there.
     EncoderCaps,
+    /// FR-151 — what live work this daemon serves now, which an install
+    /// that restarts it would cut, and the age of the newest ask for an
+    /// update it recorded. The root update helper on a Mac asks it before it
+    /// installs. READ-ONLY, sync and cheap: counts the daemon already holds.
+    /// Returns [`Response::LiveWork`]. A daemon older than FR-151 answers an
+    /// unknown verb ([`is_unknown_verb`]), which the helper counts as live
+    /// work. Never on the person socket ([`person_may`]).
+    LiveWork,
+    /// FR-151 — the person asks for an update now ("Apply update", a
+    /// `roomlerd self-update` run as the person). The daemon behind the
+    /// person's OWN socket records when, and [`Request::LiveWork`] answers
+    /// its age, which lets the root update helper skip the wait over that
+    /// person's own work only. A daemon that runs as root refuses it, so a
+    /// root daemon's record is only ever an operator's push. Returns
+    /// [`Response::UpdateAskRecorded`]. Never on the person socket.
+    AskForUpdate,
+}
+
+/// FR-151 — [`Request::LiveWork`]'s answer: what an install that restarts
+/// this daemon would cut or wedge now, as the daemon's own busy state counts
+/// it, and the age of the newest ask for an update it recorded. Every field
+/// defaults, so a field added later reads as nothing from an older daemon.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LiveWorkInfo {
+    /// Live remote-control sessions.
+    #[serde(default)]
+    pub rc_sessions: u32,
+    /// Open roomler SSH connections.
+    #[serde(default)]
+    pub ssh_connections: u32,
+    /// Fleet RPC `exec` runs in flight.
+    #[serde(default)]
+    pub exec_runs: u32,
+    /// File transfers and recordings in progress.
+    #[serde(default)]
+    pub work: u32,
+    /// FR-156 P1 — tunnel flows that moved bytes, either way, within the
+    /// liveness window (90 s). An older daemon's answer has none.
+    #[serde(default)]
+    pub tunnel_flows: u32,
+    /// A network transition in the last 10 minutes (R5b).
+    #[serde(default)]
+    pub net_transition: bool,
+    /// Seconds since the newest ask for an update this daemon recorded: an
+    /// operator's push to its row, or its person's own ask. `None` when it
+    /// recorded none since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_age_secs: Option<u64>,
 }
 
 /// FR-84 D4 — what this device can encode, as [`Request::EncoderCaps`]
@@ -2037,6 +2232,10 @@ pub enum Response {
     },
     /// FR-84 D4 — answer to [`Request::EncoderCaps`].
     EncoderCaps(EncoderCapsSummary),
+    /// FR-151 — answer to [`Request::LiveWork`].
+    LiveWork(LiveWorkInfo),
+    /// FR-151 — answer to [`Request::AskForUpdate`]: the ask is recorded.
+    UpdateAskRecorded,
     /// FR-85 — the recorder's state, answering [`Request::RecordStart`],
     /// [`Request::RecordStop`] and [`Request::RecordStatus`].
     Recording(RecordingState),
@@ -2668,7 +2867,7 @@ pub fn peer_may_decide_for_the_screen(
 
 /// The session this process runs in (Windows), `None` when it cannot be read
 /// or on other platforms.
-fn own_session_id() -> Option<u32> {
+pub fn own_session_id() -> Option<u32> {
     #[cfg(test)]
     {
         if let Some((own, _)) = PINNED_SESSIONS.get() {
@@ -2697,7 +2896,7 @@ thread_local! {
 
 /// The active console session (Windows), `None` when there is none or on
 /// other platforms.
-fn console_session_id() -> Option<u32> {
+pub fn console_session_id() -> Option<u32> {
     #[cfg(test)]
     {
         if let Some((_, console)) = PINNED_SESSIONS.get() {
@@ -3081,6 +3280,15 @@ pub trait LocalApiState: Send + Sync {
     fn rc_sessions(&self) -> Vec<RcSessionInfo> {
         Vec::new()
     }
+    /// #2531 — [`Self::rc_sessions`], read by `uid`, the person the person
+    /// socket serves, over that socket ([`Scope::Person`]; the dispatcher
+    /// admits nobody else, root included). The daemon notes when that person
+    /// last read the live sessions: it is what shows that their companion is
+    /// listening, so that its banner can say a session is viewed. Default:
+    /// the list, with nothing noted.
+    fn rc_sessions_for_person(&self, _uid: u32) -> Vec<RcSessionInfo> {
+        self.rc_sessions()
+    }
     /// FR-27 — tear down a live remote-control session from the device side.
     /// Returns whether a session with that id was found and asked to stop.
     /// Default: no-op `false`.
@@ -3330,6 +3538,18 @@ pub trait LocalApiState: Send + Sync {
     fn encoder_caps(&self) -> Option<EncoderCapsSummary> {
         None
     }
+    /// FR-151 — what live work this node serves ([`Request::LiveWork`]).
+    /// `None` = not reported here (mocks, non-daemon impls), answered as an
+    /// `Error`, which the update helper counts as live work.
+    fn live_work(&self) -> Option<LiveWorkInfo> {
+        None
+    }
+    /// FR-151 — record the person's own ask for an update
+    /// ([`Request::AskForUpdate`]). `Err` carries the refusal. Default: not
+    /// served here.
+    fn ask_for_update(&self) -> Result<(), String> {
+        Err("asking for an update is not served on this node".into())
+    }
 }
 
 /// FR-85 — a recording verb's refusal, which names the screen's person (#3907).
@@ -3519,6 +3739,32 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
                   locks when a remote session ends",
         person_socket: &["lock_on_end"],
         why_not_person_socket: "",
+    },
+    // FR-164 — how this device reads its console's lock, and its kill
+    // switch: set at the device, as `lock_on_end` is, never pushed, and on
+    // the daemon's own endpoint by the console person, who can already set
+    // `lock_on_end`. Kept off the person socket.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_from_session"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change how it reads whether \
+                  its screen is locked",
+        person_socket: &[],
+        why_not_person_socket: "how the device reads its console's lock, a kill switch for \
+                                every part that reads it, not the person's own screen or \
+                                session: on a root-mode install it stays root's",
+    },
+    // FR-164 P2a — how the device's lock readings wait, and its kill switch:
+    // set where `lock_from_session` is, by whom it is, for the same reasons.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_one_flight"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change how its lock readings \
+                  wait",
+        person_socket: &[],
+        why_not_person_socket: "how the device's lock readings wait, a kill switch for every \
+                                part that reads the lock, not the person's own screen or \
+                                session: on a root-mode install it stays root's",
     },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
@@ -3749,6 +3995,14 @@ pub fn person_may(req: &Request) -> bool {
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
         | Request::SshSession { .. }
+        // FR-151 — the root update helper's read of live work, and the record
+        // of a person's own ask for an update. The first lists the root
+        // half's SSH connections and runs, which this socket lists nowhere
+        // else. The second must never reach a root daemon from a person: a
+        // root daemon's record lets an update install over everything. The
+        // helper asks the system socket, and a person asks their own daemon.
+        | Request::LiveWork
+        | Request::AskForUpdate
         | Request::RestartDaemon { .. } => false,
     }
 }
@@ -3939,6 +4193,17 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
                 message: "encoder capabilities are not reported on this node".into(),
             },
         },
+        // FR-151 — sync by contract: counts the daemon already holds.
+        Request::LiveWork => match state.live_work() {
+            Some(info) => Response::LiveWork(info),
+            None => Response::Error {
+                message: "live work is not reported on this node".into(),
+            },
+        },
+        Request::AskForUpdate => match state.ask_for_update() {
+            Ok(()) => Response::UpdateAskRecorded,
+            Err(message) => Response::Error { message },
+        },
         // `Ping` / `Create*` / the mutating `Route*` verbs are async —
         // intercepted in `serve_connection` before this sync dispatch runs.
         // These arms only satisfy match exhaustiveness.
@@ -4077,6 +4342,18 @@ where
                         message: CONSENT_RELAYING_NOT_HERE.into(),
                     },
                 },
+                // #2531 — the live sessions, as the person this socket serves
+                // reads them: the daemon notes the read, which is what shows
+                // that their companion is listening. Root, and every other
+                // endpoint, reads them as before, and nothing is noted.
+                Ok(Request::RcSessions) => match scope {
+                    Scope::Person { owner_uid }
+                        if owner_uid != 0 && peer.uid == Some(owner_uid) =>
+                    {
+                        Response::RcSessions(state.rc_sessions_for_person(owner_uid))
+                    }
+                    _ => Response::RcSessions(state.rc_sessions()),
+                },
                 Ok(Request::Ping {
                     target,
                     timeout_ms,
@@ -4109,8 +4386,9 @@ where
                 Ok(Request::ConfigGet) => state.config_entries().await,
                 // The keys that are the console person's call — where their
                 // recordings and incoming files land (FR-85, FR-84 D4), keep
-                // busy (FR-92), privacy mode and lock on end (FR-99), display
-                // match (FR-108), the browser check (FR-100 P1c), what a
+                // busy (FR-92), privacy mode and lock on end (FR-99), how the
+                // console's lock is read (FR-164), display match (FR-108),
+                // the browser check (FR-100 P1c), what a
                 // session may use (FR-101 P2b), the TLS escape (FR-101 P1b),
                 // external access (FR-52) — are ONE table, `CONSOLE_PERSON_KEYS`
                 // (#2871), each refused in its own words to anyone but that
@@ -4746,6 +5024,32 @@ pub(crate) fn per_user_socket_path() -> Option<std::path::PathBuf> {
     )
 }
 
+/// FR-151 — this account's OWN per-user endpoint, never the system one:
+/// where `roomlerd self-update`, run as a person, records that person's ask
+/// for an update, so the ask can never land in a root daemon. `None` when
+/// this account has no private directory for one, and always for root on
+/// macOS.
+#[cfg(unix)]
+pub fn own_socket_path() -> Option<std::path::PathBuf> {
+    per_user_socket_path()
+}
+
+/// FR-151 — [`own_socket_path`] for a process that reads no environment:
+/// the root update helper's child (`roomlerd one-row-home live-work`). The
+/// caller names the folder: on macOS `temp_dir`, which the child resolves
+/// with `confstr(_CS_DARWIN_USER_TEMP_DIR)`, the folder launchd gives the
+/// person's daemon as `TMPDIR`; elsewhere `runtime_dir`. The same rule as
+/// the daemon's own ([`per_user_socket_path_for`]).
+#[cfg(unix)]
+pub fn own_socket_path_in(
+    temp_dir: std::path::PathBuf,
+    runtime_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    // SAFETY: geteuid never fails.
+    let euid = unsafe { libc::geteuid() };
+    per_user_socket_path_for(euid, runtime_dir, temp_dir, &dir_facts)
+}
+
 /// The SYSTEM socket path, used by a daemon privileged enough to bind it.
 #[cfg(unix)]
 pub fn system_socket_path() -> std::path::PathBuf {
@@ -4890,6 +5194,66 @@ pub fn no_per_user_socket_note() -> Option<String> {
 /// Windows has no per-user socket: the pipe is one name for every account.
 #[cfg(windows)]
 pub fn no_per_user_socket_note() -> Option<String> {
+    None
+}
+
+/// #3937 — the "not running" words for a client running as `euid` that
+/// found no socket at `tried`, in place of the plain line, or `None` to keep
+/// that line.
+///
+/// Root keeps only a socket that root serves ([`server_uid_trusted`]), the
+/// system daemon's, so a per-user daemon never answers it, and under `sudo`
+/// it has no per-user path to try ([`per_user_socket_path_for`]). Its words
+/// name the socket it tried, say whom a per-user daemon answers, and drop
+/// "is the service started?": on a per-user install the system unit has no
+/// config, and starting it loops (#3841). `sudo_user` (`SUDO_USER`) names
+/// the account `sudo` ran for when it is a portable user name
+/// ([`portable_user_name`]). It is only printed: never a path, never a
+/// socket to try (#3736). Every other account keeps its line: `None`.
+pub fn not_running_words_for(
+    euid: u32,
+    sudo_user: Option<&str>,
+    tried: &std::path::Path,
+) -> Option<String> {
+    if euid != 0 {
+        return None;
+    }
+    let who = sudo_user
+        .filter(|name| portable_user_name(name))
+        .unwrap_or("that account");
+    Some(format!(
+        "roomler daemon not running: no socket at {}, the system daemon's; a per-user \
+         daemon, if this host runs one, answers only its own account: run this as {who}, \
+         without `sudo`",
+        tried.display()
+    ))
+}
+
+/// #3937 — a POSIX portable user name: one or more of `A-Za-z0-9._-`, never
+/// `-` first. Any other value names no one, so a `SUDO_USER` can put neither
+/// a control character nor a second line on the terminal.
+fn portable_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// #3937 — [`not_running_words_for`] for this process: its effective uid,
+/// the `SUDO_USER` it was started with, and the system socket, the one a
+/// root daemon serves.
+#[cfg(unix)]
+pub fn not_running_words() -> Option<String> {
+    // SAFETY: geteuid never fails.
+    let euid = unsafe { libc::geteuid() };
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    not_running_words_for(euid, sudo_user.as_deref(), &system_socket_path())
+}
+
+/// Windows keeps its words: one pipe serves every account.
+#[cfg(windows)]
+pub fn not_running_words() -> Option<String> {
     None
 }
 
@@ -5085,6 +5449,18 @@ pub fn person_peer_ok(peer: &ClientPeer, owner_uid: u32) -> bool {
 /// and on the way out unlinks only the entry it bound (`lstat`, never
 /// following a link).
 ///
+/// #2531 — **and on Linux it lives only while its path names it.** Every
+/// `check_every` it looks at its path: once the path is gone, or names
+/// anything but the socket it bound ([`BoundSocket`]), it stops, and so does
+/// every connection it serves. That is what a log-out and log-in does
+/// underneath it: logind removes the person's runtime directory and makes a
+/// new one, so the old socket is reachable by no path. Before, it went on
+/// listening there until the daemon restarted, and the person's companion
+/// could not reach the daemon at all (measured on 0.4.228). It ends with
+/// `Ok`, as it does when `stop` says so; the caller serves the person again.
+/// A Mac's is not watched: its directory is root's alone, and no log-out
+/// removes it.
+///
 /// FR-97 P2g — a Mac's root half serves one too, at [`person_socket_path`]
 /// in a directory only root can write ([`bind_person_socket`]), with the same
 /// per-connection uid check and the same [`Scope::Person`].
@@ -5094,68 +5470,146 @@ pub async fn serve_person_socket(
     owner_uid: u32,
     state: Arc<dyn LocalApiState>,
     mut stop: watch::Receiver<bool>,
+    check_every: std::time::Duration,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
     use tokio::net::UnixListener;
 
     if *stop.borrow() {
         return Ok(());
     }
-    let (std_listener, bound_ino) = bind_person_socket(path.clone(), owner_uid).await?;
+    let (std_listener, bound) = bind_person_socket(path.clone(), owner_uid).await?;
     std_listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(std_listener)?;
     tracing::info!(
         path = %path.display(), uid = owner_uid,
         "localapi: person-at-the-device socket up (FR-27 P11)"
     );
-    let served = serve_person_listener(listener, owner_uid, state, &mut stop).await;
-    if matches!(std::fs::symlink_metadata(&path), Ok(m) if m.ino() == bound_ino) {
+    // A Mac's person socket sits in a directory only root writes, which no
+    // log-out removes, so its path is not watched and the Mac serves as it
+    // did before #2531.
+    #[cfg(target_os = "macos")]
+    let lost = {
+        let _ = check_every;
+        std::future::pending::<()>()
+    };
+    #[cfg(target_os = "linux")]
+    let lost = async {
+        // The first check one period after the bind, never at once: a path
+        // emptied as fast as it is bound is served again at most once a
+        // period, not in a loop.
+        let mut every =
+            tokio::time::interval_at(tokio::time::Instant::now() + check_every, check_every);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            if !bound.named_by(&path) {
+                return;
+            }
+        }
+    };
+    let served = serve_person_listener(&listener, owner_uid, state, &mut stop, lost).await;
+    // ⚠️ #2531 — compared while the listener is still open, and only then
+    // closed. The open socket pins its own filesystem, so no other file can
+    // have its device and inode yet; once it is closed, a new runtime
+    // directory can take that device number back, with inode numbers that
+    // start over, and a socket bound there since could match.
+    if bound.named_by(&path) {
         let _ = std::fs::remove_file(&path);
     }
+    drop(listener);
+    if matches!(served, Ok(PersonListenerEnd::PathLost)) {
+        tracing::info!(
+            path = %path.display(), uid = owner_uid,
+            "localapi: the person-at-the-device socket's path no longer names it (#2531)"
+        );
+    }
     tracing::info!(path = %path.display(), "localapi: person-at-the-device socket down");
-    served
+    served.map(|_| ())
+}
+
+/// #2531 — the socket file a person socket bound, as its filesystem's device
+/// and its inode. Both: a runtime directory that logind removes and makes
+/// again is a new filesystem, whose inode numbers start over, and whose
+/// device number can be one an earlier directory had (measured on a re-login
+/// lab guest: 54, 53, 54, 53 across three re-logins, root inode 1 each time).
+/// While the daemon holds the socket open, the pair names that socket alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundSocket {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BoundSocket {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    /// Whether `path` names this socket now (`lstat`, never following a link).
+    fn named_by(self, path: &std::path::Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| Self::of(&m) == self)
+    }
+}
+
+/// #2531 — why [`serve_person_listener`] stopped serving.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersonListenerEnd {
+    /// `stop` said so.
+    Stopped,
+    /// Its path no longer names its socket.
+    PathLost,
 }
 
 /// FR-27 P11 — [`serve_person_socket`]'s accept loop, on a listener already
 /// bound: a connection whose kernel-read uid is neither `owner_uid` nor root
 /// is dropped before a byte of it is read ([`person_peer_ok`]), and every
-/// other one is served as [`Scope::Person`] until `stop`. Kept apart from the
-/// bind so a test can hand it a listener of its own and connect as an account
-/// that is not the socket's person (#2871).
+/// other one is served as [`Scope::Person`] until `stop`, or (#2531) until
+/// `lost` completes. Kept apart from the bind so a test can hand it a listener
+/// of its own and connect as an account that is not the socket's person
+/// (#2871). It borrows the listener, so the caller decides when it closes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn serve_person_listener(
-    listener: tokio::net::UnixListener,
+    listener: &tokio::net::UnixListener,
     owner_uid: u32,
     state: Arc<dyn LocalApiState>,
     stop: &mut watch::Receiver<bool>,
-) -> std::io::Result<()> {
+    lost: impl std::future::Future<Output = ()>,
+) -> std::io::Result<PersonListenerEnd> {
     // ⚠️ Connections are held HERE, not detached: when the person at the seat
     // changes this listener is stopped, and a connection the previous person
     // still holds open must not keep answering consent for the new person's
     // screen. Stopping aborts every one of them.
     let mut conns = tokio::task::JoinSet::new();
+    tokio::pin!(lost);
     let served = loop {
         tokio::select! {
             biased;
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
-                    break Ok(());
+                    break Ok(PersonListenerEnd::Stopped);
                 }
             }
+            () = &mut lost => break Ok(PersonListenerEnd::PathLost),
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accept = listener.accept() => match accept {
                 Ok((stream, _addr)) => {
-                    let cred = stream.peer_cred().ok();
+                    let read = stream.peer_cred();
                     let peer = ClientPeer {
-                        uid: cred.map(|c| c.uid()),
-                        gid: cred.map(|c| c.gid()),
+                        uid: read.as_ref().ok().map(|c| c.uid()),
+                        gid: read.as_ref().ok().map(|c| c.gid()),
                         ..ClientPeer::UNKNOWN
                     };
                     if !person_peer_ok(&peer, owner_uid) {
-                        tracing::warn!(
-                            peer_uid = ?peer.uid, owner_uid,
-                            "localapi: person socket refused a caller that is neither its person nor root"
-                        );
+                        // #4202 — dropped either way, and only the line differs: a
+                        // caller that closed before it was read has gone, and is no
+                        // stranger ([`PersonDrop`]).
+                        PersonDrop::of(read.as_ref().err()).log(peer.uid, owner_uid);
                         continue;
                     }
                     let st = state.clone();
@@ -5183,7 +5637,7 @@ async fn serve_person_listener(
 async fn bind_person_socket(
     path: std::path::PathBuf,
     owner_uid: u32,
-) -> std::io::Result<(std::os::unix::net::UnixListener, u64)> {
+) -> std::io::Result<(std::os::unix::net::UnixListener, BoundSocket)> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::MetadataExt;
     let dir = path
@@ -5214,7 +5668,7 @@ async fn bind_person_socket(
 async fn bind_person_socket(
     path: std::path::PathBuf,
     owner_uid: u32,
-) -> std::io::Result<(std::os::unix::net::UnixListener, u64)> {
+) -> std::io::Result<(std::os::unix::net::UnixListener, BoundSocket)> {
     tokio::task::spawn_blocking(move || bind_root_owned(&path, owner_uid))
         .await
         .map_err(|e| std::io::Error::other(format!("person socket: the bind task failed: {e}")))?
@@ -5235,12 +5689,12 @@ fn root_only_dir(is_dir: bool, is_symlink: bool, uid: u32, mode: u32) -> bool {
 /// that, and every connection is checked against the person or root
 /// ([`person_peer_ok`]) whatever the mode was in between. The `chmod` follows
 /// links, which is safe only because nobody but root can change an entry in
-/// this directory. Returns the listener and its inode.
+/// this directory. Returns the listener and the socket file it bound.
 #[cfg(target_os = "macos")]
 fn bind_root_owned(
     path: &std::path::Path,
     uid: u32,
-) -> std::io::Result<(std::os::unix::net::UnixListener, u64)> {
+) -> std::io::Result<(std::os::unix::net::UnixListener, BoundSocket)> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     let dir = path
@@ -5283,13 +5737,13 @@ fn bind_root_owned(
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     std::os::unix::fs::lchown(path, Some(uid), None)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let ino = std::fs::symlink_metadata(path)?.ino();
-    Ok((listener, ino))
+    let bound = BoundSocket::of(&std::fs::symlink_metadata(path)?);
+    Ok((listener, bound))
 }
 
 /// FR-27 P11 — make the person socket AS the person: check the path, clear a
 /// stale socket, bind, and chmod 0600, all with THIS thread's filesystem ids
-/// switched to theirs. Returns the listener and the inode it bound.
+/// switched to theirs. Returns the listener and the socket file it bound.
 ///
 /// ⚠️ Load-bearing, not tidiness. The socket's directory belongs to the
 /// person, so they can swap its entry between any two calls the daemon makes
@@ -5306,9 +5760,9 @@ fn bind_as_person(
     path: &std::path::Path,
     uid: u32,
     gid: u32,
-) -> std::io::Result<(std::os::unix::net::UnixListener, u64)> {
+) -> std::io::Result<(std::os::unix::net::UnixListener, BoundSocket)> {
     use std::io::{Error, ErrorKind};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     struct Restore {
         uid: u32,
@@ -5364,8 +5818,8 @@ fn bind_as_person(
     }
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let ino = std::fs::symlink_metadata(path)?.ino();
-    Ok((listener, ino))
+    let bound = BoundSocket::of(&std::fs::symlink_metadata(path)?);
+    Ok((listener, bound))
 }
 
 // ---------------------------------------------------------------------------
@@ -6385,6 +6839,25 @@ impl Client {
             other => Err(unexpected_response(other)),
         }
     }
+
+    /// FR-151 — what live work the daemon serves. A daemon older than FR-151
+    /// answers a bad-request [`Response::Error`], surfaced as `Err` with its
+    /// message kept, which [`is_unknown_verb`] recognises.
+    pub async fn live_work(&mut self) -> std::io::Result<LiveWorkInfo> {
+        match self.request(&Request::LiveWork).await? {
+            Response::LiveWork(info) => Ok(info),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// FR-151 — record this person's own ask for an update in their daemon.
+    /// A refusal, or an older daemon, is `Err`.
+    pub async fn ask_for_update(&mut self) -> std::io::Result<()> {
+        match self.request(&Request::AskForUpdate).await? {
+            Response::UpdateAskRecorded => Ok(()),
+            other => Err(unexpected_response(other)),
+        }
+    }
 }
 
 /// FR-84 D3 — what a daemon said to [`Request::RestartDaemon`], classified
@@ -6739,9 +7212,66 @@ pub(crate) async fn endpoint_gone(path: &std::path::Path) -> bool {
     }
 }
 
+/// #4202 — why [`serve_person_listener`] drops a caller that [`person_peer_ok`]
+/// refused, from what `peer_cred` answered for it: `None` when it read the
+/// caller, else its error. It decides the line the drop is logged with and
+/// nothing else: every such caller is dropped before a byte of it is read. On
+/// plain facts, so it is tested on every platform.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[derive(Debug)]
+enum PersonDrop<'e> {
+    /// Read, and neither the socket's person nor root: another account. A WARN
+    /// that names its uid, as before #4202.
+    Stranger,
+    /// `ENOTCONN`: the caller closed its end before its credentials were read,
+    /// so nobody waits on the connection. A Mac answers so: tokio's `peer_cred`
+    /// asks `LOCAL_PEEREPID` first, and the kernel answers that with `ENOTCONN`
+    /// once the caller's end is gone, while Linux still reads such a caller from
+    /// what it saved at `connect`. The person's own `roomler status` leaves one
+    /// whenever the root half is slower than its check
+    /// ([`macos_root_half_serves_me`]). A debug line that says the caller left,
+    /// where a WARN called it a refused stranger with `peer_uid=None`.
+    Gone,
+    /// Any other error: a WARN that names it.
+    Unread(&'e std::io::Error),
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+impl<'e> PersonDrop<'e> {
+    fn of(read_error: Option<&'e std::io::Error>) -> Self {
+        match read_error {
+            None => Self::Stranger,
+            Some(e) if e.kind() == std::io::ErrorKind::NotConnected => Self::Gone,
+            Some(e) => Self::Unread(e),
+        }
+    }
+
+    /// Logs the drop. `peer_uid` is the uid `peer_cred` read, if it read one.
+    fn log(self, peer_uid: Option<u32>, owner_uid: u32) {
+        match self {
+            Self::Stranger => tracing::warn!(
+                peer_uid = ?peer_uid, owner_uid,
+                "localapi: person socket refused a caller that is neither its person nor root"
+            ),
+            Self::Gone => tracing::debug!(
+                owner_uid,
+                "localapi: person socket: a caller closed its connection before it was read; nothing to serve"
+            ),
+            Self::Unread(e) => tracing::warn!(
+                error = %e, owner_uid,
+                "localapi: person socket refused a caller whose credentials could not be read"
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2531 — how often a test's person socket checks its path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const CHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
     /// #2511 — one process behind both sockets is one daemon (a system daemon
     /// older than #3736 also binds a per-user path), and only that case goes
@@ -6795,11 +7325,13 @@ mod tests {
             active: true,
             withheld_reason: None,
             v6_active: true,
+            v6_withheld_reason: None,
             dns_steered: true,
             socks5_port: None,
         };
         let json = serde_json::to_string(&os_tun).unwrap();
         assert!(!json.contains("socks5_port"), "{json}");
+        assert!(!json.contains("v6_withheld_reason"), "{json}");
         let older: ExitNodeStatus = serde_json::from_str(
             r#"{"selector":"exit","active":true,"v6_active":true,"dns_steered":true}"#,
         )
@@ -6933,6 +7465,7 @@ mod tests {
                 macos_grants: None,
                 gui_worker: None,
                 companion_too_old: None,
+                overlay_v4_blocks: Vec::new(),
             }
         }
         fn peers(&self) -> Vec<PeerInfo> {
@@ -6958,6 +7491,7 @@ mod tests {
                     why: None,
                     probes: Vec::new(),
                     debug: None,
+                    control_down: None,
                 },
                 PeerInfo {
                     node_id: "n3".into(),
@@ -6980,6 +7514,7 @@ mod tests {
                     why: None,
                     probes: Vec::new(),
                     debug: None,
+                    control_down: None,
                 },
             ]
         }
@@ -7386,6 +7921,48 @@ mod tests {
         let s = serde_json::to_string(&p2).unwrap();
         assert!(s.contains(r#""stalled":true"#));
         assert!(serde_json::from_str::<PeerInfo>(&s).unwrap().stalled);
+    }
+
+    /// #4367 — `PeerInfo.control_down` is additive in both directions: an
+    /// older daemon's payload (no key) reads as no mark, an unset mark stays
+    /// off the wire, a set one round-trips with its time, a mark without a
+    /// time is still a mark, and an older reader parses a payload carrying it.
+    #[test]
+    fn peer_info_control_down_wire_compat() {
+        // Absent → None (an older daemon talking to a newer CLI).
+        let old = r#"{"node_id":"n1","name":"pc","online":true,"connection":"direct"}"#;
+        let p: PeerInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(p.control_down, None);
+        // Unset → off the wire: a connected daemon's `peers --json` is unchanged.
+        assert!(!serde_json::to_string(&p).unwrap().contains("control_down"));
+        // Set → round-trips with its time.
+        let mut kept = p.clone();
+        kept.control_down = Some(ControlDown {
+            since_ms: Some(1_764_000_000_000),
+        });
+        let s = serde_json::to_string(&kept).unwrap();
+        assert!(
+            s.contains(r#""control_down":{"since_ms":1764000000000}"#),
+            "{s}"
+        );
+        assert_eq!(serde_json::from_str::<PeerInfo>(&s).unwrap(), kept);
+        // A mark the daemon cannot time is still a mark.
+        let bare: PeerInfo = serde_json::from_str(
+            r#"{"node_id":"n1","name":"pc","online":true,"connection":"direct","control_down":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.control_down, Some(ControlDown { since_ms: None }));
+        // An OLDER reader (no such field) still parses the newer payload.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldPeerInfo {
+            node_id: String,
+            name: String,
+            online: bool,
+        }
+        let as_old: OldPeerInfo =
+            serde_json::from_str(&s).expect("a newer payload must not choke an older reader");
+        assert_eq!((as_old.node_id.as_str(), as_old.online), ("n1", true));
     }
 
     #[tokio::test]
@@ -8035,6 +8612,7 @@ mod tests {
             installer_exit_code: None,
             note: None,
             path: Some("/root/.local/share/roomler/logs/last-install.json".into()),
+            daemon: None,
         };
         st.last_install = Some(absent.clone());
         let with = serde_json::to_string(&st).unwrap();
@@ -8062,6 +8640,42 @@ mod tests {
         assert_ne!(back.status, absent.status, "the two words never collapse");
     }
 
+    /// FR-150 P1b — `daemon` is additive: a record without it parses and
+    /// writes no key, and one with it round-trips, its rungs in order.
+    #[test]
+    fn last_install_daemon_is_additive_and_round_trips() {
+        let old = r#"{"status":"SucceededVerified","expected_version":"agent-v0.4.228"}"#;
+        let back: LastInstallStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(back.daemon, None);
+        assert!(!serde_json::to_string(&back).unwrap().contains("daemon"));
+
+        let with = LastInstallStatus {
+            daemon: Some(InstallDaemon {
+                running: true,
+                how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                rungs: vec![
+                    "not up 120 s after the install".into(),
+                    "service start: asked".into(),
+                ],
+            }),
+            ..back
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(
+            json.contains(
+                r#""daemon":{"running":true,"how":"started through the task","rungs":["not up"#
+            ),
+            "{json}"
+        );
+        let again: LastInstallStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(again, with);
+
+        let came_back_by_itself: InstallDaemon =
+            serde_json::from_str(r#"{"running":true}"#).unwrap();
+        assert_eq!(came_back_by_itself.how, None);
+        assert!(came_back_by_itself.rungs.is_empty());
+    }
+
     /// FR-67 P3 — `InProgress` is a verdict still being written only while
     /// the watcher can still be alive; past its whole budget it is an install
     /// that never reported, and a record with no start time cannot be fresh.
@@ -8077,6 +8691,7 @@ mod tests {
             installer_exit_code: None,
             note: None,
             path: None,
+            daemon: None,
         };
         assert!(li.in_progress());
         assert!(
@@ -8390,6 +9005,7 @@ mod tests {
             updates_ignored: 0,
             overlay_mode: String::new(),
             token_expires_at: None,
+            credentials: None,
         };
         assert_eq!(
             serde_json::to_string(&row).unwrap(),
@@ -8415,6 +9031,60 @@ mod tests {
         assert_eq!(serde_json::from_str::<NodeStatus>(&s).unwrap(), with);
         // Empty orgs is omitted entirely (old-CLI-identical wire).
         assert!(!serde_json::to_string(&st).unwrap().contains("orgs"));
+    }
+
+    /// FR-155 P3-2 (M15) — `OrgStatus.credentials` round-trips each word a
+    /// daemon sends; an older daemon's row, with no such key, reads as "not
+    /// reported", and "not reported" is never written.
+    #[test]
+    fn status_carries_each_enrollments_credentials_state() {
+        let row = OrgStatus {
+            label: "contoso".into(),
+            server_url: "https://contoso.invalid".into(),
+            tenant_id: None,
+            agent_id: None,
+            primary: false,
+            enabled: true,
+            connected: true,
+            terminal_error: None,
+            updates_ignored: 0,
+            overlay_mode: "off".into(),
+            token_expires_at: None,
+            credentials: None,
+        };
+        let text = serde_json::to_string(&row).unwrap();
+        assert!(!text.contains("credentials"), "never written: {text}");
+        let older = serde_json::from_str::<OrgStatus>(&text).unwrap();
+        assert_eq!(older.credentials, None, "an older daemon's row");
+        assert_eq!(older, row);
+        for (state, word) in [
+            (Credentials::Current, "current"),
+            (Credentials::RekeyPending, "rekey_pending"),
+            (Credentials::RekeyRefused, "rekey_refused"),
+        ] {
+            let with = OrgStatus {
+                credentials: Some(state),
+                ..row.clone()
+            };
+            let text = serde_json::to_string(&with).unwrap();
+            assert!(
+                text.contains(&format!(r#""credentials":"{word}""#)),
+                "{text}"
+            );
+            assert_eq!(serde_json::from_str::<OrgStatus>(&text).unwrap(), with);
+        }
+    }
+
+    /// FR-155 P3-2 — a `credentials` word a newer daemon sends, which this
+    /// reader does not know, reads as `Unknown`, and the rest of its row
+    /// still parses.
+    #[test]
+    fn a_credentials_word_this_release_does_not_know_reads_as_unknown() {
+        let newer = r#"{"label":"contoso","server_url":"https://contoso.invalid","primary":false,"enabled":true,"connected":true,"credentials":"rekey_later"}"#;
+        let row: OrgStatus = serde_json::from_str(newer).unwrap();
+        assert_eq!(row.credentials, Some(Credentials::Unknown));
+        assert_eq!(row.label, "contoso");
+        assert!(row.connected);
     }
 
     /// `privileged` is additive both ways, and independent of `mode`. An older
@@ -8502,6 +9172,89 @@ mod tests {
         }
         let older: OlderReader = serde_json::from_str(&wire).unwrap();
         assert_eq!((older.name.as_str(), older.connected), ("h", true));
+    }
+
+    /// FR-157 P1 (D5) — the worker's `state` and `reason` are additive both
+    /// ways. A daemon older than P1 sends neither, and a new CLI reads `None`
+    /// for each; a daemon that cannot say leaves both keys out, so its status
+    /// is what such a daemon sends; and a CLI from before P1 parses a status
+    /// that carries them, with FR-43's three fields as they were.
+    #[test]
+    fn gui_worker_state_and_reason_are_additive_both_ways() {
+        // As 0.4.239's root daemon sends it on a healthy two-row Mac.
+        let before = r#"{"attached":false,"one_row":false}"#;
+        let read: GuiWorkerStatus = serde_json::from_str(before).unwrap();
+        assert_eq!(
+            (read.state.as_deref(), read.reason.as_deref()),
+            (None, None)
+        );
+        assert_eq!(serde_json::to_string(&read).unwrap(), before);
+
+        let gave_up = GuiWorkerStatus {
+            attached: false,
+            permissions: None,
+            one_row: true,
+            state: Some("not-attached".into()),
+            reason: Some("gave-up".into()),
+        };
+        let wire = serde_json::to_string(&gave_up).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"attached":false,"one_row":true,"state":"not-attached","reason":"gave-up"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GuiWorkerStatus>(&wire).unwrap(),
+            gave_up
+        );
+        let unsupervised = GuiWorkerStatus {
+            state: Some("unsupervised".into()),
+            reason: None,
+            ..read.clone()
+        };
+        assert_eq!(
+            serde_json::to_string(&unsupervised).unwrap(),
+            r#"{"attached":false,"one_row":false,"state":"unsupervised"}"#,
+            "no reason, no key"
+        );
+
+        /// `GuiWorkerStatus` as a CLI from before P1 reads it: FR-43's verify
+        /// reads these three.
+        #[derive(Deserialize)]
+        struct OlderWorker {
+            attached: bool,
+            #[serde(default)]
+            permissions: Option<Vec<String>>,
+            #[serde(default)]
+            one_row: bool,
+        }
+        /// And `NodeStatus` as that CLI reads it.
+        #[derive(Deserialize)]
+        struct OlderStatus {
+            name: String,
+            #[serde(default)]
+            gui_worker: Option<OlderWorker>,
+        }
+        let old_node: NodeStatus = serde_json::from_str(
+            r#"{"node_id":"n","name":"h","version":"v","mode":"service","connected":true}"#,
+        )
+        .unwrap();
+        let status = NodeStatus {
+            gui_worker: Some(GuiWorkerStatus {
+                permissions: Some(vec!["screen-capture".into(), "input".into()]),
+                ..gave_up.clone()
+            }),
+            ..old_node
+        };
+        let older: OlderStatus = serde_json::from_str(&serde_json::to_string(&status).unwrap())
+            .expect("an older CLI parses the new status");
+        assert_eq!(older.name, "h");
+        let worker = older.gui_worker.expect("and the worker in it");
+        assert!(!worker.attached);
+        assert!(worker.one_row);
+        assert_eq!(
+            worker.permissions,
+            Some(vec!["screen-capture".to_string(), "input".to_string()])
+        );
     }
 
     /// #3814 — `retry_off` is additive both ways. `false` is left out, so a
@@ -9303,6 +10056,15 @@ mod tests {
                  when a remote session ends",
             ),
             (
+                "lock_from_session",
+                "only the person at this device's screen can change how it reads whether its \
+                 screen is locked",
+            ),
+            (
+                "lock_one_flight",
+                "only the person at this device's screen can change how its lock readings wait",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -9884,9 +10646,103 @@ mod tests {
             Request::KillFlow { id: "f".into() },
             Request::RouteRemove { id: "r".into() },
             Request::SetDeviceName { name: "x".into() },
+            // FR-151 — the root update helper's read, and a person's own ask,
+            // which must never reach a root daemon from a person.
+            Request::LiveWork,
+            Request::AskForUpdate,
         ];
         for req in refused {
             assert!(!person_may(&req), "the person socket must refuse {req:?}");
+        }
+    }
+
+    /// FR-151 L1 — `live_work` and `ask_for_update` on the wire, their
+    /// answers, and a node that serves neither says so as an error, which
+    /// the update helper counts as live work.
+    #[tokio::test]
+    async fn live_work_round_trips() {
+        assert_eq!(
+            serde_json::to_string(&Request::LiveWork).unwrap(),
+            r#"{"t":"live_work"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::AskForUpdate).unwrap(),
+            r#"{"t":"ask_for_update"}"#
+        );
+        let info = LiveWorkInfo {
+            rc_sessions: 1,
+            ssh_connections: 2,
+            exec_runs: 3,
+            work: 4,
+            tunnel_flows: 6,
+            net_transition: true,
+            ask_age_secs: Some(5),
+        };
+        let j = serde_json::to_string(&Response::LiveWork(info)).unwrap();
+        assert_eq!(
+            j,
+            r#"{"t":"live_work","d":{"rc_sessions":1,"ssh_connections":2,"exec_runs":3,"work":4,"tunnel_flows":6,"net_transition":true,"ask_age_secs":5}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(&j).unwrap(),
+            Response::LiveWork(info)
+        );
+        // No ask recorded: the field is absent, and an absent field reads as none.
+        let idle = serde_json::to_string(&Response::LiveWork(LiveWorkInfo::default())).unwrap();
+        assert!(!idle.contains("ask_age_secs"), "{idle}");
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"t":"live_work","d":{}}"#).unwrap(),
+            Response::LiveWork(LiveWorkInfo::default())
+        );
+        assert_eq!(
+            serde_json::to_string(&Response::UpdateAskRecorded).unwrap(),
+            r#"{"t":"update_ask_recorded"}"#
+        );
+        // The trait's defaults: neither is served by a node that does not say so.
+        match ask_scoped(Scope::Full, r#"{"t":"live_work"}"#).await {
+            Response::Error { message } => assert!(message.contains("not reported"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        match ask_scoped(Scope::Full, r#"{"t":"ask_for_update"}"#).await {
+            Response::Error { message } => assert!(message.contains("not served"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// FR-156 L1 — an answer from a daemon older than FR-156 P1 carries no
+    /// `tunnel_flows` and reads as none; the new field round-trips.
+    #[test]
+    fn live_work_without_tunnel_flows_reads_none() {
+        let older = r#"{"t":"live_work","d":{"rc_sessions":1,"ssh_connections":2,"exec_runs":0,"work":0,"net_transition":false}}"#;
+        match serde_json::from_str::<Response>(older).unwrap() {
+            Response::LiveWork(info) => {
+                assert_eq!(info.tunnel_flows, 0);
+                assert_eq!((info.rc_sessions, info.ssh_connections), (1, 2));
+            }
+            other => panic!("expected live_work, got {other:?}"),
+        }
+        let info = LiveWorkInfo {
+            tunnel_flows: 3,
+            ..LiveWorkInfo::default()
+        };
+        let j = serde_json::to_string(&Response::LiveWork(info)).unwrap();
+        assert!(j.contains(r#""tunnel_flows":3"#), "{j}");
+        assert_eq!(
+            serde_json::from_str::<Response>(&j).unwrap(),
+            Response::LiveWork(info)
+        );
+    }
+
+    /// FR-151 L2 — neither verb is served on the person socket: the read
+    /// lists the root half's SSH connections and runs, and a person's ask
+    /// recorded by a root daemon would let an update install over everything.
+    #[tokio::test]
+    async fn live_work_and_the_ask_are_not_on_the_person_socket() {
+        assert!(!person_may(&Request::LiveWork));
+        assert!(!person_may(&Request::AskForUpdate));
+        for j in [r#"{"t":"live_work"}"#, r#"{"t":"ask_for_update"}"#] {
+            let r = ask_scoped(SEAT, j).await;
+            assert!(is_person_refusal(&r), "{j}: {r:?}");
         }
     }
 
@@ -10083,6 +10939,12 @@ mod tests {
             ("keep_busy_enabled", "FR-92", true),
             ("privacy_mode_allowed", "FR-99", true),
             ("lock_on_end", "FR-99 P3", true),
+            // Console-gated on the daemon's own endpoint, and NOT the
+            // person's on a root-mode install: how the device reads its
+            // console's lock is the device's.
+            ("lock_from_session", "FR-164", false),
+            // FR-164 P2a — likewise how its lock readings wait.
+            ("lock_one_flight", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -11482,6 +12344,10 @@ mod tests {
             rx_denied: 0,
             rx_denied_noroute: 0,
         });
+        // #4367 — a peer kept through the root half's control-socket outage.
+        p.control_down = Some(ControlDown {
+            since_ms: Some(1_764_000_000_000),
+        });
         let Response::Peers(out) = person_view(Response::Peers(vec![p.clone()])) else {
             panic!("a Peers answer stays a Peers answer");
         };
@@ -11500,6 +12366,10 @@ mod tests {
         assert_eq!(q.rtt_ms, p.rtt_ms);
         assert_eq!(q.relay_kind.as_deref(), Some("derp"));
         assert_eq!(q.relay_transport.as_deref(), Some("tcp"));
+        assert_eq!(
+            q.control_down, p.control_down,
+            "the mark crosses the person socket: it says how old the list is"
+        );
         let status = Response::Status(Box::new(Mock.status()));
         assert_eq!(person_view(status.clone()), status);
     }
@@ -11581,7 +12451,7 @@ mod tests {
         // A plain file at the path is not a socket: left alone, refused.
         std::fs::write(&path, b"x").unwrap();
         let (_tx0, rx0) = watch::channel(false);
-        let e = serve_person_socket(path.clone(), me, state.clone(), rx0)
+        let e = serve_person_socket(path.clone(), me, state.clone(), rx0, CHECK)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
@@ -11591,7 +12461,13 @@ mod tests {
         // A stale socket (bound, then abandoned) is cleared and replaced.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let (tx, rx) = watch::channel(false);
-        let srv = tokio::spawn(serve_person_socket(path.clone(), me, state.clone(), rx));
+        let srv = tokio::spawn(serve_person_socket(
+            path.clone(),
+            me,
+            state.clone(),
+            rx,
+            CHECK,
+        ));
         let mut up = false;
         for _ in 0..100 {
             if std::os::unix::net::UnixStream::connect(&path).is_ok() {
@@ -11642,7 +12518,7 @@ mod tests {
 
         // A second server at the same path must not take the live one over.
         let (_tx2, rx2) = watch::channel(false);
-        let e = serve_person_socket(path.clone(), me, state.clone(), rx2)
+        let e = serve_person_socket(path.clone(), me, state.clone(), rx2, CHECK)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
@@ -11664,13 +12540,163 @@ mod tests {
         // created in it (skipped as root, where `/` would be "owned").
         if me != 0 {
             let (_tx3, rx3) = watch::channel(false);
-            let e = serve_person_socket("/roomler-p11-never.sock".into(), me, state, rx3)
+            let e = serve_person_socket("/roomler-p11-never.sock".into(), me, state, rx3, CHECK)
                 .await
                 .unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(!std::path::Path::new("/roomler-p11-never.sock").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2531 — a person socket lives only while its path names it. With its
+    /// file unlinked it ends within a few checks, and a connection it was
+    /// serving ends with it. With its file replaced by another socket (live,
+    /// as another process's would be), it ends too, and its way out leaves the
+    /// other socket's file where it is: it unlinks only the file it bound.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_person_socket_ends_when_its_path_no_longer_names_it() {
+        use std::os::unix::fs::MetadataExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        /// Far more than a few checks of 20 ms, on a loaded runner.
+        const WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+        let me = own_uid().unwrap();
+        let dir = std::env::temp_dir().join(format!("roomler-2531-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roomler.sock");
+        let state: Arc<dyn LocalApiState> = Arc::new(Mock);
+        let up = |path: std::path::PathBuf| async move {
+            for _ in 0..250 {
+                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("the person socket did not come up");
+        };
+
+        // Unlinked: it ends, and so does the connection it was serving.
+        let (_tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_person_socket(
+            path.clone(),
+            me,
+            state.clone(),
+            rx,
+            CHECK,
+        ));
+        up(path.clone()).await;
+        let held = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (rd, mut wr) = tokio::io::split(held);
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        wr.write_all(b"{\"t\":\"status\"}\n").await.unwrap();
+        let r: Response = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(r, Response::Status(_)), "{r:?}");
+        std::fs::remove_file(&path).unwrap();
+        let ended = tokio::time::timeout(WITHIN, srv)
+            .await
+            .expect("a person socket whose file was unlinked ends")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
+        let _ = wr.write_all(b"{\"t\":\"status\"}\n").await;
+        let after = tokio::time::timeout(WITHIN, lines.next_line()).await;
+        assert!(
+            matches!(after, Ok(Ok(None)) | Ok(Err(_))),
+            "its connection ends with it: {after:?}"
+        );
+        assert!(
+            !path.exists(),
+            "nothing was made at the path on the way out"
+        );
+
+        // Replaced by another socket: it ends, and leaves that socket alone.
+        let (_tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_person_socket(
+            path.clone(),
+            me,
+            state.clone(),
+            rx,
+            CHECK,
+        ));
+        up(path.clone()).await;
+        std::fs::remove_file(&path).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let other_file = std::fs::symlink_metadata(&path).unwrap();
+        let ended = tokio::time::timeout(WITHIN, srv)
+            .await
+            .expect("a person socket whose file was replaced ends")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
+        let now = std::fs::symlink_metadata(&path).expect("the other socket's file is still there");
+        assert_eq!(
+            (now.dev(), now.ino()),
+            (other_file.dev(), other_file.ino()),
+            "the way out unlinked nothing it did not bind"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&path).is_ok(),
+            "and the other socket still answers"
+        );
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2531 — the person this socket serves reading the live sessions over
+    /// it is noted as theirs ([`LocalApiState::rc_sessions_for_person`]). Root
+    /// over the same socket, and anyone on the daemon's own endpoint, reads
+    /// them as before, with nothing noted.
+    #[tokio::test]
+    async fn the_live_sessions_read_by_the_sockets_person_are_noted_as_theirs() {
+        /// Each read of the live sessions: `Some(uid)` noted for that person,
+        /// `None` with nothing noted.
+        #[derive(Clone, Default)]
+        struct Reads(Arc<std::sync::Mutex<Vec<Option<u32>>>>);
+        #[async_trait]
+        impl LocalApiState for Reads {
+            fn status(&self) -> NodeStatus {
+                Mock.status()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            fn rc_sessions(&self) -> Vec<RcSessionInfo> {
+                self.0.lock().unwrap().push(None);
+                Vec::new()
+            }
+            fn rc_sessions_for_person(&self, uid: u32) -> Vec<RcSessionInfo> {
+                self.0.lock().unwrap().push(Some(uid));
+                Vec::new()
+            }
+        }
+        const READ: &str = r#"{"t":"rc_sessions"}"#;
+        let person = ClientPeer {
+            uid: Some(501),
+            ..ClientPeer::UNKNOWN
+        };
+        let root = ClientPeer {
+            uid: Some(0),
+            ..ClientPeer::UNKNOWN
+        };
+        let reads = Reads::default();
+        for (scope, peer, noted) in [
+            (SEAT, person.clone(), Some(501)),
+            (SEAT, root, None),
+            (Scope::Full, person, None),
+        ] {
+            let uid = peer.uid;
+            let r = ask_state_scoped_as(reads.clone(), scope, peer, READ).await;
+            assert!(matches!(r, Response::RcSessions(_)), "{scope:?}: {r:?}");
+            assert_eq!(
+                reads.0.lock().unwrap().pop(),
+                Some(noted),
+                "{scope:?} as uid {uid:?}"
+            );
+        }
     }
 
     /// #2871 — the person socket's own accept loop, over a real unix socket:
@@ -11741,7 +12767,9 @@ mod tests {
             let state: Arc<dyn LocalApiState> = counted.clone();
             let (tx, mut rx) = watch::channel(false);
             let srv = tokio::spawn(async move {
-                serve_person_listener(listener, owner_uid, state, &mut rx).await
+                serve_person_listener(&listener, owner_uid, state, &mut rx, std::future::pending())
+                    .await
+                    .map(|_| ())
             });
             (counted, tx, srv)
         }
@@ -11824,6 +12852,237 @@ mod tests {
             srv.await.unwrap().unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4202 — binds a socket in a folder of the test's own, connects to it,
+    /// closes that connection, and only then accepts it. The result is the
+    /// daemon's end of a caller that has gone, as the person socket's accept
+    /// loop meets one when `roomler status` closes its check
+    /// (`macos_root_half_serves_me`) before the loop reads it. Nothing here
+    /// depends on timing: the close has returned before the accept is called.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn accepted_after_its_caller_closed(tag: &str) -> (std::path::PathBuf, tokio::net::UnixStream) {
+        let dir = std::env::temp_dir().join(format!("roomler-4202-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("person.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(std::os::unix::net::UnixStream::connect(&path).unwrap());
+        let (gone, _) = listener.accept().unwrap();
+        gone.set_nonblocking(true).unwrap();
+        (dir, tokio::net::UnixStream::from_std(gone).unwrap())
+    }
+
+    /// #4202 — on a Mac the kernel names no peer for a caller that closed
+    /// before the accept. Tokio's `peer_cred` asks `LOCAL_PEEREPID` first, and
+    /// that answers `ENOTCONN` once the caller's end is gone, so the person
+    /// socket reads no uid for the caller. It drops it as a caller that has
+    /// gone ([`PersonDrop::Gone`], a debug line), where it used to log the
+    /// refusal #4202 is about. The caller's uid is still there: `getpeereid`
+    /// reads `LOCAL_PEERCRED`, which the kernel saved when the caller connected.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_mac_reads_no_credentials_for_a_caller_that_closed_before_the_accept() {
+        use std::os::unix::io::AsRawFd;
+        let me = own_uid().unwrap();
+        let (dir, gone) = accepted_after_its_caller_closed("mac");
+        let e = gone
+            .peer_cred()
+            .expect_err("a caller that closed has no process for the kernel to name");
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTCONN), "{e}");
+        assert!(
+            matches!(PersonDrop::of(Some(&e)), PersonDrop::Gone),
+            "the kernel's own answer reads as a caller that has gone: {e}"
+        );
+        let (mut uid, mut gid) = (u32::MAX, u32::MAX);
+        // SAFETY: an open socket, and two out-params of the types it writes.
+        let rc = unsafe { libc::getpeereid(gone.as_raw_fd(), &mut uid, &mut gid) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(
+            uid, me,
+            "the credentials saved at connect still name the caller"
+        );
+        drop(gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4202 — on Linux the kernel keeps the credentials it saved when the
+    /// caller connected (`SO_PEERCRED`), so a caller that closed before the
+    /// accept is still read as itself. The person socket accepts it, and its
+    /// connection ends with nothing to read. That is why the refusal with
+    /// `peer_uid=None` was seen on a Mac only.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_still_reads_a_caller_that_closed_before_the_accept() {
+        let me = own_uid().unwrap();
+        let (dir, gone) = accepted_after_its_caller_closed("linux");
+        let cred = gone
+            .peer_cred()
+            .expect("the credentials saved at connect are still read");
+        assert_eq!(cred.uid(), me);
+        drop(gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4202 — the person socket's accept loop meets a caller that has gone,
+    /// queued just ahead of the person's live connection. Both are queued
+    /// before the loop runs. The gone caller is dropped on a Mac, with a debug
+    /// line that says it left, and ends with nothing to read on Linux. On both,
+    /// the live one is answered and nothing is logged as a WARN, so a caller
+    /// that has gone costs a waiting caller nothing and reads as no stranger.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_caller_gone_before_the_accept_costs_the_live_person_nothing() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // This test's thread runs the loop too (a current-thread runtime).
+        let logged = Logged::default();
+        let _logging = roomler_log_capture::set_default(logged.clone());
+        let me = own_uid().unwrap();
+        let dir = std::env::temp_dir().join(format!("roomler-4202-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("person.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(std::os::unix::net::UnixStream::connect(&path).unwrap());
+        let live = tokio::net::UnixStream::connect(&path).await.unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let state: Arc<dyn LocalApiState> = Arc::new(Mock);
+        let (tx, mut rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            serve_person_listener(&listener, me, state, &mut rx, std::future::pending())
+                .await
+                .map(|_| ())
+        });
+        let (rd, mut wr) = tokio::io::split(live);
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        wr.write_all(b"{\"t\":\"status\"}\n").await.unwrap();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("the live person is answered")
+            .unwrap()
+            .expect("an answer, not a close");
+        let r: Response = serde_json::from_str(&line).unwrap();
+        assert!(matches!(r, Response::Status(_)), "{r:?}");
+        tx.send(true).unwrap();
+        srv.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let logged = logged.0.lock().unwrap().clone();
+        let loud: Vec<_> = logged
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN || *level == tracing::Level::ERROR)
+            .collect();
+        assert!(
+            loud.is_empty(),
+            "a caller that has gone is no WARN: {loud:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            logged
+                .iter()
+                .any(|(level, words)| *level == tracing::Level::DEBUG
+                    && words.contains("closed its connection before it was read")),
+            "the loop dropped the caller that had gone as gone: {logged:?}"
+        );
+    }
+
+    /// #4202 — every event's level and its words: the message, then each other
+    /// field as ` name=value`. A subscriber of the test's own, as tracing's
+    /// crate alone allows (this crate has no `tracing-subscriber`).
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Words(String);
+            impl tracing::field::Visit for Words {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = match field.name() {
+                        "message" => write!(self.0, "{value:?}"),
+                        name => write!(self.0, " {name}={value:?}"),
+                    };
+                }
+            }
+            let mut words = Words(String::new());
+            event.record(&mut words);
+            let level = *event.metadata().level();
+            self.0.lock().unwrap().push((level, words.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// #4202 — the person socket's line for a caller it drops, by what
+    /// `peer_cred` answered: another account's uid, and a read that failed,
+    /// are each a WARN naming what is known, and a caller that closed before
+    /// it was read (`ENOTCONN`) is a debug line that says it left, never a
+    /// refused stranger. Every platform.
+    #[test]
+    fn a_caller_that_left_before_it_was_read_is_logged_as_gone_not_refused() {
+        let left = std::io::Error::from(std::io::ErrorKind::NotConnected);
+        let unread = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(PersonDrop::of(None), PersonDrop::Stranger));
+        assert!(matches!(PersonDrop::of(Some(&left)), PersonDrop::Gone));
+        assert!(matches!(
+            PersonDrop::of(Some(&unread)),
+            PersonDrop::Unread(_)
+        ));
+        #[cfg(unix)]
+        {
+            let enotconn = std::io::Error::from_raw_os_error(libc::ENOTCONN);
+            assert!(matches!(PersonDrop::of(Some(&enotconn)), PersonDrop::Gone));
+            let ebadf = std::io::Error::from_raw_os_error(libc::EBADF);
+            assert!(matches!(
+                PersonDrop::of(Some(&ebadf)),
+                PersonDrop::Unread(_)
+            ));
+        }
+
+        let logged = Logged::default();
+        roomler_log_capture::with_default(logged.clone(), || {
+            PersonDrop::of(None).log(Some(4242), 501);
+            PersonDrop::of(Some(&left)).log(None, 501);
+            PersonDrop::of(Some(&unread)).log(None, 501);
+        });
+        let logged = logged.0.lock().unwrap().clone();
+        let [stranger, gone, failed] = logged.as_slice() else {
+            panic!("one line a drop: {logged:?}");
+        };
+        assert_eq!(stranger.0, tracing::Level::WARN, "{stranger:?}");
+        assert!(
+            stranger.1.contains("neither its person nor root")
+                && stranger.1.contains("peer_uid=Some(4242)")
+                && stranger.1.contains("owner_uid=501"),
+            "{stranger:?}"
+        );
+        assert_eq!(
+            gone.0,
+            tracing::Level::DEBUG,
+            "a caller that left is no WARN: {gone:?}"
+        );
+        assert!(
+            gone.1.contains("closed its connection before it was read")
+                && !gone.1.contains("refused"),
+            "{gone:?}"
+        );
+        assert_eq!(failed.0, tracing::Level::WARN, "{failed:?}");
+        assert!(
+            failed.1.contains("could not be read") && failed.1.contains(" error="),
+            "{failed:?}"
+        );
     }
 
     /// FR-90 P1h-2 — a daemon that holds at once, counting holds and releases.
@@ -11961,6 +13220,55 @@ mod tests {
             let r = ask(
                 me,
                 r#"{"t":"config_set","d":{"key":"lock_on_end","value":"auto"}}"#,
+            )
+            .await;
+            assert!(!is_console_refusal(&r), "{r:?}");
+        }
+    }
+
+    /// FR-164 — how this device reads its console's lock is set at the
+    /// device, by the console person, as `lock_on_end` is: an unidentified
+    /// peer is refused in the key's own words, set AND clear, on the exact key
+    /// only, and the console person's set is applied.
+    #[tokio::test]
+    async fn only_the_console_user_sets_how_the_lock_is_read() {
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_from_session","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_from_session"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("whether its screen is locked")),
+                "{line} → {r:?}"
+            );
+        }
+        // FR-164 P2a — and how its lock readings wait.
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_one_flight","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_one_flight"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("how its lock readings wait")),
+                "{line} → {r:?}"
+            );
+        }
+        let r = ask(
+            ClientPeer::UNKNOWN,
+            r#"{"t":"config_set","d":{"key":"lock_from_session_x","value":"false"}}"#,
+        )
+        .await;
+        assert!(!is_console_refusal(&r), "{r:?}");
+        let me = ClientPeer {
+            session_id: screen_session(own_session_id(), console_session_id()),
+            uid: own_uid(),
+            system_account: None,
+            ..ClientPeer::UNKNOWN
+        };
+        if me.is_console_user() {
+            let r = ask(
+                me,
+                r#"{"t":"config_set","d":{"key":"lock_from_session","value":"true"}}"#,
             )
             .await;
             assert!(!is_console_refusal(&r), "{r:?}");
@@ -12553,6 +13861,94 @@ mod tests {
         // Control: a per-user daemon with its own runtime dir serves there.
         let own: std::path::PathBuf = "/run/user/1000/roomler.sock".into();
         assert_eq!(unix_endpoints(system, false, Some(own.clone())), vec![own]);
+    }
+
+    /// #3937 — root's "not running" line with the account `sudo` ran for.
+    const ROOT_NOT_RUNNING_ALICE: &str = "roomler daemon not running: no socket at \
+        /var/run/roomler/roomler.sock, the system daemon's; a per-user daemon, if this host \
+        runs one, answers only its own account: run this as alice, without `sudo`";
+
+    /// #3937 — root's "not running" line when no account can be named.
+    const ROOT_NOT_RUNNING_NO_NAME: &str = "roomler daemon not running: no socket at \
+        /var/run/roomler/roomler.sock, the system daemon's; a per-user daemon, if this host \
+        runs one, answers only its own account: run this as that account, without `sudo`";
+
+    /// #3937 — under `sudo`, the line names the socket root tried (the
+    /// system daemon's), drops "is the service started?", says that a
+    /// per-user daemon answers only its own account, and names the account
+    /// `sudo` ran for. Linux and macOS take the same words.
+    #[test]
+    fn not_running_under_sudo_names_the_socket_and_the_account() {
+        let system = std::path::Path::new("/var/run/roomler/roomler.sock");
+        assert_eq!(
+            not_running_words_for(0, Some("alice"), system).as_deref(),
+            Some(ROOT_NOT_RUNNING_ALICE)
+        );
+        // Every character of the portable set is printed as it is.
+        let line = not_running_words_for(0, Some("_svc.deploy-2"), system).unwrap();
+        assert!(
+            line.ends_with("run this as _svc.deploy-2, without `sudo`"),
+            "{line}"
+        );
+        // The socket named is the one that was tried.
+        let line = not_running_words_for(0, Some("alice"), std::path::Path::new("/x/y.sock"));
+        assert!(
+            line.as_deref()
+                .is_some_and(|l| l.contains("no socket at /x/y.sock, the system daemon's;")),
+            "{line:?}"
+        );
+    }
+
+    /// #3937 — root with no `SUDO_USER` (`su`, a root login, cron) hears the
+    /// same words, naming no account.
+    #[test]
+    fn not_running_for_root_without_sudo_user_names_no_account() {
+        let system = std::path::Path::new("/var/run/roomler/roomler.sock");
+        assert_eq!(
+            not_running_words_for(0, None, system).as_deref(),
+            Some(ROOT_NOT_RUNNING_NO_NAME)
+        );
+    }
+
+    /// #3937 — a `SUDO_USER` outside the POSIX portable user names
+    /// (`A-Za-z0-9._-`, never `-` first) is never printed, not even in part:
+    /// the words then name no account.
+    #[test]
+    fn not_running_never_prints_a_sudo_user_outside_the_portable_set() {
+        let system = std::path::Path::new("/var/run/roomler/roomler.sock");
+        for odd in [
+            "",
+            "-alice",
+            "alice bob",
+            "alice\u{1b}[2J",
+            "alice\nError: forged",
+            "../alice",
+            "ålice",
+            "alice$",
+            "al:ice",
+        ] {
+            assert_eq!(
+                not_running_words_for(0, Some(odd), system).as_deref(),
+                Some(ROOT_NOT_RUNNING_NO_NAME),
+                "{odd:?}"
+            );
+        }
+    }
+
+    /// #3937 — every account but root keeps the line it had: `None` here,
+    /// whatever `SUDO_USER` holds.
+    #[test]
+    fn not_running_words_of_every_other_account_are_unchanged() {
+        let system = std::path::Path::new("/var/run/roomler/roomler.sock");
+        for euid in [1, 501, 1000, 65534, u32::MAX] {
+            for sudo_user in [None, Some("alice")] {
+                assert_eq!(
+                    not_running_words_for(euid, sudo_user, system),
+                    None,
+                    "uid {euid}, SUDO_USER {sudo_user:?}"
+                );
+            }
+        }
     }
 
     /// A directory for one test's sockets: this account's, 0700.
@@ -13267,5 +14663,60 @@ mod tests {
                 "a change that did not happen must be an error, got {r:?}"
             );
         }
+    }
+
+    /// #4591 — `overlay_v4_blocks` is additive both ways. A daemon older than
+    /// the field sends no key, which reads as no blocks (a two-row Mac's
+    /// per-user half then records the root half's `overlay_ip` as a `/32`). A
+    /// daemon with no blocks sends no key either, so its JSON is unchanged. And
+    /// a reader older than the field, a per-user half from before #4591 among
+    /// them, skips the key: `NodeStatus` has never refused an unknown one. At
+    /// the end of the file, so no line above moves.
+    #[test]
+    fn overlay_v4_blocks_is_additive_both_ways() {
+        let old = r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true,"overlay_ip":"100.65.4.34"}"#;
+        let st: NodeStatus = serde_json::from_str(old).unwrap();
+        assert!(st.overlay_v4_blocks.is_empty(), "an older root: no blocks");
+        assert_eq!(st.overlay_ip.as_deref(), Some("100.65.4.34"));
+        assert!(
+            !serde_json::to_string(&st)
+                .unwrap()
+                .contains("overlay_v4_blocks"),
+            "no blocks, no key"
+        );
+
+        let served = NodeStatus {
+            overlay_v4_blocks: vec!["100.65.4.0/22".into(), "100.65.8.0/22".into()],
+            ..st
+        };
+        let wire = serde_json::to_string(&served).unwrap();
+        assert!(
+            wire.contains(r#""overlay_v4_blocks":["100.65.4.0/22","100.65.8.0/22"]"#),
+            "{wire}"
+        );
+        let back: NodeStatus = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.overlay_v4_blocks, served.overlay_v4_blocks);
+
+        /// `NodeStatus` as a per-user half from before #4591 reads its root
+        /// half's: the fields `with_machine_network` lends.
+        #[derive(Deserialize)]
+        struct Before4591 {
+            node_id: String,
+            overlay_ip: Option<String>,
+            connected: bool,
+        }
+        let older: Before4591 = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            (
+                older.node_id.as_str(),
+                older.overlay_ip.as_deref(),
+                older.connected
+            ),
+            ("d", Some("100.65.4.34"), true)
+        );
+        // And this version skips a key from a later one the same way.
+        let later = wire.replacen('{', r#"{"a_key_from_a_later_daemon":[1,2],"#, 1);
+        let read: NodeStatus = serde_json::from_str(&later).unwrap();
+        assert_eq!(read.overlay_v4_blocks, served.overlay_v4_blocks);
     }
 }

@@ -26,6 +26,16 @@ use roomler_ai_remote_control::signaling::{ClientMsg, ServerMsg};
 pub trait TunnelSignalingSink: Send + Sync + 'static {
     /// Enqueue one `ClientMsg` toward the server. Errors only on a dead link.
     async fn send(&self, msg: ClientMsg) -> anyhow::Result<()>;
+
+    /// FR-158 P3b — a number that moves each time the session loses the
+    /// control socket its sends go out on. A forward request whose answer
+    /// times out counts toward the session's backstop only when this did not
+    /// move between its send and its timeout: an answer lost with a socket is
+    /// not the far side's silence. A sink whose session lives and ends with
+    /// one link keeps the default, 0, and every timeout counts as before.
+    fn epoch(&self) -> u64 {
+        0
+    }
 }
 
 /// The **ingress** half — the driver pulls each typed `ServerMsg` from here.

@@ -17,17 +17,19 @@
 //!     with `println!` — bad for a wizard-driven flow that needs
 //!     structured ProgressEvents on a channel.
 //!   - The wizard sends the full request body the backend expects
-//!     (`os` + `client_version` in addition to the three fields the
-//!     CLI sends today); see crates/api/src/routes/tunnel.rs::
-//!     `TunnelEnrollRequest`. The wizard's body shape is the
-//!     canonical one going forward.
+//!     (`TunnelEnrollRequest` in
+//!     `crates/modules/network/src/routes/tunnel.rs`), as `roomler
+//!     enroll` does.
 //!   - Tests mock the endpoint via `ROOMLER_TUNNEL_ENROLL_BASE_URL`.
-
-use std::time::Duration;
+//!
+//! FR-159: the request's two ids, `machine_id` and `instance_id`, come
+//! from the caller, which takes them from `roomler_cli::identity` — the
+//! one function `roomler enroll` uses too.
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+
+use crate::http::Bound;
 
 /// Output of a successful enroll exchange. Mirrors the backend's
 /// `TunnelEnrollResponse` plus the inputs the orchestrator needs to
@@ -51,15 +53,22 @@ pub struct EnrollResult {
     /// Echoed back into config.toml. Server-side `tunnel_clients`
     /// already has it; we keep a local copy for diagnostics.
     pub machine_name: String,
+    /// FR-159 — `instance_id` or `machine_id`: the id the row is found by
+    /// again. Absent from an older server, and from the answer to a request
+    /// without an `instance_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyed_by: Option<String>,
 }
 
-/// Wire shape the API returns. Field names match
-/// `crates/api/src/routes/tunnel.rs::TunnelEnrollResponse`.
+/// Wire shape the API returns. Field names match `TunnelEnrollResponse` in
+/// `crates/modules/network/src/routes/tunnel.rs`.
 #[derive(Debug, Deserialize)]
 struct EnrollResponse {
     tunnel_client_id: String,
     tenant_id: String,
     tunnel_client_token: String,
+    #[serde(default)]
+    keyed_by: Option<String>,
 }
 
 /// Convert this host's `std::env::consts::OS` into the snake_case
@@ -82,15 +91,26 @@ fn os_discriminant() -> Option<&'static str> {
 /// NOT touch the filesystem; the caller pairs this with its
 /// `write_config` after surfacing `EnrollOk` to the SPA.
 ///
+/// `machine_id` and `instance_id` are the request's two ids, from
+/// `roomler_cli::identity::enroll_ids` (FR-159); `instance_id` is sent
+/// only when there is one.
+///
 /// `user_agent` is caller-supplied so each wizard keeps its
 /// historical wire-visible UA (`roomler-tunnel-installer/<v>` for the
 /// legacy shim) and the unified app sends its own.
+///
+/// `bound` is the caller's too (#4815): the wizard gives every enroll it
+/// sends, to either door, the same one.
+#[allow(clippy::too_many_arguments)] // the request's seven inputs, and its bound
 pub async fn enroll(
     server_url: &str,
     enrollment_token: &str,
     machine_name: &str,
+    machine_id: &str,
+    instance_id: Option<&str>,
     client_version: &str,
     user_agent: &str,
+    bound: Bound,
 ) -> Result<EnrollResult> {
     // Test mocks point the wizard at an in-process mock server via
     // ROOMLER_TUNNEL_ENROLL_BASE_URL. Production: env unset, fall
@@ -103,18 +123,17 @@ pub async fn enroll(
 
     let os =
         os_discriminant().ok_or_else(|| anyhow!("unsupported OS {:?}", std::env::consts::OS))?;
-    let machine_id = derive_machine_id(machine_name);
-    let body = serde_json::json!({
-        "enrollment_token": enrollment_token,
-        "machine_name": machine_name,
-        "machine_id": machine_id,
-        "os": os,
-        "client_version": client_version,
-    });
+    let body = request_body(
+        enrollment_token,
+        machine_name,
+        machine_id,
+        instance_id,
+        os,
+        client_version,
+    );
 
-    let client = crate::http::builder()
+    let client = crate::http::builder(bound)
         .user_agent(user_agent)
-        .timeout(Duration::from_secs(30))
         .build()
         .context("building reqwest client")?;
 
@@ -139,61 +158,80 @@ pub async fn enroll(
         tunnel_client_token: parsed.tunnel_client_token,
         server_url: server_url.to_string(),
         machine_name: machine_name.to_string(),
+        keyed_by: parsed.keyed_by,
     })
 }
 
-/// Derive a stable opaque `machine_id` from `machine_name` + the host's
-/// `OS::HOSTNAME` env + OS/arch. Mirrors
-/// `agents/roomler-cli/src/main.rs::derive_machine_id` exactly so
-/// re-enrollments from the same wizard land on the same row in the
-/// server's `tunnel_clients` collection (unique index on
-/// `{tenant_id, machine_id}`).
-fn derive_machine_id(machine_name: &str) -> String {
-    let hostname = hostname_lossy();
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    let mut h = Sha256::new();
-    h.update(machine_name.as_bytes());
-    h.update(b"\0");
-    h.update(hostname.as_bytes());
-    h.update(b"\0");
-    h.update(os.as_bytes());
-    h.update(b"\0");
-    h.update(arch.as_bytes());
-    let digest = h.finalize();
-    hex::encode(&digest[..16])
-}
-
-fn hostname_lossy() -> String {
-    #[cfg(unix)]
-    {
-        std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string())
+/// The request's body: the fields `TunnelEnrollRequest` reads, and
+/// `instance_id` only when the caller has one (FR-159), so a request
+/// without it is an older client's, byte for byte.
+fn request_body(
+    enrollment_token: &str,
+    machine_name: &str,
+    machine_id: &str,
+    instance_id: Option<&str>,
+    os: &str,
+    client_version: &str,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "enrollment_token": enrollment_token,
+        "machine_name": machine_name,
+        "machine_id": machine_id,
+        "os": os,
+        "client_version": client_version,
+    });
+    if let Some(instance_id) = instance_id {
+        body["instance_id"] = serde_json::Value::from(instance_id);
     }
-    #[cfg(windows)]
-    {
-        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        "unknown".to_string()
-    }
+    body
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// FR-159 — both ids when the caller has its own, and the older
+    /// client's request, field for field, when it has none.
     #[test]
-    fn derive_machine_id_is_deterministic() {
-        let a = derive_machine_id("same-name");
-        let b = derive_machine_id("same-name");
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 32);
+    fn the_request_carries_the_instance_id_only_when_there_is_one() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let body = request_body("t", "lap", "354078cd", Some(id), "windows", "0.4.0");
+        assert_eq!(body["instance_id"], id);
+        assert_eq!(body["machine_id"], "354078cd");
+        let older = request_body("t", "lap", "354078cd", None, "windows", "0.4.0");
+        let mut fields: Vec<&str> = older
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "client_version",
+                "enrollment_token",
+                "machine_id",
+                "machine_name",
+                "os"
+            ]
+        );
     }
 
+    /// FR-159 — an answer without `keyed_by` (an older server) parses, and
+    /// one with it keeps what it says.
     #[test]
-    fn derive_machine_id_changes_with_name() {
-        assert_ne!(derive_machine_id("a"), derive_machine_id("b"));
+    fn keyed_by_is_read_when_the_answer_has_it() {
+        let older: EnrollResponse = serde_json::from_str(
+            r#"{"tunnel_client_id":"a","tenant_id":"b","tunnel_client_token":"c"}"#,
+        )
+        .unwrap();
+        assert_eq!(older.keyed_by, None);
+        let newer: EnrollResponse = serde_json::from_str(
+            r#"{"tunnel_client_id":"a","tenant_id":"b","tunnel_client_token":"c","keyed_by":"instance_id"}"#,
+        )
+        .unwrap();
+        assert_eq!(newer.keyed_by.as_deref(), Some("instance_id"));
     }
 
     #[test]
@@ -217,6 +255,7 @@ mod tests {
             tunnel_client_token: "fake-tunnel-token-for-tests".to_string(),
             server_url: "https://roomler.ai".to_string(),
             machine_name: "field-laptop".to_string(),
+            keyed_by: Some("instance_id".to_string()),
         };
         let json = serde_json::to_string(&r).unwrap();
         let back: EnrollResult = serde_json::from_str(&json).unwrap();

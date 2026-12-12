@@ -66,13 +66,13 @@ const SERVICE_CAPABLE: &[&str] = &["exec", "ssh", "ssh-consent", "ssh-grant-ack"
 /// …and the same build whose anchor does not allow SSH.
 const WORKER_ONLY: &[&str] = &["exec", "ssh", "ssh-consent", "ssh-grant-ack"];
 
-struct Device {
-    agent_id: String,
+pub(crate) struct Device {
+    pub(crate) agent_id: String,
     /// The worker's agent token.
-    token: String,
+    pub(crate) token: String,
     /// The SYSTEM service's credential, from the anchor.
-    service: String,
-    ws: AgentWs,
+    pub(crate) service: String,
+    pub(crate) ws: AgentWs,
 }
 
 async fn enable_org_ssh(app: &TestApp, seeded: &SeededTenant) {
@@ -133,7 +133,7 @@ async fn publish(app: &TestApp, credential: &str, body: Value) -> reqwest::Respo
         .unwrap()
 }
 
-async fn claim(app: &TestApp, service: &str, grant_id: &str) -> reqwest::Response {
+pub(crate) async fn claim(app: &TestApp, service: &str, grant_id: &str) -> reqwest::Response {
     app.auth_post(&format!("/api/agent/service/ssh/{grant_id}/claim"), service)
         .send()
         .await
@@ -143,7 +143,7 @@ async fn claim(app: &TestApp, service: &str, grant_id: &str) -> reqwest::Respons
 /// A Windows device on the mesh: enrolled, an overlay address, SSH policy
 /// `account_mode`, anchored, its service's endpoint published with
 /// `ceiling`, and a raw socket advertising `rpc`.
-async fn device(
+pub(crate) async fn device(
     app: &TestApp,
     seeded: &SeededTenant,
     machine: &str,
@@ -200,6 +200,7 @@ async fn device(
             supports_org_relay: false,
             advertised_routes: vec![],
             route_offer_withheld: None,
+            exit_serves_v6: None,
         })
         .await
         .unwrap();

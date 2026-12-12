@@ -3,10 +3,12 @@
 //! #3432 — the wizard's HTTP client, and the two failures it raises as
 //! types of its own, so that the wizard can tell a person which one it was.
 //!
-//! Every request the wizard sends a server is built from [`builder`]: reqwest's
-//! default client with one change. Names are resolved by [`Resolver`], which
-//! does what reqwest's default resolver does (the system's `getaddrinfo`, on a
-//! blocking thread) and fails with [`NameNotResolved`]. reqwest hands its own
+//! Every request the wizard sends a server is built from [`builder`]: a plain
+//! reqwest client with two changes. Every request it sends has a [`Bound`]
+//! (#4815), which the caller states beside its request. And names are resolved
+//! by [`Resolver`], which does what reqwest's built-in resolver does (the
+//! system's `getaddrinfo`, on a blocking thread) and fails with
+//! [`NameNotResolved`]. reqwest hands its own
 //! resolver's error over inside hyper-util's `ConnectError("dns error")`, a type
 //! no other crate can name, so without this a name that does not resolve could
 //! be told from a refused connection only by reading the message. An IP literal
@@ -19,13 +21,83 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-/// A client builder that resolves names with [`Resolver`]. Each caller adds
-/// its own User-Agent and timeout, as it did before.
-pub fn builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().dns_resolver(Arc::new(Resolver))
+/// #4815 — how long one request may take: the whole of it, and its connect
+/// phase on its own.
+///
+/// [`builder`] takes one, so the wizard cannot build a client whose requests
+/// may wait forever, and each caller states its own, beside its request: how
+/// long that request may keep the person at the screen. A network that accepts
+/// the connection and never answers is what it is for. Before it, nothing ended
+/// that wait: the enroll's step stayed on its hourglass with no words and no
+/// Retry.
+///
+/// The connect phase is everything before the request is sent: the name, the
+/// TCP connect, a proxy's tunnel and the TLS handshake (an inspecting
+/// middlebox that never finishes one). A request that ran out in it sent
+/// nothing, and reqwest says so (`reqwest::Error::is_connect()`): the enroll's
+/// words tell that apart, because only a request that was sent can have spent
+/// its token.
+///
+/// There is no unbounded `Bound`. A request that truly must not time out
+/// would have to add one here, by name and with its reason; none does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    total: Duration,
+    connect: Duration,
+}
+
+impl Bound {
+    /// The longest any request may be given. Longer is no bound for a person
+    /// waiting at the screen; the longest the wizard gives one is the
+    /// installer's download, 15 minutes.
+    pub const LONGEST: Duration = Duration::from_secs(60 * 60);
+
+    /// `total` for the whole request (the connect phase, the send, the answer
+    /// and its body), and `connect` for the connect phase, which is part of it.
+    ///
+    /// # Panics
+    ///
+    /// Unless `0 < connect <= total <= LONGEST`. A bound is a `const` beside
+    /// its request, so it panics as the wizard compiles.
+    pub const fn new(total: Duration, connect: Duration) -> Bound {
+        assert!(
+            !connect.is_zero(),
+            "a bound gives the connect phase some time"
+        );
+        assert!(
+            connect.as_nanos() <= total.as_nanos(),
+            "the connect phase is part of the request, so its bound is the shorter"
+        );
+        assert!(
+            total.as_nanos() <= Bound::LONGEST.as_nanos(),
+            "longer than Bound::LONGEST is no bound for a person at the screen"
+        );
+        Bound { total, connect }
+    }
+
+    /// The whole request.
+    pub const fn total(self) -> Duration {
+        self.total
+    }
+
+    /// Its connect phase.
+    pub const fn connect(self) -> Duration {
+        self.connect
+    }
+}
+
+/// A client builder whose every request has `bound`, and that resolves names
+/// with [`Resolver`]. Each caller adds its own User-Agent. The one place the
+/// wizard builds a client (`request_gate` in the wizard's crate is the test).
+pub fn builder(bound: Bound) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(Resolver))
+        .timeout(bound.total)
+        .connect_timeout(bound.connect)
 }
 
 /// A name the system's resolver did not turn into an address.
@@ -178,11 +250,102 @@ mod tests {
         assert!(said.ends_with('…'));
     }
 
+    /// A bound short enough for a test, shaped like the wizard's own: the
+    /// connect phase is half of the whole.
+    const QUICK: Bound = Bound::new(Duration::from_millis(1600), Duration::from_millis(800));
+
+    /// How late past its bound a request may end on a loaded runner.
+    const SLACK: Duration = Duration::from_secs(5);
+
+    /// A server that takes every connection and never says a word, as a
+    /// network that accepts the connection and never answers does (#4815).
+    /// Its port, which is held until the test ends.
+    async fn silent_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        port
+    }
+
+    /// The request's error and how long it took, or the test fails when the
+    /// request is still waiting at a time no bound of the test reaches.
+    async fn sent_to(url: &str) -> (reqwest::Error, Duration) {
+        let client = builder(QUICK).build().unwrap();
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(QUICK.total() + SLACK * 2, client.get(url).send());
+        match sent.await {
+            Ok(Err(e)) => (e, started.elapsed()),
+            Ok(Ok(resp)) => panic!("{url} answered {}", resp.status()),
+            Err(_) => panic!("{url}: still waiting past every bound"),
+        }
+    }
+
+    /// #4815 — a request that was sent and gets no answer ends at its bound,
+    /// as a timeout outside the connect phase: it may have arrived.
+    #[tokio::test]
+    async fn a_request_that_gets_no_answer_ends_at_its_bound() {
+        let port = silent_server().await;
+        let (err, took) = sent_to(&format!("http://127.0.0.1:{port}/")).await;
+        assert!(err.is_timeout(), "{err:?}");
+        assert!(!err.is_connect(), "the request was sent: {err:?}");
+        assert!(
+            took >= QUICK.total() && took < QUICK.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            QUICK.total()
+        );
+    }
+
+    /// #4815 — a TLS handshake that never finishes (the server, or a
+    /// middlebox, never answers its hello) ends at the connect phase's bound,
+    /// as a connect timeout: the request was never sent.
+    #[tokio::test]
+    async fn a_handshake_that_never_finishes_ends_at_the_connect_bound() {
+        let port = silent_server().await;
+        let (err, took) = sent_to(&format!("https://127.0.0.1:{port}/")).await;
+        assert!(err.is_timeout(), "{err:?}");
+        assert!(err.is_connect(), "nothing was sent: {err:?}");
+        assert!(
+            took >= QUICK.connect() && took < QUICK.total(),
+            "ended after {took:?}, its connect phase's bound is {:?}",
+            QUICK.connect()
+        );
+    }
+
+    /// #4815 — a bound is a bound: its connect phase has time and fits in the
+    /// whole, and the whole is not longer than [`Bound::LONGEST`].
+    #[test]
+    fn a_bound_that_is_no_bound_is_refused() {
+        let s = Duration::from_secs;
+        let made = |total, connect| std::panic::catch_unwind(|| Bound::new(total, connect));
+        assert!(made(s(60), s(30)).is_ok());
+        assert!(made(s(5), s(5)).is_ok());
+        assert!(made(Bound::LONGEST, s(30)).is_ok());
+        assert!(made(s(60), Duration::ZERO).is_err(), "no time to connect");
+        assert!(
+            made(s(30), s(60)).is_err(),
+            "a connect phase longer than the whole"
+        );
+        assert!(
+            made(Bound::LONGEST + s(1), s(30)).is_err(),
+            "longer than LONGEST"
+        );
+        assert!(made(Duration::MAX, s(30)).is_err(), "forever");
+    }
+
     /// A name that cannot resolve (RFC 6761 keeps `.invalid` out of every
     /// zone) fails as our type, through a real request on the wizard's client.
     #[tokio::test]
     async fn a_name_that_does_not_resolve_fails_as_our_type() {
-        let client = builder().build().unwrap();
+        // A resolver may take its time to say no: the name is looked up in
+        // the connect phase, and a bound that ran out first would be a
+        // timeout, not the type this is about.
+        let patient = Bound::new(Duration::from_secs(60), Duration::from_secs(60));
+        let client = builder(patient).build().unwrap();
         let err = client
             .get("http://roomler-setup-test.invalid/")
             .send()

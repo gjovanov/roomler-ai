@@ -511,7 +511,7 @@ mod tests {
     /// An offer as a browser makes one, and the peer behind it. The caller closes
     /// the peer: dropping one frees none of its sockets.
     async fn browser_offer() -> (Arc<webrtc::peer_connection::RTCPeerConnection>, String) {
-        let api = webrtc::api::APIBuilder::new().build();
+        let api = crate::test_net::api(); // #4500
         let pc = Arc::new(
             api.new_peer_connection(Default::default())
                 .await
@@ -615,8 +615,10 @@ mod tests {
         );
     }
 
-    /// A control plane that sends an offer the moment it is dialled: what a
-    /// process that took the port would do. Returns what the worker answers.
+    /// A control plane that asks for a session and sends its offer the moment
+    /// it is dialled: what a process that took the port would do. Returns what
+    /// the worker answers. #4690 — the request first, as a server sends it: an
+    /// offer for a session the device holds no request for is refused.
     async fn offering_server(sdp: String) -> (String, tokio::sync::mpsc::Receiver<String>, u16) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -624,7 +626,19 @@ mod tests {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let offer = sdp_offer(bson::oid::ObjectId::new(), sdp);
+            let session_id = bson::oid::ObjectId::new();
+            let request = serde_json::json!({
+                "t": "rc:request",
+                "session_id": session_id.to_hex(),
+                "controller_user_id": bson::oid::ObjectId::new().to_hex(),
+                "controller_name": "A viewer",
+                "permissions": serde_json::to_value(Permissions::VIEW).unwrap(),
+                "consent_timeout_secs": 30,
+            });
+            ws.send(Message::Text(request.to_string().into()))
+                .await
+                .unwrap();
+            let offer = sdp_offer(session_id, sdp);
             ws.send(Message::Text(serde_json::to_string(&offer).unwrap().into()))
                 .await
                 .unwrap();

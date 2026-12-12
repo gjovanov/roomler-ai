@@ -101,9 +101,9 @@
                   {{ ranAsLabel(e) }}
                 </v-chip>
               </td>
-              <!-- The identity it ran as, spelled out: on a desktop that is
-                   the chip's title, which a finger never reaches. -->
-              <td v-if="xs && ranAsLabel(e)" data-label="Ran as" class="stack-detail">
+              <!-- The identity it ran as, or an ended call was sent to, spelled
+                   out: on a desktop that is the chip's title, which a finger never reaches. -->
+              <td v-if="xs && ranAsLabel(e)" :data-label="e.denied ? 'Sent as' : 'Ran as'" class="stack-detail">
                 {{ ranAsTitle(e) }}
               </td>
             </tr>
@@ -120,7 +120,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useAgentStore, type ExecAuditEntry } from '@/stores/agents'
 import { deviceLabel } from '@/composables/useHideDeviceName'
@@ -155,7 +155,7 @@ const DENY_LABEL: Record<string, string> = {
   caller_not_allowed: 'caller not allowed',
   shell_not_allowed: 'shell not allowed',
   origin_not_allowed: 'origin not allowed',
-  unsupported: 'agent too old',
+  unsupported: 'roomlerd too old',
   offline: 'device offline',
   consent_denied: 'consent denied',
   rate_limited: 'rate limited',
@@ -177,9 +177,9 @@ function ranAsLabel(e: ExecAuditEntry): string | null {
 }
 
 function ranAsTitle(e: ExecAuditEntry): string {
-  return e.ran_as === 'system'
-    ? "Ran as SYSTEM through the device's service"
-    : "Ran through the device's service as the signed-in user"
+  const how = e.denied && e.ran_as ? 'Sent to run' : 'Ran' // FR-163: an ended call may not have run
+  if (e.ran_as === 'system') return `${how} as SYSTEM through the device's service`
+  return `${how} through the device's service as the signed-in user`
 }
 
 const deviceNames = computed(() => {
@@ -205,6 +205,9 @@ function userName(id: string): string {
 }
 
 function resultLabel(e: ExecAuditEntry): string {
+  // FR-163 — a refusal that names an identity is a call that was sent to the
+  // device and ended before its result: the command may have run.
+  if (e.denied && e.ran_as) return `access ended (${DENY_LABEL[e.denied] ?? e.denied})`
   if (e.denied) return DENY_LABEL[e.denied] ?? e.denied
   if (e.exit_code === 0) return 'ok'
   return `exit ${e.exit_code ?? '?'}`
@@ -220,29 +223,47 @@ function fmtWhen(at: string): string {
   return Number.isNaN(d.getTime()) ? at : d.toLocaleString()
 }
 
+// #4257 — only the latest load writes, and only while the org is still the
+// one it asked for: a log or a refusal for the previous org that lands after
+// a change of org is dropped.
+let loadSeq = 0
+
 async function load() {
+  const mine = ++loadSeq
+  const tenantId = props.tenantId
+  const current = () => mine === loadSeq && tenantId === props.tenantId
   loading.value = true
   error.value = null
   try {
-    const res = await agentStore.fetchExecAudit(props.tenantId, {
+    const res = await agentStore.fetchExecAudit(tenantId, {
       agentId: props.agentId,
       perPage: 100,
     })
-    entries.value = res.items
+    if (current()) entries.value = res.items
   } catch (e) {
-    error.value = (e as Error).message
-    entries.value = []
+    if (current()) {
+      error.value = (e as Error).message
+      entries.value = []
+    }
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
-onMounted(() => {
-  void load()
-  if (!agentStore.tenantMembers.length) {
-    void agentStore.fetchTenantMembers(props.tenantId)
-  }
-})
+// #4257 — a routed section: a change of org in the URL reuses it with a new
+// `tenantId`, so it follows its org from the start. A change empties the
+// previous org's rows until this org's land.
+watch(
+  () => props.tenantId,
+  (tenantId, previous) => {
+    if (previous !== undefined) entries.value = []
+    void load()
+    // This org's people, not any: a list that holds another org's members is
+    // not empty.
+    void agentStore.ensureTenantMembers(tenantId)
+  },
+  { immediate: true },
+)
 
 defineExpose({ load })
 </script>

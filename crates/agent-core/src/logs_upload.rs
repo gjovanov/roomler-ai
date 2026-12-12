@@ -416,12 +416,19 @@ async fn run_uploader_paced(mut rx: mpsc::Receiver<LogLine>, config: UploadConfi
     }
 }
 
-/// The uploader's HTTP client, with `pool_idle` as its pool's idle timeout:
-/// [`POOL_IDLE_TIMEOUT`] in production, a short one in a test.
+/// #4865 — the bound of one batch's request: 30 seconds for the whole of
+/// it, as before, and its connect phase as long as the whole. A batch that
+/// runs out is kept, and sent again after the backoff.
+const UPLOAD_BOUND: crate::http::Bound = crate::http::Bound::new(
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(30),
+);
+
+/// The uploader's HTTP client, with [`UPLOAD_BOUND`], and with `pool_idle` as
+/// its pool's idle timeout: [`POOL_IDLE_TIMEOUT`] in production, a short one
+/// in a test.
 fn client_builder(pool_idle: std::time::Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .pool_idle_timeout(pool_idle)
+    crate::http::builder(UPLOAD_BOUND).pool_idle_timeout(pool_idle)
 }
 
 /// POSTs one batch of `lines` to `url`, with the enrollment's live token. What
@@ -603,6 +610,43 @@ mod tests {
         let dropped = AtomicU64::new(7);
         note_dropped_lines(&mut buf, &dropped);
         assert!(buf.len() <= MAX_BATCH_LINES);
+    }
+
+    /// FR-165 P0's read (`scripts/netchange-read.cjs`) finds this note by the
+    /// start of its message and counts the lines a device dropped by its one
+    /// field. A race whose lines were dropped reads `missing` there, and the
+    /// note, in its hour, is what says why. A rename here alone would leave
+    /// the read counting no drop.
+    #[test]
+    fn the_netchange_reader_reads_the_drop_note() {
+        let reader = include_str!("../../../scripts/netchange-read.cjs");
+        let named = |name: &str| {
+            let start = format!("const {name} = ");
+            reader
+                .lines()
+                .find_map(|line| line.strip_prefix(start.as_str()))
+                .and_then(|rest| rest.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("the reader names {name}"))
+        };
+        let dropped = AtomicU64::new(3);
+        let mut buf = Vec::new();
+        note_dropped_lines(&mut buf, &dropped);
+        let [note] = buf.as_slice() else {
+            panic!("one note: {buf:?}")
+        };
+        assert_eq!(named("DROPPED_MSG").trim_matches('\''), note.msg);
+        let fields: Vec<&str> = note.fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            named("DROPPED_FIELDS"),
+            format!("['{}']", fields.join("', '"))
+        );
+        assert_eq!(note.fields.get_i64("dropped"), Ok(3));
+        let kind = reader
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("['dropped', '^"))
+            .and_then(|rest| rest.strip_suffix("'],"))
+            .expect("the reader has the kind dropped");
+        assert!(note.msg.starts_with(kind), "{kind:?} finds {:?}", note.msg);
     }
 
     use std::sync::atomic::AtomicUsize;
@@ -860,7 +904,7 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
         let (layer, mut rx) = LogUploadLayer::new();
         let message = String::from("rich transfer n1 ended at 0 of 2 declared bytes");
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        roomler_log_capture::with_default(tracing_subscriber::registry().with(layer), || {
             tracing::warn!(id = "n1", ?message, "clipboard: rich write failed");
             tracing::warn!(id = "n1", %message, "clipboard: rich write failed");
             tracing::warn!(message = "a field's text", "the line's text");

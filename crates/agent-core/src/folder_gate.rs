@@ -185,18 +185,6 @@ const KNOWN: &[KnownRow] = &[
     (
         "agents/roomler-cli/src/update.rs",
         "sudo_user_config_path",
-        Build::Linux,
-        &["BaseDirs::new"],
-        Row::Right(
-            "Linux: `sudo roomler self-update` runs as root and re-bases the path \
-             onto the home the account database gives `SUDO_USER`, so it names \
-             that person's config; the `directories` lookup only names the home it \
-             is re-based from",
-        ),
-    ),
-    (
-        "agents/roomler-cli/src/update.rs",
-        "sudo_user_config_path",
         Build::Macos,
         &["BaseDirs::new"],
         Row::Right(
@@ -335,7 +323,7 @@ const KNOWN: &[KnownRow] = &[
     ),
     (
         "agents/roomler-cli/src/config.rs",
-        "default_config_path",
+        "tunnel_dirs",
         Build::Macos,
         &["ProjectDirs::from"],
         Row::Tracked(
@@ -355,76 +343,6 @@ const KNOWN: &[KnownRow] = &[
              so this names the caller's Movies folder, not root's",
         ),
     ),
-    // Linux: a root command run through a `sudo` that keeps `HOME`, or with
-    // `-E` the XDG variables.
-    (
-        "agents/roomlerd/src/service.rs",
-        "user_unit_path_for",
-        Build::Linux,
-        &["BaseDirs::new"],
-        Row::Tracked(
-            3866,
-            "Linux: where `sudo` keeps the caller's `HOME`, `sudo roomlerd service \
-             install`, `start` or `stop` (root, no packaged unit) names the caller's \
-             `systemd/user` folder here",
-        ),
-    ),
-    (
-        "agents/roomler-cli/src/config.rs",
-        "default_config_path",
-        Build::Linux,
-        &["ProjectDirs::from"],
-        Row::Tracked(
-            3866,
-            "Linux: where `sudo` keeps the caller's `HOME`, a `roomler` command typed \
-             with `sudo` names the caller's tunnel config here",
-        ),
-    ),
-    (
-        "agents/roomlerd/src/instance_lock.rs",
-        "unix_lock_path",
-        Build::Linux,
-        &["BaseDirs::new"],
-        Row::Tracked(
-            3866,
-            "Linux: where `sudo` keeps the caller's `HOME`, `sudo roomlerd run` \
-             (root) takes its lock in the caller's folders here",
-        ),
-    ),
-    (
-        "agents/roomlerd/src/recording/folder.rs",
-        "default_choice",
-        Build::Linux,
-        &["BaseDirs::new", "UserDirs::new"],
-        Row::Tracked(
-            3866,
-            "Linux: where `sudo` keeps the caller's `HOME`, `roomlerd record` typed \
-             as root names the caller's Videos folder here",
-        ),
-    ),
-    (
-        "agents/roomlerd/src/display_match.rs",
-        "guard_path",
-        Build::Linux,
-        &["XDG_RUNTIME_DIR"],
-        Row::Tracked(
-            3866,
-            "Linux: a root command typed with `sudo -E` keeps the caller's \
-             `XDG_RUNTIME_DIR`, so this names the caller's runtime folder",
-        ),
-    ),
-    (
-        "agents/roomlerd/src/capture/portal/screencast.rs",
-        "for_current_user",
-        Build::Linux,
-        &["HOME", "XDG_STATE_HOME"],
-        Row::Tracked(
-            3866,
-            "Linux: where `sudo` keeps the caller's `HOME`, or with `sudo -E`, which keeps the \
-             caller's XDG variables, `roomlerd portal-helper` typed with `sudo` (root) names the \
-             caller's state folder here; with `sudo -E`, so does the helper `roomlerd run` starts",
-        ),
-    ),
     // Linux: a root daemon that needs the seat person's settings.
     (
         "agents/roomlerd/src/input/reach.rs",
@@ -442,7 +360,7 @@ const KNOWN: &[KnownRow] = &[
 
 /// A build the gate reads the sources as: a non-test build for one OS.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Build {
+pub(super) enum Build {
     Windows,
     Linux,
     Macos,
@@ -513,12 +431,13 @@ fn holds(meta: &syn::Meta, build: Build) -> Holds {
             }
         }
         syn::Meta::List(list) => {
-            let nested: Vec<Holds> = list
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )
-                .map(|p| p.iter().map(|m| holds(m, build)).collect())
-                .unwrap_or_default();
+            // A list the parser cannot read may hold: what it gates is read.
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return Holds::Maybe;
+            };
+            let nested: Vec<Holds> = nested.iter().map(|m| holds(m, build)).collect();
             if list.path.is_ident("not") {
                 match nested.first() {
                     Some(Holds::Yes) => Holds::No,
@@ -549,8 +468,9 @@ fn holds(meta: &syn::Meta, build: Build) -> Holds {
 }
 
 /// Is the thing these attributes sit on compiled into `build`? What the gate
-/// cannot tell (a feature) is: looking at too much is the safe side.
-fn compiled(attrs: &[syn::Attribute], build: Build) -> bool {
+/// cannot tell (a feature, a `cfg` it cannot read) is: looking at too much is
+/// the safe side.
+pub(super) fn compiled(attrs: &[syn::Attribute], build: Build) -> bool {
     attrs.iter().all(|attr| {
         !attr.path().is_ident("cfg")
             || attr
@@ -559,7 +479,7 @@ fn compiled(attrs: &[syn::Attribute], build: Build) -> bool {
     })
 }
 
-fn segments(path: &syn::Path) -> Vec<String> {
+pub(super) fn segments(path: &syn::Path) -> Vec<String> {
     path.segments.iter().map(|s| s.ident.to_string()).collect()
 }
 
@@ -1168,7 +1088,7 @@ fn reads_in(file: &str, source: &str) -> Vec<Read> {
         .collect()
 }
 
-fn repo_root() -> PathBuf {
+pub(super) fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -1178,7 +1098,7 @@ fn repo_root() -> PathBuf {
 
 /// Source files, each parsed once.
 #[derive(Default)]
-struct Sources(BTreeMap<PathBuf, syn::File>);
+pub(super) struct Sources(BTreeMap<PathBuf, syn::File>);
 
 impl Sources {
     /// `file` and every file of a `mod` that `build` keeps below it; `dir`
@@ -1251,11 +1171,23 @@ fn files<'s>(
     graph: &Graph,
     build: Build,
 ) -> Vec<(String, &'s syn::File)> {
+    files_of(sources, root, graph, build, &[ROOT])
+}
+
+/// [`files`] for a graph read from `roots` ([`Graph::read_from`]): a root's
+/// binaries are read too, a dependency's library only.
+pub(super) fn files_of<'s>(
+    sources: &'s mut Sources,
+    root: &Path,
+    graph: &Graph,
+    build: Build,
+    roots: &[&str],
+) -> Vec<(String, &'s syn::File)> {
     let mut paths = BTreeSet::new();
     for package in scanned(graph) {
         let member = &graph.members[&package];
         // A dependency links its library; the daemon is its binary too.
-        let bins = if package == ROOT {
+        let bins = if roots.contains(&package.as_str()) {
             &member.bin[..]
         } else {
             &[]
@@ -1897,7 +1829,7 @@ struct Member {
 /// members' manifests (their targets, and each dependency with its kind),
 /// and `Cargo.lock` holds the resolved edges through the packages that are
 /// not members (a registry crate, a vendored fork).
-struct Graph {
+pub(super) struct Graph {
     members: BTreeMap<String, Member>,
     /// Every linked package without a registry source: a member, or a fork
     /// patched in by path.
@@ -1906,6 +1838,11 @@ struct Graph {
 
 impl Graph {
     fn read(root: &Path) -> Self {
+        Self::read_from(root, &[ROOT])
+    }
+
+    /// [`Graph::read`] for what each of `roots` links.
+    pub(super) fn read_from(root: &Path, roots: &[&str]) -> Self {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let out = std::process::Command::new(cargo)
             .args([
@@ -1925,10 +1862,14 @@ impl Graph {
             String::from_utf8_lossy(&out.stderr)
         );
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
-        Self::from(&out.stdout, &lock)
+        Self::from_roots(&out.stdout, &lock, roots)
     }
 
     fn from(metadata: &[u8], lock: &str) -> Self {
+        Self::from_roots(metadata, lock, &[ROOT])
+    }
+
+    fn from_roots(metadata: &[u8], lock: &str, roots: &[&str]) -> Self {
         let metadata: serde_json::Value = serde_json::from_slice(metadata).expect("metadata JSON");
         let mut members = BTreeMap::new();
         for package in metadata["packages"].as_array().expect("packages") {
@@ -1984,12 +1925,11 @@ impl Graph {
                 )
             })
             .collect();
-        let mut queue: Vec<usize> = packages
-            .iter()
-            .position(|p| p.0 == ROOT && !p.2)
-            .into_iter()
-            .collect();
-        assert!(!queue.is_empty(), "{ROOT} is not in Cargo.lock");
+        let mut queue: Vec<usize> = Vec::new();
+        for root in roots {
+            let at = packages.iter().position(|p| p.0 == *root && !p.2);
+            queue.push(at.unwrap_or_else(|| panic!("{root} is not in Cargo.lock")));
+        }
         let mut seen = BTreeSet::new();
         let mut linked = BTreeSet::new();
         while let Some(at) = queue.pop() {

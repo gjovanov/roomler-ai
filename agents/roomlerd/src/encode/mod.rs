@@ -32,6 +32,10 @@ pub mod cells;
 pub mod color;
 /// FR-130 P1 — the colour description every encoder writes, in one place.
 pub mod color_desc;
+/// FR-135 R17 — the `gpu-cross` probe phase's verdict: its key, its file, and
+/// what a child's run leaves cached. Read by that phase and by `copy_readback`
+/// (PR 2), which only a build with the SYSTEM-context arm runs: the module gates its lint.
+pub(crate) mod gpu_cross;
 /// #3439 — how busy the host and a probe child were, so a child that ran out of
 /// time can say whether it was starved or stuck.
 pub mod host_cpu;
@@ -74,6 +78,11 @@ pub mod ffmpeg;
 pub mod aimd;
 /// FR-35 — the constrained ceiling learns the pair (pure controller).
 pub mod ceiling_learn;
+/// FR-148 D51 B4f, B4g — the time an encode is charged (pure): the pts libvpx is
+/// handed, today's or, where the in-flight budget acts, its gap less the time the
+/// pump's gate held frames back, down to the interval. The VP9-444 path's alone.
+#[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+pub mod charge;
 /// FR-112 P1 — an encoding thread asks the scheduler for its clock (a Linux
 /// utilisation clamp): a periodic encoder is otherwise parked on a slow core.
 pub mod clock;
@@ -199,7 +208,7 @@ pub(crate) mod governor;
 
 /// P8b stage 2 — the keyframe-force policy machine (pending-force
 /// lifecycle: backstop retry, force-ignored rebuild fallback + churn
-/// cooldown, resync scheduling, lock edge). See `kf_policy.rs` module
+/// cooldown, the chain rule after a shed, lock edge). See `kf_policy.rs` module
 /// docs. Same dead_code rationale as `policy`/`governor`.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
@@ -1285,7 +1294,19 @@ pub struct EncodedPacket {
     /// whether a closed quality loop replaces the area ladder. No
     /// control loop reads it.
     pub qp: Option<i32>,
+    /// FR-148 P4b-6 step 6d — no later frame predicts from this one, so the
+    /// stream decodes the same without it. libvpx sets it on a TL1 frame while
+    /// its [`layering::Layering`] switch is on; every other backend, and every
+    /// key frame, sets false. The VP9 pump's record carries it as bit 1.
+    pub discardable: bool,
 }
+
+/// FR-148 P4b-6 step 6d — the temporal-layer switch the VP9 pump owns and hands
+/// each libvpx encoder it builds, and what a discardable packet changes: the
+/// record's bit 1 and the shed arms' key-frame ask. Step 6e: only the lane's
+/// layering verdict turns it on, under `on`.
+#[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+pub mod layering;
 
 /// Recover the encoder-reported average QP from an
 /// `AV_PKT_DATA_QUALITY_STATS` side-data payload. Layout (libavcodec

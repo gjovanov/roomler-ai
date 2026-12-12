@@ -4,10 +4,12 @@
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20server%20%2B%20MPL--2.0%20agent-009688)](LICENSING.md)
 [![Platforms](https://img.shields.io/badge/agent-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-informational)](#platform-support)
-[![Releases](https://img.shields.io/github/v/release/gjovanov/roomler-ai?filter=agent-*&label=agent)](https://github.com/gjovanov/roomler-ai/releases)
+[![Releases](https://img.shields.io/github/v/release/roomler/roomler-ai?filter=agent-*&label=agent)](https://github.com/roomler/roomler-ai/releases)
 [![Self-hosted](https://img.shields.io/badge/self--hosted-unlimited%20devices-009688)](docs/self-hosting.md)
 [![Docs](https://img.shields.io/badge/docs-roomler.ai%2Fdocs-009688)](https://roomler.ai/docs/)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/UBMX26MCq)
+
+> **Moved.** Until 2026-12-08 this repository was `github.com/gjovanov/roomler-ai`. It is now `github.com/roomler/roomler-ai`. Old links, clones and API paths redirect; new ones should name `roomler/roomler-ai`.
 
 Put the desktop of any machine you own into a browser tab, and join all of those
 machines into one private encrypted network that travels with you — so a laptop
@@ -39,7 +41,7 @@ tunnelled bytes.
 <p align="center">
   <i>A MacBook and three Windows laptops, one of them behind a corporate VPN and reached through a relay, each live in the same browser tab.</i><br>
   Four machines, two operating systems, one tab —
-  <a href="https://raw.githubusercontent.com/gjovanov/roomler-ai/master/roomler-demo.mp4">the full 43-second demo</a>
+  <a href="https://raw.githubusercontent.com/roomler/roomler-ai/master/roomler-demo.mp4">the full 43-second demo</a>
   is a 5.5&nbsp;MB MP4 download.
 </p>
 <p align="center">
@@ -54,7 +56,7 @@ phone-home. Same code as the hosted service; there is no crippled community
 build.
 
 ```bash
-git clone https://github.com/gjovanov/roomler-ai.git && cd roomler-ai
+git clone https://github.com/roomler/roomler-ai.git && cd roomler-ai
 cp .env.selfhost.example .env.selfhost      # fill in 4 values; 2 are `openssl rand -hex 32`
 docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost pull
 docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d
@@ -64,7 +66,7 @@ Then open <http://localhost:8080>. Full walkthrough — TLS, reverse proxy, medi
 ports, backups — in **[`docs/self-hosting.md`](docs/self-hosting.md)**.
 
 Images are published at
-[`ghcr.io/gjovanov/roomler-ai`](https://github.com/gjovanov/roomler-ai/pkgs/container/roomler-ai)
+[`ghcr.io/gjovanov/roomler-ai`](https://github.com/users/gjovanov/packages/container/package/roomler-ai)
 for **linux/amd64 and linux/arm64** — a Raspberry Pi, an Apple Silicon Mac or an
 ARM VPS pulls the same tag. To build from source instead — always supported, and
 never merely a fallback — swap the last two lines for `up -d --build`; that
@@ -191,20 +193,20 @@ machine when you travel.
 </p>
 
 The team layer is built in, not bolted on: organized rooms with threaded chat,
-reactions, mentions and file sharing, plus HD video calls with screen sharing and
-recordings — on the same server and the same accounts as everything above. If
+reactions, mentions and file sharing, plus HD video calls with screen sharing —
+on the same server and the same accounts as everything above. If
 your team already lives here to reach its machines, meetings and chat come free.
 
 <!-- Same GitHub limitation as the demo above, and worse here: this file is
      10 MB. "Watch" was a promise the blob page cannot keep. -->
-<a href="https://raw.githubusercontent.com/gjovanov/roomler-ai/master/roomler-intro.mp4">
+<a href="https://raw.githubusercontent.com/roomler/roomler-ai/master/roomler-intro.mp4">
   <img src="https://img.shields.io/badge/Collaboration%20Walkthrough-2%3A24%20%C2%B7%2010%20MB%20MP4-009688?style=for-the-badge" alt="Download the collaboration walkthrough video (2:24, 10 MB MP4)" />
 </a>
 
 | In detail | |
 |---|---|
 | **Rooms & chat** | Hierarchical room tree (text + voice/video), threaded messages, reactions, custom emoji, @mentions (TipTap editor), pins, embeds, typing indicators, presence |
-| **Video conferencing** | [mediasoup](https://mediasoup.org/) WebRTC SFU, per-room calls, multiple producers/consumers, in-call chat, recordings |
+| **Video conferencing** | [mediasoup](https://mediasoup.org/) WebRTC SFU, per-room calls, multiple producers/consumers, in-call chat |
 | **Multi-tenancy** | Organizations with plans + Stripe billing, roles & permissions, invite links / email / batch invites, OAuth (Google, Facebook, GitHub, LinkedIn, Microsoft) |
 | **Files** | Versioned + multipart uploads (S3/MinIO), cloud sync (Google Drive, OneDrive, Dropbox), AI document recognition (Claude vision) |
 | **Search & export** | Global full-text search (Ctrl+K), XLSX + PDF conversation export, background task pipeline |

@@ -745,6 +745,10 @@ mod tests {
             "ROOMLER_TUNNEL_WIZARD_INSTALL_ROOT",
             "ROOMLER_TUNNEL_ENROLL_BASE_URL",
             "ROOMLERD_ENCODER",
+            "ROOMLERD_MACHINE_TREE_REPAIR",
+            "ROOMLER_NODE_MACHINE_TREE_REPAIR",
+            "ROOMLERD_MACHINE_TREE_CHECK",
+            "ROOMLERD_MACHINE_TREE_HELD",
             "WEBVIEW2_USER_DATA_FOLDER",
             "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
             "TAURI_WEBVIEW_AUTOMATION",
@@ -775,13 +779,15 @@ mod tests {
             include_str!("proxy.rs"),
             include_str!("orchestrator_tunnel.rs"),
             include_str!("../../../crates/roomler-setup-core/src/tunnel_enroll.rs"),
+            // FR-159 — the tunnel client's code the tunnel role runs: the id's
+            // switch, and the config's own variables. The legacy hash's two
+            // reads stay in the CLI's `cli.rs`, byte for byte, by design.
+            include_str!("../../roomler-cli/src/identity.rs"),
+            include_str!("../../roomler-cli/src/config.rs"),
         ] {
             let mut seen = 0;
             for piece in source.split("env::var(\"").skip(1) {
                 let name = piece.split('"').next().unwrap();
-                if name == "HOSTNAME" || name == "COMPUTERNAME" {
-                    continue;
-                }
                 seen += 1;
                 assert!(distrusted_variable(std::ffi::OsStr::new(name)), "{name}");
             }

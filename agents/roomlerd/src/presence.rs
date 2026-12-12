@@ -312,7 +312,7 @@ mod mac_idle {
 /// unlocked; a switch there fails on its own, as the root half has no display
 /// to switch).
 #[cfg(all(target_os = "macos", feature = "enigo-input"))]
-fn sample() -> bool {
+fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = crate::keep_busy::mac_screen_locked().unwrap_or(false);
     let machine = [
         crate::keep_busy::last_remote_input_tick(),
@@ -323,7 +323,7 @@ fn sample() -> bool {
         t.observe(input, &machine);
     }
     t.observe_lock(locked, os_tick());
-    locked
+    crate::lock_state::LockedOrSecure::hint(locked)
 }
 
 #[cfg(target_os = "windows")]
@@ -338,10 +338,19 @@ fn last_input_tick() -> Option<u32> {
 }
 
 /// One reading into the tracker: the idle clock and the lock state. Returns
-/// whether the screen is locked now, so a caller decides on one reading.
+/// the lock as read, so a caller decides on one reading. FR-164 — the lock
+/// from the own state of the session this device shows, a secure desktop from
+/// the input desktop (`lock_state::console_lock_or_secure_desktop`, as `caller`).
 #[cfg(target_os = "windows")]
-fn sample() -> bool {
-    let locked = crate::lock_state::probe_lock_state() == crate::lock_state::LockState::Locked;
+fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecure {
+    let read = crate::lock_state::console_lock_or_secure_desktop(caller);
+    note(read);
+    read
+}
+
+/// Windows: the idle clock, and a lock already read, into the tracker.
+#[cfg(target_os = "windows")]
+fn note(read: crate::lock_state::LockedOrSecure) {
     let machine = [
         crate::keep_busy::last_remote_input_tick(),
         crate::keep_busy::last_own_move_tick(),
@@ -350,8 +359,26 @@ fn sample() -> bool {
     if let Some(input) = last_input_tick() {
         t.observe(input, &machine);
     }
-    t.observe_lock(locked, os_tick());
-    locked
+    t.observe_lock(lock_seen(read), os_tick());
+}
+
+/// FR-164 P2a — Windows: one reading from a lock read elsewhere, with no
+/// read of its own: `lock_on_end`'s `auto` awaits its own kind's read in
+/// flight at a session's start, then this puts the idle clock and that lock
+/// into the tracker, as a sample does, and reads who is at the screen. The
+/// daemon starts the sampler at its own start, before any session.
+#[cfg(target_os = "windows")]
+pub fn read_with(lock: crate::lock_state::LockedOrSecure) -> Reading {
+    note(lock);
+    reading_of(lock)
+}
+
+/// Pure: what the tracker records as the screen locked (P1b): the session's
+/// lock, or input on a secure desktop. FR-164 D3 — a reading nothing could
+/// answer is no lock the person left behind.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn lock_seen(read: crate::lock_state::LockedOrSecure) -> bool {
+    read.held() == Some(true)
 }
 
 /// FR-97 P3e-2 — Linux: logind's `LockedHint`, as the session's P3b emitter
@@ -379,7 +406,7 @@ pub fn note_linux_lock_hint(locked: bool) {
 /// FR-97 P3e-2 — the Linux reading: the X idle clock, with the lock as the
 /// session's emitter last read it ([`note_linux_lock_hint`]).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
-fn sample() -> bool {
+fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = LINUX_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
     let input = x11_idle::last_input_tick(os_tick());
     if let Some(input) = input {
@@ -398,7 +425,26 @@ fn sample() -> bool {
             .unwrap_or_else(|p| p.into_inner())
             .observe(input, &machine);
     }
-    locked
+    crate::lock_state::LockedOrSecure::hint(locked)
+}
+
+/// One reading for `caller`: Windows reads the lock as that caller (FR-164's
+/// kill switch gives each its own); elsewhere the session's hint, whoever asks.
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+fn sample_as(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecure {
+    #[cfg(target_os = "windows")]
+    {
+        sample(caller)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = caller;
+        sample()
+    }
 }
 
 /// The sampler runs on this host: Windows, (FR-97 P3e-2) a Linux X11 session
@@ -443,13 +489,13 @@ pub fn start() {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            sample();
+            sample_as(crate::lock_state::Caller::Presence);
             let spawned = std::thread::Builder::new()
                 .name("presence".into())
                 .spawn(|| {
                     loop {
                         std::thread::sleep(SAMPLE_EVERY);
-                        sample();
+                        sample_as(crate::lock_state::Caller::Presence);
                     }
                 });
             if let Err(e) = spawned {
@@ -459,11 +505,37 @@ pub fn start() {
     }
 }
 
-/// Who is at the screen now. Where nothing [`samples`], nothing is read as
-/// empty: `Attended`.
-pub fn now() -> Presence {
+/// FR-164 — one reading, for a decision and its line: who is at the screen,
+/// the lock as read (with its words), and how long ago a person last touched
+/// the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    pub presence: Presence,
+    pub lock: crate::lock_state::LockedOrSecure,
+    /// `None` where no person's input is known: never an empty chair.
+    pub person_ms_ago: Option<u64>,
+}
+
+/// Pure: who is at the screen, from one reading. FR-164 D3 — a lock nothing
+/// could read is read as locked: display match waits for the unlock.
+pub fn decided(
+    lock: crate::lock_state::LockedOrSecure,
+    person_ms_ago: Option<u64>,
+    away_since_lock: bool,
+) -> Presence {
+    decide(
+        lock.held().unwrap_or(true),
+        person_ms_ago,
+        away_since_lock,
+        crate::lock_on_end::UNATTENDED_AFTER,
+    )
+}
+
+/// One reading where the sampler runs ([`samples`]), the lock read as
+/// `caller` reads it; `None` elsewhere.
+pub fn read_as(caller: crate::lock_state::Caller) -> Option<Reading> {
     if !samples() {
-        return Presence::Attended;
+        return None;
     }
     #[cfg(any(
         target_os = "windows",
@@ -472,12 +544,7 @@ pub fn now() -> Presence {
     ))]
     {
         start();
-        let locked = sample();
-        let (ago, away) = {
-            let t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-            (t.person_ms_ago(os_tick()), t.away_since_lock())
-        };
-        decide(locked, ago, away, crate::lock_on_end::UNATTENDED_AFTER)
+        Some(reading_of(sample_as(caller)))
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -485,8 +552,38 @@ pub fn now() -> Presence {
         all(target_os = "macos", feature = "enigo-input")
     )))]
     {
-        Presence::Attended
+        let _ = caller;
+        None
     }
+}
+
+/// One reading from `lock`, as read, and the tracker as it stands.
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+fn reading_of(lock: crate::lock_state::LockedOrSecure) -> Reading {
+    let (ago, away) = {
+        let t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        (t.person_ms_ago(os_tick()), t.away_since_lock())
+    };
+    Reading {
+        presence: decided(lock, ago, away),
+        lock,
+        person_ms_ago: ago,
+    }
+}
+
+/// [`read_as`] for presence's own callers (display match).
+pub fn read() -> Option<Reading> {
+    read_as(crate::lock_state::Caller::Presence)
+}
+
+/// Who is at the screen now. Where nothing [`samples`], nothing is read as
+/// empty: `Attended`.
+pub fn now() -> Presence {
+    read().map_or(Presence::Attended, |r| r.presence)
 }
 
 #[cfg(test)]
@@ -567,6 +664,41 @@ mod tests {
     #[test]
     fn an_unknown_is_never_an_empty_chair() {
         assert_eq!(decide(false, None, false, WINDOW), Presence::Attended);
+    }
+
+    /// FR-164 D3, D5 — who is at the screen, from one reading of the lock:
+    /// the session's lock, input on a secure desktop, and a lock nothing
+    /// could read are each `Locked` (display match waits for the unlock); an
+    /// unlocked console leaves it to the person's input.
+    #[test]
+    fn a_lock_a_secure_desktop_or_no_answer_reads_locked() {
+        use crate::lock_state::{LockState, stand_in};
+        for lock in [
+            stand_in::wts(LockState::Locked),
+            stand_in::secure_desktop(),
+            stand_in::nothing(false),
+            stand_in::nothing(true),
+        ] {
+            assert_eq!(decided(lock, Some(0), false), Presence::Locked, "{lock:?}");
+        }
+        let open = stand_in::wts(LockState::Unlocked);
+        assert_eq!(decided(open, Some(0), false), Presence::Attended);
+        assert_eq!(decided(open, None, false), Presence::Attended);
+        assert_eq!(decided(open, Some(3_600_000), false), Presence::Unattended);
+        assert_eq!(decided(open, Some(0), true), Presence::Unattended);
+    }
+
+    /// FR-164 D3 — the tracker records the session's lock and a secure
+    /// desktop as the screen locked (P1b), and never a reading nothing could
+    /// answer: that is no lock the person left behind.
+    #[test]
+    fn a_reading_nothing_answers_is_no_lock_left_behind() {
+        use crate::lock_state::{LockState, stand_in};
+        assert!(lock_seen(stand_in::wts(LockState::Locked)));
+        assert!(lock_seen(stand_in::secure_desktop()));
+        assert!(!lock_seen(stand_in::wts(LockState::Unlocked)));
+        assert!(!lock_seen(stand_in::nothing(false)));
+        assert!(!lock_seen(stand_in::nothing(true)));
     }
 
     #[test]

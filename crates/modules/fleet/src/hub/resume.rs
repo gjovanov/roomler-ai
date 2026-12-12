@@ -373,6 +373,66 @@ impl Hub {
             .collect()
     }
 
+    /// FR-158 P2 — install the tunnel window cell of the connection `conn`, a
+    /// connection that advertises `tunnel-resume`. Only while `conn` is the
+    /// device's entry on this pod: a displacing connection registered
+    /// meanwhile keeps its own cell. `false` when it is not.
+    pub fn set_agent_tunnel_resume(
+        &self,
+        agent_id: ObjectId,
+        conn: &ClientTx,
+        window: &roomler_core::TunnelWindow,
+    ) -> bool {
+        let Some(mut a) = self.inner.agents.get_mut(&agent_id) else {
+            return false;
+        };
+        if !ptr_eq(&a.tx, conn) {
+            return false;
+        }
+        a.tunnel_window = Some(window.clone());
+        true
+    }
+
+    /// FR-158 P2 — announce `secs` as the tunnel window of the device's
+    /// connection on this pod and set its cell; 0 withdraws it. `false` when
+    /// this pod does not hold the device's socket, or the connection does not
+    /// advertise `tunnel-resume`.
+    pub fn announce_tunnel_window(&self, agent_id: ObjectId, secs: u32) -> bool {
+        let Some(a) = self.inner.agents.get(&agent_id) else {
+            return false;
+        };
+        // The cell is installed only on a connection that advertises
+        // `tunnel-resume` (`set_agent_tunnel_resume`): none, no frame.
+        let Some(cell) = a.tunnel_window.as_ref() else {
+            return false;
+        };
+        cell.set(secs);
+        let _ = a.tx.try_send(ServerMsg::AgentTunnelResumeWindow { secs });
+        true
+    }
+
+    /// FR-158 P2 — every device connection on this pod that advertises
+    /// `tunnel-resume`: the device, its org and the tunnel window it holds.
+    pub fn tunnel_connections(&self) -> Vec<(ObjectId, ObjectId, Option<u32>)> {
+        self.inner
+            .agents
+            .iter()
+            .filter_map(|a| {
+                let held = a.tunnel_window.as_ref()?.get();
+                Some((a.agent_id, a.tenant_id, (held > 0).then_some(held)))
+            })
+            .collect()
+    }
+
+    /// FR-158 P2 — the tunnel window of the device's connection on this pod.
+    pub fn agent_tunnel_window(&self, agent_id: ObjectId) -> Option<u32> {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .and_then(|a| a.tunnel_window.as_ref().map(|w| w.get()))
+            .filter(|secs| *secs > 0)
+    }
+
     /// FR-138 — the window announced to the device's connection on this pod.
     pub fn agent_resume_window(&self, agent_id: ObjectId) -> Option<u32> {
         self.inner
@@ -416,6 +476,19 @@ impl Hub {
             a.active_sessions = a.active_sessions.saturating_add(1);
         }
         Some(a.tenant_id)
+    }
+
+    /// FR-158 P2b — this hub holds `conn` as the device's connection: no
+    /// later connection of the device displaced it here. The twin of
+    /// [`Self::claim_pending`], keyed on the connection alone, for the tunnel
+    /// sessions a hello claims back; half of "this is the device's newest
+    /// connection", whose other half (the device's presence) the network
+    /// module reads.
+    pub fn is_current_connection(&self, agent_id: ObjectId, conn: &ClientTx) -> bool {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .is_some_and(|a| ptr_eq(&a.tx, conn))
     }
 
     /// FR-138 (P1b-1's review, M4) — `session_id` is still one of `conn`'s
@@ -883,8 +956,10 @@ mod tests {
             max,
             true,
             false,
+            0,
             h,
         )
+        .expect("no rotation floor here")
     }
 
     /// A session requested by `user` and its controller's receiver.

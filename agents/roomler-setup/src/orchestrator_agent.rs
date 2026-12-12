@@ -658,6 +658,26 @@ async fn run_install_inner(
     // after its startup writes. Up to 0.4.187 one of those wrote the copy it
     // had loaded back over this wizard's, a second after it.
     let settled = settle_daemon(wfx, &config_path).await;
+    // When this process writes the machine's config, the wizard does not close
+    // while it reads that config as found and seals its parent (`main.rs`'s
+    // close guard): each runs to its end once begun. The guard ends before the
+    // enroll; the write holds one of its own (`ConfigWriter::write`).
+    //
+    // rc.52: for the SystemContext flavour, %PROGRAMDATA%\roomler\ is locked
+    // down with an inheritable SYSTEM+Administrators DACL before the config is
+    // written, by `writer.prepare` here or in the step, once the config was
+    // read as found (#3666): #3609, the parent taken for Administrators by
+    // handle first (a person's daemon may have made it); #4488, then sealed
+    // through one handle to it, the one that judged it a plain folder.
+    // Best-effort: a failure is said, and the install goes on, unless what the
+    // machine folder holds could not be kept aside, or a folder could not be
+    // closed while the save judges what it holds, or (FR-145 P3b-3) the parent
+    // or the machine folder is one the save after the enroll would refuse:
+    // then it stops here, before the enroll spends the token
+    // (`machine_write::seal_parent`), saying only that.
+    #[cfg(target_os = "windows")]
+    let running =
+        (is_system_context && writer.is_local()).then(crate::unix_daemon::PrivilegedRunning::begin);
     let prepared = writer
         .prepare()
         .await
@@ -665,21 +685,8 @@ async fn run_install_inner(
     for message in prepared.warnings {
         emit(on_event, ProgressEvent::PreflightWarning { message });
     }
-    // rc.52: for the SystemContext flavour, lock down %PROGRAMDATA%\roomler\
-    // with an inheritable SYSTEM+Administrators DACL before the config is
-    // written, here when this process writes it (the step does the same). #3609:
-    // the parent is taken for Administrators by handle first, so the seal,
-    // which names it by path, finds a plain folder that is Administrators' (a
-    // person's daemon may have made it). #3666: only once the config was read
-    // as found (`writer.prepare`): sealed first, a parent another account made
-    // would read as the machine's, and a sealed folder moved into it would be
-    // folded. Best-effort: a failure is said, and the install goes on.
     #[cfg(target_os = "windows")]
-    if is_system_context && writer.is_local() {
-        for message in crate::machine_write::seal_parent(&config_path) {
-            emit(on_event, ProgressEvent::PreflightWarning { message });
-        }
-    }
+    drop(running);
     // #3116 — a config was already here: a reinstall, whose MSI restarted the
     // service onto it before the write below (step 7a).
     let had_config = prepared.had_config;
@@ -692,10 +699,16 @@ async fn run_install_inner(
         }
         None => roomlerd::machine::derive_machine_id(&config_path),
     };
-    let issued =
-        crate::enroll_step::enroll_issued(&machine_id, &server, &token, &device_name, install)
-            .await
-            .map_err(|e| steps.fail(enroll_error_code(&e), e))?;
+    let issued = crate::enroll_step::enroll_issued(
+        &machine_id,
+        &server,
+        &token,
+        &device_name,
+        install,
+        crate::enroll_step::ENROLL,
+    )
+    .await
+    .map_err(|e| steps.fail(enroll_error_code(&e), e))?;
     // The fold, a fresh install's defaults and the boxes, the machine folder
     // taken for Administrators on the background-service role, and the save:
     // here, or in the step.
@@ -825,6 +838,8 @@ async fn run_install_inner(
         anchored,
         // FR-129 B2 — the root half is macOS's; Windows has none.
         root_half: None,
+        // FR-141 P2 — nor one row of a Mac's two processes.
+        one_row: false,
     })
 }
 
@@ -1689,104 +1704,6 @@ fn flavour_parts(role: Role) -> Result<(WindowsInstallFlavour, bool), String> {
                 .to_string(),
         ),
     }
-}
-
-/// rc.52: apply a restrictive, inheritable DACL to the machine-global
-/// config directory so the Agent-JWT-bearing `config.toml` (and the
-/// crash sidecars under `crashes\`) are readable only by SYSTEM +
-/// Administrators. `%PROGRAMDATA%` is world-readable by default — a
-/// non-admin local user could otherwise read the long-lived agent
-/// token and impersonate the host to the Roomler server.
-///
-/// `config_path` is `…\roomler\<segment>\config.toml` (the
-/// segment is whatever `appdirs::app_segment` picked); we harden its
-/// grandparent `…\roomler\` so that segment, `crashes\`, and
-/// every future child inherit the ACL — the directory-inheritance
-/// pattern (one `icacls` at install time) rather than a per-file ACL
-/// that has a create→ACL TOCTOU and gets re-widened by every later
-/// plain `config::save`. The directory is created first (icacls
-/// needs an existing target).
-///
-/// Well-known SIDs are used instead of the names `SYSTEM` /
-/// `Administrators` because those are localised on non-English
-/// Windows (`Administratoren`, etc.) and a name-based grant would
-/// fail there. `*S-1-5-18` = LocalSystem, `*S-1-5-32-544` =
-/// Administrators.
-#[cfg(target_os = "windows")]
-pub(crate) fn harden_machine_global_dir(config_path: &std::path::Path) -> Result<(), String> {
-    let roomler_dir = config_path
-        .parent() // …\roomler\<segment>
-        .and_then(|p| p.parent()) // …\roomler
-        .ok_or_else(|| {
-            format!(
-                "machine-global config path {} has no grandparent dir to harden",
-                config_path.display()
-            )
-        })?;
-    std::fs::create_dir_all(roomler_dir)
-        .map_err(|e| format!("create {}: {e}", roomler_dir.display()))?;
-    // #3609 — `icacls` names the folder by path, and would follow a junction
-    // or a symbolic link there to whatever it leads to: such a parent is left
-    // for the service's check to refuse.
-    if is_a_link(roomler_dir) {
-        return Err(format!(
-            "{} is a link (a junction or a symbolic link), not a plain folder",
-            roomler_dir.display()
-        ));
-    }
-    // #3073 — the owner first. Only the owner keeps WRITE_DAC once
-    // `/inheritance:r` has removed every ACE, so a directory someone else
-    // owns (the daemon hardening it later runs as SYSTEM) must belong to
-    // Administrators before inheritance goes. Abort rather than strip it
-    // from a directory we could not take.
-    //
-    // ⚠️ Then ONE call drops inheritance and grants: icacls writes the new
-    // DACL once, so each child inherits SYSTEM and Administrators while it
-    // still holds the ACEs that let them in. Split into two calls
-    // (inheritance first), a child someone else owns comes out with an
-    // empty DACL — measured on the daemon's copy in 0.4.185, which now
-    // grants before it drops inheritance (`roomler_node_core::config`).
-    let owner = std::process::Command::new(roomlerd::appdirs::system32_tool("icacls.exe"))
-        .arg(roomler_dir)
-        .arg("/setowner")
-        .arg("*S-1-5-32-544")
-        .output()
-        .map_err(|e| format!("spawn icacls: {e}"))?;
-    if !owner.status.success() {
-        return Err(format!(
-            "icacls /setowner exited {}: {}",
-            owner.status,
-            String::from_utf8_lossy(&owner.stderr).trim()
-        ));
-    }
-    let output = std::process::Command::new(roomlerd::appdirs::system32_tool("icacls.exe"))
-        .arg(roomler_dir)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg("*S-1-5-18:(OI)(CI)F")
-        .arg("/grant:r")
-        .arg("*S-1-5-32-544:(OI)(CI)F")
-        .output()
-        .map_err(|e| format!("spawn icacls: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "icacls exited {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-/// Is `path` itself a reparse point (a junction, a symbolic link)? Read without
-/// following it. One that cannot be read is not called a link: what follows
-/// fails on it by itself.
-#[cfg(target_os = "windows")]
-fn is_a_link(path: &std::path::Path) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
-    const REPARSE_POINT: u32 = 0x400;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & REPARSE_POINT != 0)
 }
 
 /// Projection of [`roomlerd::win_service::system_context_attempt::Attempt`]

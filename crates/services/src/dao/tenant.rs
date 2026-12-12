@@ -16,6 +16,25 @@ pub struct TenantDao {
     /// granted. Held here rather than reached for through a `Database` handle
     /// because `BaseDao` deliberately owns only its collection.
     pub reconcile_audit: BaseDao<role::RoleReconcileEvent>,
+    /// The org rows, read on the primary: an overlay join's check of its org
+    /// after its write ([`TenantDao::find_by_id_on_the_primary`]).
+    on_the_primary: BaseDao<Tenant>,
+    /// The member rows and the org's role rows, read on the primary: an access
+    /// pass's reads of a person's permissions and roles
+    /// ([`TenantDao::get_member_permissions_on_the_primary`],
+    /// [`TenantDao::member_live_role_ids_on_the_primary`]).
+    members_on_the_primary: BaseDao<TenantMember>,
+    roles_on_the_primary: BaseDao<Role>,
+}
+
+/// Where a read of a member's permissions or roles goes: through the shared
+/// handles, by the connection string's preference, or on the primary,
+/// whatever it prefers. Both go through one body each
+/// ([`TenantDao::org_roles_among`]), so they apply the same rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberReads {
+    Shared,
+    OnThePrimary,
 }
 
 /// One `(role name, stored mask)` group [`TenantDao::reconcile_managed_roles`]
@@ -82,7 +101,34 @@ impl TenantDao {
             members: BaseDao::new(db, TenantMember::COLLECTION),
             roles: BaseDao::new(db, Role::COLLECTION),
             reconcile_audit: BaseDao::new(db, role::RoleReconcileEvent::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, Tenant::COLLECTION),
+            members_on_the_primary: BaseDao::on_the_primary(db, TenantMember::COLLECTION),
+            roles_on_the_primary: BaseDao::on_the_primary(db, Role::COLLECTION),
         }
+    }
+
+    /// The member rows `reads` goes to.
+    fn members_for(&self, reads: MemberReads) -> &BaseDao<TenantMember> {
+        match reads {
+            MemberReads::Shared => &self.members,
+            MemberReads::OnThePrimary => &self.members_on_the_primary,
+        }
+    }
+
+    /// The role rows `reads` goes to.
+    fn roles_for(&self, reads: MemberReads) -> &BaseDao<Role> {
+        match reads {
+            MemberReads::Shared => &self.roles,
+            MemberReads::OnThePrimary => &self.roles_on_the_primary,
+        }
+    }
+
+    /// The org by id, read on the primary whatever the connection string
+    /// prefers. For an overlay join's check of its org after its write
+    /// (#4674): an archive sets `is_archived` before it releases the org's
+    /// overlay nodes, and the check must see the flag as the primary holds it.
+    pub async fn find_by_id_on_the_primary(&self, tenant_id: ObjectId) -> DaoResult<Tenant> {
+        self.on_the_primary.find_by_id(tenant_id).await
     }
 
     /// Phase 2 MagicDNS — set the tenant's overlay DNS domain + upstream
@@ -591,8 +637,30 @@ impl TenantDao {
     }
 
     pub async fn is_member(&self, tenant_id: ObjectId, user_id: ObjectId) -> DaoResult<bool> {
+        self.member_count(MemberReads::Shared, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::is_member`], read on the primary whatever the connection
+    /// string prefers. FR-163: an access pass decides on it.
+    pub async fn is_member_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<bool> {
+        self.member_count(MemberReads::OnThePrimary, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::is_member`], read where `reads` says.
+    async fn member_count(
+        &self,
+        reads: MemberReads,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<bool> {
         let count = self
-            .members
+            .members_for(reads)
             .count(doc! { "tenant_id": tenant_id, "user_id": user_id })
             .await?;
         Ok(count > 0)
@@ -656,12 +724,18 @@ impl TenantDao {
     /// point of use, is what no write path can bypass. Both
     /// [`Self::get_member_permissions`] (the permission bits) and
     /// [`Self::member_live_role_ids`] (role-scoped rules) read through it, so
-    /// the two can never disagree on which roles a member holds.
-    async fn org_roles_among(&self, tenant_id: ObjectId, ids: &[ObjectId]) -> DaoResult<Vec<Role>> {
+    /// the two can never disagree on which roles a member holds, and so do
+    /// their reads on the primary. `reads` says where it reads.
+    async fn org_roles_among(
+        &self,
+        reads: MemberReads,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<Vec<Role>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.roles
+        self.roles_for(reads)
             .find_many(doc! { "tenant_id": tenant_id, "_id": { "$in": ids } }, None)
             .await
     }
@@ -696,8 +770,19 @@ impl TenantDao {
         tenant_id: ObjectId,
         ids: &[ObjectId],
     ) -> DaoResult<std::collections::HashSet<ObjectId>> {
+        self.role_ids_among(MemberReads::Shared, tenant_id, ids)
+            .await
+    }
+
+    /// [`Self::org_role_ids_among`], read where `reads` says.
+    async fn role_ids_among(
+        &self,
+        reads: MemberReads,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<std::collections::HashSet<ObjectId>> {
         Ok(self
-            .org_roles_among(tenant_id, ids)
+            .org_roles_among(reads, tenant_id, ids)
             .await?
             .into_iter()
             .filter_map(|r| r.id)
@@ -714,29 +799,55 @@ impl TenantDao {
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<u64> {
+        self.member_permissions(MemberReads::Shared, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::get_member_permissions`], read on the primary whatever the
+    /// connection string prefers. FR-163: an access pass decides on it.
+    pub async fn get_member_permissions_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<u64> {
+        self.member_permissions(MemberReads::OnThePrimary, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::get_member_permissions`], read where `reads` says.
+    async fn member_permissions(
+        &self,
+        reads: MemberReads,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<u64> {
         let member = self
-            .members
+            .members_for(reads)
             .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
             .await?
             .ok_or(DaoError::NotAMember)?;
 
-        let roles = self.org_roles_among(tenant_id, &member.role_ids).await?;
+        let roles = self
+            .org_roles_among(reads, tenant_id, &member.role_ids)
+            .await?;
 
         let combined = roles.iter().fold(0u64, |acc, r| acc | r.permissions);
         Ok(combined)
     }
 
     /// The role ids a member's row lists, stale ones included (empty if not a
-    /// member). Private on purpose: what a rule may match is
-    /// [`Self::member_live_role_ids`], and a reader handed the raw list would
-    /// let a deleted role, or another org's, satisfy a rule that names it.
+    /// member), read where `reads` says. Private on purpose: what a rule may
+    /// match is [`Self::member_live_role_ids`], and a reader handed the raw
+    /// list would let a deleted role, or another org's, satisfy a rule that
+    /// names it.
     async fn listed_role_ids(
         &self,
+        reads: MemberReads,
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<Vec<ObjectId>> {
         Ok(self
-            .members
+            .members_for(reads)
             .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
             .await?
             .map(|m| m.role_ids)
@@ -759,8 +870,30 @@ impl TenantDao {
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<Vec<ObjectId>> {
-        let listed = self.listed_role_ids(tenant_id, user_id).await?;
-        let live = self.org_role_ids_among(tenant_id, &listed).await?;
+        self.live_role_ids(MemberReads::Shared, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::member_live_role_ids`], read on the primary whatever the
+    /// connection string prefers. FR-163: an access pass decides on it.
+    pub async fn member_live_role_ids_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<Vec<ObjectId>> {
+        self.live_role_ids(MemberReads::OnThePrimary, tenant_id, user_id)
+            .await
+    }
+
+    /// [`Self::member_live_role_ids`], read where `reads` says.
+    async fn live_role_ids(
+        &self,
+        reads: MemberReads,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<Vec<ObjectId>> {
+        let listed = self.listed_role_ids(reads, tenant_id, user_id).await?;
+        let live = self.role_ids_among(reads, tenant_id, &listed).await?;
         Ok(keep_listed(listed, &live))
     }
 
@@ -782,13 +915,16 @@ impl TenantDao {
     /// [`Self::member_live_role_ids`] against a role set read once for the
     /// org ([`Self::org_role_ids`]): the member's row in `org`'s tenant, kept
     /// to the ids that set holds. The same rule, one query fewer per member.
+    /// FR-163 — `None` when the user has no row there: not a member, so a
+    /// rule that names the user does not match through them either.
     pub async fn member_live_role_ids_in(
         &self,
         org: &OrgRoleIds,
         user_id: ObjectId,
-    ) -> DaoResult<Vec<ObjectId>> {
-        let listed = self.listed_role_ids(org.tenant_id, user_id).await?;
-        Ok(org.live_among(listed))
+    ) -> DaoResult<Option<Vec<ObjectId>>> {
+        let row = doc! { "tenant_id": org.tenant_id, "user_id": user_id };
+        let member = self.members.find_one(row).await?;
+        Ok(member.map(|m| org.live_among(m.role_ids)))
     }
 
     /// FR-129 A1 — every member holding `flag` in `tenant_id`, in two
@@ -859,5 +995,169 @@ impl TenantDao {
             .into_iter()
             .map(|m| (m.user_id, m.tenant_id))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+    use crate::dao::base::read_probe;
+
+    /// FR-163 P2 — an access pass reads a person's permissions on the
+    /// primary, whatever the connection string prefers, while every other
+    /// reader of them keeps its preference. With no server, the member row's
+    /// read runs and fails first, so no role row is read here. That read is
+    /// proven by `an_access_pass_reads_the_orgs_role_rows_on_the_primary`; the
+    /// code shows that `member_permissions` hands its `reads` on to it.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_members_permissions_on_the_primary() {
+        let (db, count) = read_probe::database("tenant_reads");
+        let tenants = TenantDao::new(&db);
+        let (tenant, user) = (ObjectId::new(), ObjectId::new());
+
+        let read = tenants
+            .get_member_permissions_on_the_primary(tenant, user)
+            .await;
+        assert!(
+            read.is_err(),
+            "no server answers, so the read ran: {read:?}"
+        );
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a gate's read goes by it.
+        assert!(tenants.get_member_permissions(tenant, user).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — an access pass reads a person's roles on the primary,
+    /// whatever the connection string prefers, while every other reader of
+    /// them keeps its preference. With no server, the member row's read runs
+    /// and fails first, so no role row is read here. That read is proven by
+    /// `an_access_pass_reads_the_orgs_role_rows_on_the_primary`; the code
+    /// shows that `live_role_ids` hands its `reads` on to it, through
+    /// `role_ids_among`.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_members_roles_on_the_primary() {
+        let (db, count) = read_probe::database("tenant_reads");
+        let tenants = TenantDao::new(&db);
+        let (tenant, user) = (ObjectId::new(), ObjectId::new());
+
+        let read = tenants
+            .member_live_role_ids_on_the_primary(tenant, user)
+            .await;
+        assert!(
+            read.is_err(),
+            "no server answers, so the read ran: {read:?}"
+        );
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a gate's read goes by it.
+        assert!(tenants.member_live_role_ids(tenant, user).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — an access pass reads whether a person is a member on the
+    /// primary, whatever the connection string prefers, while every other
+    /// reader of it keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_membership_on_the_primary() {
+        let (db, count) = read_probe::database("tenant_reads");
+        let tenants = TenantDao::new(&db);
+        let (tenant, user) = (ObjectId::new(), ObjectId::new());
+
+        let read = tenants.is_member_on_the_primary(tenant, user).await;
+        assert!(
+            read.is_err(),
+            "no server answers, so the read ran: {read:?}"
+        );
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a gate's read goes by it.
+        assert!(tenants.is_member(tenant, user).await.is_err());
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// FR-163 P2 — the org's role rows, read for an access pass's
+    /// permissions and roles, go to the primary, whatever the connection
+    /// string prefers, and every other read of them keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_the_orgs_role_rows_on_the_primary() {
+        let (db, count) = read_probe::database("tenant_reads");
+        let tenants = TenantDao::new(&db);
+        let (tenant, role) = (ObjectId::new(), ObjectId::new());
+
+        let read = tenants
+            .org_roles_among(MemberReads::OnThePrimary, tenant, &[role])
+            .await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: a gate's read goes by it.
+        assert!(
+            tenants
+                .org_roles_among(MemberReads::Shared, tenant, &[role])
+                .await
+                .is_err()
+        );
+        assert!(read_probe::asked(&count) > 0, "the probe saw no read");
+    }
+
+    /// An overlay join's check after its write reads its org on the primary
+    /// whatever the connection string prefers (#4674), while every other
+    /// reader keeps the handle's preference. The driver connects lazily: no
+    /// server is needed to read where a handle reads.
+    #[tokio::test]
+    async fn a_join_check_reads_its_org_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let tenants = TenantDao::new(&client.database("tenant_reads"));
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                tenants.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            tenants.base.collection().selection_criteria()
+        );
+
+        let check = tenants.on_the_primary.collection();
+        assert_eq!(check.name(), Tenant::COLLECTION);
+        assert!(
+            matches!(
+                check.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the check reads {:?}",
+            check.selection_criteria()
+        );
     }
 }

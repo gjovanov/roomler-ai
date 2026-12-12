@@ -281,18 +281,36 @@ impl Hub {
     /// caller, which gives it back and waits for that before it claims one
     /// for the redial. `None` = nothing ended; `Some(lease)` = ended, with
     /// the slot it held, when it held one.
+    ///
+    /// FR-162 P2 — `tx` is the sender of the connection the request came on.
+    /// A session that left this hub for its device's claim keeps its viewer's
+    /// mark ([`Hub::keep_mark`]). When this hub does not hold the session, a
+    /// mark kept for it on that same connection goes here: the page gives the
+    /// session up, and the request sets a mark of its own.
     pub fn end_replaced(
         &self,
         session_id: ObjectId,
         user_id: ObjectId,
         agent_id: ObjectId,
+        tx: &ClientTx,
     ) -> Option<Option<Lease>> {
-        let named = self.inner.sessions.get(&session_id).is_some_and(|e| {
+        let named = self.inner.sessions.get(&session_id).map(|e| {
             let s = e.value().lock();
             s.controller_user_id == user_id && s.agent_id == agent_id && s.resume_secs.is_some()
         });
-        if !named {
-            return None;
+        match named {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                // Taken out first, so the mark drops with no guard of the map
+                // held.
+                let gone = self
+                    .inner
+                    .marks
+                    .remove_if(&session_id, |_, (t, _)| ptr_eq(t, tx));
+                drop(gone);
+                return None;
+            }
         }
         info!(
             session = %session_id.to_hex(),
@@ -361,6 +379,9 @@ mod tests {
     use roomler_ai_remote_control::models::{ConsentMode, OsKind, RcOverlayMode, SessionPolicy};
     use roomler_ai_remote_control::permissions::Permissions;
     use roomler_ai_remote_control::signaling::{ClientMsg, Role};
+    use roomler_core::ws::budget::{
+        Admit, Level, Mark, Marked, Permit, PersonPolicy, SocketBudget,
+    };
     use tokio::sync::mpsc;
 
     async fn hub() -> Hub {
@@ -389,12 +410,14 @@ mod tests {
             max,
             true,
             false,
+            0,
             ResumeHello {
                 advertised: true,
                 window,
                 kept: Vec::new(),
             },
         )
+        .expect("no rotation floor here")
         .rx
     }
 
@@ -730,20 +753,23 @@ mod tests {
             ObjectId::new(),
         );
         let sid = ObjectId::new();
-        let reg = hub.register_agent_resuming(
-            agent,
-            tenant,
-            ObjectId::new(),
-            OsKind::Linux,
-            2,
-            true,
-            false,
-            ResumeHello {
-                advertised: true,
-                window: Some(60),
-                kept: vec![sid],
-            },
-        );
+        let reg = hub
+            .register_agent_resuming(
+                agent,
+                tenant,
+                ObjectId::new(),
+                OsKind::Linux,
+                2,
+                true,
+                false,
+                0,
+                ResumeHello {
+                    advertised: true,
+                    window: Some(60),
+                    kept: vec![sid],
+                },
+            )
+            .expect("no rotation floor here");
         hub.resume_claimed(
             agent,
             &reg.tx,
@@ -803,11 +829,11 @@ mod tests {
         drain(&mut to_agent);
 
         assert!(
-            hub.end_replaced(held, other, agent).is_none(),
+            hub.end_replaced(held, other, agent, &tx).is_none(),
             "another person's"
         );
         assert!(
-            hub.end_replaced(held, user, ObjectId::new()).is_none(),
+            hub.end_replaced(held, user, ObjectId::new(), &tx).is_none(),
             "another device"
         );
         assert!(
@@ -817,7 +843,7 @@ mod tests {
         assert!(hub.session_snapshot(held).is_some());
 
         assert!(
-            matches!(hub.end_replaced(held, user, agent), Some(None)),
+            matches!(hub.end_replaced(held, user, agent, &tx), Some(None)),
             "ended; it held no slot"
         );
         assert!(hub.session_snapshot(held).is_none());
@@ -859,12 +885,14 @@ mod tests {
                 2,
                 true,
                 false,
+                0,
                 ResumeHello {
                     advertised: true,
                     window: Some(1),
                     kept,
                 },
             )
+            .expect("no rotation floor here")
         };
         let _first = connect(Vec::new());
         let (tx, _rx) = hub.register_controller(user);
@@ -900,5 +928,257 @@ mod tests {
             hub.session_snapshot(sid).is_none(),
             "the hold ends at the window"
         );
+    }
+
+    // ─── FR-162 P2: the mark a session keeps on its viewer's seat ───
+
+    /// `who`'s seat on `page`, its socket named `conn`, in a table whose
+    /// ceiling is two seats.
+    fn seat_on(budget: &SocketBudget, who: ObjectId, page: &str, conn: &str) -> Permit {
+        let policy = PersonPolicy {
+            seats_at_most: Some(2),
+        };
+        match budget.admit_person(who, Some(page), policy) {
+            Admit::In(Some(permit)) => {
+                permit.connection(conn);
+                permit
+            }
+            other => panic!("not let in: {other:?}"),
+        }
+    }
+
+    /// The mark the remote module sets on `who`'s connection `conn`.
+    fn mark_on(budget: &SocketBudget, who: ObjectId, conn: &str) -> Mark {
+        match budget.mark(who, conn) {
+            Marked::Carries(mark) => mark,
+            other => panic!("not marked: {other:?}"),
+        }
+    }
+
+    fn request(agent: ObjectId) -> ClientMsg {
+        ClientMsg::SessionRequest {
+            agent_id: agent,
+            permissions: Permissions::default(),
+            browser_caps: Vec::new(),
+            preferred_transport: None,
+            chroma_pref: None,
+            chunk_framing: None,
+            audio_enabled: false,
+            override_reason: None,
+            local_relay: None,
+            local_relay_from: None,
+            local_relay_also: Vec::new(),
+            local_relay_from_also: Vec::new(),
+            replaces: None,
+        }
+    }
+
+    /// The session `rc:session.created` named on `rx`.
+    fn created(rx: &mut mpsc::Receiver<ServerMsg>) -> ObjectId {
+        drain(rx)
+            .iter()
+            .find_map(|m| match m {
+                ServerMsg::SessionCreated { session_id, .. } => Some(*session_id),
+                _ => None,
+            })
+            .expect("rc:session.created")
+    }
+
+    /// A seat whose connection has a session is spared at the ceiling, and
+    /// the session's end leaves it idle: one page more then tells it.
+    #[tokio::test]
+    async fn a_requested_session_keeps_its_viewers_mark_until_it_ends() {
+        let hub = hub().await;
+        let budget = SocketBudget::new(Level::Act);
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let _to_agent = device(&hub, agent, 2, None);
+        let a = seat_on(&budget, user, "a", "conn-a");
+        let b = seat_on(&budget, user, "b", "conn-b");
+        let (tx, mut rx) = hub.register_controller(user);
+        let mark = mark_on(&budget, user, "conn-a");
+        hub.dispatch_marked(&controller_ctx(user, &tx), request(agent), &mut Some(mark))
+            .expect("the session is made");
+        let sid = created(&mut rx);
+        assert!(hub.inner.marks.contains_key(&sid), "the session keeps it");
+
+        let _c = seat_on(&budget, user, "c", "conn-c");
+        assert!(
+            b.is_ended(),
+            "the idle seat is told, though it is the younger"
+        );
+        assert!(!a.is_ended(), "the seat whose connection has the session");
+
+        hub.terminate(sid, EndReason::ControllerHangup).unwrap();
+        assert!(hub.inner.marks.is_empty(), "the session's end takes it");
+        let _d = seat_on(&budget, user, "d", "conn-d");
+        assert!(a.is_ended(), "idle again, it is the seat open longest");
+    }
+
+    /// Each end a session reaches here takes its viewer's mark: the viewer's
+    /// socket, the device's socket. A duplicate request on the same
+    /// connection keeps one mark, never two, and a refused request keeps none.
+    #[tokio::test]
+    async fn every_end_of_a_session_takes_its_viewers_mark_and_a_refusal_keeps_none() {
+        let hub = hub().await;
+        let budget = SocketBudget::new(Level::Act);
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let _to_agent = device(&hub, agent, 2, None);
+        let a = seat_on(&budget, user, "a", "conn-a");
+        let ask_on = |tx: &ClientTx| {
+            let mark = mark_on(&budget, user, "conn-a");
+            hub.dispatch_marked(&controller_ctx(user, tx), request(agent), &mut Some(mark))
+        };
+
+        let (tx, mut rx) = hub.register_controller(user);
+        ask_on(&tx).unwrap();
+        ask_on(&tx).expect("coalesced onto the live session");
+        let sid = created(&mut rx);
+        assert_eq!(hub.inner.marks.len(), 1, "one mark for the one session");
+        hub.unregister_controller(user, &tx);
+        assert!(hub.session_snapshot(sid).is_none());
+        assert!(hub.inner.marks.is_empty(), "the viewer's socket");
+
+        let (tx, mut rx) = hub.register_controller(user);
+        ask_on(&tx).unwrap();
+        let sid = created(&mut rx);
+        assert!(hub.inner.marks.contains_key(&sid));
+        hub.unregister_agent(agent, None);
+        assert!(hub.session_snapshot(sid).is_none());
+        assert!(hub.inner.marks.is_empty(), "the device's socket");
+
+        assert!(ask_on(&tx).is_err(), "the device is gone");
+        assert!(hub.inner.marks.is_empty(), "a refused request keeps none");
+
+        let b = seat_on(&budget, user, "b", "conn-b");
+        let _c = seat_on(&budget, user, "c", "conn-c");
+        assert!(a.is_ended() && !b.is_ended(), "no mark is left on the seat");
+    }
+
+    /// A held session's mark goes with its viewer's socket, and the rejoin
+    /// keeps the mark of the connection that rejoined. A mark offered for a
+    /// connection that is not the session's controller is not kept.
+    #[tokio::test]
+    async fn a_rejoin_moves_the_mark_to_the_connection_that_rejoined() {
+        let hub = hub().await;
+        let budget = SocketBudget::new(Level::Act);
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let _to_agent = device(&hub, agent, 2, Some(60));
+        let old_seat = seat_on(&budget, user, "a", "conn-old");
+        let (old, mut old_rx) = hub.register_controller(user);
+        let mark = mark_on(&budget, user, "conn-old");
+        hub.dispatch_marked(&controller_ctx(user, &old), request(agent), &mut Some(mark))
+            .unwrap();
+        let sid = created(&mut old_rx);
+        live(&hub, sid).await;
+        hub.unregister_controller(user, &old);
+        drop(old_seat);
+        assert!(hub.session_snapshot(sid).is_some(), "held for its viewer");
+        assert!(hub.inner.marks.is_empty(), "the old socket took its mark");
+
+        let a = seat_on(&budget, user, "a", "conn-new");
+        let b = seat_on(&budget, user, "b", "conn-b");
+        let (new, _new_rx) = hub.register_controller(user);
+        assert!(
+            !hub.keep_mark(sid, &new, mark_on(&budget, user, "conn-new")),
+            "not its controller before the rejoin"
+        );
+        hub.rejoin(sid, user, &new).unwrap();
+        assert!(hub.keep_mark(sid, &new, mark_on(&budget, user, "conn-new")));
+        let _c = seat_on(&budget, user, "c", "conn-c");
+        assert!(b.is_ended(), "the idle seat is told");
+        assert!(!a.is_ended(), "the connection that rejoined is spared");
+    }
+
+    /// A session that leaves this hub for its device's claim keeps its
+    /// viewer's mark, as its viewer's page still shows it; the viewer's
+    /// socket takes it.
+    #[tokio::test]
+    async fn a_session_kept_for_its_devices_claim_keeps_its_viewers_mark() {
+        let hub = hub().await;
+        let budget = SocketBudget::new(Level::Act);
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let _to_agent = device(&hub, agent, 2, Some(60));
+        let _a = seat_on(&budget, user, "a", "conn-a");
+        let (tx, mut rx) = hub.register_controller(user);
+        let mark = mark_on(&budget, user, "conn-a");
+        hub.dispatch_marked(&controller_ctx(user, &tx), request(agent), &mut Some(mark))
+            .unwrap();
+        let sid = created(&mut rx);
+        live(&hub, sid).await;
+        hub.unregister_agent(agent, None);
+        assert!(hub.session_snapshot(sid).is_none(), "out of this hub");
+        assert!(
+            hub.inner.marks.contains_key(&sid),
+            "its viewer still shows it"
+        );
+        hub.unregister_controller(user, &tx);
+        assert!(hub.inner.marks.is_empty(), "the viewer's socket takes it");
+    }
+
+    /// A session that left this hub for its device's claim keeps its
+    /// viewer's mark until a redial on the same connection gives it up: the
+    /// redial's `replaces` takes it, and the seat is idle again. A request on
+    /// another connection leaves it.
+    #[tokio::test]
+    async fn a_redial_that_gives_up_a_session_kept_for_its_devices_claim_takes_its_mark() {
+        let hub = hub().await;
+        let budget = SocketBudget::new(Level::Act);
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let _to_agent = device(&hub, agent, 2, Some(60));
+        let a = seat_on(&budget, user, "a", "conn-a");
+        let (tx, mut rx) = hub.register_controller(user);
+        let mark = mark_on(&budget, user, "conn-a");
+        hub.dispatch_marked(&controller_ctx(user, &tx), request(agent), &mut Some(mark))
+            .unwrap();
+        let sid = created(&mut rx);
+        live(&hub, sid).await;
+        hub.unregister_agent(agent, None);
+        assert!(hub.session_snapshot(sid).is_none(), "out of this hub");
+        assert!(hub.inner.marks.contains_key(&sid));
+
+        let (other, _other_rx) = hub.register_controller(user);
+        assert!(hub.end_replaced(sid, user, agent, &other).is_none());
+        assert!(
+            hub.inner.marks.contains_key(&sid),
+            "a request on another connection leaves it"
+        );
+        assert!(
+            hub.end_replaced(sid, user, agent, &tx).is_none(),
+            "nothing of it is held here to end"
+        );
+        assert!(
+            !hub.inner.marks.contains_key(&sid),
+            "the redial on its connection takes it"
+        );
+        let b = seat_on(&budget, user, "b", "conn-b");
+        let _c = seat_on(&budget, user, "c", "conn-c");
+        assert!(a.is_ended() && !b.is_ended(), "the seat is idle again");
+    }
+
+    /// A request's mark stays with its caller until a session keeps it: a
+    /// request the hub refuses hands it back, for the caller to hold while
+    /// it asks another pod for the device.
+    #[tokio::test]
+    async fn a_request_leaves_its_mark_with_the_caller_until_a_session_keeps_it() {
+        let hub = hub().await;
+        let budget = SocketBudget::new(Level::Act);
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let _a = seat_on(&budget, user, "a", "conn-a");
+        let (tx, mut rx) = hub.register_controller(user);
+        let mut mark = Some(mark_on(&budget, user, "conn-a"));
+        assert!(
+            hub.dispatch_marked(&controller_ctx(user, &tx), request(agent), &mut mark)
+                .is_err(),
+            "the device is not here"
+        );
+        assert!(mark.is_some(), "a refused request hands it back");
+        assert!(hub.inner.marks.is_empty());
+
+        let _to_agent = device(&hub, agent, 2, None);
+        hub.dispatch_marked(&controller_ctx(user, &tx), request(agent), &mut mark)
+            .expect("the session is made");
+        let sid = created(&mut rx);
+        assert!(mark.is_none(), "the session took it");
+        assert!(hub.inner.marks.contains_key(&sid));
     }
 }

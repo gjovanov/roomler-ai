@@ -237,6 +237,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/agent/self/rotate",
+      "methods": "POST"
+    },
+    {
       "path": "/api/agent/self/unenroll",
       "methods": "POST"
     },
@@ -1754,6 +1758,12 @@
           },
           {
             "key": {
+              "room_id": 1,
+              "deleted_at": 1
+            }
+          },
+          {
+            "key": {
               "content": "text"
             }
           }
@@ -2682,6 +2692,17 @@
         ]
       },
       {
+        "collection": "stats_sockets",
+        "indexes": [
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "stats_usage",
         "indexes": [
           {
@@ -2805,6 +2826,29 @@
         ]
       },
       {
+        "collection": "token_rotation_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "touch_presets",
         "indexes": [
           {
@@ -2894,6 +2938,18 @@
           {
             "key": {
               "tenant_id": 1,
+              "instance_id": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "instance_id": {
+                "$type": "string"
+              }
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
               "status": 1
             }
           },
@@ -2918,6 +2974,37 @@
               "tenant_id": 1,
               "name": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },
@@ -3722,6 +3809,12 @@
           {
             "key": {
               "mentions.users": 1
+            }
+          },
+          {
+            "key": {
+              "room_id": 1,
+              "deleted_at": 1
             }
           },
           {
@@ -4662,6 +4755,17 @@
         ]
       },
       {
+        "collection": "stats_sockets",
+        "indexes": [
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "stats_usage",
         "indexes": [
           {
@@ -4785,6 +4889,29 @@
         ]
       },
       {
+        "collection": "token_rotation_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "touch_presets",
         "indexes": [
           {
@@ -4874,6 +5001,18 @@
           {
             "key": {
               "tenant_id": 1,
+              "instance_id": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "instance_id": {
+                "$type": "string"
+              }
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
               "status": 1
             }
           },
@@ -4898,6 +5037,37 @@
               "tenant_id": 1,
               "name": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },
@@ -5031,6 +5201,7 @@
     "rc:extauth.ke2",
     "rc:extauth.outcome",
     "rc:extauth.session",
+    "rc:tunnel.flows",
     "rc:session.created",
     "rc:request",
     "rc:sdp.offer",
@@ -5040,7 +5211,10 @@
     "rc:ready",
     "rc:terminate",
     "rc:agent.resume_window",
+    "rc:agent.handover",
+    "rc:agent.tunnel_resume_window",
     "rc:session.resumed",
+    "rc:tunnel.resumed",
     "rc:session.detached",
     "rc:pong",
     "rc:error",
@@ -5053,6 +5227,7 @@
     "rc:rpc.exec",
     "rc:rpc.cancel",
     "rc:ssh.grant",
+    "rc:ssh.revoke",
     "rc:ssh.response",
     "rc:rpc.response",
     "rc:tunnel.opened",
@@ -5088,6 +5263,8 @@
     "rc:extauth.ke3",
     "rc:extauth.challenge",
     "rc:extauth.result",
+    "rc:tunnel.tcp.end",
+    "rc:tunnel.udp.end",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -5131,6 +5308,7 @@
     "rc:ssh.grant_ack": "network",
     "rc:ssh.request": "network",
     "rc:terminate": "remote",
+    "rc:tunnel.flows": "network",
     "rc:tunnel.hello": "network",
     "rc:tunnel.ice": "network",
     "rc:tunnel.open": "network",

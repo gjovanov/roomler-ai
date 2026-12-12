@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use webrtc::ice::agent::Agent;
-use webrtc::ice::agent::agent_config::AgentConfig;
+use webrtc::ice::agent::agent_config::{AgentConfig, ServerSocketBind};
 use webrtc::ice::candidate::candidate_base::unmarshal_candidate;
 use webrtc::ice::candidate::{Candidate, CandidateType};
 use webrtc::ice::mdns::MulticastDnsMode;
@@ -67,6 +67,10 @@ async fn settle_to(baseline: usize) -> usize {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "its subject is mDNS, whose socket on port 5353 raises a firewall prompt on Windows (#4500)"
+)]
 fn an_unanswered_mdns_resolution_ends_with_the_agent() {
     runtime().block_on(async {
         let baseline = alive();
@@ -129,6 +133,9 @@ fn a_candidate_gathered_after_close_does_not_outlive_the_agent() {
             candidate_types: vec![CandidateType::ServerReflexive],
             network_types: vec![NetworkType::Udp4],
             multicast_dns_mode: MulticastDnsMode::Disabled,
+            // #4549: the socket it asks the STUN server from, on loopback
+            // where the server is. Built without `test_net`, so set here.
+            server_socket_bind: ServerSocketBind::Loopback,
             ..Default::default()
         })
         .await

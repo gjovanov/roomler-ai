@@ -14,12 +14,16 @@ use super::base::{BaseDao, DaoResult};
 /// `(tenant_id, machine_id)` like `agents` / `tunnel_clients`.
 pub struct OverlayNodeDao {
     pub base: BaseDao<OverlayNode>,
+    /// The same rows, read on the primary, for the readers a release or a
+    /// token rotation's floors follow (the `*_on_the_primary` readers).
+    on_the_primary: BaseDao<OverlayNode>,
 }
 
 impl OverlayNodeDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, OverlayNode::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, OverlayNode::COLLECTION),
         }
     }
 
@@ -43,6 +47,24 @@ impl OverlayNodeDao {
         machine_id: &str,
     ) -> DaoResult<Option<OverlayNode>> {
         self.base
+            .find_one(doc! {
+                "tenant_id": tenant_id,
+                "machine_id": machine_id,
+                "deleted_at": null,
+            })
+            .await
+    }
+
+    /// [`Self::find_live_by_tenant_and_machine`], read on the primary whatever the connection
+    /// string prefers. For a token rotation's floors (FR-155 P1e), which name the node's keys as
+    /// the primary holds them, as the rotation reads its row (`AgentDao::find_any_in_tenant_on_the_primary`),
+    /// and for a release by machine (network's `release_overlay_node_for`, #4674), which releases it.
+    pub async fn find_live_by_tenant_and_machine_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        machine_id: &str,
+    ) -> DaoResult<Option<OverlayNode>> {
+        self.on_the_primary
             .find_one(doc! {
                 "tenant_id": tenant_id,
                 "machine_id": machine_id,
@@ -95,6 +117,9 @@ pub struct NewOverlayNode {
     /// although the device was configured to offer routes. `None` = offering
     /// as configured.
     pub route_offer_withheld: Option<String>,
+    /// #3562 — the join's word on whether this exit serves IPv6. `None` = an
+    /// older agent, or a node that is no exit: the row keeps it absent.
+    pub exit_serves_v6: Option<bool>,
 }
 
 impl OverlayNodeDao {
@@ -183,6 +208,7 @@ impl OverlayNodeDao {
             supports_org_relay,
             advertised_routes,
             route_offer_withheld,
+            exit_serves_v6,
         } = new;
         let now = DateTime::now();
         let node = OverlayNode {
@@ -229,6 +255,7 @@ impl OverlayNodeDao {
             // P5 — never an exit node until an admin toggles it on.
             is_exit_node: false,
             route_offer_withheld,
+            exit_serves_v6,
             status: AgentStatus::Online,
             last_seen_at: now,
             created_at: now,
@@ -242,10 +269,14 @@ impl OverlayNodeDao {
     /// Re-join: refresh the WG key + endpoints + node_ref, mark Online. Keeps
     /// the existing `overlay_ip`. Returns the updated row.
     ///
-    /// Only ever reached for a LIVE row (the lookup is
-    /// [`Self::find_live_by_tenant_and_machine`]), so the `deleted_at: Null` in
-    /// the `$set` below is a vestigial no-op — kept as belt-and-braces in case
-    /// the lookup is ever widened.
+    /// #4674 — it updates a node only while that node is live. Both of its
+    /// writes take `deleted_at: null` in their filter, the predicate of
+    /// [`Self::find_live_by_tenant_and_machine`] and of [`Self::release`]'s
+    /// compare-and-swap, so the three agree on what is live. A node released
+    /// since the caller's lookup matches neither write, and the answer is
+    /// `Ok(None)`: nothing was written, and the caller takes a fresh lease as
+    /// for no live node. The `deleted_at: Null` in the `$set` writes what the
+    /// matched row already holds.
     ///
     /// FR-40 P2 — `retire` is the key this join replaces (the caller passes it
     /// only when the presented key differs from the row's). It is appended to
@@ -273,10 +304,11 @@ impl OverlayNodeDao {
         supports_org_relay: bool,
         advertised_routes: &[String],
         route_offer_withheld: Option<&str>,
+        exit_serves_v6: Option<bool>,
         retire: Option<&RetiredKey>,
-    ) -> DaoResult<OverlayNode> {
+    ) -> DaoResult<Option<OverlayNode>> {
         let node_ref_bson = bson::to_bson(node_ref).unwrap_or(bson::Bson::Null);
-        let set = doc! {
+        let mut set = doc! {
             "node_ref": node_ref_bson,
             // Phase 0 — the join handler passes the stable name
             // (existing name reused, or a freshly deduped one when
@@ -343,33 +375,62 @@ impl OverlayNodeDao {
             "updated_at": DateTime::now(),
             "deleted_at": bson::Bson::Null,
         };
+        // #3562 — the exit's IPv6 statement, refreshed with its routes. An
+        // older agent (or a node that is no exit) states nothing: UNSET, so
+        // the row keeps the field absent, never null, and every client of it
+        // keeps the pre-#3562 rule.
+        let mut unset = doc! {};
+        match exit_serves_v6 {
+            Some(v) => {
+                set.insert("exit_serves_v6", v);
+            }
+            None => {
+                unset.insert("exit_serves_v6", "");
+            }
+        }
         if let Some(entry) = retire {
             let entry_bson = bson::to_bson(entry).unwrap_or(bson::Bson::Null);
+            let mut update = doc! {
+                "$set": set.clone(),
+                "$push": { "retired_keys": {
+                    "$each": [entry_bson],
+                    "$slice": -OverlayNode::MAX_RETIRED_KEYS,
+                }},
+            };
+            if !unset.is_empty() {
+                update.insert("$unset", unset.clone());
+            }
             let retired = self
                 .base
-                .update_one(
+                .collection()
+                .find_one_and_update(
                     doc! {
                         "_id": node_id,
+                        "deleted_at": null,
                         "wg_public_key": &entry.public_key,
                         "retired_keys.public_key": { "$ne": &entry.public_key },
                     },
-                    doc! {
-                        "$set": set.clone(),
-                        "$push": { "retired_keys": {
-                            "$each": [entry_bson],
-                            "$slice": -OverlayNode::MAX_RETIRED_KEYS,
-                        }},
-                    },
+                    update,
                 )
+                .return_document(ReturnDocument::After)
                 .await?;
-            if retired {
-                return self.base.find_by_id(node_id).await;
+            if retired.is_some() {
+                return Ok(retired);
             }
         }
-        self.base
-            .update_by_id(node_id, doc! { "$set": set })
-            .await?;
-        self.base.find_by_id(node_id).await
+        let mut update = doc! { "$set": set };
+        if !unset.is_empty() {
+            update.insert("$unset", unset);
+        }
+        // Matched, not modified, decides: `find_one_and_update` answers the row
+        // it matched (after the write) or nothing, so `None` is exactly "not
+        // live".
+        Ok(self
+            .base
+            .collection()
+            .find_one_and_update(doc! { "_id": node_id, "deleted_at": null }, update)
+            .return_document(ReturnDocument::After)
+            .await?)
     }
 
     /// Compare-and-swap tombstone: mark the node released ONLY if it is still
@@ -715,5 +776,69 @@ impl OverlayNodeDao {
                 doc! { "$set": { "last_seen_at": DateTime::now() } },
             )
             .await
+    }
+
+    /// [`Self::list_active_in_network`], read on the primary whatever the
+    /// connection string prefers. For an org's archive (network's
+    /// `tenant_archived`, #4674), which releases every node it lists.
+    pub async fn list_active_in_network_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        network_id: ObjectId,
+    ) -> DaoResult<Vec<OverlayNode>> {
+        self.on_the_primary
+            .find_many(
+                doc! { "tenant_id": tenant_id, "network_id": network_id, "deleted_at": null },
+                Some(doc! { "created_at": 1 }),
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+
+    /// A release by machine and an org's archive read the nodes they release
+    /// on the primary whatever the connection string prefers (#4674), while
+    /// every other reader keeps the handle's preference. The driver connects
+    /// lazily: no server is needed to read where a handle reads.
+    #[tokio::test]
+    async fn a_release_reads_its_nodes_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let nodes = OverlayNodeDao::new(&client.database("overlay_node_reads"));
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                nodes.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            nodes.base.collection().selection_criteria()
+        );
+
+        let release = nodes.on_the_primary.collection();
+        assert_eq!(release.name(), OverlayNode::COLLECTION);
+        assert!(
+            matches!(
+                release.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the release reads {:?}",
+            release.selection_criteria()
+        );
     }
 }

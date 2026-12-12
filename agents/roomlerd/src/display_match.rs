@@ -489,9 +489,14 @@ mod x11 {
         }
     }
 
+    /// The restore guard's file, in this account's runtime folder. #3866: on
+    /// Linux that is its own runtime folder (`appdirs::own_folders`), a
+    /// person's `$XDG_RUNTIME_DIR` where it names an absolute folder. A root
+    /// process has none, whatever it was started with, so it keeps no guard
+    /// and makes no switch.
     fn guard_path() -> Option<PathBuf> {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
-        Some(PathBuf::from(dir).join("roomler-display-match.json"))
+        let dir = roomler_node_core::appdirs::own_folders()?.runtime?;
+        Some(dir.join("roomler-display-match.json"))
     }
 
     fn outputs() -> Result<Vec<XOutput>, ApplyError> {
@@ -1067,7 +1072,7 @@ impl std::fmt::Display for ApplyError {
             Self::SwitchFailed(rc) => write!(f, "xrandr failed rc={rc}"),
             Self::Unsupported => write!(
                 f,
-                "display-match runs on Windows, on Linux on a person's own X11 display or the agent's virtual desktop, and on a Mac with one display"
+                "display-match runs on Windows, on Linux on a person's own X11 display or the daemon's virtual desktop, and on a Mac with one display"
             ),
         }
     }
@@ -1409,27 +1414,34 @@ fn decide_request(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answe
     if !cfg!(target_os = "windows") && !virtual_desktop && !x11_offered() && !mac_offered() {
         return Answer::Refused(Refusal::Unsupported);
     }
+    // FR-164 — the reading presence decided on, for the decision's line.
+    let read = std::cell::Cell::new(None);
     let presence = || {
         if virtual_desktop {
             Presence::Unattended
         } else {
-            crate::presence::now()
+            read_presence(&read)
         }
     };
     if let Err(r) = may_switch(device_policy(), recording_holds(), presence) {
         if hands_the_screen_back(r) && restore_owned_by(session) {
             tracing::info!(%session, why = r.word(), "display-match: restored this session's mode");
         }
-        tracing::info!(req_w, req_h, why = r.word(), "display-match: not switched");
+        let (lock, source) = lock_words(read.get());
+        tracing::info!(req_w, req_h, why = r.word(), lock = %lock, source = %source,
+            "display-match: not switched");
         return Answer::Refused(r);
     }
     match apply_for(session, req_w, req_h) {
         Ok((w, h)) => {
+            let (lock, source) = lock_words(read.get());
             tracing::info!(
                 req_w,
                 req_h,
                 mode_w = w,
                 mode_h = h,
+                lock = %lock,
+                source = %source,
                 "display-match: switched host display mode"
             );
             Answer::On { w, h }
@@ -1598,6 +1610,12 @@ fn recording_turn(session: bson::oid::ObjectId) -> Option<RecordingTurn> {
 /// for is decided again, now. Unlocked by the controller (machine input) with
 /// no person since the lock, that switches; unlocked by the person, that is
 /// `attended`. `None` when nothing was waiting. Blocks on OS calls.
+///
+/// FR-164 (D1) — the session calls it at the falling edge of the question
+/// that refused the request, as presence reads it: the console locked, or
+/// input on a secure desktop (`lock_state::Observed::presence_released_since`).
+/// A request refused while a UAC prompt held input is decided again when the
+/// prompt is gone; one still held is refused again, and waits again.
 pub fn on_unlock(session: bson::oid::ObjectId) -> Option<Answer> {
     let (w, h) = pending_take(session)?;
     Some(request_for(session, w, h))
@@ -1658,19 +1676,39 @@ pub fn on_tick(session: bson::oid::ObjectId) -> Option<Answer> {
         None => {}
     }
     // The virtual desktop is the daemon's own: nobody comes back to it.
+    let read = std::cell::Cell::new(None);
     let presence = || {
         if crate::virtual_desktop::active() {
             Presence::Unattended
         } else {
-            crate::presence::now()
+            read_presence(&read)
         }
     };
     let why = hand_back(owns_mode(session), device_policy(), presence)?;
     if !restore_for(session) {
         return None;
     }
-    tracing::info!(%session, why = why.word(), "display-match: the screen is handed back");
+    let (lock, source) = lock_words(read.get());
+    tracing::info!(%session, why = why.word(), lock = %lock, source = %source,
+        "display-match: the screen is handed back");
     Some(Answer::Refused(why))
+}
+
+/// FR-164 — who is at the screen, as presence reads it, keeping the reading
+/// for the decision's line. Where presence does not sample, nobody is read as
+/// absent: `Attended`, as before.
+fn read_presence(read: &std::cell::Cell<Option<crate::presence::Reading>>) -> Presence {
+    let r = crate::presence::read();
+    read.set(r);
+    r.map_or(Presence::Attended, |r| r.presence)
+}
+
+/// FR-164 — a decision line's lock words: what presence's reading found
+/// (`locked`, `secure_desktop`, `unlocked`, `unknown`) and which reading
+/// answered (`wts`, `desktop`, `hint`, `none`); `-` when the decision read
+/// none (`always`, `never`, the daemon's own virtual desktop).
+fn lock_words(read: Option<crate::presence::Reading>) -> (&'static str, &'static str) {
+    read.map_or(("-", "-"), |r| (r.lock.state_word(), r.lock.source_word()))
 }
 
 /// P1b — the session ended: drop what it was waiting for.

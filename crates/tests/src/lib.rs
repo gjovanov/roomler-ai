@@ -2,6 +2,28 @@
 // Copyright (C) 2026 G ROX EOOD
 pub mod fixtures;
 
+/// FR-163 P2 — a tunnel forward's live flows end when the forward gate would
+/// not admit them: the flow's exit, and a device that originated it, are sent
+/// `rc:tunnel.tcp.end` / `rc:tunnel.udp.end` when they say `tunnel-flow-end`,
+/// and a device that does not say it is sent nothing.
+#[cfg(test)]
+mod access_ends_forwards_tests;
+/// FR-163 P2 — a person's Fleet RPC calls in flight end with their membership
+/// of the device's org, their right to run commands there, or their place on
+/// the device's exec allow-list, and the command ends on the device.
+#[cfg(test)]
+mod access_ends_on_devices_tests;
+/// FR-163 P2 — a person's roomler SSH grants end with their membership of the
+/// device's org, their right to SSH there, or their place on the device's SSH
+/// allow-list: the device is sent `rc:ssh.revoke` naming them, and a device
+/// that does not say `ssh-revoke` is sent nothing.
+#[cfg(test)]
+mod access_ends_ssh_tests;
+/// FR-163 — a person's access ends with their membership of the org, or with
+/// their right: live remote sessions on every pod, ownership, consent, tunnel
+/// grants that name a person, overlay rules that name one, and tunnel clients.
+#[cfg(test)]
+mod access_ends_with_membership_tests;
 /// #3199 — the way back from an expired activation link: one answer for every
 /// address, both rate limits, and who can ever be mailed.
 #[cfg(test)]
@@ -39,6 +61,11 @@ mod conference_view_tests;
 mod export_tests;
 #[cfg(test)]
 mod file_tests;
+/// FR-157 P2 — the server's read of a Mac's screen-worker word: the counts in
+/// both overviews, the device list's filter, and none of it while
+/// `rc.gui_worker_read` is off.
+#[cfg(test)]
+mod gui_worker_tests;
 /// An org membership takes its room memberships with it; an operator step
 /// ends the rows an org membership left before that.
 #[cfg(test)]
@@ -60,6 +87,14 @@ mod recording_tests;
 /// attachments and typing.
 #[cfg(test)]
 mod room_access_tests;
+/// #4409 — a room's stored member count is the number of its member rows,
+/// from its creation on, and the repair of the counts stored wrong.
+#[cfg(test)]
+mod room_member_count_tests;
+/// #4448 — a room's message count is the number of its live messages: a post
+/// counts one, a delete takes its one away, on every room route.
+#[cfg(test)]
+mod room_message_count_tests;
 /// A reply's thread and quote are live messages of its own room, a thread
 /// lists its own room's replies, and a mention reaches the room's members.
 #[cfg(test)]
@@ -80,12 +115,20 @@ mod agent_crash_tests;
 mod agent_e2e_tests;
 #[cfg(test)]
 mod agent_exec_tests;
+/// FR-22 Part 5 — the server tells a device that asks how far it accepts a
+/// control socket's hand-over, and tells no other device anything.
+#[cfg(test)]
+mod agent_handover_tests;
 #[cfg(test)]
 mod agent_presence_tests;
 /// FR-28 — the control socket's redial on the load balancer's 502, through the
 /// real signaling loop and a scripted front.
 #[cfg(test)]
 mod agent_redial_tests;
+/// #4685 — a device's control socket registers only while its row is live:
+/// every registration reads the row on the primary after the Hub admits it.
+#[cfg(test)]
+mod agent_registration_tests;
 /// #2267 — a removal (or an archive) tells a connected device at once with
 /// `rc:goodbye AgentDeleted`, instead of leaving it its socket.
 #[cfg(test)]
@@ -95,6 +138,10 @@ mod agent_removal_tests;
 /// machine id.
 #[cfg(test)]
 mod agent_revive_tests;
+/// #4704 — each pod's round ends a device's control socket once its row is
+/// removed or quarantined, and the presence writes leave such a row's status.
+#[cfg(test)]
+mod agent_row_round_tests;
 /// FR-84 D5a — `/api/agent/self/{devices,mesh}`: a device's own view of its
 /// org is exactly its netmap ∪ itself (the negative control lives here).
 #[cfg(test)]
@@ -102,8 +149,16 @@ mod agent_self_tests;
 /// #3517 — the agent socket's disconnect line says how the socket ended.
 #[cfg(test)]
 mod agent_socket_end_tests;
+/// #4675 — the agent socket's writer, its queue and its send deadline, on a
+/// real server.
+#[cfg(test)]
+mod agent_socket_writer_tests;
 #[cfg(test)]
 mod agent_tests;
+/// #4189 — four answers that sent a stored id or time raw, read through the
+/// routes: every id the 24-hex string, every time RFC 3339.
+#[cfg(test)]
+mod answer_wire_tests;
 /// FR-88 P1a — sign-up attribution: stored once at creation, absent from
 /// every user-facing response, parked across OAuth, counted for the admin.
 #[cfg(test)]
@@ -114,6 +169,12 @@ mod billing_tests;
 mod cluster_tests;
 #[cfg(test)]
 mod cors_tests;
+/// #4600 — the DERP socket's receive deadline on real servers: a node gone
+/// silent is ended and its registration let go, a healthy idle node stays, a
+/// socket that never registers is ended, and the end of an old socket leaves a
+/// newer registration of its key in place, on its own pod or another.
+#[cfg(test)]
+mod derp_deadline_tests;
 /// A device's crash reports and uploaded logs are read under `MANAGE_AGENTS`
 /// (audit views: a removed device still reads), and what a device uploads is
 /// scrubbed again at ingest, every string field included.
@@ -123,6 +184,11 @@ mod device_diagnostics_tests;
 mod device_list_tests;
 #[cfg(test)]
 mod device_naming_tests;
+/// #3565 — a device row's version is its daemon's own: an enrollment stores
+/// the program that enrolled, in a field of its own, and a pin to a row with
+/// no reported version is refused unless it is forced.
+#[cfg(test)]
+mod device_version_tests;
 #[cfg(test)]
 mod enroll_key_tests;
 /// An enrollment credential works only while the person who minted it may
@@ -245,6 +311,10 @@ mod oauth_tests;
 /// start with the holder named, per seat on Pro, carried across pods.
 #[cfg(test)]
 mod org_session_cap_tests;
+/// #4402 — a fan-out pass writes one line for the peers it could not reach,
+/// not one line a peer.
+#[cfg(test)]
+mod overlay_fan_log_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
 #[cfg(test)]
@@ -281,8 +351,20 @@ mod plan_limit_tests;
 mod privacy_activity_tests;
 #[cfg(test)]
 mod privacy_gate_tests;
+/// FR-156 P2a — an operator's update push carries its deadline and its id to
+/// the device's socket, says which targets wait for their live work (the
+/// `update-wait` verb), sends every push at once with `rc.update_wait` off,
+/// and the device's `update_wait` word reaches its row from the caps.
+#[cfg(test)]
+mod push_deadline_tests;
 #[cfg(test)]
 mod rate_limit_tests;
+/// #4042 — a viewer's hang-up of a session that runs through the cross-pod
+/// relay reaches the pod that holds it, at the window's default of 0 and with
+/// it on, within a bound measured from a same-pod hang-up; the next Connect
+/// gets a new session; and another member's hang-up is refused as on one pod.
+#[cfg(test)]
+mod rc_cross_pod_hangup_tests;
 #[cfg(test)]
 mod rc_idle_limit_tests;
 #[cfg(test)]
@@ -340,6 +422,11 @@ mod rc_session_policy_tests;
 /// response timeout, instead of hanging.
 #[cfg(test)]
 mod redis_bound_tests;
+/// #3952 — a Redis subscriber whose own connection goes deaf finds it within
+/// a stated bound and subscribes again; a subscribe that gets no answer gives
+/// up within #3840's bounds; a healthy subscriber never subscribes again.
+#[cfg(test)]
+mod redis_subscriber_tests;
 #[cfg(test)]
 mod relay_allowance_tests;
 #[cfg(test)]
@@ -348,6 +435,10 @@ mod relay_region_tests;
 mod remote_control_tests;
 #[cfg(test)]
 mod remote_recording_tests;
+/// #4402 — a request writes a line at production's level only when its
+/// answer is worth reading: a refusal, an error, or a slow answer.
+#[cfg(test)]
+mod request_log_tests;
 /// FR-40 P2 — a key a device rotated away from cannot be used to rejoin:
 /// refused `key_retired` at join and DERP under the org's `enforce`, the
 /// device with the verb ordered to rotate (once), `warn` and `off` admit.
@@ -359,6 +450,11 @@ mod role_reconcile_tests;
 mod role_tests;
 #[cfg(test)]
 mod room_visibility_tests;
+/// #3950 — the seat check's follow-ups: a document that does not decode costs
+/// only the seats it bears on their verdict, the room guard decides each end,
+/// a pass ends only the seats it read, and an ended seat settles its call once.
+#[cfg(test)]
+mod seat_check_tests;
 /// FR-102 P9c — the carrier a session rides: the agent records it on
 /// `rc:session.stats` once Active, and the server stores it on
 /// `remote_sessions.carrier` — a code only, absent read as unknown, never
@@ -391,6 +487,10 @@ mod setup_features_tests;
 /// next hello, and only the connection that said hello can say so.
 #[cfg(test)]
 mod sleep_announce_tests;
+/// FR-162 P0 — the socket table on a real server: the pod's status shows
+/// what it holds, an hour reaches `stats_sockets`, and the two switches.
+#[cfg(test)]
+mod socket_budget_tests;
 #[cfg(test)]
 mod ssh_grant_ack_tests;
 #[cfg(test)]
@@ -405,6 +505,12 @@ mod tenant_archive_tests;
 /// earlier token (agents and tunnel clients alike).
 #[cfg(test)]
 mod token_renewal_tests;
+/// FR-155 P1a — a device trades its agent token for one of the next
+/// generation: one rotation per generation, an answer that was lost asked for
+/// again with its rotation key, at most one first rotation an hour, the
+/// switches, and the audit.
+#[cfg(test)]
+mod token_rotation_tests;
 /// #1821, #1829 — what a removal leaves behind answers nothing: External
 /// access on a removed device, and an overlay join on the socket it still holds.
 #[cfg(test)]
@@ -416,20 +522,38 @@ mod tombstone_tests;
 mod touch_preset_tests;
 #[cfg(test)]
 mod transfer_activity_tests;
+/// #4553 — a tunnel client's presence comes from its live socket, on either
+/// pod, and from the heartbeat trail only when there is no directory to ask.
+#[cfg(test)]
+mod tunnel_client_presence_tests;
 /// #3328 — a tunnel enrollment token enrolls once, and re-enrolling a machine
 /// id that already has a tunnel client revives it only for its owner or a
 /// holder of `MANAGE_AGENTS`.
 #[cfg(test)]
 mod tunnel_enroll_tests;
+/// #4821 — a tunnel open whose exit is not connected is answered at once,
+/// with a code every client retries, and the retry opens on quic-v1 once the
+/// exit is back.
+#[cfg(test)]
+mod tunnel_open_exit_not_connected_tests;
 /// An org's tunnel policies are read and written under `MANAGE_AGENTS`, the
 /// bit decided before the policy or the body is read; the forward itself is
 /// the policy's to decide.
 #[cfg(test)]
 mod tunnel_policy_permission_tests;
+/// FR-158 P2a — a live quic-v1 tunnel session kept across a drop of either
+/// device's control socket for a window: the record, the detach, and every
+/// end (the pod's timer, the sweep, a refused claim, a removed device).
+#[cfg(test)]
+mod tunnel_resume_tests;
 /// #3635 — a tunnel policy whose subject is a role forwards for the people who
 /// hold that role in the policy's org, read on every forward request.
 #[cfg(test)]
 mod tunnel_role_subject_tests;
+/// #4501 — an in-flight tunnel connection across a pod roll and across its
+/// exit's control socket cycling, on two pods.
+#[cfg(test)]
+mod tunnel_survival_tests;
 #[cfg(test)]
 mod tunnel_tests;
 /// FR-115 P4b — coturn's per-allocation totals into `turn_bytes`, for the
@@ -444,5 +568,10 @@ mod tutorial_tests;
 mod upgrade_credential_tests;
 #[cfg(test)]
 mod usage_ledger_tests;
+/// #4657, #4600 — the user socket's writer, its Ping and its receive deadline
+/// on a real server: a client that reads every frame stays, a silent one is
+/// ended, and the server ignores a client's `presence:update`.
+#[cfg(test)]
+mod user_socket_tests;
 #[cfg(test)]
 mod ws_auth_tests;

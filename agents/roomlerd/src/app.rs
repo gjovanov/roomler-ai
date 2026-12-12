@@ -10,13 +10,15 @@
 //!
 //! CLI:
 //!   roomlerd enroll --server <url> --token <enrollment-jwt> \
-//!                        --name "Goran's Laptop" [--config <path>]
+//!                        --name "Casey's Laptop" [--config <path>]
 //!   roomlerd run    [--config <path>]
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "windows")]
 use roomlerd::dpi;
+use roomlerd::one_row::root_verb::RootVerb;
+use roomlerd::one_row::write::start::{Change, StartSaves};
 #[cfg(target_os = "macos")]
 use roomlerd::tcc;
 #[cfg(target_os = "linux")]
@@ -40,7 +42,7 @@ use tunnel_core::env::node_env_os;
 
 #[derive(Debug, Parser)]
 #[command(name = "roomlerd", version, about, long_about = None)]
-struct Cli {
+pub(crate) struct Cli {
     /// Override config file location. Defaults to the platform config dir.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -52,7 +54,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Enroll this machine against a Roomler server using an admin-issued
-    /// enrollment token. Writes the resulting agent token to the config file.
+    /// enrollment token. Writes the resulting device credential to the config file.
     Enroll {
         /// Base URL of the Roomler API (e.g. https://roomler.live).
         #[arg(long)]
@@ -82,7 +84,7 @@ enum Command {
         /// explicit).
         #[arg(long, value_name = "SLUG")]
         pair_org: Option<String>,
-        /// Friendly name shown in the admin agents list.
+        /// Friendly name shown in the admin devices list.
         #[arg(long)]
         name: String,
         /// Multi-org: label for the enrollment when it resolves to a NEW
@@ -157,7 +159,7 @@ enum Command {
         #[arg(long, value_name = "SCOPE")]
         install_scope: Option<String>,
     },
-    /// Refresh this machine's agent token using a fresh enrollment JWT.
+    /// Refresh this machine's device credential using a fresh enrollment JWT.
     /// Preserves `server_url` and `machine_name` from the existing
     /// config, so the operator only needs the new token. Used after
     /// an admin revokes the prior token (the `re-enrollment required`
@@ -421,7 +423,7 @@ enum Command {
     /// LaunchDaemon and of the Linux `roomler-update.service` (FR-96): consume
     /// the wake file, then check → download → verify → install as root,
     /// waiting on it (`installer -pkg … -target /` on macOS, whose postinstall
-    /// restarts the agent halves; `apt-get`/`dpkg` or the tarball on Linux).
+    /// restarts the daemon's halves; `apt-get`/`dpkg` or the tarball on Linux).
     /// Root-only and single-shot. Hidden: launchd or systemd is the caller — by
     /// hand it is `sudo roomlerd update-helper`, and running it non-root only
     /// prints the refusal.
@@ -429,6 +431,31 @@ enum Command {
     /// parser runs: see `daemon_main`.
     #[command(hide = true, name = "update-helper")]
     UpdateHelper,
+    /// FR-135 R17 — run the `gpu-cross` probe child by hand, as the daemon's
+    /// trigger would at a session: one frame through the D3D12 copies, each
+    /// compared with D3D11's, then fed to NVENC. Prints the key, the child's
+    /// lines, the fold, and the verdict file it would write. Windows, a
+    /// `system-context` build. It never writes the daemon's own verdict.
+    #[command(name = "gpu-cross-smoke")]
+    GpuCrossSmoke {
+        /// `duplicate` (the panel's output, which needs the `Default`
+        /// desktop) or `stand-in` (a texture of the child's own: the pipeline,
+        /// never a verdict).
+        #[arg(long, default_value = "duplicate")]
+        source: String,
+        /// Plant a fault: the child aborts as it starts this step
+        /// (`duplicate`, `reference`, `readback`, `carry`, `encode:<cell>`).
+        #[arg(long)]
+        fault: Option<String>,
+        /// The NVENC cells to carry the frame to, comma-separated, or `none`.
+        /// Default: `av1_nvenc,h264_nvenc,hevc_nvenc`.
+        #[arg(long)]
+        cells: Option<String>,
+        /// Write the verdict file here (its directory must exist, and must not
+        /// be the daemon's own). Without it nothing is written.
+        #[arg(long)]
+        write: Option<std::path::PathBuf>,
+    },
     /// Smoke-test one encoder cell: open it as a session would, encode 10
     /// synthetic frames, and pass only if what opened is what was asked for.
     ///
@@ -656,22 +683,22 @@ enum Command {
         mode: String,
     },
     /// Run the capability probe that populates `rc:agent.hello` and
-    /// print the result. Useful for verifying what codecs the agent
+    /// print the result. Useful for verifying what codecs roomlerd
     /// will actually advertise on this host (the HEVC + AV1 probes
     /// run real MfEncoder activations, so this exits with roughly
     /// the same logs an operator would see in the first session).
     Caps,
-    /// Enumerate attached displays and print what the agent will
+    /// Enumerate attached displays and print what roomlerd will
     /// report in `rc:agent.hello`. Cross-platform via `scrap`.
     Displays,
-    /// (M3 A1) Print the peer-presence marker file's state. The
-    /// marker is the IPC signal between the user-context worker
-    /// (writes when a controller is connected) and the SCM-supervisor
-    /// (reads to decide whether to swap to a SystemContext worker).
-    /// Use this on the host to diagnose "why isn't the SystemContext
-    /// worker spawning when I'm connected?": run with a controller
-    /// active and check that `fresh = true` and `age <= 5s`.
-    /// Compiled only when the `system-context` feature is on.
+    /// (M3 A1) Print the peer-presence lock's state. This command
+    /// reads only: it writes and removes nothing. A worker running
+    /// as SYSTEM writes the lock while a controller is connected to
+    /// it, and removes it when the session ends; nothing decides on
+    /// it. To check it, run this with a controller connected to the
+    /// SystemContext worker: expect `fresh = true` and
+    /// `age <= 5s`. Compiled only when the `system-context` feature
+    /// is on.
     #[cfg(feature = "system-context")]
     PeerPresenceStatus,
     /// Manage the auto-start-on-boot hook (Scheduled Task on Windows,
@@ -744,7 +771,7 @@ enum Command {
     /// (works regardless of which profile the service runs under — incl.
     /// SYSTEM/SCM installs); falls back to a sentinel file under
     /// `<log_dir>/consent/` in THIS profile when no service is listening
-    /// (console-run agent). 30 s from the agent's POV, after which the
+    /// (console-run daemon). 30 s from the daemon's POV, after which the
     /// broker auto-denies.
     ///
     /// `--list` is FR-27: the id was previously obtainable only by grepping
@@ -755,7 +782,7 @@ enum Command {
         #[arg(long, short = 'l', conflicts_with_all = ["approve", "deny"])]
         list: bool,
         /// Hex `session_id` (or exec request id) from `--list` or the
-        /// agent's "operator consent required" log line — a 24-character
+        /// daemon's "operator consent required" log line — a 24-character
         /// MongoDB ObjectId hex string.
         #[arg(long, required_unless_present = "list")]
         session: Option<String>,
@@ -779,7 +806,7 @@ enum Command {
     },
     /// (internal) Entry point invoked by the Windows Service Control
     /// Manager when `Roomler` starts. Hands the process
-    /// over to `windows-service`'s dispatcher; the agent main loop
+    /// over to `windows-service`'s dispatcher; the daemon's main loop
     /// runs inside the SCM thread until Stop is signalled. Hidden
     /// from `--help` because operators never invoke this directly —
     /// `service install --as-service` registers it as the service's
@@ -841,9 +868,9 @@ enum Command {
     /// write). An entry stays through updates (from 0.4.200 on, #3375) and repairs, and an
     /// uninstall removes it; an update decides the SystemContext switch itself.
     ///
-    /// Typical use:
-    ///   roomlerd set-service-env-var --name ROOMLERD_VP9_FPS --value 60
-    ///   roomlerd restart-service
+    /// The service and a SystemContext worker read every entry; a worker the service starts as
+    /// the person reads only FR-156's live-work switches from it (P1c). On a SystemContext
+    /// host, say: `set-service-env-var --name ROOMLERD_VP9_FPS --value 60`, then `restart-service`.
     #[command(name = "set-service-env-var")]
     SetServiceEnvVar {
         /// Env var name (e.g. `ROOMLERD_VP9_FPS`,
@@ -873,12 +900,12 @@ enum Command {
     /// (internal) Watch a running installer process and record its
     /// exit code + the new binary's version to `last-install.json`.
     /// Spawned automatically by the updater immediately before the
-    /// agent exits to make room for the installer; not intended for
+    /// daemon exits to make room for the installer; not intended for
     /// interactive use. Hidden from `--help` to avoid confusion.
     #[command(hide = true)]
     PostInstallWatch {
         /// PID of the installer (msiexec / dpkg / installer(8))
-        /// the parent agent just spawned.
+        /// the parent daemon just spawned.
         #[arg(long)]
         installer_pid: u32,
         /// Path of the installer artifact (only logged for the
@@ -975,12 +1002,12 @@ enum OrgAction {
     /// Disable a secondary enrollment without deleting it (no supervised
     /// WS loop for it on the next daemon start).
     Disable { label: String },
-    /// Swap a secondary enrollment into the PRIMARY slot (and the current
-    /// primary into `[[orgs]]`, under `--demoted-label` or else the given
-    /// secondary's old label). The primary drives machine-wide effects:
-    /// self-update source, attention sentinels, and declared tunnel routes.
-    /// Each enrollment keeps its place on the mesh where it maps exactly
-    /// (#2540); the output says what it could not keep.
+    /// Swap a secondary enrollment into the PRIMARY slot (and the current primary into
+    /// `[[orgs]]`, under `--demoted-label` or else the given secondary's old label). The
+    /// primary drives machine-wide effects: self-update source, attention sentinels, and
+    /// declared tunnel routes. Each enrollment keeps its place on the mesh where it maps
+    /// exactly (#2540); the output says what it could not keep. Refused while the primary
+    /// enrollment is ephemeral (#4370): an ephemeral row never sits beside another org.
     SetPrimary {
         label: String,
         /// The label the current primary takes in `[[orgs]]`. Default: the
@@ -991,7 +1018,7 @@ enum OrgAction {
     /// FR-49 — put a secondary enrollment on (or off) that org's overlay mesh.
     ///
     /// Before this the only way was to hand-edit `config.toml` — the file that
-    /// also holds the agent token and the SSH host private key, is written
+    /// also holds the device credential and the SSH host private key, is written
     /// atomically with a `.prev` sibling, and on Windows lives under a
     /// machine-global ACL-restricted directory. Takes effect on the next daemon
     /// start (the overlay engine is built once, at startup).
@@ -1029,7 +1056,7 @@ enum MediaAction {
 
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
-    /// Register the agent for auto-start on the next login.
+    /// Register the daemon for auto-start on the next login.
     Install {
         /// Register the ROOT daemon with the OS's own service manager instead
         /// of the per-user auto-start: on Windows the `Roomler` SCM service
@@ -1109,14 +1136,14 @@ enum ServiceAction {
 ///      without `--machine-global`), when it lies in the service account's
 ///      own profile as the system names it (`system_profile`,
 ///      `appdirs::system_profile`) and opens;
-///    - else the machine-global path, so `config::load` fails with an honest
-///      "not found" naming where the machine's enrollment belongs.
+///    - else the machine-global path: its start restores a missing config from
+///      a copy that passes (#4176), or `config::load` fails with "not found".
 ///
 ///    The config of the person signed in at the console is never one of them.
 ///    That enrollment runs as that person, on the service host's user-context
 ///    arm, until the machine has its own
 ///    (`win_service::supervisor::want_system_worker`, which reads the same two
-///    rungs).
+///    rungs, then the copy).
 /// 3. Every other process: the platform default (`%APPDATA%` per user).
 fn pick_config_path(
     explicit: Option<PathBuf>,
@@ -1310,6 +1337,10 @@ pub fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    // FR-149 P1 (C2) — this thread is handed to AppKit below, after the
+    // daemon's thread starts: a panel the daemon builds before the loop pumps
+    // is built for it, and takes questions from the loop's first pass.
+    roomlerd::indicator::mac::promise_main_loop();
     std::thread::Builder::new()
         .name("roomlerd-main".into())
         .spawn(move || {
@@ -1320,7 +1351,7 @@ pub fn main() -> Result<()> {
             purge_after_daemon();
             if let Err(e) = res {
                 roomlerd::daemon_error::say(&e);
-                std::process::exit(1);
+                std::process::exit(roomlerd::daemon_error::exit_code(&e).unwrap_or(1));
             }
             // FR-84 D3 — a requested restart leaves with its own code (launchd
             // relaunches only a non-zero exit). Diverges when it applies.
@@ -1450,6 +1481,31 @@ fn is_installer_step(command: &Command) -> bool {
     }
 }
 
+/// FR-150 P1a — a step the per-user MSI runs as the person: each of its custom
+/// actions (`wix/main.wxs`). It keeps the profile's log and its role (none),
+/// and writes the same start and end lines as an installer step there, because
+/// Windows Installer throws its output away and a refused registration left
+/// nothing but `returned actual error code 1` (#3507). The same verb run by
+/// hand writes them too. `every_per_user_msi_step_writes_its_record` holds
+/// every per-user custom action to this rule.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_per_user_step(command: &Command) -> bool {
+    use roomlerd::install_cleanup::TargetFlavour;
+    match command {
+        Command::Service {
+            action:
+                ServiceAction::Install { as_service }
+                | ServiceAction::Uninstall { as_service }
+                | ServiceAction::Start { as_service }
+                | ServiceAction::Stop { as_service, .. },
+        } => !*as_service,
+        Command::CleanupLegacyInstall { target_flavour, .. } => {
+            TargetFlavour::parse(target_flavour) == Some(TargetFlavour::PerUser)
+        }
+        _ => false,
+    }
+}
+
 /// The code a process exits with when `main` returns an `Err`: std's
 /// `ExitCode::FAILURE`, which its `Termination` gives such a result.
 #[cfg_attr(
@@ -1506,9 +1562,9 @@ async fn daemon_main() -> Result<()> {
         return if as_service {
             service_status_as_service()
         } else {
-            let s = service::status().context("querying auto-start status")?;
-            println!("Auto-start: {s}");
-            Ok(())
+            // FR-150 P1a: a person's own `service status` takes this path too,
+            // so it prints what the `Status` arm prints, the note included.
+            service::print_status()
         };
     }
 
@@ -1568,13 +1624,13 @@ async fn daemon_main() -> Result<()> {
         companion_running,
         installer_step,
         own_profile.as_deref(),
+        own_data_merge(),
     );
 
-    // Same one-shot, same reason, different axis: a Linux SYSTEM install's
-    // config belongs at `/etc/roomler/config.toml` (what the packaged unit
-    // passes as `--config`), not in root's profile. Before `default_config_path`
-    // or any config read, and before logging::init, so it collects notes the
-    // same way.
+    // Same one-shot, same reason, different axis: a Linux SYSTEM install's config
+    // belongs at `/etc/roomler/config.toml` (what the packaged unit passes as
+    // `--config`), not in root's profile. Before `default_config_path` or any config
+    // read, and before logging::init, so it collects notes the same way.
     #[cfg(target_os = "linux")]
     roomlerd::appdirs::migrate_system_config(own_profile.as_deref());
 
@@ -1607,9 +1663,12 @@ async fn daemon_main() -> Result<()> {
 
     // #3230 — a per-Machine MSI step's start line, before the step does anything
     // (`resolve_config_path` below already repairs the machine tree). Its end
-    // line is written in `main`, after the step returns.
+    // line is written in `main`, after the step returns. FR-150 P1a: a per-user
+    // MSI step's too, in the person's log.
     #[cfg(target_os = "windows")]
-    if log_role == Some(logging::ServiceLogRole::Installer) {
+    if log_role == Some(logging::ServiceLogRole::Installer)
+        || cli.command.as_ref().is_some_and(is_per_user_step)
+    {
         let command: Vec<String> = std::env::args_os()
             .skip(1)
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1627,6 +1686,13 @@ async fn daemon_main() -> Result<()> {
     #[cfg(target_os = "windows")]
     if matches!(&cli.command, Some(Command::Run { supervisor: Some(s), .. }) if s == "task") {
         logging::send_stderr_to_the_log();
+        // FR-150 P1a (#3507) — the task that started this daemon, when its own
+        // account cannot replace it: the next self-update could not register
+        // it again. Said once, in the person's log, with the repair; nothing
+        // goes to the server.
+        if let Some(note) = service::unreplaceable_task_note() {
+            tracing::warn!("{note}");
+        }
     }
 
     // FR-46 P2b — the retired env prefix is no longer READ, so a host that
@@ -1780,7 +1846,18 @@ async fn daemon_main() -> Result<()> {
         Command::ReEnroll { token, org } => {
             re_enroll_cmd(&config_path, &token, org.as_deref()).await
         }
-        Command::AdoptEnrollment { from, take } => adopt_enrollment_cmd(&config_path, &from, &take),
+        Command::AdoptEnrollment { from, take } => {
+            // #4352 — the fold is synchronous; a refusal of it (an ephemeral
+            // answer for a second org) removes the row the enrollment made
+            // here, with the answer's own server and token.
+            match adopt_enrollment_cmd(&config_path, &from, &take) {
+                Ok(line) => {
+                    println!("{line}");
+                    Ok(())
+                }
+                Err(e) => Err(enrollment::remove_refused_row(e).await),
+            }
+        }
         Command::Anchor { action } => {
             use roomlerd::exec_service::{AnchorAction, parse_ssh_ceiling};
             let action = match action {
@@ -1995,14 +2072,16 @@ async fn daemon_main() -> Result<()> {
             // runs this for a per-user install.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                updater::run_update_helper().await
+                // FR-151 — SIGTERM ends a Mac's waiting helper at once, through
+                // the daemon's one handler, installed only when the gate polls it.
+                updater::run_update_helper(terminate_signal(None, Path::new("/"))).await
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 anyhow::bail!(
                     "update-helper is the body of the macOS com.roomler.update LaunchDaemon \
                      and of the Linux roomler-update.service; this platform's updater runs \
-                     inside the agent itself"
+                     inside the daemon itself"
                 )
             }
         }
@@ -2076,6 +2155,17 @@ async fn daemon_main() -> Result<()> {
                 }
             }
         }
+        Command::GpuCrossSmoke {
+            source,
+            fault,
+            cells,
+            write,
+        } => roomlerd::encode::caps::gpu_cross_smoke(
+            &source,
+            fault.as_deref(),
+            cells.as_deref(),
+            write.as_deref(),
+        ),
         Command::AppsProbe => apps_probe_cmd(&config_path),
         #[cfg(feature = "recording")]
         Command::Record {
@@ -2530,7 +2620,7 @@ async fn consent_cmd(session_hex: &str, approve: bool, deny: bool) -> Result<()>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!(
                 "device service not reachable — falling back to a sentinel file in this \
-                 user's profile (only a console-run agent in the SAME profile will see it)"
+                 user's profile (only a console-run daemon in the SAME profile will see it)"
             );
         }
         Err(e) => {
@@ -2598,14 +2688,14 @@ async fn post_install_watch_cmd(
 /// `ROOMLERD_ENCODER` → config file field → default (Auto).
 /// Invalid values fall through to Auto with a warning, so a typo can't
 /// prevent the agent from starting.
-fn rollback_attention_msg(
+pub(crate) fn rollback_attention_msg(
     current: &str,
     target: &str,
     crash_count: u32,
     failure_reason: Option<&str>,
 ) -> String {
     let mut msg = format!(
-        "Roomler agent: crash loop detected (auto-rollback failed).\n\n\
+        "roomlerd: crash loop detected (auto-rollback failed).\n\n\
          Version {current} has crashed {crash_count} times within \
          {win_min} min. Last known good version: {target}.\n",
         win_min = config::CRASH_WINDOW_SECS / 60,
@@ -2626,9 +2716,9 @@ fn rollback_attention_msg(
 /// and running the older installer over this version is the one thing it refuses.
 /// The way back it gives is measured: an uninstall keeps the config and the
 /// enrollment, and with updates left on the older version took this one back in 25 s.
-fn crash_loop_no_rollback_msg(current: &str, target: &str, crash_count: u32) -> String {
+pub(crate) fn crash_loop_no_rollback_msg(current: &str, target: &str, crash_count: u32) -> String {
     format!(
-        "Roomler agent: crash loop detected.\n\n\
+        "roomlerd: crash loop detected.\n\n\
          Version {current} has crashed {crash_count} times within {win_min} min. \
          Last known good version: {target}.\n\n\
          This device did not roll back: the Windows installer refuses to install an \
@@ -2829,8 +2919,8 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // key recognises the box across orgs (and across the %PROGRAMDATA% vs
     // %APPDATA% path drift that re-enroll's rc.52 BLOCKER-6 guards against).
     // FR-66: `read_if_present`, NOT `load(..).ok()`. A FIRST enrollment has no
-    // config by definition, and `load` announces a missing one as `the host
-    // must be re-enrolled` at ERROR — so enrolling a clean machine told the
+    // config by definition, and `load` announces a missing one at ERROR, with
+    // advice to enroll (again) — so enrolling a clean machine told the
     // operator to re-enroll it, mid-enrollment. Behaviour is unchanged: absent
     // still means "no machine_id to reuse".
     //
@@ -2840,6 +2930,17 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // aside, and a fresh config is written in its place. A config there that
     // is absent, does not load or may not be read is nothing to fold, as the
     // probe reads it.
+    //
+    // FR-155 P3b — on a Mac, as root on root's file: the one-row lock first,
+    // before the file is read and before the single-use token is spent, held
+    // to the verb's end.
+    let mut verb = {
+        let path = target_path.clone();
+        let is_root = euid_is_root();
+        tokio::task::spawn_blocking(move || RootVerb::take(&path, "enroll", is_root))
+            .await
+            .context("waiting for the one-row lock")??
+    };
     let existing = if machine_global {
         match config::read_merge_base(&target_path) {
             config::MergeBase::Loaded(cfg) => Some(cfg),
@@ -2848,6 +2949,11 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
                 tracing::warn!(path = %target_path.display(), %reason, "enroll: {said}");
                 eprintln!("WARNING: {said}");
                 None
+            }
+            // A file in the machine folder that was not the machine's as found
+            // could not be kept aside: the token is not spent.
+            config::MergeBase::Stopped { reason } => {
+                bail!("{reason}. Nothing was enrolled, and the enrollment token is still unused.")
             }
             config::MergeBase::Absent
             | config::MergeBase::Unreadable { .. }
@@ -2900,8 +3006,15 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
         machine_id: &machine_id,
         machine_name,
         install: Some(install),
+        // #3565 — the daemon's own enroll names itself.
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    .map_err(|e| enrollment::explained(e, enrollment::Asked::Enroll))
     .context("enrollment failed")?;
 
     // Multi-org P1 dispatch: fresh install → write as-is; same (server,
@@ -2910,7 +3023,14 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // secondary org (with its own freshly minted WG key); `--replace` →
     // legacy whole-primary rebind.
     let folds = existing.is_some();
-    let (mut cfg, outcome) = enrollment::apply_enrollment(existing, fresh, label, replace)?;
+    // FR-155 P3b — the file as the verb read it, for the marks of its write.
+    let read = existing.clone();
+    // #4352 — a refusal (an ephemeral answer for a second org) leaves the file
+    // as it was, and the row the enrollment made is removed again.
+    let (mut cfg, outcome) = match enrollment::apply_enrollment(existing, fresh, label, replace) {
+        Ok(folded) => folded,
+        Err(e) => return Err(enrollment::remove_refused_row(e).await),
+    };
 
     // FR-51 P3 — the CREDENTIAL decided what was minted; say so when it
     // disagrees with the flag. `--ephemeral` with a standard token has
@@ -2971,9 +3091,10 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     }
 
     // #3609 — an elevated save of the machine config takes the machine folder
-    // for Administrators first, the owner and nothing else, so the save's own
-    // repair seals it: the repair never takes over a folder another account
-    // made (a person's daemon stages received files below it).
+    // for Administrators first, so the save's own repair seals it: the repair
+    // never takes over a folder another account made (a person's daemon stages
+    // received files below it). FR-145 P3b-3: a take from an account that is
+    // not an administrator also leaves that account no entry of the folder's own.
     #[cfg(target_os = "windows")]
     if machine_global {
         match config::take_machine_folder(&target_path) {
@@ -2994,23 +3115,30 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
 
     // #3666 — nothing folded, nothing kept: at the machine location a config
     // that was not the machine's leaves no `.prev` and no unknown key behind.
-    if folds {
-        config::save(&target_path, &cfg)
-    } else {
-        config::save_fresh(&target_path, &cfg)
-    }
-    .map_err(|e| {
-        if machine_global {
-            anyhow::anyhow!(
-                "{e}\n\nWriting the machine-global config requires an elevated \
-                 (Administrator) terminal. Re-run this command from an elevated \
-                 prompt — do not retry without --machine-global, that would write \
-                 a config the SystemContext service cannot read."
-            )
+    // FR-155 P3b — through the verb, which marks a `rekey.json` entry whose
+    // label this write takes, under the same lock.
+    let marked = verb.save(read.as_ref(), &cfg, |c| {
+        if folds {
+            config::save(&target_path, c)
         } else {
-            anyhow::anyhow!(e).context("saving config")
+            config::save_fresh(&target_path, c)
         }
+        .map_err(|e| {
+            if machine_global {
+                anyhow::anyhow!(
+                    "{e}\n\nWriting the machine-global config requires an elevated \
+                     (Administrator) terminal. Re-run this command from an elevated \
+                     prompt — do not retry without --machine-global, that would write \
+                     a config the SystemContext service cannot read."
+                )
+            } else {
+                anyhow::anyhow!(e).context("saving config")
+            }
+        })
     })?;
+    for line in marked {
+        println!("{line}");
+    }
     use enrollment::EnrollOutcome;
     let (enrolled_agent_id, _) = enrollment::enrolled_identity(&cfg, &outcome);
     tracing::info!(
@@ -3023,27 +3151,27 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
         EnrollOutcome::FreshPrimary => {
             if cfg.ephemeral {
                 println!(
-                    "Enrollment successful (EPHEMERAL). Agent id: {enrolled_agent_id}\n\
+                    "Enrollment successful (EPHEMERAL). Device id: {enrolled_agent_id}\n\
                      This device removes itself: on clean shutdown immediately, or after \
                      its inactivity deadline. A restart enrolls a NEW device."
                 );
             } else {
-                println!("Enrollment successful. Agent id: {enrolled_agent_id}");
+                println!("Enrollment successful. Device id: {enrolled_agent_id}");
             }
         }
         EnrollOutcome::RefreshedPrimary => {
             println!(
-                "Primary enrollment refreshed (same server + org). Agent id: {enrolled_agent_id}"
+                "Primary enrollment refreshed (same server + org). Device id: {enrolled_agent_id}"
             );
         }
         EnrollOutcome::ReplacedPrimary => {
-            println!("Primary enrollment REPLACED (--replace). Agent id: {enrolled_agent_id}");
+            println!("Primary enrollment REPLACED (--replace). Device id: {enrolled_agent_id}");
         }
         EnrollOutcome::RefreshedOrg { label } => {
-            println!("Org {label:?} enrollment refreshed. Agent id: {enrolled_agent_id}");
+            println!("Org {label:?} enrollment refreshed. Device id: {enrolled_agent_id}");
         }
         EnrollOutcome::AppendedOrg { label } => {
-            println!("Enrolled into an ADDITIONAL org as {label:?}. Agent id: {enrolled_agent_id}");
+            println!("Enrolled in an ADDITIONAL org as {label:?}. Device id: {enrolled_agent_id}");
             println!(
                 "This machine now serves {} enrollment(s); manage them with \
                  `roomlerd org ls`.",
@@ -3114,12 +3242,11 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
 ///
 /// A `FILE` that does not parse is a refusal before anything is written, and
 /// so is a `--take` key outside the config surface. A `TARGET` that exists but
-/// does not load is not a refusal either — nothing can read it anyway — but it
-/// is never silently "absent": its last good copy (`.prev`) is folded into
-/// when that one loads, as the daemon itself would recover at its next start,
-/// the damaged file is kept as `.unreadable`, and both are said on stderr,
-/// which the setup wizard streams to the person
-/// ([`config::read_merge_base`]).
+/// does not load is not a refusal — nothing can read it anyway — but it is
+/// never silently "absent": its last good copy (`.prev`) is folded into when
+/// that one loads, as the daemon would at its next start, and the damaged file
+/// is kept as `.unreadable`; both are said on stderr, which the wizard streams
+/// ([`config::read_merge_base`]). The last line, returned, says what was there.
 ///
 /// The person's process enrolled with a machine id derived from the host
 /// name, since it could not read this file. When the server answered that
@@ -3128,7 +3255,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
 /// and the overlay join refuses to share — is retired, so the daemon mints a
 /// fresh one, and the previous row is named for the operator
 /// ([`enrollment::retire_key_of_previous_row`]).
-fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Result<()> {
+fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Result<String> {
     let from_path = from.to_path_buf();
     let Some(fresh) = config::read_if_present(&from_path) else {
         bail!(
@@ -3152,15 +3279,19 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
         taken.push((key.to_string(), entry.value));
     }
     let target = config_path.to_path_buf();
-    let existing = match config::read_merge_base(&target) {
-        config::MergeBase::Absent => None,
-        config::MergeBase::Loaded(cfg) => Some(cfg),
+    // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
+    // the file is read (or an unreadable one is set aside), held to the
+    // verb's end.
+    let mut verb = RootVerb::take(&target, "adopt-enrollment", euid_is_root())?;
+    let (found, existing) = match config::read_merge_base(&target) {
+        config::MergeBase::Absent => (adopt_line::Found::Absent, None),
+        config::MergeBase::Loaded(cfg) => (adopt_line::Found::Loaded, Some(cfg)),
         config::MergeBase::Unreadable { reason, recovered } => {
             let kept = config::keep_unreadable(&target).map_err(|e| e.to_string());
             let said = config::describe_unreadable(&target, &reason, recovered.is_some(), &kept);
             tracing::warn!(path = %target.display(), %reason, recovered = recovered.is_some(), "adopt-enrollment: {said}");
             eprintln!("WARNING: {said}");
-            recovered
+            (adopt_line::Found::unreadable(&recovered, &kept), recovered)
         }
         // #3116 — closed to this process, not damaged: folding into nothing
         // would write a fresh config over the device's settings.
@@ -3175,7 +3306,12 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
             let said = config::describe_not_private(&target, &reason);
             tracing::warn!(path = %target.display(), %reason, "adopt-enrollment: {said}");
             eprintln!("WARNING: {said}");
-            None
+            (adopt_line::Found::NotPrivate, None)
+        }
+        // A file in the machine folder that was not the machine's as found
+        // could not be kept aside: nothing is written.
+        config::MergeBase::Stopped { reason } => {
+            bail!("{reason}. The enrollment is not adopted.")
         }
     };
     let previous = existing.clone();
@@ -3216,14 +3352,18 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
     }
     // #3666 — nothing folded, nothing kept: at the machine location a config
     // that was not the machine's leaves no `.prev` and no unknown key behind.
-    if previous.is_none() {
-        config::save_fresh(&target, &cfg)
-    } else {
-        config::save(&target, &cfg)
-    }
-    .context("saving the adopted config")?;
+    // FR-155 P3b — through the verb, which marks a `rekey.json` entry whose
+    // label this write takes, under the same lock.
+    let marked = verb.save(previous.as_ref(), &cfg, |c| {
+        if previous.is_none() {
+            config::save_fresh(&target, c)
+        } else {
+            config::save(&target, c)
+        }
+        .context("saving the adopted config")
+    })?;
     let what = match &outcome {
-        EnrollOutcome::FreshPrimary => "written fresh (no config was here)".to_string(),
+        EnrollOutcome::FreshPrimary => adopt_line::fresh_primary(&found),
         EnrollOutcome::RefreshedPrimary => {
             "folded into the existing config (same server + org; operator settings kept)"
                 .to_string()
@@ -3235,8 +3375,9 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
         }
     };
     tracing::info!(path = %target.display(), ?outcome, taken = taken.len(), "enrollment adopted");
-    println!(
-        "Enrollment adopted: {what}{}. Config written to: {}",
+    let marked: String = marked.iter().map(|line| format!("\n{line}")).collect();
+    Ok(format!(
+        "Enrollment adopted: {what}{}. Config written to: {}{marked}",
         if taken.is_empty() {
             String::new()
         } else {
@@ -3251,8 +3392,7 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
             )
         },
         target.display()
-    );
-    Ok(())
+    ))
 }
 
 /// rc.53 Phase 7 predicate: should the `--machine-global` enroll
@@ -3304,16 +3444,27 @@ async fn re_enroll_cmd(
     enrollment_token: &str,
     org: Option<&str>,
 ) -> Result<()> {
-    if !config_path.exists() {
-        bail!(
-            "no existing config at {}; use `enroll` for first-time setup",
-            config_path.display()
-        );
-    }
-    // #3666 — a machine config is loaded, and its server sent a token, only
-    // when it was the machine's as found.
-    config::machine_config_as_found(config_path)?;
-    let existing = config::load(config_path).context("loading existing config")?;
+    let no_config = format!(
+        "no existing config at {}; use `enroll` for first-time setup",
+        config_path.display()
+    );
+    anyhow::ensure!(config_path.exists(), no_config.clone());
+    // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
+    // the file is read and before the single-use token is spent, held to the
+    // verb's end.
+    let mut verb = {
+        let path = config_path.clone();
+        let is_root = euid_is_root();
+        tokio::task::spawn_blocking(move || RootVerb::take(&path, "re-enroll", is_root))
+            .await
+            .context("waiting for the one-row lock")??
+    };
+    // #3666 — at the machine-global location on Windows, only the config
+    // file judged as the machine's is loaded, read through one open.
+    let existing = config::load_existing_as_found(config_path)
+        .context("loading existing config")?
+        .context(no_config)?;
+    let read = existing.clone();
     // rc.52 BLOCKER-6: preserve the EXISTING machine_id verbatim — do
     // NOT re-derive from `config_path`. `derive_machine_id` hashes the
     // config path; after rc.52 a SystemContext host's config lives at
@@ -3362,8 +3513,15 @@ async fn re_enroll_cmd(
         // FR-102 P3 — a token refresh knows nothing about how the binary
         // got here; sending nothing leaves the row's recorded install alone.
         install: None,
+        // #3565 — the daemon's own re-enroll names itself.
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
+    // #4865 — a request that ran out of its bound says so, and what to do.
+    .map_err(|e| enrollment::explained(e, enrollment::Asked::ReEnroll))
     .context("re-enrollment failed")?;
 
     // The refreshed token must resolve to the SAME org — a token for a
@@ -3382,7 +3540,13 @@ async fn re_enroll_cmd(
     // refresh-in-place arms and (fixing a pre-multi-org gap) preserves
     // operator state for the primary too, instead of writing the fresh
     // default-everything config wholesale.
-    let (merged, _outcome) = enrollment::apply_enrollment(Some(existing), new_cfg, None, false)?;
+    // #4352 — as `enroll`: a refusal writes nothing, and removes the row the
+    // enrollment made.
+    let (merged, _outcome) =
+        match enrollment::apply_enrollment(Some(existing), new_cfg, None, false) {
+            Ok(folded) => folded,
+            Err(e) => return Err(enrollment::remove_refused_row(e).await),
+        };
     let refreshed_agent_id = if is_primary {
         merged.agent_id.clone()
     } else {
@@ -3391,11 +3555,18 @@ async fn re_enroll_cmd(
             .map(|o| o.agent_id.clone())
             .unwrap_or_default()
     };
-    config::save(config_path, &merged).context("saving updated config")?;
+    // FR-155 P3b — through the verb, which marks a `rekey.json` entry whose
+    // label this write takes (a refresh to another row), under the same lock.
+    let marked = verb.save(Some(&read), &merged, |c| {
+        config::save(config_path, c).context("saving updated config")
+    })?;
     if is_primary {
         notify::clear_all_attention();
     }
-    println!("Re-enrollment successful for {org_label:?}. Agent id: {refreshed_agent_id}");
+    println!("Re-enrollment successful for {org_label:?}. Device id: {refreshed_agent_id}");
+    for line in marked {
+        println!("{line}");
+    }
     // #2293 — what actually brings this daemon back depends on its install:
     // systemd never restarts the removal's exit 7, and `roomlerd run` by
     // hand beside a unit is an orphan.
@@ -3411,15 +3582,30 @@ async fn re_enroll_cmd(
 /// changes on its next start. Runtime org verbs over the LocalAPI land with
 /// the desktop org-management UI in a later phase.
 fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
-    // #3666 — a machine config is loaded, and changed or its servers sent a
-    // token, only when it was the machine's as found.
-    config::machine_config_as_found(config_path)?;
-    let mut cfg = config::load(config_path).with_context(|| {
+    // FR-155 P3b — every verb but `ls` writes the file: on a Mac, as root on
+    // root's file, it takes the one-row lock before it reads it and holds it
+    // to its end. `ls` writes nothing, so it takes no lock.
+    let mut verb = match &action {
+        OrgAction::Ls => None,
+        _ => Some(RootVerb::take(config_path, "org", euid_is_root())?),
+    };
+    // #3666 — at the machine-global location on Windows, only the config
+    // file judged as the machine's is loaded, read through the same open
+    // file; with none there, the copy a start would restore it from.
+    let loaded = if verb.is_some() {
+        config::load_as_found(config_path)
+    } else {
+        config::load_as_found_without_writing(config_path)
+    };
+    let mut cfg = loaded.with_context(|| {
         format!(
             "loading config at {} (run `roomlerd enroll` first)",
             config_path.display()
         )
     })?;
+    let read = cfg.clone();
+    // What the verb did, said once its write has gone through.
+    let mut told: Vec<String> = Vec::new();
     match action {
         OrgAction::Ls => {
             // FR-49 — OVERLAY is here because its absence was the defect: an
@@ -3491,10 +3677,10 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
             if cfg.orgs.len() == before {
                 bail!("no org labelled {label:?} — see `roomlerd org ls`");
             }
-            println!(
+            told.push(format!(
                 "Removed org {label:?} from this machine. NOTE: the device row in that \
                  org remains until one of its admins removes it (Devices page)."
-            );
+            ));
         }
         OrgAction::Enable { label } => set_org_enabled(&mut cfg, &label, true)?,
         OrgAction::Disable { label } => set_org_enabled(&mut cfg, &label, false)?,
@@ -3504,11 +3690,11 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
         } => {
             let done = config::promote_org_to_primary(&mut cfg, &label, demoted_label.as_deref())?;
             let demoted = &done.demoted_label;
-            println!(
+            told.push(format!(
                 "Org {label:?} is now the PRIMARY enrollment; the previous primary moved \
                  into [[orgs]] as {demoted:?}."
-            );
-            println!(
+            ));
+            told.push(format!(
                 "Mesh: the primary is {}; {demoted:?} is {}.",
                 if done.primary_on {
                     "on (its own OS TUN)"
@@ -3516,29 +3702,41 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
                     "off"
                 },
                 done.demoted_mode.wire()
-            );
+            ));
             if done.primary_was_netstack {
-                println!(
+                told.push(format!(
                     "  {label:?} was on the mesh through the userspace netstack, which a \
                      primary cannot take from config: `roomler config set overlay_enabled \
                      true` puts it on its own OS TUN instead."
-                );
+                ));
             }
             if done.demoted_lost_mesh {
-                println!(
+                told.push(format!(
                     "  {demoted:?} was on the mesh as the primary and cannot stay on it as \
                      `tun` (that needs `overlay_multi_org` and the primary's control plane): \
                      `roomlerd org overlay {demoted} netstack` keeps it on through the \
                      userspace stack."
-                );
+                ));
             }
-            println!("Restart the daemon to apply.");
+            told.push("Restart the daemon to apply.".to_string());
         }
         OrgAction::Overlay { label, mode } => {
             roomlerd::org_join::set_org_overlay(&mut cfg, &label, &mode)?
         }
     }
-    config::save(config_path, &cfg).context("saving config")?;
+    // FR-155 P3b — the verb's one write, which marks a `rekey.json` entry
+    // whose label it takes, under the same lock.
+    let save = |c: &config::AgentConfig| config::save(config_path, c).context("saving config");
+    let lines = match verb.as_mut() {
+        Some(verb) => verb.save(Some(&read), &cfg, save)?,
+        None => {
+            save(&cfg)?;
+            Vec::new()
+        }
+    };
+    for line in told.into_iter().chain(lines) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -3888,6 +4086,126 @@ fn owner_of_folder(file: &Path) -> String {
     String::new()
 }
 
+/// #4280 — `run`'s gate, in its order, before anything host-global: the config's
+/// state (#4023), an install in flight (FR-150 P2), the machine's guard
+/// (`hold`), this config's single-instance lock, then `DAEMON_RAN`. From its end
+/// this process is the daemon of this machine; everything after it in `run_cmd`
+/// (the start purge of the overlay's routes, the LocalAPI, the first connect) is
+/// host-global. A run that leaves here marks, saves and counts nothing in any
+/// config: the crash mark (`config::mark_run_starting`) comes long after it.
+///
+/// `Ok(Some(lock))` = go on, holding the lock. `Ok(None)` = another process holds
+/// this config's lock and the platform leaves with a clean end (macOS; Linux and
+/// Windows exit 8 here). `hold` is the machine's guard,
+/// `roomlerd::machine_guard::hold_here`, and a stand-in in the run-order test, so
+/// that no test takes the machine's own. What it did decides how this config's
+/// lock is taken ([`config_lock`], #4403).
+async fn start_gate<F, Fut>(
+    config_path: &Path,
+    unenrolled: bool,
+    supervision: roomlerd::supervision::Supervision,
+    supervisor_flag: Option<&str>,
+    hold: F,
+) -> Result<Option<instance_lock::InstanceLock>>
+where
+    F: FnOnce(roomlerd::supervision::Supervision) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<roomlerd::machine_guard::Hold, roomlerd::daemon_error::MachineHeld>,
+        >,
+{
+    let at_start = config_at_start::of(config_path, unenrolled, supervision);
+    if at_start == config_at_start::AtStart::NoConfig {
+        // #4023 — a state, not a fault: no crash is recorded, and a supervisor that reads 78 gets
+        // 78 (#4028, #4071). #4157 — an enrolled copy is restored instead, if the run may restore.
+        return Err(roomlerd::daemon_error::NoConfig::under(config_path, supervision).into());
+    }
+    // FR-150 P2 — before the lock: the per-user task's daemon started inside an install leaves.
+    roomlerd::daemon_error::leave_if_an_install_runs(supervisor_flag)?;
+    // #4280 — the machine's guard, before the lock: the lock is this config's, and the overlay's
+    // interface and routes, the LocalAPI pipe, exit, DNS and firewall state and the device's
+    // connection are the machine's. Another daemon of this machine holds it: leave with the
+    // lock's code (`daemon_error::MachineHeld`). A supervised start waits for it a bounded while
+    // first, for a predecessor that is still exiting and holds both.
+    let held = hold(supervision).await?;
+    // Take the single-instance lock before doing anything else. If another agent is already
+    // attached to this config (typically the Scheduled Task / systemd unit launched at logon),
+    // exit cleanly instead of fighting it for the WS connection. Only `run` gates on the lock —
+    // `enroll`, `service install`, `caps`, `displays`, `encoder-smoke`, `self-update` are
+    // intentionally runnable alongside an active agent. #4403 — for the Windows service's own
+    // SYSTEM worker that holds the machine's guard, the guard decides, and that worker still
+    // takes the lock (`config_lock`).
+    let instance_lock = match config_lock(config_path, supervision, held)
+        .context("acquiring single-instance lock")?
+    {
+        instance_lock::AcquireOutcome::Acquired(g) => g,
+        instance_lock::AcquireOutcome::AlreadyRunning => {
+            // FR-97 P6e (#1538) — never `eprintln!`: on a failing stderr it
+            // panics, and this benign exit became a crash on a Mac.
+            logging::say_on_stderr(
+                "Another roomlerd is already running for this config; exiting.\n\
+                 (use `roomlerd service status` to check the auto-start hook,\n\
+                 or stop the running instance before starting a new one.)",
+            );
+            tracing::warn!("single-instance lock held by another process; exiting");
+            return already_running_exit().map(|()| None);
+        }
+    };
+    // FR-97 P0e — from here this process IS the daemon, so what it leaves in
+    // the host is its own to purge once the runtime is gone
+    // (`purge_after_daemon`). Never before the lock: on macOS a second
+    // `run` returns through `main` (no `process::exit` there), and would
+    // otherwise purge the RUNNING daemon's exit routes and pins.
+    DAEMON_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(Some(instance_lock))
+}
+
+/// #4403 — this config's single-instance lock, as the machine's guard decides
+/// (`machine_guard::relaxes_config_lock`). The Windows service's own SYSTEM
+/// worker that holds the guard takes each part of the lock that is free and goes
+/// on ([`lock_beside_the_guard`]). Every other run takes the lock as before, and
+/// `AlreadyRunning` = it leaves.
+fn config_lock(
+    config_path: &Path,
+    supervision: roomlerd::supervision::Supervision,
+    held: roomlerd::machine_guard::Hold,
+) -> Result<instance_lock::AcquireOutcome> {
+    if roomlerd::machine_guard::relaxes_config_lock(
+        roomlerd::machine_guard::PLATFORM,
+        supervision,
+        held,
+    ) && let Some(lock) = lock_beside_the_guard(config_path)
+    {
+        return Ok(instance_lock::AcquireOutcome::Acquired(lock));
+    }
+    instance_lock::acquire(config_path)
+}
+
+/// #4403 — [`config_lock`]'s Windows half: the lock beside the machine's guard,
+/// with one line that says what it took. `None` off Windows, where the
+/// predicate never holds.
+fn lock_beside_the_guard(config_path: &Path) -> Option<instance_lock::InstanceLock> {
+    #[cfg(windows)]
+    {
+        let taken = instance_lock::acquire_beside_guard(config_path);
+        if taken.not_taken.is_empty() {
+            tracing::info!("single-instance lock taken beside the machine's guard");
+        } else {
+            let not_taken: Vec<String> = taken.not_taken.iter().map(ToString::to_string).collect();
+            tracing::warn!(
+                not_taken = %not_taken.join("; "),
+                "single-instance lock not fully taken; the service's SYSTEM worker goes on, \
+                 because it holds the machine's guard"
+            );
+        }
+        Some(taken.lock)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_path;
+        None
+    }
+}
+
 /// The daemon. `Ok(Some(code))` = it ended through the graceful path a
 /// requested restart (FR-84 D3, `Request::RestartDaemon`) started, and the
 /// process must leave with `code` for its supervisor to relaunch it;
@@ -3911,40 +4229,19 @@ async fn run_cmd(
 ) -> Result<Option<i32>> {
     // FR-84 D3 — this process's own clock, for the restart verb's uptime rule.
     let process_started = std::time::Instant::now();
-    if !config_path.exists() && !unenrolled {
-        // #4023 — the device's state, not a fault, told apart by type and never by
-        // its words: a Windows worker records no crash for it, and (#4028) the
-        // service host's worker exits with its own code, so the host records none.
-        return Err(roomlerd::daemon_error::NoConfig::of_run(config_path, supervisor_flag).into());
-    }
-    // Take the single-instance lock before doing anything else. If
-    // another agent is already attached to this config (typically the
-    // Scheduled Task / systemd unit launched at logon), exit cleanly
-    // instead of fighting it for the WS connection. Only `run` gates
-    // on the lock — `enroll`, `service install`, `caps`, `displays`,
-    // `encoder-smoke`, `self-update` are intentionally runnable
-    // alongside an active agent.
-    let _instance_lock =
-        match instance_lock::acquire(config_path).context("acquiring single-instance lock")? {
-            instance_lock::AcquireOutcome::Acquired(g) => g,
-            instance_lock::AcquireOutcome::AlreadyRunning => {
-                // FR-97 P6e (#1538) — never `eprintln!`: on a failing stderr it
-                // panics, and this benign exit became a crash on a Mac.
-                logging::say_on_stderr(
-                    "Another roomlerd is already running for this config; exiting.\n\
-                 (use `roomlerd service status` to check the auto-start hook,\n\
-                 or stop the running instance before starting a new one.)",
-                );
-                tracing::warn!("single-instance lock held by another process; exiting");
-                return already_running_exit().map(|()| None);
-            }
-        };
-    // FR-97 P0e — from here this process IS the daemon, so what it leaves in
-    // the host is its own to purge once the runtime is gone
-    // (`purge_after_daemon`). Never before the lock: on macOS a second
-    // `run` returns through `main` (no `process::exit` there), and would
-    // otherwise purge the RUNNING daemon's exit routes and pins.
-    DAEMON_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let supervision = roomlerd::supervision::detect_here(supervisor_flag, supervised);
+    // #4280 — the gate, before anything host-global: from its end this process IS the daemon.
+    let Some(_instance_lock) = start_gate(
+        config_path,
+        unenrolled,
+        supervision,
+        supervisor_flag,
+        roomlerd::machine_guard::hold_here,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     // Up to 0.4.126 a tarball install left /usr and the unit directories
     // another account's (tarball_owner.rs). A host that is already damaged
     // updates through its OLD updater, which never looks at a directory, so
@@ -3979,7 +4276,16 @@ async fn run_cmd(
             )
         })?;
     }
-    let mut cfg = config::load(config_path).context("loading config")?;
+    // FR-155 P3b (D2) — root's daemon on a Mac (the gate of the re-key
+    // below) takes the one-row lock before the write lock for every write it
+    // makes to root's file, its start's restore included, so nothing it
+    // writes lands while a conversion or a `--revert` holds that lock. Off
+    // everywhere else. One gate a run, its switch
+    // `ROOMLERD_ONE_ROW_WRITE_LOCK` read once, here.
+    let write_gate = roomlerd::one_row::write::Gate::for_root_daemon(
+        cfg!(target_os = "macos") && euid_is_root() && !supervised,
+    );
+    let mut cfg = config_at_start::load(config_path, unenrolled, supervision, &write_gate)?;
     // #3116 — every save below, up to the LocalAPI coming up, writes THIS
     // copy, so each goes through `startup_writes`: it refuses to write over a
     // file another process wrote after this load (the setup wizard's folded
@@ -4001,13 +4307,16 @@ async fn run_cmd(
             "a GUI worker with no enrollment: sessions come from the root daemon alone (FR-43 P3a)"
         );
     }
+    // FR-155 P3b — each startup save below also takes the one-row lock,
+    // without waiting: while another run holds it, the save is kept for the
+    // settle that writes it once the lock is free (`one_row::write::start`).
+    let mut start_saves = StartSaves::new(&write_gate);
 
-    // FR-84 D3 — who will relaunch this process if it exits, decided once,
-    // from evidence the supervisor left (argv, environment, cgroup) — never
-    // from the config file. `none` is the answer for a hand-run `roomlerd
-    // run`, and it is the one that makes "Apply now" refuse instead of
-    // taking the device offline.
-    let supervision = roomlerd::supervision::detect_here(supervisor_flag, supervised);
+    // FR-84 D3 — who will relaunch this process if it exits, decided once, at
+    // the top (#4157's check reads it), from evidence the supervisor left
+    // (argv, environment, cgroup) — never from the config file. `none` is the
+    // answer for a hand-run `roomlerd run`, and it is the one that makes
+    // "Apply now" refuse instead of taking the device offline.
     roomlerd::supervision::set_current(supervision);
     tracing::info!(
         supervisor = supervision.wire(),
@@ -4045,8 +4354,8 @@ async fn run_cmd(
     // tunnel-core's `node_env` — dependency cycle), so the config fallback
     // map above never reaches them. Bridge config → process env here, but
     // only when the operator hasn't set the var (machine/user env wins —
-    // note: per-service SCM Environment-block vars do NOT reach the default
-    // user-context worker's token env block, only SystemContext workers, so
+    // note: the service's SCM Environment block reaches a SystemContext worker
+    // but not the default user-context one (FR-156's switches aside, P1c), so
     // on default hosts these config keys are effectively authoritative).
     // SAFETY: same precedent as the DISPLAY/ICE_RELAY_TCP set_var block in
     // virtual-desktop startup — runs before any session/ICE task exists.
@@ -4089,13 +4398,15 @@ async fn run_cmd(
     // server_url, resets cross-branch crash counters, and signals the
     // caller (us, here) to persist if anything actually changed.
     if config::migrate(&mut cfg) {
-        if let Err(e) = startup_writes.save(&cfg) {
-            tracing::warn!(error = %e, "config migration succeeded but persist failed; in-memory config still up-to-date");
-        } else {
-            tracing::info!(
+        match start_saves.save(Change::Migration, || startup_writes.save(&cfg)) {
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "config migration succeeded but persist failed; in-memory config still up-to-date");
+            }
+            Some(Ok(())) => tracing::info!(
                 schema_version = %config::CURRENT_SCHEMA_VERSION,
                 "config migrated and persisted"
-            );
+            ),
+            None => {}
         }
     }
 
@@ -4129,9 +4440,10 @@ async fn run_cmd(
     if cfg.overlay_enabled && cfg.overlay_wg_secret_key.is_none() {
         let kp = tunnel_core::overlay::WgKeypair::generate();
         cfg.overlay_wg_secret_key = Some(kp.secret_base64());
-        match startup_writes.save(&cfg) {
-            Ok(()) => tracing::info!("overlay: generated + persisted node WireGuard key"),
-            Err(e) => tracing::warn!(error = %e, "overlay: failed to persist WG key"),
+        match start_saves.save(Change::WgKey, || startup_writes.save(&cfg)) {
+            Some(Ok(())) => tracing::info!("overlay: generated + persisted node WireGuard key"),
+            Some(Err(e)) => tracing::warn!(error = %e, "overlay: failed to persist WG key"),
+            None => {}
         }
     }
 
@@ -4140,7 +4452,7 @@ async fn run_cmd(
     // whose key a new device row retired, has none and would join nothing.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     if roomlerd::org_join::heal_org_keys(&mut cfg)
-        && let Err(e) = startup_writes.save(&cfg)
+        && let Some(Err(e)) = start_saves.save(Change::OrgKeys, || startup_writes.save(&cfg))
     {
         tracing::warn!(error = %e, "overlay: failed to persist the orgs' WG keys");
     }
@@ -4150,66 +4462,20 @@ async fn run_cmd(
     // it gets the first free port now, persisted like the key above.
     #[cfg(feature = "overlay-netstack")]
     if roomlerd::org_join::heal_netstack_ports(&mut cfg)
-        && let Err(e) = startup_writes.save(&cfg)
+        && let Some(Err(e)) = start_saves.save(Change::NetstackPorts, || startup_writes.save(&cfg))
     {
         tracing::warn!(error = %e, "overlay: failed to persist the netstack orgs' SOCKS ports");
     }
 
     // Roomler SSH (P2) — mint this node's SSH host identity on the first
-    // SSH-enabled start, same shape as the WG key above: generated locally,
-    // persisted through `config::save` (atomic + fsync + `.prev` + 0600 / ACL),
-    // never transmitted. A device that never enables SSH never generates one.
-    //
-    // Failing to persist is FATAL to the feature rather than merely logged: a
-    // host key that changes on every boot trains operators to accept unknown
-    // fingerprints, which is precisely the habit that makes SSH host
-    // verification worthless. Better to serve nothing than to serve a new
-    // identity every restart.
-    // ⚠️ The condition is "not USABLE", not "absent". A key that is present but
-    // unparseable is the state this guard used to walk straight past, and it is
-    // strictly worse than having none: the daemon refuses to serve SSH (right)
-    // and publishes no host pubkey (right), and then never mints a replacement —
-    // so the device is wedged permanently and every restart repeats the same
-    // warning into a log nobody reads. Found in the field on a 0.4.96 corp
-    // laptop whose stored PEM had picked up literal `\r` escape text; see
-    // `ssh::stored_host_key_is_usable`.
-    //
-    // Replacing it is safe precisely BECAUSE it was unreadable: the daemon never
-    // served with it and never published it, so no client ever verified against
-    // it. There is no identity to preserve — which is what separates this from
-    // the "never serve a key that changes every restart" rule below.
+    // SSH-enabled start, and on one whose stored key is unusable, same shape
+    // as the WG key above. Why a failure serves nothing rather than a new
+    // identity every restart, and why an unusable key may be replaced:
+    // `ssh_mint::at_start`.
     #[cfg(feature = "ssh-server")]
-    if cfg.ssh_enabled && !roomlerd::ssh::stored_host_key_is_usable(&cfg) {
-        if cfg.ssh_host_key.is_some() {
-            tracing::warn!(
-                "ssh: the stored host key is unreadable — replacing it. Nothing ever \
-                 verified against it (the daemon refused to serve SSH with it), so there \
-                 is no identity to preserve"
-            );
-            cfg.ssh_host_key = None;
-        }
-        match roomlerd::ssh::generate_host_key() {
-            Ok(pem) => {
-                cfg.ssh_host_key = Some(pem);
-                match startup_writes.save(&cfg) {
-                    Ok(()) => tracing::info!("ssh: generated + persisted node SSH host key"),
-                    Err(e) => {
-                        cfg.ssh_host_key = None;
-                        cfg.ssh_enabled = false;
-                        tracing::error!(
-                            error = %e,
-                            "ssh: could not persist the host key — SSH stays OFF this run \
-                             rather than serving an identity that changes on every restart"
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                cfg.ssh_enabled = false;
-                tracing::error!(error = %e, "ssh: host key generation failed — SSH stays OFF");
-            }
-        }
-    }
+    roomlerd::ssh_mint::at_start(&mut cfg, roomlerd::ssh::generate_host_key, |c| {
+        start_saves.save_or_fail(|| startup_writes.save(c))
+    });
 
     // P5 exit-node crash-safety (A2) — boot-time stale-route reconciler. Purge
     // any split-default (`/1`) route a PRIOR run left on the overlay NIC after a
@@ -4312,18 +4578,27 @@ async fn run_cmd(
         preflight_report.log();
     }
 
-    // Crash-loop bookkeeping: if the previous run was marked
-    // `last_run_unhealthy=true` (started, never reached the clean
-    // threshold, never exited gracefully) and neither the OS nor its
-    // service host ended it (#3289) → count it as a crash. Then mark
-    // THIS run as tentatively unhealthy; either the 5-min healthy
-    // task or the Ctrl-C handler will flip the flag back to false.
-    // Save before checking for rollback so the worst-case state is
-    // durable on disk if we then crash again.
+    // Crash-loop bookkeeping: if the previous run was marked `last_run_unhealthy=true` (started,
+    // never reached the clean threshold, never exited gracefully) and neither the OS nor its
+    // service host ended it (#3289) → count it as a crash. Then mark THIS run as tentatively
+    // unhealthy: the 5-min healthy task, a clean stop or, once this mark is saved, an end of its
+    // own choosing (#4292, `run_end`; never on a view, FR-43 P3a) takes it off. Save before the
+    // rollback check, so the worst-case state is durable on disk if we then crash again.
     let now_unix = unix_now();
     let current_pkg = env!("CARGO_PKG_VERSION");
     let boot_now = roomlerd::boot_id::current();
-    match config::previous_run(&cfg, boot_now.as_deref(), prior_end.is_some()) {
+    // FR-155 P3b (W7) — the bookkeeping takes the one-row lock once, and
+    // keeps it to the rollback's last mark. Held by another run (a conversion
+    // or a `--revert` restarting this daemon inside its hold, or a root verb),
+    // the previous run reads as ended by its host: no crash is counted and no
+    // rollback runs.
+    let lock_held = start_saves.take_for_run();
+    match roomlerd::one_row::write::start::previous_run_at_start(
+        &cfg,
+        boot_now.as_deref(),
+        prior_end.is_some(),
+        lock_held,
+    ) {
         config::PreviousRun::Clean => {}
         config::PreviousRun::Crashed => {
             config::record_crash_at(&mut cfg, now_unix);
@@ -4335,21 +4610,31 @@ async fn run_cmd(
         ended => tracing::info!(
             ?ended,
             prior_end,
+            lock_held,
             crash_count = cfg.crash_count,
             "previous run did not reach clean-run threshold, but it did not crash — not counting it"
         ),
     }
     config::mark_run_starting(&mut cfg);
     cfg.last_run_boot = boot_now;
-    if let Err(e) = startup_writes.save(&cfg) {
-        tracing::warn!(error = %format!("{e:#}"), "could not persist crash-tracking state");
+    match start_saves.save(Change::RunMarks, || startup_writes.save(&cfg)) {
+        Some(Err(e)) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not persist crash-tracking state");
+        }
+        // Kept for the settle, the run is still this run to end: a deliberate
+        // end marks it clean, and the settle then writes no marks over that.
+        Some(Ok(())) | None => {
+            if !unenrolled {
+                roomlerd::run_end::open(config_path);
+            }
+        }
     }
 
     // If the crash counter has tripped the rollback threshold AND we
     // have a known-good fallback to roll back TO that isn't this same
     // version: go back to it where the installer can, and raise the
     // attention sentinel where it cannot or when the attempt fails.
-    if config::should_rollback(&cfg, current_pkg, now_unix)
+    if roomlerd::one_row::write::start::may_roll_back(&cfg, current_pkg, now_unix, lock_held)
         && let Some(target) = cfg.last_known_good_version.clone()
     {
         // Mark attempted FIRST so a crash during the rollback
@@ -4357,7 +4642,7 @@ async fn run_cmd(
         // rollback fetch / install fails, the operator still gets
         // the attention sentinel below and can act manually.
         config::mark_rollback_attempted(&mut cfg);
-        let _ = startup_writes.save(&cfg);
+        let _ = start_saves.save(Change::RunMarks, || startup_writes.save(&cfg));
 
         if updater::ROLLBACK_CAN_DOWNGRADE {
             let target_tag = format!("agent-v{target}");
@@ -4402,7 +4687,7 @@ async fn run_cmd(
                         // can surface it on next start. #3289 — this exit is
                         // our own, so the next start must not count it.
                         config::mark_clean_shutdown(&mut cfg);
-                        let _ = startup_writes.save(&cfg);
+                        let _ = start_saves.save(Change::RunMarks, || startup_writes.save(&cfg));
                         return Ok(None);
                     }
                 }
@@ -4451,6 +4736,11 @@ async fn run_cmd(
             );
         }
     }
+    // FR-155 P3b — the bookkeeping's hold ends with the rollback's last mark.
+    // What the start kept while another run held the lock is written by its
+    // settle, started with the LocalAPI below, once that lock is free.
+    start_saves.end_of_run_marks();
+    let start_settle = start_saves.settle(cfg.clone(), startup_writes, config_path.clone());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -4591,7 +4881,29 @@ async fn run_cmd(
     // primary) the uploaders all share the one slot, so a renewal reaches
     // every one of them. The renewal knobs are read from the environment once.
     let token_renewal = roomlerd::token_renewal::Settings::from_env();
+    // FR-155 P3-2 — root's daemon on a Mac (the gate of the one-row sweep
+    // below) carries the re-key of each `[[orgs]]` enrollment a conversion
+    // moved; every other loop's handle is inert. The switch is read once.
+    let rekey_settings = roomlerd::credential_rotation::Settings::from_env();
+    let carries_rekey = cfg!(target_os = "macos") && euid_is_root() && !supervised;
+    let rekey_for = move || {
+        if carries_rekey {
+            roomlerd::credential_rotation::Rekey::for_root_daemon(rekey_settings)
+        } else {
+            roomlerd::credential_rotation::Rekey::inert()
+        }
+    };
+    // FR-155 P3-3 — the same loops' key orders, on the same gate and the same
+    // switch: each waits while the entry's overlay is off and the host holds
+    // live work. `ROOMLERD_CREDENTIAL_ROTATION=0` runs every order at once.
+    // The primary keeps FR-40's path.
+    let key_orders_for = move || {
+        roomlerd::key_order::KeyOrders::for_orgs_entry(carries_rekey, rekey_settings.enabled)
+    };
     let primary_token = roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone());
+    // #4352 — the row this run starts as, kept for its stop: an ephemeral run
+    // removes this row and no other, whatever the file names by then.
+    let run_row = updater::RunRow::of(&cfg);
     let org_ctxs: Vec<signaling::OrgCtx> = org_partition
         .iter()
         .map(|(org, _)| {
@@ -4600,6 +4912,8 @@ async fn run_cmd(
                 roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
             )
             .with_renewal(token_renewal)
+            .with_rekey(rekey_for())
+            .with_key_orders(key_orders_for())
         })
         .collect();
 
@@ -4795,11 +5109,13 @@ async fn run_cmd(
     let rtt_cache: roomlerd::localapi_state::RttCache =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let pinger_for_prober = pinger.clone();
-    // P6: the daemon-wide config-WRITE lock. Every daemon-side runtime
-    // writer of config.toml (route reconciler, clean-run promotion,
-    // graceful shutdown) holds it across load→mutate→save so one writer's
-    // full-struct save can't drop another's just-written field.
+    // P6: the daemon-wide config-WRITE lock. Every daemon-side runtime writer (route reconciler,
+    // clean-run promotion, graceful shutdown, a deliberate end: #4292) holds it across
+    // load→mutate→save, so one writer's full-struct save can't drop another's just-written field.
     let cfg_write_lock: config::WriteLock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    roomlerd::run_end::share_write_lock(&cfg_write_lock);
+    // FR-155 P3b — a deliberate end takes the run's one-row gate first.
+    roomlerd::run_end::share_write_gate(&write_gate);
     // Remote config (docs/remote-config.md) — machine-wide, so ONE instance
     // shared by every org loop. Seeds the live `exec_enabled` from the config
     // this daemon actually loaded.
@@ -4810,7 +5126,8 @@ async fn run_cmd(
         cfg.remote_config_enabled,
     )
     // FR-132 P1c — what this process runs, for the `needs_restart` it reports.
-    .running_on(&cfg);
+    .running_on(&cfg)
+    .with_write_gate(write_gate.clone());
     // FR-100 P1c — and every other live key it holds (`peer_auth`), from the
     // same config: a fresh `new` judges offers under `audit` until told.
     remote_cfg.adopt_local(&cfg);
@@ -4822,7 +5139,8 @@ async fn run_cmd(
         config_path.clone(),
         cfg_write_lock.clone(),
         cfg.tunnel_routes.clone(),
-    );
+    )
+    .with_write_gate(write_gate.clone());
     route_reconciler.spawn(shutdown_rx.clone());
     // Multi-org P1 — the primary loop's context + the per-enrollment status
     // registry `NodeStatus.orgs` reads. Secondary handles (connected flag /
@@ -4851,6 +5169,8 @@ async fn run_cmd(
             updates_ignored: primary_ctx.updates_ignored.clone(),
             overlay_mode: cfg.primary_overlay_mode().wire(),
             token: primary_ctx.token.clone(),
+            control_lost_at_ms: primary_ctx.control_lost_at_ms.clone(),
+            credentials: primary_ctx.rekey.status(),
         }];
         for ((org, problem), org_ctx) in org_partition.iter().zip(org_ctxs.iter()) {
             let org_ctx = org_ctx.clone();
@@ -4868,6 +5188,8 @@ async fn run_cmd(
                 updates_ignored: org_ctx.updates_ignored.clone(),
                 overlay_mode: org.overlay_mode.wire(),
                 token: org_ctx.token.clone(),
+                control_lost_at_ms: org_ctx.control_lost_at_ms.clone(),
+                credentials: org_ctx.rekey.status(),
             });
             if org.enabled && problem.is_none() {
                 org_spawns.push((org.clone(), org_ctx, connected, terminal));
@@ -4914,6 +5236,14 @@ async fn run_cmd(
     // needs no separate branch.
     #[cfg(target_os = "macos")]
     let delegate_host = roomlerd::delegate::DelegateHost::new();
+    // FR-157 P1 — the switches the row's screen-worker word reads, the same
+    // facts the supervisor's `run` reads below, set before any loop connects.
+    #[cfg(target_os = "macos")]
+    delegate_host.set_word_config(roomlerd::macos_supervisor::WordConfig {
+        is_root: euid_is_root(),
+        supervise: cfg.macos_supervise_gui_worker,
+        one_row: cfg.macos_one_row,
+    });
     // #1882 — the worker serves its OWN sessions too, and runs no overlay, so
     // the daemon tells it the overlay's blocks (`rc_overlay` off needs them).
     #[cfg(target_os = "macos")]
@@ -4928,6 +5258,10 @@ async fn run_cmd(
         supervised,
     )
     .then(|| {
+        // FR-149 P1 (D4) — a question the screen worker's panel showed, whose
+        // channel then ends, goes to the person's app by this broker's
+        // rewrite of its marker.
+        delegate_host.set_consent_broker(consent_broker.clone());
         delegate_host.set_one_row();
         delegate_host.clone()
     });
@@ -5049,7 +5383,15 @@ async fn run_cmd(
             Some(code)
         });
     }
-    let daemon_state = localapi_state::DaemonState::new(
+    // #4367 — how the LocalAPI tells a tenant's live data plane from a dead
+    // one while that org's control socket is down: its overlay runtime still
+    // runs. A build without the overlay holds no mesh at all.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    let runtime_alive: localapi_state::RuntimeAlive =
+        std::sync::Arc::new(roomlerd::overlay::runtime_alive);
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    let runtime_alive: localapi_state::RuntimeAlive = std::sync::Arc::new(|_: &str| false);
+    let daemon_state = localapi_state::DaemonState::for_daemon(
         cfg.agent_id.clone(),
         cfg.machine_name.clone(),
         tunnel_core::localapi::DaemonMode::Service,
@@ -5060,11 +5402,14 @@ async fn run_cmd(
         Some(pinger.clone()),
         tunnel_hub.clone(),
         rtt_cache.clone(),
+        runtime_alive,
     )
     .with_routes(route_reconciler)
     // The rename verb persists through the daemon's own resolved
     // config path + the P6 write lock (profile-correct under SYSTEM).
     .with_config_persist(config_path.clone(), cfg_write_lock.clone())
+    // FR-155 P3b — and the one-row gate, taken before that lock.
+    .with_write_gate(write_gate.clone())
     // FR-84 D3 — the restart verb (reads `local_restart_enabled` through the
     // config path above, fresh on every request).
     .with_restart(restart.clone())
@@ -5127,6 +5472,13 @@ async fn run_cmd(
     // FR-99 P3 — the owner's lock-on-end policy, live from here on (a local
     // `ConfigSet` re-seeds it; the server cannot reach it).
     roomlerd::lock_on_end::set_device_policy(cfg.lock_on_end);
+    // FR-164 — how the console's lock is read, live from here on (a local
+    // `ConfigSet` re-seeds it; the server cannot reach it), and before
+    // presence's first reading, which reads the lock through it.
+    roomlerd::lock_state::adopt_from_session(cfg.lock_from_session);
+    // FR-164 P2a — and how the lock readings wait (live too; a daemon that
+    // starts with the switch off says so once).
+    roomlerd::lock_state::adopt_one_flight(cfg.lock_one_flight);
     // FR-108 — the owner's display-match policy, likewise device-only, and the
     // presence sampler from here on (Windows), so a request mid-session can
     // tell the controller's input from a person's.
@@ -5152,6 +5504,15 @@ async fn run_cmd(
     // the first hello can carry it. It reads logind on its own thread; the
     // signalling loop only ever reads its cache.
     roomlerd::desktop_brief::start();
+    // FR-67 P5 / #3332 — the last install's verdict and the crash ladder's
+    // state, for every announcement. After the crash bookkeeping above saved
+    // this run's ladder, so the first read has it, and it waits a moment for
+    // that read so the first hello carries both. A thread of its own reads the
+    // records; the signalling loop only ever reads its cache. Not on a view
+    // (FR-43 P3a): its caps reach no server.
+    if !unenrolled {
+        roomlerd::health_words::start(config_path.clone());
+    }
     // FR-93 P5h — tell each viewer before this computer sleeps (Linux;
     // nothing elsewhere). A thread of its own; the runtime sends the notices.
     roomlerd::sleep_notice::start(tokio::runtime::Handle::current());
@@ -5161,6 +5522,12 @@ async fn run_cmd(
     roomlerd::exec_service::spawn_health_watch();
     let localapi_state: std::sync::Arc<dyn tunnel_core::localapi::LocalApiState> =
         std::sync::Arc::new(daemon_state);
+    // FR-149 P1 (D3) — a one-row Mac's screen worker shows the root daemon's
+    // questions on its panel, and a click on one takes the road the person's
+    // app's answer takes: this state's `consent_decide_view`, to the root half.
+    if roomlerd::indicator::session_panel::hosts_the_panel(unenrolled) {
+        roomlerd::consent_relay::register_panel_road(localapi_state.clone());
+    }
     // P3b-3: the RTT prober. Pings each carrier-reachable peer every
     // RTT_PROBE_INTERVAL into rtt_cache; exits on shutdown. A fresh
     // `overlay_view_tx.subscribe()` receiver (the original moved into
@@ -5205,6 +5572,17 @@ async fn run_cmd(
         delegate_host.clone(),
         shutdown_rx.clone(),
     ));
+    // #4379 — beside it, the root daemon's sweep of people's `.prev` after a
+    // conversion to one row; never in a worker. Aborted below as well. FR-155
+    // P4 — before that sweep, past its gate, the start's `rekey.json` for a Mac
+    // converted by an earlier release, under the re-key's switch read above.
+    #[cfg(target_os = "macos")]
+    let one_row_sweep_task = (euid_is_root() && !supervised).then(|| {
+        tokio::spawn(roomlerd::one_row::sweep_at_start(
+            shutdown_rx.clone(),
+            rekey_settings.enabled,
+        ))
+    });
 
     // FR-43 P2a — the WORKER half. Inert unless `--supervised` says the root
     // daemon started us and put an attach secret on our stdin, so a
@@ -5253,6 +5631,20 @@ async fn run_cmd(
             }
         }
     });
+
+    // FR-155 P3b — the start saves kept while another run held the one-row
+    // lock, written once it is free, beside the daemon's stop. The clean-run
+    // promotion below waits for this to end, so this run's marks never land
+    // over its promotion.
+    let (start_settled_tx, start_settled) = tokio::sync::watch::channel(start_settle.is_none());
+    if let Some(settle) = start_settle {
+        let write_lock = cfg_write_lock.clone();
+        let shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            settle.run(write_lock, shutdown).await;
+            let _ = start_settled_tx.send(true);
+        });
+    }
 
     // Loopback-TURN corp-relay (Phase 2b): when opted in via
     // ROOMLERD_LOCAL_TURN, serve the browser's loopback probe with a
@@ -5363,6 +5755,7 @@ async fn run_cmd(
         roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
             config_path: config_path.clone(),
             write_lock: cfg_write_lock.clone(),
+            gate: write_gate.clone(),
             spawn_org: Box::new(move |org: config::OrgEntry| {
                 // A re-spawn for a label that is already running must STOP the
                 // old loop first: two loops on one enrollment would open two
@@ -5403,7 +5796,9 @@ async fn run_cmd(
                     &org.label,
                     roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
                 )
-                .with_renewal(token_renewal);
+                .with_renewal(token_renewal)
+                .with_rekey(rekey_for())
+                .with_key_orders(key_orders_for());
                 let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let terminal = std::sync::Arc::new(std::sync::Mutex::new(None));
                 // Surface it in `roomler status` / the LocalAPI immediately,
@@ -5422,6 +5817,8 @@ async fn run_cmd(
                         updates_ignored: org_ctx.updates_ignored.clone(),
                         overlay_mode: org.overlay_mode.wire(),
                         token: org_ctx.token.clone(),
+                        control_lost_at_ms: org_ctx.control_lost_at_ms.clone(),
+                        credentials: org_ctx.rekey.status(),
                     });
                 }
                 // FR-84 D5b — and its HTTP identity, replacing any row for
@@ -5433,7 +5830,8 @@ async fn run_cmd(
                 // The per-org config is synthesized from the CURRENT on-disk
                 // config, so operator knobs (including `overlay_multi_org`)
                 // apply to the newcomer exactly as they do to boot-time orgs.
-                let base = match config::load(&config_path_for_join) {
+                // FR-155 P3b — a read: it writes nothing, so it takes no lock.
+                let base = match config::load_without_writing(&config_path_for_join) {
                     Ok(c) => c,
                     Err(e) => {
                         // The join already wrote this file, so a failure here
@@ -5591,11 +5989,36 @@ async fn run_cmd(
         let mut shutdown = shutdown_rx.clone();
         let pkg = current_pkg.to_string();
         let write_lock = cfg_write_lock.clone();
+        let write_gate = write_gate.clone();
+        let mut start_settled = start_settled;
         async move {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(
                     config::CLEAN_RUN_THRESHOLD_SECS,
                 )) => {
+                    // FR-155 P3b (W10) — after the start's settle has ended,
+                    // so this run's marks never land over its promotion; then
+                    // the one-row lock, tried every `RETRY_EVERY` until it is
+                    // free or the daemon stops.
+                    let go_on = tokio::select! {
+                        _ = start_settled.wait_for(|ended| *ended) => true,
+                        _ = shutdown.changed() => false,
+                    };
+                    let taken = if go_on {
+                        write_gate
+                            .take_within(
+                                std::time::Duration::MAX,
+                                roomlerd::one_row::write::RETRY_EVERY,
+                                Some(shutdown.clone()),
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let Some(_permit) = taken else {
+                        return;
+                    };
                     // P6: reload-modify-save under the daemon-wide write
                     // lock so this save can't drop a route the LocalAPI
                     // just persisted (and vice versa).
@@ -5610,17 +6033,25 @@ async fn run_cmd(
                                     last_known_good = %pkg,
                                     "clean-run threshold reached; promoted to last-known-good"
                                 );
+                                // #3332 — the crash word clears on the next beat,
+                                // not up to a refresh later.
+                                roomlerd::health_words::refresh_soon();
                             }
                         }
                         Err(e) => tracing::warn!(error = %e, "could not reload config for clean-run promotion"),
                     }
                     drop(_write_guard);
+                    drop(_permit);
                     // #3302 — a watcher stopped before its verdict leaves the record
                     // at InProgress for good. Healthy this long, this daemon can say.
-                    if let Some(wait) = post_install::settle_record(&pkg) {
+                    // FR-67 P5 — and the install word says what it settled.
+                    let again = post_install::settle_record(&pkg);
+                    roomlerd::health_words::refresh_soon();
+                    if let Some(wait) = again {
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {
                                 let _ = post_install::settle_record(&pkg);
+                                roomlerd::health_words::refresh_soon();
                             }
                             _ = shutdown.changed() => {}
                         }
@@ -5631,23 +6062,23 @@ async fn run_cmd(
         }
     });
 
-    // Background auto-updater — checks GitHub Releases on startup and
-    // every `update_check_interval_h` hours (default 24, configurable
-    // via the AgentConfig field or `ROOMLERD_UPDATE_INTERVAL_H`
-    // env var). Writes to `shutdown_tx` when a newer version is
+    // Background auto-updater — the release check (the roomler.ai proxy first,
+    // GitHub as the fallback) on startup and every `update_check_interval_h` hours
+    // (default 4, `updater::CHECK_INTERVAL`; configurable via the AgentConfig field or
+    // `ROOMLERD_UPDATE_INTERVAL_H` env var). Writes to `shutdown_tx` when a newer version is
     // downloaded and the installer is spawned, so the signalling task
     // tears down cleanly before the running binary gets overwritten.
     // Disable entirely with `ROOMLERD_AUTO_UPDATE=0` for air-
     // gapped / operator-managed deployments.
-    let upd_task = if let Some(update_trigger_rx) = update_trigger_rx {
+    let upd_task = if let Some(trigger_rx) = update_trigger_rx {
         tracing::info!(
             interval_h = update_interval.as_secs() / 3600,
             "auto-updater armed"
         );
         Some(tokio::spawn({
-            let rx = shutdown_rx.clone();
+            let (rx, rc) = (shutdown_rx.clone(), rc_sessions.clone());
             let tx = shutdown_tx.clone();
-            async move { updater::run_periodic(rx, tx, update_interval, update_trigger_rx).await }
+            async move { updater::run_periodic(rx, tx, update_interval, trigger_rx, rc).await }
         }))
     } else {
         match auto_update {
@@ -5679,6 +6110,7 @@ async fn run_cmd(
     let mut os_initiated_stop = false;
     tokio::select! {
         res = sig_task => {
+            roomlerd::note_stopping(); // #4382: first, in every arm
             // FR-84 D3 — an accepted restart leaves through the graceful door
             // whatever the signalling loop did on its way out (an error, even
             // a panic): the shutdown is our own, and a crash counted here
@@ -5714,6 +6146,7 @@ async fn run_cmd(
             }
         }
         _ = tokio::signal::ctrl_c() => {
+            roomlerd::note_stopping(); // #4382
             tracing::info!("shutdown requested");
             graceful_shutdown = true;
             os_initiated_stop = true;
@@ -5725,6 +6158,7 @@ async fn run_cmd(
         // for what this cost before it existed (#1040 on Unix; #1683 on the
         // Windows SCM service, where the stop arrived only as a hard kill).
         _ = terminate_signal(stop_event, config_path) => {
+            roomlerd::note_stopping(); // #4382
             tracing::info!("OS/service-manager stop received; shutting down gracefully");
             graceful_shutdown = true;
             os_initiated_stop = true;
@@ -5753,6 +6187,10 @@ async fn run_cmd(
     if let Some(t) = replaced_task {
         t.abort();
     }
+    #[cfg(target_os = "macos")]
+    if let Some(t) = one_row_sweep_task {
+        t.abort();
+    }
     // #1684 — take our own virtual desktop down BEFORE we leave. Under systemd
     // `KillMode=control-group`, whatever the daemon spawned that outlives it
     // (the desktop's setsid'd `at-spi-bus-launcher` grandchild, which ignores
@@ -5775,39 +6213,83 @@ async fn run_cmd(
     // have just promoted the version, in which case the unhealthy
     // flag is already false — load+save is a no-op).
     if graceful_shutdown {
+        // FR-155 P3b (W11) — the one-row lock first, for `MARK_BUDGET` at
+        // most. Held by another run all that time (a conversion or a
+        // `--revert` stopping this daemon inside its hold), the stop reads the
+        // file without writing it and marks nothing: the next start reads this
+        // run as ended by its host while that lock is held.
+        let stop_permit = roomlerd::run_end::stop_take(&write_gate).await;
         // P6: same daemon-wide write lock as the other runtime writers.
         // The LocalAPI task is already aborted at this point, but the
         // clean-run promotion task may still be mid-save.
         let _write_guard = cfg_write_lock.lock().await;
-        if let Ok(mut current) = config::load(config_path) {
-            // FR-51 P3 — an EPHEMERAL device leaving on an OS stop removes
-            // itself NOW instead of waiting out the reap deadline. Bounded
-            // and best-effort (the fn caps at 3 s; the reaper is the backstop
-            // for every exit that never reaches this line), and only on the
-            // signal arms — the internal arm is the updater restarting us.
-            //
-            // #1683 — and never while an UPDATE is in flight. On Windows the
-            // MSI stops the service while it replaces the binary; by then the
-            // worker that spawned the installer has exited 0 and the SCM host
-            // has respawned this one, which receives that stop as an
-            // OS-initiated stop, indistinguishable from `sc stop`. Unenrolling
-            // here would delete the device on every auto-update and bring the
-            // new version up holding a dead token — the exact outcome the
-            // internal-arm rule above exists to prevent. `update_in_flight`
-            // reads the `update-attempt` marker the installer spawn touches
-            // (rollbacks included); the policy itself is one pure table
-            // (`updater::should_self_unenroll`). Platform-neutral on purpose.
-            let update_in_flight = updater::update_in_flight();
-            // FR-43 P3a — `current` is the person's file, and a worker with no
-            // enrollment is not the row in it, whatever kind that row is.
-            let ephemeral = current.ephemeral && !unenrolled;
-            if updater::should_self_unenroll(ephemeral, os_initiated_stop, update_in_flight) {
-                match enrollment::self_unenroll(&current.server_url, &current.agent_token).await {
-                    Ok(()) => tracing::info!("ephemeral device unenrolled itself on shutdown"),
-                    Err(e) => tracing::warn!(error = %e,
+        let current = if stop_permit.is_some() {
+            config::load(config_path).ok()
+        } else {
+            tracing::info!(
+                lock = roomlerd::one_row::ONE_ROW_LOCK,
+                "shutdown: another run holds the one-row lock; this stop reads the config \
+                 without writing it, and marks nothing (FR-155)"
+            );
+            config::load_without_writing(config_path).ok()
+        };
+        // FR-51 P3 — an EPHEMERAL device leaving on an OS stop removes
+        // itself NOW instead of waiting out the reap deadline. Bounded
+        // and best-effort (the fn caps at 3 s; the reaper is the backstop
+        // for every exit that never reaches this line), and only on the
+        // signal arms — the internal arm is the updater restarting us.
+        //
+        // #1683 — and never while an UPDATE is in flight. On Windows the
+        // MSI stops the service while it replaces the binary; by then the
+        // worker that spawned the installer has exited 0 and the SCM host
+        // has respawned this one, which receives that stop as an
+        // OS-initiated stop, indistinguishable from `sc stop`. Unenrolling
+        // here would delete the device on every auto-update and bring the
+        // new version up holding a dead token — the exact outcome the
+        // internal-arm rule above exists to prevent. `update_in_flight`
+        // reads the `update-attempt` marker the installer spawn touches
+        // (rollbacks included); the policy itself is one pure table
+        // (`updater::should_self_unenroll`). Platform-neutral on purpose.
+        //
+        // #4352 — the row removed is the one this RUN started as
+        // (`run_row`), gated by its own `ephemeral`: a re-enrollment the
+        // file took while this daemon ran is the next run's row, and this
+        // stop never removes it. The token is the file's while the file
+        // still names the run's row, else the run's live one
+        // (`updater::stop_removal`). FR-43 P3a — a worker with no
+        // enrollment is no row at all.
+        let update_in_flight = updater::update_in_flight();
+        if let Some(file) = &current
+            && file.agent_id != run_row.agent_id
+            && !unenrolled
+        {
+            tracing::info!(
+                run_row = %run_row.agent_id,
+                file_row = %file.agent_id,
+                file_ephemeral = file.ephemeral,
+                "shutdown: the config names another device row than this run started as; \
+                 this stop acts on the run's row alone (#4352)"
+            );
+        }
+        match updater::stop_removal(
+            &run_row,
+            &primary_token.get(),
+            current.as_ref(),
+            unenrolled,
+            os_initiated_stop,
+            update_in_flight,
+        ) {
+            Some(removal) => {
+                match enrollment::self_unenroll(&removal.server_url, &removal.agent_token).await {
+                    Ok(()) => tracing::info!(
+                        agent_id = %run_row.agent_id,
+                        "ephemeral device unenrolled itself on shutdown"
+                    ),
+                    Err(e) => tracing::warn!(agent_id = %run_row.agent_id, error = %e,
                         "ephemeral self-unenroll failed; the server-side reaper will collect this device"),
                 }
-            } else if ephemeral && os_initiated_stop {
+            }
+            None if run_row.ephemeral && !unenrolled && os_initiated_stop => {
                 // The one way the gate says no to an ephemeral OS stop. Named,
                 // so "why is this row still here?" has an answer in the log.
                 tracing::info!(
@@ -5816,6 +6298,11 @@ async fn run_cmd(
                      stopped the service; this device stays enrolled"
                 );
             }
+            None => {}
+        }
+        if let Some(mut current) = current
+            && stop_permit.is_some()
+        {
             config::mark_clean_shutdown(&mut current);
             if let Err(e) = config::save(config_path, &current) {
                 tracing::warn!(error = %e, "could not mark clean shutdown");
@@ -5851,7 +6338,7 @@ async fn service_cmd(action: ServiceAction, config_path: &PathBuf) -> Result<()>
         ServiceAction::Install { as_service: false } => {
             service::install(config_path).context("installing auto-start hook")?;
             println!(
-                "Auto-start registered. The agent will launch on next login{}.",
+                "Auto-start registered. The daemon will launch on next login{}.",
                 if cfg!(target_os = "windows") && config_path.exists() {
                     ", and within about a minute"
                 } else {
@@ -5884,9 +6371,13 @@ async fn service_cmd(action: ServiceAction, config_path: &PathBuf) -> Result<()>
             Ok(())
         }
         ServiceAction::Status { as_service: false } => {
-            let s = service::status().context("querying auto-start status")?;
-            println!("Auto-start: {s}");
-            Ok(())
+            // FR-150 P1a (#3507): `Auto-start: …`, then the note of a task its
+            // account cannot replace. A plain `service status` is answered by
+            // the companion probe in `daemon_main` with the same helper; this
+            // arm answers every other spelling of it (`--config` given, say),
+            // so the two never say different things. `--as-service` asks
+            // about the SCM service instead, which has no per-user task.
+            service::print_status()
         }
         ServiceAction::Start { as_service: false } => {
             service::start().context("starting the auto-start hook")?;
@@ -5902,7 +6393,12 @@ async fn service_cmd(action: ServiceAction, config_path: &PathBuf) -> Result<()>
             for_upgrade,
         } => {
             let how = stop_for_upgrade_or_not(for_upgrade, updater::record_update_attempt, || {
-                service::stop(config_path).context("stopping the daemon")
+                if for_upgrade {
+                    service::stop_for_upgrade(config_path)
+                } else {
+                    service::stop(config_path)
+                }
+                .context("stopping the daemon")
             })?;
             println!("{how}");
             Ok(())
@@ -6349,6 +6845,22 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
         // /etc/roomler/disable-auto-update (`updater::OPT_OUT_MARKERS`). P5a missed
         // this string, so "Apply update" in the companion pointed at a log that no
         // longer exists on any Mac it had migrated. docs/fr/FR-46
+        //
+        // FR-151 — first the person's own ask, recorded by the daemon behind
+        // this account's OWN socket (never the system one, so it can never land
+        // in a root daemon); the helper then installs over this person's own
+        // sessions, never over the system daemon's SSH connections, runs,
+        // transfers or recording. With nobody serving that socket the wake
+        // below is a plain one, and the helper's usual wait applies.
+        let recorded = match tunnel_core::localapi::own_socket_path() {
+            Some(path) => tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let mut client = tunnel_core::localapi::connect_unix_at(path).await?;
+                client.ask_for_update().await
+            })
+            .await
+            .is_ok_and(|asked| asked.is_ok()),
+            None => false,
+        };
         return match updater::queue_update_check() {
             Ok(()) => {
                 println!(
@@ -6357,6 +6869,28 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
                      (If this Mac set /etc/roomler/disable-auto-update, updates are manual:\n\
                       sudo installer -pkg <pkg> -target /)"
                 );
+                if recorded {
+                    // #4423 — what the helper waits for depends on this Mac: a
+                    // root half or none. The person's look is the connect alone
+                    // to the socket root serves them, as `roomler status` makes it.
+                    let root = roomlerd::helper_gate::root_half_seen(
+                        async {
+                            match tunnel_core::localapi::own_person_socket_path() {
+                                Some(path) => {
+                                    tunnel_core::localapi::connect_unix_stream_served_by_root(path)
+                                        .await
+                                        .map(|_connected| ())
+                                }
+                                None => Err(std::io::Error::other("root has no person socket")),
+                            }
+                        },
+                        roomlerd::helper_gate::ROOT_HALF_LOOK,
+                    )
+                    .await;
+                    println!("{}", roomlerd::helper_gate::ask_recorded_says(root));
+                } else {
+                    println!("{}", roomlerd::helper_gate::NO_ASK_SAYS);
+                }
                 Ok(())
             }
             Err(e) => Err(anyhow::anyhow!(e).context(format!(
@@ -7437,10 +7971,7 @@ fn peer_presence_status_cmd() -> Result<()> {
         Some(age) => println!("age:          {:.1}s", age.as_secs_f64()),
         None => println!("age:          n/a (file missing or mtime unreadable)"),
     }
-    println!(
-        "fresh:        {}  (must be true for SystemContext spawn)",
-        snap.fresh
-    );
+    println!("fresh:        {}", snap.fresh);
     if let Some(err) = &snap.error {
         println!("error:        {err}");
     }
@@ -7456,41 +7987,34 @@ fn peer_presence_status_cmd() -> Result<()> {
     );
     println!();
     println!("Diagnostic notes:");
-    println!("  * The user-context worker writes the marker every");
-    println!("    HEARTBEAT_INTERVAL while WebRTC peer is Connected.");
-    println!("  * is_signaled() returns true iff exists AND age <= PRESENCE_MAX_AGE.");
-    println!("  * If `exists=false`: the worker isn't writing it.");
-    println!("    Check the worker's log for `peer_presence: first heartbeat written`");
+    println!("  * The SystemContext worker (running as SYSTEM) writes the lock");
+    println!("    every HEARTBEAT_INTERVAL while its WebRTC peer is Connected,");
+    println!("    and removes it when the peer disconnects. A worker that is");
+    println!("    not SYSTEM never writes it. Nothing decides on it.");
+    println!("  * fresh is true iff exists AND age <= PRESENCE_MAX_AGE.");
+    println!("  * If `exists=false` with a controller connected to the");
+    println!("    SystemContext worker: check that worker's log for");
+    println!("    `peer_presence: first heartbeat written`");
     println!("    or `peer_presence heartbeat write failed`.");
     println!("  * If `exists=true` but `fresh=false`: the worker stopped");
     println!("    heartbeating (peer disconnected or worker crashed).");
-    println!("  * If `error=Some(...)`: filesystem ACL issue. Verify");
-    println!(
-        "    {} is writable from the calling process.",
-        snap.path.display()
-    );
-
-    // Try a write-then-read round-trip from this process to surface
-    // ACL errors immediately (the calling user may differ from the
-    // user-context worker that the supervisor spawned).
-    println!();
-    println!("== self-write probe (this process) ======================");
-    match peer_presence::signal_connected() {
-        Ok(()) => {
-            println!("signal_connected(): OK");
-            let after = peer_presence::snapshot();
-            println!(
-                "post-write snapshot: exists={} age={:?} fresh={}",
-                after.exists, after.age, after.fresh
-            );
-        }
-        Err(e) => {
-            println!("signal_connected(): FAILED — {e}");
-            println!("This process cannot write the marker. The user-context");
-            println!("worker likely can't either. Check ACL on the parent dir.");
-        }
-    }
+    println!("  * If `error=Some(...)`: the lock or its folder could not be");
+    println!("    read; the error names which and why.");
+    println!("  * This command reads only: it writes and removes nothing.");
     Ok(())
+}
+
+/// #3746 — whether this process runs the data folders' merge in the one-time
+/// folder move: a process running elevated from a split token leaves it to
+/// the account's own unelevated daemon, which runs it at its next start, so
+/// the merge never runs above the integrity level of the folder owner's own
+/// processes.
+fn own_data_merge() -> roomlerd::appdirs::DataMerge {
+    #[cfg(target_os = "windows")]
+    let elevated = roomlerd::win_identity::own_token_is_elevated_from_split();
+    #[cfg(not(target_os = "windows"))]
+    let elevated = Some(false);
+    roomlerd::appdirs::DataMerge::from_split_elevation(elevated)
 }
 
 #[cfg(test)]
@@ -7807,6 +8331,54 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-150 P1a — every custom action of the per-user MSI runs a step that
+    /// writes its start and end lines in the person's log, and keeps no role
+    /// (the profile's log), while no per-Machine one is such a step: a refused
+    /// registration (#3507) reaches a log a person can read. A new per-user
+    /// custom action is held to the same rule.
+    #[test]
+    fn every_per_user_msi_step_writes_its_record() {
+        fn exe_commands(wxs: &str) -> Vec<String> {
+            wxs.match_indices("ExeCommand='")
+                .map(|(at, key)| {
+                    let rest = &wxs[at + key.len()..];
+                    rest[..rest.find('\'').expect("a closing quote")].to_string()
+                })
+                .collect()
+        }
+        let per_user = exe_commands(include_str!("../wix/main.wxs"));
+        let per_machine = exe_commands(include_str!("../wix-perMachine/main.wxs"));
+        assert!(per_user.len() >= 7, "{per_user:?}");
+        assert!(per_machine.len() >= 7, "{per_machine:?}");
+        let parse = |exe: &str| {
+            let argv = std::iter::once("roomlerd").chain(exe.split_whitespace());
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("`{exe}`: {e}"))
+        };
+        let mut wrong = Vec::new();
+        for exe in &per_user {
+            let cli = parse(exe);
+            let command = cli.command.as_ref().expect("a verb");
+            if !is_per_user_step(command) || service_log_role(Some(command)).is_some() {
+                wrong.push(format!("per-user `{exe}`"));
+            }
+        }
+        for exe in &per_machine {
+            let cli = parse(exe);
+            if cli.command.as_ref().is_some_and(is_per_user_step) {
+                wrong.push(format!("per-Machine `{exe}`"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The verbs a person runs that are no MSI step keep no record.
+        for argv in ["service status", "run", "service install --as-service"] {
+            let cli = parse(argv);
+            assert!(
+                !cli.command.as_ref().is_some_and(is_per_user_step),
+                "{argv}"
+            );
+        }
     }
 
     /// #3230 — the log role of the commands around those the MSIs run: the same
@@ -9039,6 +9611,174 @@ mod smoke_ffmpeg_tests {
     }
 }
 
+/// #4280 — the start's gate leaves on a held machine before this config's lock and
+/// before `DAEMON_RAN`. The gate alone runs here, never `run_cmd` past it: past the
+/// gate a start purges the overlay interface's routes, and an elevated test process
+/// would purge this machine's. The machine's guard is a stand-in that answers held,
+/// so no test takes the machine's own.
+#[cfg(test)]
+mod machine_gate_tests {
+    use super::*;
+
+    /// The gate's cells share `DAEMON_RAN`, which a start that goes on sets: one
+    /// cell at a time.
+    static GATE_CELLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_gate_cell() -> std::sync::MutexGuard<'static, ()> {
+        GATE_CELLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Cell 2 — an unsupervised start on an enrolled config, on a machine whose guard
+    /// another daemon holds, is refused at the gate with the typed error (8 off macOS,
+    /// 0 on macOS). `DAEMON_RAN` stays false, so no exit purge runs; this config's lock
+    /// was never taken; the config is byte-for-byte what it was, alone in its folder.
+    #[test]
+    fn a_held_machine_leaves_at_the_gate_before_the_lock_and_writes_nothing() {
+        use roomlerd::daemon_error::{MachineHeld, exit_code};
+        use roomlerd::supervision::Supervision;
+        let _cell = one_gate_cell();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "agent_token = \"t\"\n").expect("a config");
+        let before = std::fs::read(&cfg).expect("the config");
+        let asked = std::cell::Cell::new(None);
+        let res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(start_gate(&cfg, false, Supervision::None, None, |s| {
+                asked.set(Some(s));
+                async { Err(MachineHeld::here()) }
+            }));
+        let err = res.err().expect("a held machine leaves at the gate");
+        assert!(err.downcast_ref::<MachineHeld>().is_some(), "{err:#}");
+        let code = if cfg!(any(target_os = "linux", windows)) {
+            8
+        } else {
+            0
+        };
+        assert_eq!(exit_code(&err), Some(code));
+        assert_eq!(asked.get(), Some(Supervision::None));
+        assert!(
+            !DAEMON_RAN.load(std::sync::atomic::Ordering::SeqCst),
+            "a run that leaves at the gate must not arm the exit purge"
+        );
+        assert!(
+            matches!(
+                instance_lock::acquire(&cfg).expect("the lock"),
+                instance_lock::AcquireOutcome::Acquired(_)
+            ),
+            "the gate left before this config's lock"
+        );
+        assert_eq!(std::fs::read(&cfg).expect("the config"), before);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("the folder")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.toml")]);
+    }
+
+    /// #4403 — the lock step of the run order, for what the machine's guard said:
+    /// with this config's lock already held (here by this test), only the Windows
+    /// service's own SYSTEM worker that holds the guard goes on. Every other run
+    /// leaves, as before, on every platform; off Windows that worker leaves too.
+    #[test]
+    fn only_the_service_system_worker_holding_the_guard_goes_on_past_a_held_lock() {
+        use roomlerd::machine_guard::{Hold, Privilege};
+        use roomlerd::supervision::Supervision;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config.toml");
+        let instance_lock::AcquireOutcome::Acquired(_held) =
+            instance_lock::acquire(&cfg).expect("the lock")
+        else {
+            panic!("this test takes the lock first");
+        };
+        let goes_on = |supervision, held| {
+            matches!(
+                config_lock(&cfg, supervision, held).expect("the lock step"),
+                instance_lock::AcquireOutcome::Acquired(_)
+            )
+        };
+        assert_eq!(
+            goes_on(Supervision::WindowsScm, Hold::Taken(Privilege::System)),
+            cfg!(windows),
+            "the service's SYSTEM worker that holds the guard goes on, on Windows only"
+        );
+        for (supervision, held) in [
+            (Supervision::WindowsScm, Hold::Taken(Privilege::Elevated)),
+            (Supervision::WindowsScm, Hold::Unavailable),
+            (Supervision::WindowsScm, Hold::Free),
+            (Supervision::WindowsScm, Hold::Skipped),
+            (Supervision::WindowsTask, Hold::Taken(Privilege::System)),
+            (Supervision::None, Hold::Taken(Privilege::System)),
+            (Supervision::None, Hold::Taken(Privilege::Elevated)),
+            (Supervision::None, Hold::Taken(Privilege::Root)),
+        ] {
+            assert!(
+                !goes_on(supervision, held),
+                "{supervision:?} {held:?} leaves, as before"
+            );
+        }
+    }
+
+    /// #4403 — the gate itself, on Windows: the service's SYSTEM worker that holds
+    /// the machine's guard (a stand-in here) goes on past this config's lock held
+    /// by this test, and from the gate's end it is the daemon (`DAEMON_RAN`). The
+    /// gate writes nothing. (Off Windows the same start leaves through
+    /// `process::exit`, which a test cannot run; the lock step's cell covers it.)
+    #[cfg(windows)]
+    #[test]
+    fn the_service_system_worker_holding_the_guard_runs_past_a_held_lock() {
+        use roomlerd::machine_guard::{Hold, Privilege};
+        use roomlerd::supervision::Supervision;
+        /// `DAEMON_RAN` back to false when the cell ends, however it ends.
+        struct Unset;
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                DAEMON_RAN.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _cell = one_gate_cell();
+        let _unset = Unset;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "agent_token = \"t\"\n").expect("a config");
+        let before = std::fs::read(&cfg).expect("the config");
+        let instance_lock::AcquireOutcome::Acquired(_held) =
+            instance_lock::acquire(&cfg).expect("the lock")
+        else {
+            panic!("this test takes the lock first");
+        };
+        let asked = std::cell::Cell::new(None);
+        let res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(start_gate(
+                &cfg,
+                false,
+                Supervision::WindowsScm,
+                None,
+                |s| {
+                    asked.set(Some(s));
+                    async { Ok(Hold::Taken(Privilege::System)) }
+                },
+            ));
+        let lock = res
+            .expect("the gate")
+            .expect("the worker goes on past a held lock");
+        assert_eq!(asked.get(), Some(Supervision::WindowsScm));
+        assert!(
+            DAEMON_RAN.load(std::sync::atomic::Ordering::SeqCst),
+            "from the gate's end this process is the daemon"
+        );
+        drop(lock);
+        assert_eq!(std::fs::read(&cfg).expect("the config"), before);
+    }
+}
+
 /// #4028 — a `run` with no config, from its first check to the code `main` ends
 /// with. `run_cmd` returns at that check, before it takes a lock or writes
 /// anything, so the real function runs here, on a path that does not exist.
@@ -9046,9 +9786,13 @@ mod smoke_ffmpeg_tests {
 mod no_enrollment_exit_tests {
     use super::*;
 
-    /// `run_cmd` on a missing config, started as `run --supervisor <supervisor>`.
-    /// Its future is the whole daemon's, so it runs on a thread with room for it.
-    fn run_with_no_config(supervisor: Option<&'static str>) -> (PathBuf, Result<()>) {
+    /// `run_cmd` on a missing config, started as `run --supervisor <supervisor>`,
+    /// and with FR-43's `--supervised` when `supervised` (#4071). Its future is the
+    /// whole daemon's, so it runs on a thread with room for it.
+    fn run_with_no_config(
+        supervisor: Option<&'static str>,
+        supervised: bool,
+    ) -> (PathBuf, Result<()>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("config.toml");
         let path = missing.clone();
@@ -9060,7 +9804,7 @@ mod no_enrollment_exit_tests {
                     .build()
                     .expect("runtime")
                     .block_on(Box::pin(run_cmd(
-                        &path, None, false, false, supervisor, None, None,
+                        &path, None, supervised, false, supervisor, None, None,
                     )))
                     .map(|_| ())
             })
@@ -9071,22 +9815,19 @@ mod no_enrollment_exit_tests {
     }
 
     /// The worker the Windows service host started (`run --supervisor scm`)
-    /// ends with its own code. The per-user Task's worker, a bare `run`, and
-    /// every platform but Windows end with 1, as they always have, saying the
-    /// same words; and an error of any other kind ends with 1 too.
+    /// ends with its own code, as the per-user task's daemon does since FR-150
+    /// P2 (`a_task_run_with_no_config_exits_78`). A bare `run` and every
+    /// platform but Windows end with 1, as they always have, saying the same
+    /// words; and an error of any other kind ends with 1 too.
     #[test]
-    fn only_the_service_hosts_worker_with_no_config_ends_with_its_own_code() {
+    fn the_service_hosts_worker_with_no_config_ends_with_its_own_code() {
         let service = if cfg!(windows) {
             roomlerd::daemon_error::NO_ENROLLMENT_EXIT_CODE
         } else {
             EXIT_CODE_OF_AN_ERR
         };
-        for (supervisor, want) in [
-            (Some("scm"), service),
-            (Some("task"), EXIT_CODE_OF_AN_ERR),
-            (None, EXIT_CODE_OF_AN_ERR),
-        ] {
-            let (missing, res) = run_with_no_config(supervisor);
+        for (supervisor, want) in [(Some("scm"), service), (None, EXIT_CODE_OF_AN_ERR)] {
+            let (missing, res) = run_with_no_config(supervisor, false);
             let (words, code) = step_outcome(&res);
             assert_eq!(code, want, "{supervisor:?}");
             assert_eq!(
@@ -9107,5 +9848,352 @@ mod no_enrollment_exit_tests {
         let fault: Result<()> =
             Err(anyhow::anyhow!("access denied").context("acquiring single-instance lock"));
         assert_eq!(step_outcome(&fault).1, EXIT_CODE_OF_AN_ERR);
+    }
+
+    /// FR-150 P2 (#3295) — the per-user task's daemon that finds no config ends
+    /// with the service host's worker's code, on Windows: its launcher reads 78
+    /// as "nothing to run until an enrollment" and leaves, where it would start
+    /// any other end again. It says the words `run` has always said. Off Windows
+    /// no such task exists, and `run` exits 1 as it always has.
+    #[test]
+    fn a_task_run_with_no_config_exits_78() {
+        let want = if cfg!(windows) {
+            roomlerd::daemon_error::NO_ENROLLMENT_EXIT_CODE
+        } else {
+            EXIT_CODE_OF_AN_ERR
+        };
+        let (missing, res) = run_with_no_config(Some("task"), false);
+        let (words, code) = step_outcome(&res);
+        assert_eq!(code, want);
+        assert_eq!(
+            words,
+            Some(format!(
+                "no config found at {}. Run `roomlerd enroll` first.",
+                missing.display()
+            ))
+        );
+    }
+
+    /// #4071 — the GUI worker FR-43's macOS supervisor starts on a two-row Mac
+    /// (`run --supervised`, no `--unenrolled`) ends with the same code there, the
+    /// one platform where that flag proves the supervisor; anywhere else it
+    /// proves nothing, and the worker ends with 1, as it always has. The same
+    /// words either way.
+    #[test]
+    fn the_macos_supervisors_worker_with_no_config_ends_with_its_own_code_on_a_mac() {
+        let want = if cfg!(target_os = "macos") {
+            roomlerd::daemon_error::NO_ENROLLMENT_EXIT_CODE
+        } else {
+            EXIT_CODE_OF_AN_ERR
+        };
+        let (missing, res) = run_with_no_config(None, true);
+        let (words, code) = step_outcome(&res);
+        assert_eq!(code, want);
+        assert_eq!(
+            words,
+            Some(format!(
+                "no config found at {}. Run `roomlerd enroll` first.",
+                missing.display()
+            ))
+        );
+    }
+
+    /// #4379, cell 24 — the enrolled worker FR-43's macOS supervisor starts
+    /// (`run --supervised`, on a Mac), on a config that is there and does not
+    /// load, beside a last good copy that holds an enrollment: the load its
+    /// start makes after the lock (`config_at_start::load`, `run_cmd`'s only
+    /// load) ends with `ConfigDoesNotLoad`, 78, a line that names the file,
+    /// and both files byte for byte as they were, alone in their folder. The
+    /// same files under any other run are restored, as before. At the load,
+    /// not through `run_cmd`: past the gate a start takes host-global state
+    /// (`machine_gate_tests`), and a load that restored would start a daemon.
+    #[test]
+    fn a_supervised_worker_whose_config_does_not_load_leaves_with_78() {
+        use roomlerd::daemon_error::{ConfigDoesNotLoad, NO_ENROLLMENT_EXIT_CODE, exit_code};
+        use roomlerd::supervision::Supervision;
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            roomlerd::supervision::detect_here(None, true),
+            Supervision::MacosSupervisor
+        );
+        let copy = toml::to_string(&config::test_fixture()).unwrap();
+        let files = |live: &[u8]| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, live).unwrap();
+            std::fs::write(config::prev_path(&path), &copy).unwrap();
+            (dir, path)
+        };
+        let names = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        for live in [b"agent_token = \"broken\n".to_vec(), vec![0u8; 64]] {
+            let (dir, path) = files(&live);
+            let before = names(dir.path());
+            let res = super::config_at_start::load(
+                &path,
+                false,
+                Supervision::MacosSupervisor,
+                &roomlerd::one_row::write::Gate::off(),
+            )
+            .map(|_| ());
+            let (words, code) = step_outcome(&res);
+            assert_eq!(code, NO_ENROLLMENT_EXIT_CODE);
+            let said = words.unwrap_or_default();
+            assert!(
+                said.contains(&path.display().to_string())
+                    && said.contains("does not load")
+                    && said.contains("this worker does not restore its last good copy"),
+                "{said}"
+            );
+            let err = res.expect_err("the config does not load, and nothing is restored");
+            assert!(err.downcast_ref::<ConfigDoesNotLoad>().is_some(), "{err:#}");
+            assert_eq!(exit_code(&err), Some(NO_ENROLLMENT_EXIT_CODE));
+            assert_eq!(std::fs::read(&path).unwrap(), live, "the config as it was");
+            assert_eq!(
+                std::fs::read_to_string(config::prev_path(&path)).unwrap(),
+                copy,
+                "its copy as it was"
+            );
+            assert_eq!(names(dir.path()), before);
+        }
+        for (supervision, unenrolled) in [
+            (Supervision::MacosSupervisor, true),
+            (Supervision::Launchd, false),
+            (Supervision::None, false),
+        ] {
+            let (_dir, path) = files(b"agent_token = \"broken\n");
+            let cfg = super::config_at_start::load(
+                &path,
+                unenrolled,
+                supervision,
+                &roomlerd::one_row::write::Gate::off(),
+            )
+            .unwrap_or_else(|e| panic!("{supervision:?} {unenrolled}: {e:#}"));
+            assert_eq!(
+                cfg.agent_token,
+                config::test_fixture().agent_token,
+                "{supervision:?} {unenrolled}: restored, as before"
+            );
+        }
+    }
+}
+
+/// #3589 — what the last line of `adopt-enrollment` says was at the target.
+mod adopt_line;
+
+/// #4157 — what a `run` does with its config before it takes the lock.
+mod config_at_start;
+
+/// #4370 — `org set-primary` through the command's own arm, on a config file.
+#[cfg(test)]
+mod org_cmd_tests {
+    use super::*;
+
+    /// #4370 T3 — `org set-primary` on a device whose primary enrollment is
+    /// ephemeral: refused, saying so, and the config file is not written: its
+    /// bytes are the same, and no `.prev` copy appears.
+    #[test]
+    fn org_set_primary_refuses_an_ephemeral_primary_and_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = config::test_fixture();
+        cfg.ephemeral = true;
+        cfg.agent_id = "row-eph-a".into();
+        cfg.orgs = vec![config::OrgEntry {
+            label: "acme".into(),
+            server_url: "https://acme.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-acme".into(),
+            agent_id: "aid-acme".into(),
+            tenant_id: "tid-acme".into(),
+            enabled: true,
+            overlay_mode: config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        }];
+        config::save(&path, &cfg).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let prev = config::prev_path(&path);
+        let prev_before = std::fs::read(&prev).ok();
+
+        let err = org_cmd(
+            &path,
+            OrgAction::SetPrimary {
+                label: "acme".into(),
+                demoted_label: None,
+            },
+        )
+        .expect_err("an ephemeral primary is never promoted away");
+
+        let said = err.to_string();
+        assert!(
+            said.contains("ephemeral") && said.contains("row-eph-a"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "the file is byte for byte as it was"
+        );
+        assert_eq!(std::fs::read(&prev).ok(), prev_before, "nothing was saved");
+        let file = config::load(&path).unwrap();
+        assert!(file.ephemeral);
+        assert_eq!(file.agent_id, "row-eph-a");
+        assert_eq!(file.orgs.len(), 1);
+        assert_eq!(file.orgs[0].agent_id, "aid-acme");
+    }
+}
+
+/// What `roomlerd re-enroll` and `roomlerd org` work on at the machine-global
+/// location: the config file they judged as the machine's, read through the
+/// same open file. Each case runs in a child process of this test binary, with
+/// a stand-in for the machine's `%ProgramData%` (`program_data_is`) and the
+/// swap hook (`between_check_and_use`), both process-wide. The machine tree's
+/// owners take an elevated token, which the parent asks for first: CI's
+/// whole-suite step on Windows runs elevated.
+#[cfg(all(test, windows))]
+mod machine_load_tests {
+    use super::*;
+    use roomler_node_core::machine_tree::MachineTree;
+    use roomler_node_core::machine_tree::test_support::{
+        between_check_and_use, elevated_or_skip, waiting_tree,
+    };
+
+    /// The folder a case's child makes its stand-ins in.
+    const ROOT: &str = "ROOMLERD_TEST_MACHINE_LOAD_ROOT";
+    /// What a case in a child process says once it has run.
+    const CHECKED: &str = "machine-load case: checked";
+
+    /// In the child: the machine tree under the stand-in `%ProgramData%`,
+    /// named before anything else names it. In the parent `None`, once the
+    /// case `name` has run in a child, which must say it ran: the parent asks
+    /// for an elevated token first, and gives the child a folder of its own.
+    fn in_child(name: &str) -> Option<MachineTree> {
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            return Some(waiting_tree(&root));
+        }
+        if !elevated_or_skip(name) {
+            return None;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let module = module_path!();
+        let test = format!(
+            "{}::{name}",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(ROOT, root.path())
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the case: {said}");
+        None
+    }
+
+    /// The machine config of `tree`, naming `https://a.invalid`, with `orgs`,
+    /// saved as an elevated save leaves it.
+    fn saved(tree: &MachineTree, orgs: Vec<config::OrgEntry>) -> PathBuf {
+        let path = tree.config();
+        let mut cfg = config::test_fixture();
+        cfg.server_url = "https://a.invalid".into();
+        cfg.orgs = orgs;
+        config::save(&path, &cfg).unwrap();
+        path
+    }
+
+    /// What the swap hook does when it runs: the config at `path` is renamed,
+    /// and the same config naming `https://b.invalid` is written at its name.
+    fn renamed_and_written_again(path: &std::path::Path) {
+        let text = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("https://a.invalid", "https://b.invalid");
+        let path = path.to_path_buf();
+        between_check_and_use(move || {
+            std::fs::rename(&path, path.with_extension("toml.old")).unwrap();
+            std::fs::write(&path, text).unwrap();
+        });
+    }
+
+    /// A1 — `roomlerd re-enroll` works on the machine config it judged, read
+    /// through the same open file, whatever the swap hook writes at its name.
+    /// Neither config's server resolves, so the command fails, naming the
+    /// server of the config it worked on.
+    #[test]
+    fn re_enroll_works_on_the_machine_config_it_judged() {
+        let Some(tree) = in_child("re_enroll_works_on_the_machine_config_it_judged") else {
+            return;
+        };
+        let path = saved(&tree, Vec::new());
+        renamed_and_written_again(&path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(re_enroll_cmd(&path, "not-a-token", None))
+            .expect_err("neither server resolves");
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("a.invalid") && !said.contains("b.invalid"),
+            "{said}"
+        );
+        println!("{CHECKED}");
+    }
+
+    /// A2 — `roomlerd org disable` changes the machine config it judged, read
+    /// through the same open file, whatever the swap hook writes at its name:
+    /// the config it saves is that one, with the change.
+    #[test]
+    fn org_saves_the_machine_config_it_judged() {
+        let Some(tree) = in_child("org_saves_the_machine_config_it_judged") else {
+            return;
+        };
+        let acme = config::OrgEntry {
+            label: "acme".into(),
+            server_url: "https://acme.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-acme".into(),
+            agent_id: "aid-acme".into(),
+            tenant_id: "tid-acme".into(),
+            enabled: true,
+            overlay_mode: config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        };
+        let path = saved(&tree, vec![acme]);
+        renamed_and_written_again(&path);
+        org_cmd(
+            &path,
+            OrgAction::Disable {
+                label: "acme".into(),
+            },
+        )
+        .unwrap();
+        let file = config::load(&path).unwrap();
+        assert_eq!(file.server_url, "https://a.invalid");
+        assert!(!file.orgs[0].enabled, "the change was made");
+        println!("{CHECKED}");
     }
 }

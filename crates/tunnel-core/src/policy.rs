@@ -45,7 +45,10 @@ pub enum Principal {
 /// [`evaluate`].
 #[derive(Debug, Clone)]
 pub struct ResolvedSubject {
-    pub user_id: ObjectId,
+    /// The person a `UserId` subject matches: the originator's owner. FR-163 —
+    /// `None` when the owner is not a member of the org whose policies decide,
+    /// so no `UserId` subject matches.
+    pub user_id: Option<ObjectId>,
     pub role_ids: Vec<ObjectId>,
     pub principal: Principal,
 }
@@ -124,7 +127,7 @@ pub fn evaluate(
 pub fn subject_matches(subjects: &[PolicySubject], req: &ResolvedSubject) -> bool {
     subjects.iter().any(|s| match s {
         PolicySubject::AllUsers => true,
-        PolicySubject::UserId { user_id } => *user_id == req.user_id,
+        PolicySubject::UserId { user_id } => req.user_id == Some(*user_id),
         PolicySubject::RoleId { role_id } => req.role_ids.contains(role_id),
         // Id-specific subjects discriminate on the principal KIND: a
         // `TunnelClientId` subject only matches a tunnel-client principal, an
@@ -146,6 +149,25 @@ pub fn target_matches(targets: &[PolicyTarget], agent_id: ObjectId) -> bool {
     targets.iter().any(|t| match t {
         PolicyTarget::AllAgents => true,
         PolicyTarget::AgentId { agent_id: id } => *id == agent_id,
+    })
+}
+
+/// FR-158 P2b — whether some live policy in `policies` still admits
+/// `subject` toward `agent_id`: it names the subject and the device, and it
+/// allows at least one destination. The claim that resumes a kept tunnel
+/// session asks this; which destinations a flow may reach stays each
+/// forward's to decide ([`evaluate`]). As for [`evaluate`], callers pass the
+/// device's tenant's policies only.
+pub fn admits_any(
+    policies: &[TunnelPolicy],
+    subject: &ResolvedSubject,
+    agent_id: ObjectId,
+) -> bool {
+    policies.iter().any(|p| {
+        p.deleted_at.is_none()
+            && subject_matches(&p.subjects, subject)
+            && target_matches(&p.targets, agent_id)
+            && !p.allowlist.is_empty()
     })
 }
 
@@ -178,9 +200,17 @@ impl GateResult {
     }
 }
 
+/// The longest destination host a forward may name, in bytes. No name a
+/// resolver can resolve is longer, so [`check_forward_request`] refuses a
+/// longer host, and every flow it admits fits the server's flow table, which
+/// records a host of at most this many bytes.
+pub const MAX_HOST_BYTES: usize = 255;
+
 /// The full server-side gate that runs on every `TcpForwardRequest`.
 /// Pure function — caller pre-fetches the agent row + the active
-/// policies for the agent's tenant.
+/// policies for the agent's tenant. FR-163's access pass runs it again on
+/// each live flow it decides, so each rule here holds for a new forward
+/// and a live flow alike.
 ///
 /// Sequence:
 /// 1. **Cross-tenant gate** (plan §"Multi-tenancy gotcha") —
@@ -192,7 +222,9 @@ impl GateResult {
 ///    or quarantined. (Status reads as `Offline` are still allowed —
 ///    the WS may simply not be live; the request will fail at the
 ///    relay step with a connection-refused.)
-/// 3. **ACL eval** — see [`evaluate`].
+/// 3. **Destination host** — refuse a host longer than
+///    [`MAX_HOST_BYTES`]: no name a resolver can resolve is that long.
+/// 4. **ACL eval** — see [`evaluate`].
 ///
 /// Locked by the `cross_tenant_gate_blocks_*` tests below.
 pub fn check_forward_request(
@@ -209,7 +241,7 @@ pub fn check_forward_request(
         return GateResult::Reject {
             kind: RejectKind::CrossTenant,
             reason: format!(
-                "client tenant {} ≠ agent tenant {}",
+                "client tenant {} ≠ device tenant {}",
                 client_tenant_id, agent.tenant_id
             ),
         };
@@ -218,25 +250,32 @@ pub fn check_forward_request(
     if agent.deleted_at.is_some() {
         return GateResult::Reject {
             kind: RejectKind::AgentError,
-            reason: "agent has been deleted".into(),
+            reason: "device has been deleted".into(),
         };
     }
     if matches!(agent.status, AgentStatus::Quarantined) {
         return GateResult::Reject {
             kind: RejectKind::AgentError,
-            reason: "agent is quarantined".into(),
+            reason: "device is quarantined".into(),
         };
     }
-    // 3. ACL eval
     let agent_id = match agent.id {
         Some(id) => id,
         None => {
             return GateResult::Reject {
                 kind: RejectKind::AgentError,
-                reason: "agent missing _id".into(),
+                reason: "device missing _id".into(),
             };
         }
     };
+    // 3. Destination host
+    if dst_host.len() > MAX_HOST_BYTES {
+        return GateResult::Reject {
+            kind: RejectKind::AclDenied,
+            reason: format!("destination host longer than {MAX_HOST_BYTES} bytes"),
+        };
+    }
+    // 4. ACL eval
     match evaluate(policies, subject, agent_id, dst_host, dst_port, proto) {
         Decision::Allow {
             policy_id,
@@ -291,8 +330,8 @@ pub use roomler_ai_remote_control::models::{
 #[derive(Debug, Clone)]
 pub struct OverlaySource {
     pub node_id: ObjectId,
-    /// Owner of the backing agent / tunnel client. `None` when the backing row
-    /// is gone — such a node then matches only `AllNodes` / `NodeId` rules.
+    /// The backing agent's / tunnel client's owner while a member of the org
+    /// (FR-163), else `None`: the node then matches only `AllNodes` / `NodeId`.
     pub owner_user_id: Option<ObjectId>,
     pub role_ids: Vec<ObjectId>,
 }
@@ -579,10 +618,41 @@ mod tests {
 
     fn subject(user_id: ObjectId) -> ResolvedSubject {
         ResolvedSubject {
-            user_id,
+            user_id: Some(user_id),
             role_ids: vec![],
             principal: Principal::TunnelClient(ObjectId::new()),
         }
+    }
+
+    /// FR-163 — a subject whose owner is not a member of the policies' org
+    /// (`user_id: None`) matches no `UserId` subject, its owner's included,
+    /// and still matches the subjects that do not name a person.
+    #[test]
+    fn a_subject_with_no_counted_owner_matches_no_user_subject() {
+        let owner = ObjectId::new();
+        let agent = ObjectId::new();
+        let uncounted = ResolvedSubject {
+            user_id: None,
+            role_ids: vec![],
+            principal: Principal::Agent(agent),
+        };
+        assert!(!subject_matches(
+            &[PolicySubject::UserId { user_id: owner }],
+            &uncounted
+        ));
+        assert!(subject_matches(&[PolicySubject::AllUsers], &uncounted));
+        assert!(subject_matches(
+            &[PolicySubject::AgentId { agent_id: agent }],
+            &uncounted
+        ));
+        let counted = ResolvedSubject {
+            user_id: Some(owner),
+            ..uncounted
+        };
+        assert!(subject_matches(
+            &[PolicySubject::UserId { user_id: owner }],
+            &counted
+        ));
     }
 
     #[test]
@@ -602,6 +672,68 @@ mod tests {
         );
         let d = eval_tcp(&[p], &subject(uid), aid, "db", 5432);
         assert!(d.is_allow(), "{d:?}");
+    }
+
+    /// FR-158 P2b: a claim is admitted only by a live policy that names the
+    /// subject and the exit and allows at least one destination.
+    #[test]
+    fn admits_any_needs_a_live_policy_naming_the_subject_and_the_exit() {
+        let (uid, exit) = (ObjectId::new(), ObjectId::new());
+        let dst = || vec![rule(HostPattern::Exact("db".into()), 5432, 5432)];
+        let named = policy(
+            vec![PolicySubject::UserId { user_id: uid }],
+            vec![PolicyTarget::AgentId { agent_id: exit }],
+            dst(),
+        );
+        assert!(
+            admits_any(std::slice::from_ref(&named), &subject(uid), exit),
+            "the subject and the exit named, a destination allowed"
+        );
+        assert!(
+            !admits_any(
+                std::slice::from_ref(&named),
+                &subject(ObjectId::new()),
+                exit
+            ),
+            "another subject"
+        );
+        assert!(
+            !admits_any(std::slice::from_ref(&named), &subject(uid), ObjectId::new()),
+            "another device"
+        );
+        let deleted = TunnelPolicy {
+            deleted_at: Some(DateTime::now()),
+            ..named.clone()
+        };
+        assert!(
+            !admits_any(&[deleted], &subject(uid), exit),
+            "a deleted policy"
+        );
+        let empty = TunnelPolicy {
+            allowlist: vec![],
+            ..named.clone()
+        };
+        assert!(
+            !admits_any(&[empty], &subject(uid), exit),
+            "a policy that allows no destination"
+        );
+        assert!(!admits_any(&[], &subject(uid), exit), "no policy at all");
+        let all = policy(
+            vec![PolicySubject::AllUsers],
+            vec![PolicyTarget::AllAgents],
+            dst(),
+        );
+        let missed = policy(
+            vec![PolicySubject::UserId {
+                user_id: ObjectId::new(),
+            }],
+            vec![PolicyTarget::AllAgents],
+            dst(),
+        );
+        assert!(
+            admits_any(&[missed, all], &subject(uid), exit),
+            "one live policy that names both is enough"
+        );
     }
 
     #[test]
@@ -629,7 +761,7 @@ mod tests {
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
         let req = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: vec![role_b, role_a],
             principal: Principal::TunnelClient(ObjectId::new()),
         };
@@ -648,7 +780,7 @@ mod tests {
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
         let req = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: vec![],
             principal: Principal::TunnelClient(cid),
         };
@@ -661,7 +793,7 @@ mod tests {
     /// tunnel (the P3b-2 case). `user_id` is the agent's owner.
     fn agent_subject(owner_user_id: ObjectId, agent_id: ObjectId) -> ResolvedSubject {
         ResolvedSubject {
-            user_id: owner_user_id,
+            user_id: Some(owner_user_id),
             role_ids: vec![],
             principal: Principal::Agent(agent_id),
         }
@@ -716,7 +848,7 @@ mod tests {
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
         let req = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: vec![],
             principal: Principal::TunnelClient(shared),
         };
@@ -954,7 +1086,7 @@ mod tests {
             os: OsKind::Linux,
             arch: None,
             arch_emulated: false,
-            agent_version: "0".into(),
+            agent_version: Some("0".into()),
             companion_version: None,
             keep_busy: None,
             power: None,
@@ -964,6 +1096,7 @@ mod tests {
             agent_token_hash: String::new(),
             token_gen: 0,
             token_exp: None,
+            token_rotation: None,
             status,
             last_seen_at: DateTime::now(),
             last_presence: None,
@@ -976,6 +1109,7 @@ mod tests {
             ssh_service: None,
             enrolled_with_jti: None,
             install: None,
+            enrolling_program: None,
             ssh_policy: Default::default(),
             peer_relay_policy: Default::default(),
             external_access_policy: Default::default(),
@@ -1098,6 +1232,82 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// FR-133 P2d: the gate's four refusal reasons reach a person. The server
+    /// sends each to the tunnel client, which prints it (`driver.rs`'s
+    /// `rc:tunnel.tcp.reject` warning, `udp.rs`'s "udp forward rejected"
+    /// error), and the tunnel audit stores it. So each names the device, never
+    /// an "agent". The kinds are wire names and stay. None may read as the
+    /// client's session-death signal either: `driver.rs`'s
+    /// `is_session_gone_reject` ends the whole session on an `AgentError` whose
+    /// reason holds one of the three phrases below, and a gate refusal refuses
+    /// one flow.
+    #[test]
+    fn gate_refusal_reasons_say_device_not_agent() {
+        use roomler_ai_remote_control::signaling::{
+            REJECT_REASON_NO_SESSION, REJECT_REASON_SESSION_GONE, REJECT_REASON_SESSION_MISMATCH,
+        };
+        let tenant = ObjectId::new();
+        let client_tenant = ObjectId::new();
+        let mut no_id = agent_for(tenant, AgentStatus::Online, false);
+        no_id.id = None;
+        let cases = [
+            (
+                client_tenant,
+                agent_for(tenant, AgentStatus::Online, false),
+                RejectKind::CrossTenant,
+                format!("client tenant {client_tenant} ≠ device tenant {tenant}"),
+            ),
+            (
+                tenant,
+                agent_for(tenant, AgentStatus::Online, true),
+                RejectKind::AgentError,
+                "device has been deleted".to_string(),
+            ),
+            (
+                tenant,
+                agent_for(tenant, AgentStatus::Quarantined, false),
+                RejectKind::AgentError,
+                "device is quarantined".to_string(),
+            ),
+            (
+                tenant,
+                no_id,
+                RejectKind::AgentError,
+                "device missing _id".to_string(),
+            ),
+        ];
+        for (client, agent, want_kind, want_reason) in cases {
+            let (kind, reason) = match check_tcp(
+                client,
+                &agent,
+                &[allow_all_policy_for(tenant)],
+                &subject(ObjectId::new()),
+                "db",
+                5432,
+            ) {
+                GateResult::Reject { kind, reason } => (kind, reason),
+                r => panic!("expected the refusal {want_reason:?}, got {r:?}"),
+            };
+            assert_eq!(kind, want_kind, "{reason:?}");
+            assert_eq!(reason, want_reason);
+            assert!(reason.contains("device"), "{reason:?} names no device");
+            assert!(
+                !reason.to_ascii_lowercase().contains("agent"),
+                "{reason:?} says agent"
+            );
+            for phrase in [
+                REJECT_REASON_SESSION_GONE,
+                REJECT_REASON_NO_SESSION,
+                REJECT_REASON_SESSION_MISMATCH,
+            ] {
+                assert!(
+                    !reason.contains(phrase),
+                    "{reason:?} reads as session death ({phrase:?})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1299,6 +1509,133 @@ mod tests {
         ) {
             GateResult::Reject { kind, .. } => assert_eq!(kind, RejectKind::AclDenied),
             r => panic!("expected AclDenied, got {r:?}"),
+        }
+    }
+
+    /// The gate refuses a destination host longer than [`MAX_HOST_BYTES`],
+    /// for TCP and for UDP, `AclDenied`, even where a live policy names that
+    /// very host, exactly or by a wildcard. A host of exactly the bound is
+    /// decided as before: the policy that names it admits it, and with no
+    /// policy it is refused `no policy matches`. The gate's earlier refusals
+    /// keep their place whatever the host: another org's device is
+    /// `CrossTenant`, a deleted or quarantined one `AgentError`. The reason
+    /// reaches a person as the gate's others do: it says no "agent", and holds
+    /// none of the words a client reads as its session's death.
+    #[test]
+    fn a_host_longer_than_the_bound_is_refused_and_one_of_the_bound_is_decided_as_before() {
+        use roomler_ai_remote_control::signaling::{
+            REJECT_REASON_NO_SESSION, REJECT_REASON_SESSION_GONE, REJECT_REASON_SESSION_MISMATCH,
+        };
+        let tenant = ObjectId::new();
+        let online = agent_for(tenant, AgentStatus::Online, false);
+        let why = format!("destination host longer than {MAX_HOST_BYTES} bytes");
+        let too_long = GateResult::Reject {
+            kind: RejectKind::AclDenied,
+            reason: why.clone(),
+        };
+        // A host of `len` bytes that the exact rule and the wildcard both name.
+        let host = |len: usize| format!("{}.example", "h".repeat(len - ".example".len()));
+        for proto in [ProtocolKind::Tcp, ProtocolKind::Udp] {
+            for len in [MAX_HOST_BYTES, MAX_HOST_BYTES + 1, 64 * 1024] {
+                let dst = host(len);
+                assert_eq!(dst.len(), len);
+                let at_the_bound = len <= MAX_HOST_BYTES;
+                let check = |agent: &Agent, client_tenant: ObjectId, policies: &[TunnelPolicy]| {
+                    check_forward_request(
+                        client_tenant,
+                        agent,
+                        policies,
+                        &subject(ObjectId::new()),
+                        &dst,
+                        5432,
+                        proto,
+                    )
+                };
+
+                for pattern in [
+                    HostPattern::Exact(dst.clone()),
+                    HostPattern::Wildcard("*.example".into()),
+                ] {
+                    let mut p = allow_all_policy_for(tenant);
+                    p.allowlist = vec![rule(pattern, 5432, 5432)];
+                    let want = if at_the_bound {
+                        GateResult::Allow {
+                            policy_id: p.id.unwrap(),
+                            rule: p.allowlist[0].clone(),
+                            max_concurrent_flows: None,
+                            max_bytes_per_session: None,
+                        }
+                    } else {
+                        too_long.clone()
+                    };
+                    assert_eq!(
+                        check(&online, tenant, std::slice::from_ref(&p)),
+                        want,
+                        "{proto:?}, {len} bytes, {:?}",
+                        p.allowlist[0].host_pattern
+                    );
+                }
+
+                let want = if at_the_bound {
+                    GateResult::Reject {
+                        kind: RejectKind::AclDenied,
+                        reason: "no policy matches".into(),
+                    }
+                } else {
+                    too_long.clone()
+                };
+                assert_eq!(
+                    check(&online, tenant, &[]),
+                    want,
+                    "{proto:?}, {len} bytes, no policy"
+                );
+
+                let grant = [allow_all_policy_for(tenant)];
+                assert!(
+                    matches!(
+                        check(&online, ObjectId::new(), &grant),
+                        GateResult::Reject {
+                            kind: RejectKind::CrossTenant,
+                            ..
+                        }
+                    ),
+                    "{proto:?}, {len} bytes: another org's device"
+                );
+                for (device, reason) in [
+                    (
+                        agent_for(tenant, AgentStatus::Online, true),
+                        "device has been deleted",
+                    ),
+                    (
+                        agent_for(tenant, AgentStatus::Quarantined, false),
+                        "device is quarantined",
+                    ),
+                ] {
+                    assert_eq!(
+                        check(&device, tenant, &grant),
+                        GateResult::Reject {
+                            kind: RejectKind::AgentError,
+                            reason: reason.into(),
+                        },
+                        "{proto:?}, {len} bytes"
+                    );
+                }
+            }
+        }
+
+        assert!(
+            !why.to_ascii_lowercase().contains("agent"),
+            "{why:?} says agent"
+        );
+        for phrase in [
+            REJECT_REASON_SESSION_GONE,
+            REJECT_REASON_NO_SESSION,
+            REJECT_REASON_SESSION_MISMATCH,
+        ] {
+            assert!(
+                !why.contains(phrase),
+                "{why:?} reads as session death ({phrase:?})"
+            );
         }
     }
 

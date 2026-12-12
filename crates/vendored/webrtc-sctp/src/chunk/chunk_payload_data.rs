@@ -122,6 +122,18 @@ pub struct ChunkPayloadData {
     /// Retransmission flag set when T1-RTX timeout occurred and this
     /// chunk is still in the inflight queue
     pub(crate) retransmit: bool,
+
+    /// roomler (FR-148 P4b-1, D55): the order the pending queue took it in,
+    /// across its ordered and unordered queues; read only by the queue's
+    /// arrival order. Never on the wire.
+    pub(crate) pending_order: u64,
+
+    /// roomler (FR-148 P3-3, D95): the bytes in flight ahead of it at its
+    /// first transmission, the instant its `since` was stamped: the user data
+    /// of the inflight queue's chunks not yet acknowledged, cumulatively or
+    /// in a gap block, its own not among them. With `since`, the two halves
+    /// of the acknowledgement sample its SACK gives. Never on the wire.
+    pub(crate) inflight_ahead: u64,
 }
 
 impl Default for ChunkPayloadData {
@@ -143,6 +155,8 @@ impl Default for ChunkPayloadData {
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
             retransmit: false,
+            pending_order: 0,  // roomler (FR-148 P4b-1)
+            inflight_ahead: 0, // roomler (FR-148 P3-3)
         }
     }
 }
@@ -222,6 +236,8 @@ impl Chunk for ChunkPayloadData {
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
             retransmit: false,
+            pending_order: 0,  // roomler (FR-148 P4b-1)
+            inflight_ahead: 0, // roomler (FR-148 P3-3)
         })
     }
 

@@ -852,7 +852,7 @@ pub const KB_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 struct Sinks {
     control: DcStash,
     cursor: DcStash,
-    last_ghost: Instant,
+    last_ghost: Option<Instant>,
 }
 
 /// Process-global handle. Cheap to clone; all methods are non-blocking
@@ -1120,7 +1120,7 @@ fn run_command(
                 Sinks {
                     control,
                     cursor,
-                    last_ghost: crate::clock::instant_before(GHOST_MIN_INTERVAL),
+                    last_ghost: None,
                 },
             );
             tracing::info!(
@@ -1789,10 +1789,10 @@ fn ghost_broadcast(
     let Some(own) = sinks.get_mut(&from) else {
         return;
     };
-    if now.duration_since(own.last_ghost) < GHOST_MIN_INTERVAL {
+    if !crate::clock::gap_passed(own.last_ghost, now, GHOST_MIN_INTERVAL) {
         return;
     }
-    own.last_ghost = now;
+    own.last_ghost = Some(now);
     // Field diagnostic (2026-08-05): ghost cursors were not observed in the
     // first two-viewer field test. The viewer coalesces `mouse_move` through
     // `requestAnimationFrame`, which Chrome SUSPENDS in a background tab — so
@@ -4778,6 +4778,53 @@ mod tests {
             assert!(rx.try_recv().is_err(), "the second edge was not dropped");
         }
     }
+
+    /// FR-148 AC34: an open seeds no ghost. `last_ghost` is `None` ("never
+    /// happened"), so a session's first ghost cursor goes out at once, at any
+    /// uptime; the seed it replaces held it for up to `GHOST_MIN_INTERVAL` on
+    /// a young clock. After it the interval holds. The opens run through the
+    /// worker's own code ([`run_command`]), the ghosts through
+    /// [`ghost_broadcast`]: nothing here injects.
+    #[test]
+    fn an_open_seeds_no_ghost_so_the_first_goes_out_at_once() {
+        // Its own runtime: the ghost to B spawns a send on it, never run.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a test runtime");
+        let mut state = ArbiterState::default();
+        let mut sinks = HashMap::new();
+        let mut injector = None;
+        let mut regrant = Regrant::default();
+        let mut follow = Follow::default();
+        let (a, b) = (sid(), sid());
+        for session in [a, b] {
+            let parts = Parts {
+                state: &mut state,
+                sinks: &mut sinks,
+                injector: &mut injector,
+                regrant: &mut regrant,
+                follow: &mut follow,
+            };
+            let open = Cmd::Open {
+                session,
+                name: "viewer".into(),
+                can_input: false,
+                mode_hint: None,
+                control: Arc::new(tokio::sync::Mutex::new(None)),
+                cursor: Arc::new(tokio::sync::Mutex::new(None)),
+            };
+            run_command(parts, open, rt.handle(), |_, _| ());
+        }
+        assert_eq!(sinks[&a].last_ghost, None, "an open seeds no ghost");
+        ghost_broadcast(&state, &mut sinks, rt.handle(), a, 0.5, 0.5, 0);
+        let first = sinks[&a].last_ghost.expect("the first went out at once");
+        ghost_broadcast(&state, &mut sinks, rt.handle(), a, 0.6, 0.5, 0);
+        let second = sinks[&a].last_ghost.expect("a ghost went out");
+        assert!(
+            second == first || second.duration_since(first) >= GHOST_MIN_INTERVAL,
+            "a second ghost went out inside GHOST_MIN_INTERVAL"
+        );
+    }
 }
 
 /// #3918 on a real X server: CI's X11 step (`ROOMLERD_TEST_X11=1`, an Xvfb,
@@ -4809,6 +4856,10 @@ mod x11_follow_tests {
     }
 
     impl ProcessLog {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
+        )]
         fn get() -> &'static ProcessLog {
             static LOG: std::sync::OnceLock<ProcessLog> = std::sync::OnceLock::new();
             LOG.get_or_init(|| {

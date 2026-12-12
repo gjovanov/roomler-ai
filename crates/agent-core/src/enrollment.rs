@@ -7,12 +7,41 @@
 //! `POST /api/agent/enroll` with machine metadata, gets back a long-lived
 //! agent token, and persists everything to the config file.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use roomler_ai_remote_control::models::OsKind;
-pub use roomler_ai_remote_control::models::{InstallInfo, InstallMethod, InstallScope};
+pub use roomler_ai_remote_control::models::{
+    EnrollingProgram, EnrollingProgramName, InstallInfo, InstallMethod, InstallScope,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentConfig;
+use crate::http::{Bound, RanOut};
+
+/// #4865 — the bound of every enrollment this crate sends for its callers:
+/// `roomlerd enroll` and `re-enroll`, an org join the server pushed, and the
+/// companion's enroll and re-enroll. 60 seconds for the whole request, and 30
+/// for its connect phase, so a request that could not even be sent ends
+/// sooner, and its words say nothing of the token ([`explained`]). Before it
+/// the enrollment had no bound at all (`reqwest::Client::new()`): a network
+/// that accepted the connection and never answered left `roomlerd enroll` with
+/// no message, an org join with no end and the companion on its spinner.
+///
+/// The setup wizard's bound for the same request (#4815, `ENROLL`
+/// in `agents/roomler-setup/src/enroll_step.rs`), from the same
+/// measurement: when it was chosen, the slowest successful enroll
+/// step the wizard's opt-in diagnostics had recorded took 5.7 s.
+/// The daemon and the companion send the same request to the same
+/// route, so nothing here calls for another bound: ten times the
+/// slowest, with room for a slow corporate proxy.
+pub const ENROLL: Bound = Bound::new(Duration::from_secs(60), Duration::from_secs(30));
+
+/// #4865 — the bound of [`self_unenroll`]: 3 seconds for the whole request,
+/// as before, and its connect phase as long as the whole. Its callers are a
+/// device mid-shutdown and the cleanup of a refused enrollment, and the
+/// server's reaper is the backstop for a removal that never arrives.
+const UNENROLL: Bound = Bound::new(Duration::from_secs(3), Duration::from_secs(3));
 
 /// Env fallbacks for the install trace (FR-102 P3): what `roomlerd enroll`
 /// reads when `--install-method` / `--install-scope` are not passed. The
@@ -30,6 +59,10 @@ struct EnrollRequest<'a> {
     machine_id: &'a str,
     machine_name: &'a str,
     os: OsKind,
+    /// The ENROLLING program's own version, which is the same value as
+    /// `enrolling_program.version`. Kept because every server from before
+    /// #3565 requires it. A newer server never writes it as the device's
+    /// version: only the daemon's own hello does.
     agent_version: &'a str,
     /// FR-102 P3 — additive, and OMITTED when unset: a server from before
     /// P3 then sees exactly the body it always saw. (It would ignore an
@@ -38,6 +71,28 @@ struct EnrollRequest<'a> {
     /// for a caller that has nothing to say.)
     #[serde(skip_serializing_if = "Option::is_none")]
     install: Option<&'a InstallInfo>,
+    /// #3565 — the program that enrolls and the version it was built as,
+    /// in a field of its own. Always sent, because every caller knows which
+    /// program it is; a server from before #3565 ignores it.
+    enrolling_program: &'a EnrollingProgram,
+}
+
+impl<'a> EnrollRequest<'a> {
+    /// The body for `inputs`. #3565: `agent_version` carries the enrolling
+    /// program's own version, as it always has, so a caller that is not the
+    /// daemon (the setup wizard, the companion) sends its own, never a
+    /// guess at the daemon's.
+    fn of(inputs: &'a EnrollInputs<'_>, os: OsKind) -> Self {
+        EnrollRequest {
+            enrollment_token: inputs.enrollment_token,
+            machine_id: inputs.machine_id,
+            machine_name: inputs.machine_name,
+            os,
+            agent_version: &inputs.program.version,
+            install: inputs.install.as_ref(),
+            enrolling_program: &inputs.program,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +118,11 @@ pub struct EnrollInputs<'a> {
     /// leaves alone on a re-enrolled one — the right answer for every
     /// re-enroll path, which knows nothing about how the binary got there.
     pub install: Option<InstallInfo>,
+    /// #3565 — the program that enrolls: each binary names itself, with its
+    /// own `env!("CARGO_PKG_VERSION")` (this library cannot know which
+    /// binary calls it). The server stores it as how the device was
+    /// enrolled, never as the device's version.
+    pub program: EnrollingProgram,
 }
 
 /// FR-102 P3 — what `roomlerd enroll` sends as its install trace, from the
@@ -223,7 +283,16 @@ impl std::fmt::Debug for Issued {
 }
 
 pub async fn enroll(inputs: EnrollInputs<'_>) -> Result<AgentConfig> {
-    enroll_issued(inputs).await.map(Issued::into_config)
+    enroll_within(inputs, ENROLL).await
+}
+
+/// #4865 — [`enroll`] with `bound` for its request: [`ENROLL`], a shorter one
+/// where the caller holds something while it waits (a pushed join inside the
+/// one-row lock), or a test's.
+pub async fn enroll_within(inputs: EnrollInputs<'_>, bound: Bound) -> Result<AgentConfig> {
+    enroll_issued_within(inputs, bound)
+        .await
+        .map(Issued::into_config)
 }
 
 /// [`enroll`] on a client the caller built.
@@ -238,7 +307,16 @@ pub async fn enroll_with(
 
 /// [`enroll`] up to the server's answer, before it becomes a config.
 pub async fn enroll_issued(inputs: EnrollInputs<'_>) -> Result<Issued> {
-    enroll_issued_with(&reqwest::Client::new(), inputs).await
+    enroll_issued_within(inputs, ENROLL).await
+}
+
+/// #4865 — [`enroll_issued`] with `bound` for its request ([`enroll_within`]),
+/// on a client from [`crate::http::builder`].
+pub async fn enroll_issued_within(inputs: EnrollInputs<'_>, bound: Bound) -> Result<Issued> {
+    let client = crate::http::builder(bound)
+        .build()
+        .context("building the enrollment's HTTP client")?;
+    enroll_issued_with(&client, inputs).await
 }
 
 /// The server answered the enrollment, and refused it. A type (#3432), so the
@@ -263,9 +341,109 @@ impl std::fmt::Display for EnrollRejected {
 
 impl std::error::Error for EnrollRejected {}
 
+/// #4865 — where an enrollment was asked for, so that its failure says what
+/// to do next in that place's own terms ([`explained`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// `roomlerd enroll`, at a terminal, with a token or `--pair`.
+    Enroll,
+    /// `roomlerd re-enroll`, at a terminal.
+    ReEnroll,
+    /// A join the server pushed (`rc:agent.join_org`). Nobody is at the
+    /// device: an administrator reads the failure in its log.
+    PushedJoin,
+    /// The companion's enroll form.
+    CompanionEnroll,
+    /// The companion's re-enroll form.
+    CompanionReEnroll,
+}
+
+impl Asked {
+    /// What an enrollment that ran out as `ran_out` says here ([`explained`]).
+    pub fn words(self, ran_out: RanOut) -> String {
+        match ran_out {
+            RanOut::Connecting => self.late().to_string(),
+            RanOut::Sent => format!("{} {}", self.late(), self.spent()),
+        }
+    }
+
+    /// What an enrollment that ran out of its bound says here: the server did
+    /// not answer in time, and what to do next.
+    fn late(self) -> &'static str {
+        match self {
+            Asked::Enroll => {
+                "the server did not answer in time. Check this computer's network or proxy, then \
+                 run `roomlerd enroll` again."
+            }
+            Asked::ReEnroll => {
+                "the server did not answer in time. Check this computer's network or proxy, then \
+                 run `roomlerd re-enroll` again."
+            }
+            Asked::PushedJoin => {
+                "the server did not answer in time. Add the device to that organization again \
+                 (Add to another organization)."
+            }
+            Asked::CompanionEnroll | Asked::CompanionReEnroll => {
+                "the server did not answer in time. Check this computer's network or proxy, then \
+                 try again."
+            }
+        }
+    }
+
+    /// #4815's sentence, in this place's terms: what a request that was sent
+    /// before the time ran out adds. The token is single-use, and the server
+    /// may have spent it and lost its answer; nothing here can tell.
+    fn spent(self) -> &'static str {
+        match self {
+            Asked::Enroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 `roomlerd enroll` then says the token was already used, get a new one (or pair \
+                 again) and run it again."
+            }
+            Asked::ReEnroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 `roomlerd re-enroll` then says the token was already used, get a new one and run \
+                 it again."
+            }
+            Asked::PushedJoin => {
+                "The server may have used the pushed enrollment token before its answer was lost: \
+                 if that organization then lists the device as already added, remove it on that \
+                 organization's Devices page and add it again."
+            }
+            Asked::CompanionEnroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 trying again says the token was already used, get a new one and enroll with it."
+            }
+            Asked::CompanionReEnroll => {
+                "The server may have used the enrollment token before its answer was lost: if \
+                 trying again says the token was already used, get a new one and re-enroll with \
+                 it."
+            }
+        }
+    }
+}
+
+/// #4865 — `err`, a failed enrollment, with words on top when it ran out of
+/// its bound: that the server did not answer in time and what to do next, in
+/// `asked`'s terms, and, when the request was sent before the time ran out
+/// ([`RanOut::Sent`]), that the single-use token may have been used and what a
+/// retry the server then refuses needs. That is #4815's sentence, in each
+/// caller's voice. A request that ran out in its connect phase sent nothing,
+/// and says nothing of the token. Any other failure comes back as it was.
+pub fn explained(err: anyhow::Error, asked: Asked) -> anyhow::Error {
+    match RanOut::of(&err) {
+        Some(ran_out) => {
+            let words = asked.words(ran_out);
+            err.context(words)
+        }
+        None => err,
+    }
+}
+
 /// [`enroll_issued`] on a client the caller built: the setup wizard's, whose
-/// resolver fails with a type of its own (#3432). The daemon's own enroll is
-/// [`enroll_issued`], on `reqwest::Client::new()` as before.
+/// resolver fails with a type of its own (#3432) and whose bound is the
+/// wizard's own (#4815). The daemon's and the companion's enroll is
+/// [`enroll_issued`], on a client with [`ENROLL`] (#4865).
 pub async fn enroll_issued_with(
     client: &reqwest::Client,
     inputs: EnrollInputs<'_>,
@@ -280,25 +458,19 @@ pub async fn enroll_issued_with(
     let server_url = normalize_server_url(inputs.server_url);
     let url = format!("{server_url}/api/agent/enroll");
     let os = detect_os();
-    let agent_version = env!("CARGO_PKG_VERSION");
 
     tracing::info!(
         %url, os = ?os,
         install_method = inputs.install.as_ref().map(|i| i.method.as_str()),
         install_scope = inputs.install.as_ref().map(|i| i.scope.as_str()),
+        enrolling_program = %inputs.program.name,
+        enrolling_program_version = %inputs.program.version,
         "posting enrollment"
     );
 
     let resp = client
         .post(&url)
-        .json(&EnrollRequest {
-            enrollment_token: inputs.enrollment_token,
-            machine_id: inputs.machine_id,
-            machine_name: inputs.machine_name,
-            os,
-            agent_version,
-            install: inputs.install.as_ref(),
-        })
+        .json(&EnrollRequest::of(&inputs, os))
         .send()
         .await
         .context("POST /api/agent/enroll")?;
@@ -415,6 +587,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         tunnel_derp_fallback: None,
         tunnel_reupgrade: None,
         tunnel_peers_survive_reattach: None,
+        tunnel_sessions_survive_reattach: None,
         overlay_mbb: None,
         overlay_lan_iface_filter: None,
         overlay_wsl_mirrored_guard: None,
@@ -422,7 +595,9 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         overlay_srflx_seek: None,
         ws_replaced_exit: None,
         ws_flat_redial: None,
+        ws_path_wake: None,
         rc_sessions_survive_reattach: None,
+        control_ws_handover: None,
         overlay_warm_relay: None,
         overlay_quic_async: None,
         overlay_vpn_vantage: None,
@@ -502,6 +677,8 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         rc_carrier_rank: None,
         path_model: None,
         inflight_budget: None,
+        video_deadline: None,
+        path_probe: None,
         relay_max_kbps: None,
         rate_slow_start: None,
         media_thread: None,
@@ -559,6 +736,11 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         // FR-99 — off until the device's owner allows it.
         privacy_mode_allowed: false,
         lock_on_end: Default::default(),
+        // FR-164 — the own lock state of the session this device shows
+        // (`tunnel_core::localapi::screen_session`) answers first.
+        lock_from_session: None,
+        // FR-164 P2a — each kind of lock reading shares one reading in flight.
+        lock_one_flight: None,
         // FR-108 — display match only while nobody is using the screen.
         display_match: Default::default(),
         // FR-100 P1c — check every browser that offers a session; refuse none.
@@ -595,6 +777,8 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         netstack_socks_port: None,
         derived_org: false,
         derived_netstack: false,
+        // #3353: a run-local outcome, never on disk; a new enrollment has none.
+        ssh_off_this_run: false,
         overlay_wg_secret_key: None,
         overlay_wg_key_epoch: 0,
         // Phase 1: no advertised subnet routes until the operator configures them.
@@ -614,17 +798,18 @@ fn fresh_config(issued: Issued) -> AgentConfig {
 /// stop removes it in seconds instead of on the reap deadline.
 ///
 /// Best-effort by design: the caller is mid-shutdown, so this is bounded (one
-/// short attempt) and every failure is merely logged — the reaper is the
+/// short attempt, `UNENROLL`) and every failure is merely logged — the reaper is the
 /// backstop for exactly the exits that never reach this call. A 401/404 back
 /// counts as SUCCESS: the row is already gone (reaped, or admin-deleted),
 /// which is the state this call exists to reach.
 pub async fn self_unenroll(server_url: &str, agent_token: &str) -> Result<()> {
     let server_url = normalize_server_url(server_url);
     let url = format!("{server_url}/api/agent/self/unenroll");
-    let resp = reqwest::Client::new()
+    let resp = crate::http::builder(UNENROLL)
+        .build()
+        .context("building the removal's HTTP client")?
         .post(&url)
         .bearer_auth(agent_token)
-        .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
         .context("POST /api/agent/self/unenroll")?;
@@ -635,6 +820,196 @@ pub async fn self_unenroll(server_url: &str, agent_token: &str) -> Result<()> {
         let body = resp.text().await.unwrap_or_default();
         bail!("self-unenroll rejected (status {status}): {body}");
     }
+}
+
+/// #4352 — an enrollment this device refuses once the server has answered
+/// it: the answer is an EPHEMERAL device row, for an organization the config
+/// would hold BESIDE its primary enrollment (an `[[orgs]]` entry, appended or
+/// refreshed). An `[[orgs]]` entry has no `ephemeral` of its own, and a stop
+/// removes only the row its run started as, so nothing would ever remove it.
+/// [`apply_enrollment`] returns this as its error, so every caller stops
+/// before it writes: the config stays byte for byte as it was. Each caller
+/// then passes the error through [`remove_refused_row`], which removes a row
+/// the enrollment made, and shows it: its `Display` is the person's words.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EphemeralOrgRefused {
+    /// The `[[orgs]]` label of the entry the answer would have refreshed;
+    /// `None` for an organization this config does not hold yet.
+    pub label: Option<String>,
+    /// The organization and its server, as the answer named them.
+    pub tenant_id: String,
+    pub server_url: String,
+    /// The device row the server answered with.
+    pub agent_id: String,
+    /// What becomes of that row.
+    pub row: RefusedRow,
+}
+
+/// [`EphemeralOrgRefused::row`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum RefusedRow {
+    /// The row this config already holds for that organization: never
+    /// removed. Only a server without #4352's 409 answers this (a standard
+    /// token refreshed a live ephemeral row).
+    Held,
+    /// A row this enrollment made. It is removed with the ANSWER's server
+    /// ([`EphemeralOrgRefused::server_url`]) and this token: the file holds no
+    /// credential for it.
+    Made {
+        agent_token: String,
+        /// `None` until [`remove_refused_row`] has tried; then its result.
+        removed: Option<Result<(), String>>,
+    },
+}
+
+/// Never prints the agent token.
+impl std::fmt::Debug for RefusedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held => f.write_str("Held"),
+            Self::Made { removed, .. } => f
+                .debug_struct("Made")
+                .field("agent_token", &"<redacted>")
+                .field("removed", removed)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for EphemeralOrgRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralOrgRefused")
+            .field("label", &self.label)
+            .field("tenant_id", &self.tenant_id)
+            .field("server_url", &self.server_url)
+            .field("agent_id", &self.agent_id)
+            .field("row", &self.row)
+            .finish()
+    }
+}
+
+/// The person's words: what was refused and why, what became of the row, and
+/// the way on. One wording for every caller.
+impl std::fmt::Display for EphemeralOrgRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let org = match &self.label {
+            Some(label) => format!("the organization this device holds as \"{label}\""),
+            None => format!("the organization {} on {}", self.tenant_id, self.server_url),
+        };
+        write!(
+            f,
+            "this enrollment was refused: the server enrolled this device in {org} as an \
+             EPHEMERAL device (row {}), and an organization added beside this device's primary \
+             enrollment is never ephemeral, since nothing would remove its row when the device \
+             stops. The config was not changed. The enrollment has already used its token (or \
+             one use of the ephemeral key).",
+            self.agent_id
+        )?;
+        const WAY_ON: &str = "To add this organization to this device, join it again with a \
+             standard enrollment token; to run this device in it as an ephemeral device, enroll \
+             that organization on a config of its own (`roomlerd --config <a new config file> \
+             enroll ...`).";
+        match &self.row {
+            RefusedRow::Held => write!(
+                f,
+                " Nothing was removed: that row is the one this config already holds for the \
+                 organization, and it stays on the server as an ephemeral device. Remove it on \
+                 that organization's Devices page, then join again with a standard enrollment \
+                 token."
+            ),
+            RefusedRow::Made {
+                removed: Some(Ok(())),
+                ..
+            } => write!(
+                f,
+                " The row this enrollment made was removed again. {WAY_ON}"
+            ),
+            RefusedRow::Made {
+                removed: Some(Err(why)),
+                ..
+            } => write!(
+                f,
+                " The row this enrollment made could not be removed ({why}): remove it on that \
+                 organization's Devices page. {WAY_ON}"
+            ),
+            RefusedRow::Made { removed: None, .. } => write!(
+                f,
+                " The row this enrollment made is still on the server: remove it on that \
+                 organization's Devices page. {WAY_ON}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EphemeralOrgRefused {}
+
+/// #4352 rule 1 — THE decision, for an answer that lands beside the primary
+/// enrollment (`apply_enrollment`'s `[[orgs]]` arms): `held` is the entry the
+/// answer would refresh, `None` for an organization the config does not hold.
+/// A permanent answer is folded as always. An ephemeral one is refused; the
+/// refusal names the row to remove when the answer is NOT the row the file
+/// already holds for that organization (the equal case never removes the
+/// device's own row), with the answer's own server and token.
+pub fn refuse_ephemeral_org(
+    held: Option<&crate::config::OrgEntry>,
+    fresh: &AgentConfig,
+) -> Option<EphemeralOrgRefused> {
+    if !fresh.ephemeral {
+        return None;
+    }
+    let row = match held {
+        Some(entry) if entry.agent_id == fresh.agent_id => RefusedRow::Held,
+        _ => RefusedRow::Made {
+            agent_token: fresh.agent_token.clone(),
+            removed: None,
+        },
+    };
+    Some(EphemeralOrgRefused {
+        label: held.map(|entry| entry.label.clone()),
+        tenant_id: fresh.tenant_id.clone(),
+        server_url: fresh.server_url.clone(),
+        agent_id: fresh.agent_id.clone(),
+        row,
+    })
+}
+
+/// #4352 — the ONE helper every caller of [`apply_enrollment`] passes a fold
+/// error through, before it shows it. When the error is the refusal of an
+/// ephemeral second organization and the enrollment made a row, that row is
+/// removed with the ANSWER's server and token, never the file's, and the
+/// refusal then says whether the removal happened. Any other error comes back
+/// as it was. Nothing here writes the config.
+pub async fn remove_refused_row(error: anyhow::Error) -> anyhow::Error {
+    let Some(mut refused) = error.downcast_ref::<EphemeralOrgRefused>().cloned() else {
+        return error;
+    };
+    let RefusedRow::Made {
+        agent_token,
+        removed: removed @ None,
+    } = &mut refused.row
+    else {
+        return error;
+    };
+    let outcome = self_unenroll(&refused.server_url, agent_token)
+        .await
+        .map_err(|e| format!("{e:#}"));
+    match &outcome {
+        Ok(()) => tracing::info!(
+            agent_id = %refused.agent_id,
+            tenant_id = %refused.tenant_id,
+            "an ephemeral enrollment of a second organization was refused; the row it made is \
+             removed again (#4352)"
+        ),
+        Err(why) => tracing::warn!(
+            agent_id = %refused.agent_id,
+            tenant_id = %refused.tenant_id,
+            error = %why,
+            "an ephemeral enrollment of a second organization was refused; the row it made could \
+             not be removed (#4352)"
+        ),
+    }
+    *removed = Some(outcome);
+    refused.into()
 }
 
 /// Multi-org P1 — how [`apply_enrollment`] folded a fresh enrollment into
@@ -664,9 +1039,13 @@ pub enum EnrollOutcome {
 ///      entry now duplicating the new primary identity is dropped;
 ///   3. (server, tenant) == the primary's → [`preserve_operator_config`]
 ///      (`RefreshedPrimary`) — this is exactly the pre-multi-org re-enroll;
-///   4. (server, tenant) == a secondary entry's → refresh that entry's
+///   4. an EPHEMERAL answer that would land in an `[[orgs]]` entry (arm 5 or
+///      6) → refused with [`EphemeralOrgRefused`], nothing folded (#4352,
+///      [`refuse_ephemeral_org`]); the caller passes it through
+///      [`remove_refused_row`];
+///   5. (server, tenant) == a secondary entry's → refresh that entry's
 ///      token / agent_id in place (`RefreshedOrg`);
-///   5. otherwise → APPEND a new secondary entry (`AppendedOrg`) with a
+///   6. otherwise → APPEND a new secondary entry (`AppendedOrg`) with a
 ///      freshly minted WireGuard key — NEVER a copy of another org's (a
 ///      shared pubkey would let two orgs correlate this device).
 ///
@@ -708,6 +1087,18 @@ pub fn apply_enrollment(
             preserve_operator_config(fresh, existing),
             EnrollOutcome::RefreshedPrimary,
         ));
+    }
+
+    // #4352 — from here the answer lands beside the primary, in an `[[orgs]]`
+    // entry, which has no `ephemeral` and which no stop removes: an ephemeral
+    // answer is refused before anything is folded. The entry it would refresh
+    // is found as `find_org_by_identity_mut` finds it.
+    let held = existing
+        .orgs
+        .iter()
+        .find(|o| o.server_url == fresh.server_url && o.tenant_id == fresh.tenant_id);
+    if let Some(refused) = refuse_ephemeral_org(held, &fresh) {
+        return Err(refused.into());
     }
 
     let mut cfg = existing;
@@ -803,7 +1194,10 @@ fn unique_org_label(
 /// 2026-07-21: the P4 wizard field-proofs re-enrolled the box and it fell out
 /// of the mesh unnoticed). Keep the EXISTING config as the base — it carries
 /// every operator-owned knob, including ones this function has never heard of
-/// — and take only the enrollment-owned identity fields from the fresh one.
+/// — and take only the enrollment-owned fields from the fresh one: the
+/// identity, and `ephemeral`, which is what the server answered THIS
+/// enrollment (#4331: kept from the old file, a device enrolled again with the
+/// other kind of key disagreed with its row).
 ///
 /// `ws_url` intentionally follows the FRESH config (i.e. resets to `None`): a
 /// pinned override derived for the OLD server would break the new enrollment's
@@ -818,6 +1212,7 @@ pub fn preserve_operator_config(fresh: AgentConfig, existing: AgentConfig) -> Ag
         tenant_id: fresh.tenant_id,
         machine_id: fresh.machine_id,
         machine_name: fresh.machine_name,
+        ephemeral: fresh.ephemeral,
         config_schema_version: fresh.config_schema_version,
         ..existing
     }
@@ -1149,7 +1544,10 @@ mod tests {
 
     // ---- FR-102 P3: the install trace on the wire ----------------------
 
-    fn request<'a>(install: Option<&'a InstallInfo>) -> EnrollRequest<'a> {
+    fn request<'a>(
+        install: Option<&'a InstallInfo>,
+        program: &'a EnrollingProgram,
+    ) -> EnrollRequest<'a> {
         EnrollRequest {
             enrollment_token: "t",
             machine_id: "m",
@@ -1157,15 +1555,17 @@ mod tests {
             os: OsKind::Linux,
             agent_version: "0.4.136",
             install,
+            enrolling_program: program,
         }
     }
 
-    /// Without an install trace the body is byte-for-byte the pre-P3 shape
-    /// — the five fields, nothing else — so a server from before P3 sees
-    /// exactly what it always saw; with one, `install` rides along.
+    /// Without an install trace the body carries no `install` field at all:
+    /// the pre-P3 fields, plus #3565's `enrolling_program`, which a server
+    /// from before it ignores. With one, `install` rides along.
     #[test]
     fn the_request_omits_install_when_unset_and_carries_it_when_set() {
-        let old = serde_json::to_value(request(None)).unwrap();
+        let program = EnrollingProgram::new(EnrollingProgramName::Roomlerd, "0.4.136");
+        let old = serde_json::to_value(request(None, &program)).unwrap();
         assert_eq!(
             old,
             serde_json::json!({
@@ -1174,12 +1574,13 @@ mod tests {
                 "machine_name": "n",
                 "os": "linux",
                 "agent_version": "0.4.136",
+                "enrolling_program": { "name": "roomlerd", "version": "0.4.136" },
             })
         );
         assert!(old.get("install").is_none());
 
         let info = InstallInfo::new(InstallMethod::ScriptSh, InstallScope::System);
-        let new = serde_json::to_value(request(Some(&info))).unwrap();
+        let new = serde_json::to_value(request(Some(&info), &program)).unwrap();
         assert_eq!(
             new["install"],
             serde_json::json!({ "method": "script-sh", "scope": "system" })
@@ -1188,7 +1589,61 @@ mod tests {
             new["install"].get("run").is_none(),
             "run is omitted until P3b sets it"
         );
-        assert_eq!(new.as_object().unwrap().len(), 6);
+        assert_eq!(new.as_object().unwrap().len(), 7);
+    }
+
+    // ---- #3565: the program that enrolls, on the wire --------------------
+
+    /// The enroll body a server from before #3565 reads: `agent_version` is
+    /// REQUIRED there (no default), and a field it does not know is ignored
+    /// (no `deny_unknown_fields`).
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct OlderServerEnrollRequest {
+        enrollment_token: String,
+        machine_id: String,
+        machine_name: String,
+        os: OsKind,
+        agent_version: String,
+    }
+
+    /// AC5: the request names the program that enrolled, in a field of its
+    /// own, and still carries `agent_version`, so an older server accepts it.
+    /// Both carry the enrolling program's own version.
+    #[test]
+    fn the_request_names_its_program_and_still_carries_agent_version() {
+        let inputs = EnrollInputs {
+            server_url: "https://example.test",
+            enrollment_token: "t",
+            machine_id: "m",
+            machine_name: "n",
+            install: None,
+            program: EnrollingProgram::new(EnrollingProgramName::RoomlerSetup, "0.4.215"),
+        };
+        let body = serde_json::to_value(EnrollRequest::of(&inputs, OsKind::Windows)).unwrap();
+        assert_eq!(body["agent_version"], "0.4.215");
+        assert_eq!(
+            body["enrolling_program"],
+            serde_json::json!({ "name": "roomler-setup", "version": "0.4.215" })
+        );
+        assert!(body.get("install").is_none());
+
+        let older: OlderServerEnrollRequest =
+            serde_json::from_value(body).expect("a server from before #3565 accepts the request");
+        assert_eq!(older.agent_version, "0.4.215");
+    }
+
+    /// Each enrolling binary names itself with one of these spellings; the
+    /// server stores them as sent and locks them by its own test.
+    #[test]
+    fn each_enrolling_program_has_its_wire_spelling() {
+        let wire = |n| EnrollingProgram::new(n, "1.2.3").name;
+        assert_eq!(wire(EnrollingProgramName::Roomlerd), "roomlerd");
+        assert_eq!(wire(EnrollingProgramName::RoomlerSetup), "roomler-setup");
+        assert_eq!(
+            wire(EnrollingProgramName::RoomlerDesktop),
+            "roomler-desktop"
+        );
     }
 
     /// CLI over env over the default: a hand-typed enroll is `manual` with
@@ -1417,6 +1872,60 @@ mod tests {
         assert_eq!(cfg.agent_token, "tok1");
         assert!(cfg.orgs.is_empty());
         assert!(cfg.keep_busy_enabled);
+    }
+
+    /// #4331 — FR-51: a primary's `ephemeral` is what the server answered THIS
+    /// enrollment, on each path that folds it into an existing file. Both ways:
+    /// a permanent answer over an ephemeral file clears the flag, and an
+    /// ephemeral answer over a permanent file sets it. The file's own value is
+    /// what the row was, never what it is now.
+    #[test]
+    fn a_fold_takes_ephemeral_from_the_server_answer_on_every_primary_path() {
+        let blank = crate::config::AgentConfig::for_person_with_no_enrollment("mac").unwrap();
+        let enrolled = crate::config::test_fixture(); // example.invalid / tid
+        let paths = [
+            (
+                "onto a file with no enrollment in it",
+                blank,
+                fresh_for("https://a.invalid", "t1", "tok1"),
+                false,
+                EnrollOutcome::FreshPrimary,
+            ),
+            (
+                "a forced replace",
+                enrolled.clone(),
+                fresh_for("https://b.invalid", "t2", "tok2"),
+                true,
+                EnrollOutcome::ReplacedPrimary,
+            ),
+            (
+                "a re-enrollment into the same server and tenant",
+                enrolled,
+                fresh_for("https://example.invalid", "tid", "tok3"),
+                false,
+                EnrollOutcome::RefreshedPrimary,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (path, existing, fresh, replace, want) in paths {
+            for (file_says, server_said) in [(true, false), (false, true)] {
+                let mut existing = existing.clone();
+                existing.ephemeral = file_says;
+                let mut fresh = fresh.clone();
+                fresh.ephemeral = server_said;
+                let (cfg, outcome) =
+                    apply_enrollment(Some(existing), fresh, None, replace).unwrap();
+                assert_eq!(outcome, want, "{path}");
+                if cfg.ephemeral != server_said {
+                    wrong.push(format!(
+                        "{path}: the file said {file_says}, the server {server_said}, the fold \
+                         wrote {}",
+                        cfg.ephemeral
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -1707,5 +2216,541 @@ mod tests {
                 label: "roomler-ai-2".into()
             }
         );
+    }
+
+    // ---- #4352 rule 1: a second organization is never ephemeral ----------
+
+    /// The server's answer, ephemeral.
+    fn ephemeral(mut fresh: AgentConfig) -> AgentConfig {
+        fresh.ephemeral = true;
+        fresh
+    }
+
+    /// The refusal a fold answered, or a panic that says what it did instead.
+    fn refusal(folded: anyhow::Result<(AgentConfig, EnrollOutcome)>) -> EphemeralOrgRefused {
+        match folded {
+            Ok((cfg, outcome)) => panic!(
+                "the fold was not refused: {outcome:?}, the file would record {} org(s)",
+                cfg.orgs.len()
+            ),
+            Err(e) => e
+                .downcast_ref::<EphemeralOrgRefused>()
+                .cloned()
+                .unwrap_or_else(|| panic!("refused for another reason: {e:#}")),
+        }
+    }
+
+    /// T1 — an ephemeral answer that would ADD a secondary organization
+    /// (`AppendedOrg`) is refused, and the refusal carries the ANSWER's server
+    /// and token, for the removal of the row it made.
+    #[test]
+    fn t1_an_ephemeral_answer_for_a_new_org_is_refused_with_its_row_to_remove() {
+        let existing = crate::config::test_fixture(); // example.invalid / tid / tok
+        let answer = ephemeral(fresh_for("https://b.invalid", "t-acme", "ANSWER-TOK"));
+        let refused = refusal(apply_enrollment(
+            Some(existing),
+            answer.clone(),
+            Some("acme"),
+            false,
+        ));
+        assert_eq!(
+            refused.label, None,
+            "an organization the file does not hold"
+        );
+        assert_eq!(refused.server_url, "https://b.invalid");
+        assert_eq!(refused.tenant_id, "t-acme");
+        assert_eq!(refused.agent_id, answer.agent_id);
+        assert_eq!(
+            refused.row,
+            RefusedRow::Made {
+                agent_token: "ANSWER-TOK".into(),
+                removed: None
+            }
+        );
+    }
+
+    /// T2 — an ephemeral answer that would refresh a secondary the file holds,
+    /// with a NEW row (another `agent_id`), is refused, with that row to remove.
+    #[test]
+    fn t2_an_ephemeral_new_row_for_a_held_org_is_refused_with_its_row_to_remove() {
+        let mut existing = crate::config::test_fixture();
+        existing.orgs = vec![org("acme", "https://b.invalid", "t-acme")]; // aid-acme / tok-acme
+        let answer = ephemeral(fresh_for("https://b.invalid", "t-acme", "ANSWER-TOK"));
+        assert_ne!(answer.agent_id, "aid-acme", "a new row");
+        let refused = refusal(apply_enrollment(
+            Some(existing),
+            answer.clone(),
+            None,
+            false,
+        ));
+        assert_eq!(refused.label.as_deref(), Some("acme"));
+        assert_eq!(refused.server_url, "https://b.invalid");
+        assert_eq!(refused.agent_id, answer.agent_id);
+        assert_eq!(
+            refused.row,
+            RefusedRow::Made {
+                agent_token: "ANSWER-TOK".into(),
+                removed: None
+            },
+            "removed with the answer's token, never the entry's (tok-acme)"
+        );
+    }
+
+    /// T3 — the equal case: an ephemeral answer that names the row the file
+    /// already holds for that organization is refused, and NOTHING is removed.
+    /// A refusal never removes the device's own row.
+    #[test]
+    fn t3_an_ephemeral_answer_naming_the_held_row_removes_nothing() {
+        let mut existing = crate::config::test_fixture();
+        existing.orgs = vec![org("acme", "https://b.invalid", "t-acme")];
+        let mut answer = ephemeral(fresh_for("https://b.invalid", "t-acme", "REFRESHED-TOK"));
+        answer.agent_id = "aid-acme".into(); // the row the file holds
+        let refused = refusal(apply_enrollment(Some(existing), answer, None, false));
+        assert_eq!(refused.label.as_deref(), Some("acme"));
+        assert_eq!(refused.row, RefusedRow::Held);
+        let said = refused.to_string();
+        assert!(
+            said.contains("Nothing was removed") && said.contains("Devices page"),
+            "{said}"
+        );
+    }
+
+    /// T4 — a PRIMARY enrollment with an ephemeral answer is folded as #4339
+    /// made it, and the file records ephemeral: a first enrollment, a file with
+    /// no enrollment in it, `--replace`, and the same server and org again,
+    /// each for a new row and for the same row. (The #4339 fold test,
+    /// `a_fold_takes_ephemeral_from_the_server_answer_on_every_primary_path`,
+    /// stays as it is.)
+    #[test]
+    fn t4_a_primary_takes_an_ephemeral_answer_as_before() {
+        let blank = crate::config::AgentConfig::for_person_with_no_enrollment("mac").unwrap();
+        let mut enrolled = crate::config::test_fixture(); // example.invalid / tid / aid
+        enrolled.orgs = vec![org("acme", "https://b.invalid", "t-acme")];
+        let same_row = |server: &str, tenant: &str, token: &str| {
+            let mut fresh = fresh_for(server, tenant, token);
+            fresh.agent_id = "aid".into();
+            fresh
+        };
+        let cases = [
+            (
+                "a first enrollment",
+                None,
+                fresh_for("https://a.invalid", "t1", "tok1"),
+                false,
+                EnrollOutcome::FreshPrimary,
+            ),
+            (
+                "onto a file with no enrollment in it",
+                Some(blank),
+                fresh_for("https://a.invalid", "t1", "tok1"),
+                false,
+                EnrollOutcome::FreshPrimary,
+            ),
+            (
+                "a forced replace, a new row",
+                Some(enrolled.clone()),
+                fresh_for("https://c.invalid", "t2", "tok2"),
+                true,
+                EnrollOutcome::ReplacedPrimary,
+            ),
+            (
+                "a forced replace, the same row",
+                Some(enrolled.clone()),
+                same_row("https://example.invalid", "tid", "tok2"),
+                true,
+                EnrollOutcome::ReplacedPrimary,
+            ),
+            (
+                "the same server and org, a new row",
+                Some(enrolled.clone()),
+                fresh_for("https://example.invalid", "tid", "tok3"),
+                false,
+                EnrollOutcome::RefreshedPrimary,
+            ),
+            (
+                "the same server and org, the same row",
+                Some(enrolled),
+                same_row("https://example.invalid", "tid", "tok3"),
+                false,
+                EnrollOutcome::RefreshedPrimary,
+            ),
+        ];
+        for (path, existing, fresh, replace, want) in cases {
+            let fresh = ephemeral(fresh);
+            let (cfg, outcome) = apply_enrollment(existing, fresh.clone(), None, replace)
+                .unwrap_or_else(|e| panic!("{path}: refused: {e:#}"));
+            assert_eq!(outcome, want, "{path}");
+            assert!(cfg.ephemeral, "{path}: the file records ephemeral");
+            assert_eq!(cfg.agent_id, fresh.agent_id, "{path}");
+            assert_eq!(cfg.agent_token, fresh.agent_token, "{path}");
+        }
+    }
+
+    /// T5 — a PERMANENT answer, on every path, folds as before: never refused,
+    /// and the identity lands where it always did.
+    #[test]
+    fn t5_a_permanent_answer_folds_as_before_on_every_path() {
+        let blank = crate::config::AgentConfig::for_person_with_no_enrollment("mac").unwrap();
+        let mut existing = crate::config::test_fixture();
+        existing.orgs = vec![org("acme", "https://b.invalid", "t-acme")];
+        let mut held_row = fresh_for("https://b.invalid", "t-acme", "ROTATED");
+        held_row.agent_id = "aid-acme".into();
+        let cases = [
+            (
+                "a first enrollment",
+                None,
+                fresh_for("https://a.invalid", "t1", "tok1"),
+                None,
+                false,
+                EnrollOutcome::FreshPrimary,
+            ),
+            (
+                "onto a file with no enrollment in it",
+                Some(blank),
+                fresh_for("https://a.invalid", "t1", "tok1"),
+                None,
+                false,
+                EnrollOutcome::FreshPrimary,
+            ),
+            (
+                "a forced replace",
+                Some(existing.clone()),
+                fresh_for("https://c.invalid", "t3", "tok3"),
+                None,
+                true,
+                EnrollOutcome::ReplacedPrimary,
+            ),
+            (
+                "the same server and org",
+                Some(existing.clone()),
+                fresh_for("https://example.invalid", "tid", "tok4"),
+                None,
+                false,
+                EnrollOutcome::RefreshedPrimary,
+            ),
+            (
+                "a held org, the same row",
+                Some(existing.clone()),
+                held_row,
+                None,
+                false,
+                EnrollOutcome::RefreshedOrg {
+                    label: "acme".into(),
+                },
+            ),
+            (
+                "a held org, a new row",
+                Some(existing.clone()),
+                fresh_for("https://b.invalid", "t-acme", "tok5"),
+                None,
+                false,
+                EnrollOutcome::RefreshedOrg {
+                    label: "acme".into(),
+                },
+            ),
+            (
+                "a new org",
+                Some(existing),
+                fresh_for("https://d.invalid", "t-new", "tok6"),
+                Some("new"),
+                false,
+                EnrollOutcome::AppendedOrg {
+                    label: "new".into(),
+                },
+            ),
+        ];
+        for (path, existing, fresh, label, replace, want) in cases {
+            assert!(!fresh.ephemeral, "{path}: a permanent answer");
+            let (cfg, outcome) = apply_enrollment(existing, fresh.clone(), label, replace)
+                .unwrap_or_else(|e| panic!("{path}: refused: {e:#}"));
+            assert_eq!(outcome, want, "{path}");
+            assert_eq!(
+                enrolled_identity(&cfg, &outcome),
+                (fresh.agent_id.clone(), fresh.tenant_id.clone()),
+                "{path}"
+            );
+            assert!(!cfg.ephemeral, "{path}");
+        }
+    }
+
+    /// The refusal of a NEW row of an organization on `server`, as the fold
+    /// makes it, with the answer's token.
+    fn made_row_on(server: &str) -> EphemeralOrgRefused {
+        EphemeralOrgRefused {
+            label: None,
+            tenant_id: "t-acme".into(),
+            server_url: server.to_string(),
+            agent_id: "aid-new".into(),
+            row: RefusedRow::Made {
+                agent_token: "ANSWER-TOK".into(),
+                removed: None,
+            },
+        }
+    }
+
+    /// T6 — the shared helper removes the row a refused enrollment made with
+    /// the ANSWER's server and token (`POST /api/agent/self/unenroll`, bearer
+    /// the answer's token), and the refusal then says it was removed.
+    #[tokio::test]
+    async fn t6_the_made_row_is_removed_with_the_answers_server_and_token() {
+        use crate::pairing::test_http::scripted_server;
+        let (server, seen) = scripted_server(vec![("200 OK", r#"{"removed":true}"#)]).await;
+        let said = remove_refused_row(made_row_on(&server).into()).await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one removal: {seen:?}");
+        assert_eq!(seen[0].path, "/api/agent/self/unenroll");
+        assert!(
+            seen[0]
+                .head
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer ANSWER-TOK")),
+            "the answer's own token: {}",
+            seen[0].head
+        );
+        let refused = said
+            .downcast_ref::<EphemeralOrgRefused>()
+            .unwrap_or_else(|| panic!("not the refusal: {said:#}"));
+        assert_eq!(
+            refused.row,
+            RefusedRow::Made {
+                agent_token: "ANSWER-TOK".into(),
+                removed: Some(Ok(()))
+            }
+        );
+        let words = said.to_string();
+        assert!(words.contains("removed again"), "{words}");
+        assert!(!words.contains("ANSWER-TOK"), "never the token: {words}");
+    }
+
+    /// T6 — a removal that fails is reported, with the way on: the person
+    /// removes the row on the Devices page.
+    #[tokio::test]
+    async fn t6_a_failed_removal_is_said() {
+        use crate::pairing::test_http::scripted_server;
+        let (server, seen) = scripted_server(vec![("500 Internal Server Error", "boom")]).await;
+        let said = remove_refused_row(made_row_on(&server).into()).await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "the removal was tried");
+        let refused = said
+            .downcast_ref::<EphemeralOrgRefused>()
+            .unwrap_or_else(|| panic!("not the refusal: {said:#}"));
+        assert!(
+            matches!(
+                refused.row,
+                RefusedRow::Made {
+                    removed: Some(Err(_)),
+                    ..
+                }
+            ),
+            "{:?}",
+            refused.row
+        );
+        let words = said.to_string();
+        assert!(
+            words.contains("could not be removed") && words.contains("Devices page"),
+            "{words}"
+        );
+    }
+
+    /// T3/T6 — the equal case sends nothing, and any other fold error passes
+    /// through the helper as it was.
+    #[tokio::test]
+    async fn t6_the_held_row_and_other_errors_send_nothing() {
+        use crate::pairing::test_http::scripted_server;
+        let (server, seen) = scripted_server(vec![("200 OK", "{}")]).await;
+        let mut held = made_row_on(&server);
+        held.row = RefusedRow::Held;
+        let said = remove_refused_row(held.clone().into()).await;
+        assert_eq!(said.downcast_ref::<EphemeralOrgRefused>(), Some(&held));
+        let other = remove_refused_row(anyhow::anyhow!("--label \"x\" is already in use")).await;
+        assert_eq!(other.to_string(), "--label \"x\" is already in use");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// #4865 — a bound short enough for a test, shaped like [`ENROLL`]: the
+    /// connect phase is half of the whole.
+    const SHORT: Bound = Bound::new(Duration::from_secs(2), Duration::from_secs(1));
+
+    /// How late past its bound a request may end on a loaded runner.
+    const SLACK: Duration = Duration::from_secs(5);
+
+    /// An enrollment of this machine on `server_url`, as `roomlerd enroll`
+    /// sends one.
+    fn enrolling_on(server_url: &str) -> EnrollInputs<'_> {
+        EnrollInputs {
+            server_url,
+            enrollment_token: "single-use",
+            machine_id: "mid",
+            machine_name: "Front desk",
+            install: None,
+            program: EnrollingProgram::new(EnrollingProgramName::Roomlerd, "0.4.0"),
+        }
+    }
+
+    /// The error of an enrollment on `server_url` with `bound`, and how long
+    /// it took. The test fails when the enrollment is still waiting at a time
+    /// no bound of the test reaches, as every enrollment did before #4865.
+    async fn enroll_failing(server_url: &str, bound: Bound) -> (anyhow::Error, Duration) {
+        let started = std::time::Instant::now();
+        let enrolled = tokio::time::timeout(
+            bound.total() + SLACK * 2,
+            enroll_within(enrolling_on(server_url), bound),
+        );
+        match enrolled.await {
+            Ok(Err(e)) => (e, started.elapsed()),
+            Ok(Ok(_)) => panic!("{server_url} enrolled"),
+            Err(_) => panic!("{server_url}: still waiting past every bound"),
+        }
+    }
+
+    /// #4865 — an enrollment that was sent and gets no answer (a network that
+    /// accepts the connection and never answers) ends at its bound, as a
+    /// timeout after its connect phase. The server may have used the token,
+    /// and the words say so.
+    #[tokio::test]
+    async fn an_enrollment_that_gets_no_answer_ends_at_its_bound() {
+        let port = crate::http::silent_server().await;
+        let (err, took) = enroll_failing(&format!("http://127.0.0.1:{port}"), SHORT).await;
+        assert!(
+            took >= SHORT.total() && took < SHORT.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            SHORT.total()
+        );
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
+        let said = format!("{:#}", explained(err, Asked::Enroll));
+        // What it reads, and when (shown with `--nocapture`).
+        println!("after {took:?}: {said}");
+        assert!(
+            said.starts_with("the server did not answer in time."),
+            "{said}"
+        );
+        assert!(
+            said.contains("may have used the enrollment token"),
+            "{said}"
+        );
+        assert!(
+            said.contains("POST /api/agent/enroll"),
+            "the cause stays: {said}"
+        );
+    }
+
+    /// #4865 — an enrollment whose TLS handshake never finishes (a middlebox
+    /// that never answers the hello) ends at its connect phase's bound.
+    /// Nothing was sent, so the words say nothing of the token.
+    #[tokio::test]
+    async fn an_enrollment_whose_handshake_never_finishes_ends_at_the_connect_bound() {
+        let port = crate::http::silent_server().await;
+        let (err, took) = enroll_failing(&format!("https://127.0.0.1:{port}"), SHORT).await;
+        assert!(
+            took >= SHORT.connect() && took < SHORT.total(),
+            "ended after {took:?}, its connect phase's bound is {:?}",
+            SHORT.connect()
+        );
+        assert_eq!(RanOut::of(&err), Some(RanOut::Connecting), "{err:#}");
+        let said = format!("{:#}", explained(err, Asked::Enroll));
+        // What it reads, and when (shown with `--nocapture`).
+        println!("after {took:?}: {said}");
+        assert!(
+            said.starts_with("the server did not answer in time."),
+            "{said}"
+        );
+        assert!(!said.contains("may have used"), "nothing was sent: {said}");
+    }
+
+    /// #4865 — an answer is not a timeout: a refusal (here the one a spent
+    /// token gets) comes back as it was, with no words added.
+    #[tokio::test]
+    async fn a_refused_enrollment_is_not_read_as_a_late_one() {
+        use crate::pairing::test_http::scripted_server;
+        let (server, seen) = scripted_server(vec![(
+            "401 Unauthorized",
+            "This enrollment token has already been used",
+        )])
+        .await;
+        let err = enroll_within(enrolling_on(&server), SHORT)
+            .await
+            .expect_err("refused");
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request");
+        assert_eq!(RanOut::of(&err), None, "{err:#}");
+        let before = format!("{err:#}");
+        let said = explained(err, Asked::Enroll);
+        assert_eq!(format!("{said:#}"), before);
+        assert!(said.downcast_ref::<EnrollRejected>().is_some(), "{said:#}");
+    }
+
+    /// #4865 — each place says a late enrollment in its own terms: what to do
+    /// again there, and, only when the request was sent, #4815's sentence on
+    /// the single-use token.
+    #[test]
+    fn each_place_says_a_late_enrollment_in_its_own_terms() {
+        let every = [
+            Asked::Enroll,
+            Asked::ReEnroll,
+            Asked::PushedJoin,
+            Asked::CompanionEnroll,
+            Asked::CompanionReEnroll,
+        ];
+        for asked in every {
+            let connecting = asked.words(RanOut::Connecting);
+            let sent = asked.words(RanOut::Sent);
+            assert!(
+                connecting.starts_with("the server did not answer in time."),
+                "{asked:?}: {connecting}"
+            );
+            assert!(!connecting.contains("token"), "{asked:?}: {connecting}");
+            assert!(sent.starts_with(&connecting), "{asked:?}: {sent}");
+            assert!(
+                sent.contains("may have used the") && sent.contains("token"),
+                "{asked:?}: {sent}"
+            );
+        }
+        let sent = |asked: Asked| asked.words(RanOut::Sent);
+        let enroll = sent(Asked::Enroll);
+        assert!(enroll.contains("run `roomlerd enroll` again."), "{enroll}");
+        assert!(enroll.contains("get a new one (or pair again)"), "{enroll}");
+        let re_enroll = sent(Asked::ReEnroll);
+        assert!(
+            re_enroll.contains("run `roomlerd re-enroll` again."),
+            "{re_enroll}"
+        );
+        assert!(
+            re_enroll.contains("already used, get a new one"),
+            "{re_enroll}"
+        );
+        let join = sent(Asked::PushedJoin);
+        assert!(join.contains("(Add to another organization)"), "{join}");
+        // The picker greys out an organization that holds the device's row,
+        // so a row the lost answer made is removed before the next push.
+        assert!(
+            join.contains("already added, remove it on that organization's Devices page"),
+            "{join}"
+        );
+        for companion in [Asked::CompanionEnroll, Asked::CompanionReEnroll] {
+            let said = sent(companion);
+            assert!(said.contains("then try again."), "{said}");
+            assert!(said.contains("already used, get a new one"), "{said}");
+            assert!(!said.contains("roomlerd"), "a form, not a command: {said}");
+        }
+        assert!(sent(Asked::CompanionEnroll).ends_with(" enroll with it."));
+        assert!(sent(Asked::CompanionReEnroll).ends_with(" re-enroll with it."));
+    }
+
+    /// #4865 — the removal of a row that gets no answer ends at its bound
+    /// ([`UNENROLL`], the 3 seconds it had before), as a timeout.
+    #[tokio::test]
+    async fn a_removal_that_gets_no_answer_ends_at_its_bound() {
+        let server = format!("http://127.0.0.1:{}", crate::http::silent_server().await);
+        let started = std::time::Instant::now();
+        let removal = self_unenroll(&server, "tok");
+        let err = tokio::time::timeout(UNENROLL.total() + SLACK * 2, removal)
+            .await
+            .expect("still waiting past every bound")
+            .expect_err("no answer");
+        let took = started.elapsed();
+        assert!(
+            took >= UNENROLL.total() && took < UNENROLL.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            UNENROLL.total()
+        );
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
     }
 }
