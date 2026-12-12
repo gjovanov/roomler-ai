@@ -80,7 +80,7 @@ flowchart TB
 | Doc | What it covers |
 |---|---|
 | [mission.md](mission.md) | What Roomler is, the acceptance bar ("it just works" on the hosts, networks, platforms and sessions people actually have) and the model tier this work requires, in full; `CLAUDE.md` opens with its short form |
-| [development.md](development.md) | The engineering quick reference that stood in `CLAUDE.md` until 2026-12-10: the three pillars and their two invariants, the commands, the code layout, how to run each suite, the environment, deployment in short, the table of path-scoped rules and the security baseline in a line each |
+| [development.md](development.md) | The engineering quick reference that stood in `CLAUDE.md` until 2026-12-10: the three pillars and their two invariants, the commands, the code layout, how to run each suite, the environment, deployment in short, the table of path-scoped rules and the security baseline in a line each. Its last part, the instruction files: what loads a rule, how a section of a long doc is found (`docs/tools/docs-find.cjs`, its bench and its measured hit rates), and what a session's first request holds, part by part in tokens |
 | [use-cases.md](use-cases.md) | Scenario walkthroughs across all three pillars in plain language, plus the permission model |
 | [self-hosting.md](self-hosting.md) | Running the whole product yourself — one compose file, TLS termination, the conference media-port caveat, upgrades and backups |
 | [compare/](compare/README.md) | Head-to-head against Tailscale, RustDesk, TeamViewer, MeshCentral, NetBird and StarDesk — each page naming what the other product does better, first |

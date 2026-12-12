@@ -3091,9 +3091,10 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     }
 
     // #3609 — an elevated save of the machine config takes the machine folder
-    // for Administrators first, the owner and nothing else, so the save's own
-    // repair seals it: the repair never takes over a folder another account
-    // made (a person's daemon stages received files below it).
+    // for Administrators first, so the save's own repair seals it: the repair
+    // never takes over a folder another account made (a person's daemon stages
+    // received files below it). FR-145 P3b-3: a take from an account that is
+    // not an administrator also leaves that account no entry of the folder's own.
     #[cfg(target_os = "windows")]
     if machine_global {
         match config::take_machine_folder(&target_path) {

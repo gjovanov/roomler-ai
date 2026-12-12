@@ -289,7 +289,7 @@ On Windows, when the device service is registered machine-wide (`scmService`), t
 uses the machine config only when this process judged it the machine's as found, by the rule
 `roomlerd re-enroll` and `roomlerd org` load it with (#3666,
 [`security-baseline.md`](security-baseline.md)), through the one open it reads it by
-(`config::read_machine_config`, `crates/agent-core/src/config.rs:5407`; `active_config_in`,
+(`config::read_machine_config`, `crates/agent-core/src/config.rs:5431`; `active_config_in`,
 `agents/roomler-desktop/src/commands.rs:461`), with the check always on, whatever
 `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's). Choosing and reading the
 machine config repairs nothing, reads no copy and writes nothing in the machine folder. A
@@ -2654,7 +2654,7 @@ flowchart TD
 - **A restart, not a loop.** launchd relaunches the net's exit as it does any non-zero exit, one start per 10 s at most
   (the plist's `ThrottleInterval`). The net marks no clean shutdown, so a run that it ends before the run has been
   healthy for 5 minutes counts as a crash at the next start, as any other would, and the crash-loop rollback still
-  counts it (`app.rs:4580`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
+  counts it (`app.rs:4581`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
 - **Why a code of its own.** 9, `RESTART_REQUESTED_EXIT_CODE`, is a requested restart: it says no failure happened, and
   the macOS (FR-43) and Windows supervisors keep it out of their crash records. The net's exit is a failure, so it
   leaves with 32, `APPKIT_ENDED_EXIT_CODE`, which no other exit in the tree uses, which is outside the Linux units'

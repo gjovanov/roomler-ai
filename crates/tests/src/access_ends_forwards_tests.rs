@@ -55,14 +55,14 @@ use crate::tunnel_tests::{
 /// FR-163's bound on an end at a change.
 const ENDS_WITHIN: Duration = Duration::from_secs(10);
 /// What a device that ends a flow at the server's word says…
-const WORD: &[&str] = &["tunnel-flow-end"];
+pub(crate) const WORD: &[&str] = &["tunnel-flow-end"];
 /// …and what a device before it says.
 const NO_WORD: &[&str] = &[];
 /// A re-check period no cell reaches, so every pass a cell reads is one a
 /// change asked for.
-const NO_RECHECK_SECS: u64 = 600;
+pub(crate) const NO_RECHECK_SECS: u64 = 600;
 /// The port the grant naming the holder admits…
-const HOLDER_PORT: u16 = 9000;
+pub(crate) const HOLDER_PORT: u16 = 9000;
 /// …and the port the grant naming the origin device admits.
 const DEVICE_PORT: u16 = 9001;
 const TRANSPORTS: [&str; 2] = ["webrtc-dc-v1", "quic-v1"];
@@ -98,7 +98,7 @@ async fn pod(ends: bool) -> TestApp {
 }
 
 /// A device's control socket, its hello advertising `rpc`.
-async fn connect_device(app: &TestApp, token: &str, rpc: &[&str]) -> Ws {
+pub(crate) async fn connect_device(app: &TestApp, token: &str, rpc: &[&str]) -> Ws {
     let url = format!("ws://{}/ws?token={}&role=agent", app.addr, urlencode(token));
     let (mut ws, _) = connect_async(&url).await.expect("agent ws");
     send(&mut ws, hello_frame(rpc, &[], 4)).await;
@@ -158,7 +158,7 @@ async fn forwards(app: &TestApp, tag: &str, origin_rpc: &[&str], exit_rpc: &[&st
 }
 
 /// A grant naming the holder, at [`HOLDER_PORT`].
-fn names_holder(holder: &SeededUser) -> Value {
+pub(crate) fn names_holder(holder: &SeededUser) -> Value {
     let person = json!([{ "kind": "user_id", "id": holder.id }]);
     grant("the holder", person, HOLDER_PORT)
 }
@@ -216,7 +216,7 @@ async fn forwarded(f: &mut Forwards, session: &str, proto: &str, flow: u32, port
 /// The flow ends `ws` is sent, as `(proto, session, flow)`: read until every
 /// end in `want` has come, within FR-163's bound, and then until the socket
 /// has been quiet for half a second, for an end the cell does not expect.
-async fn ends(
+pub(crate) async fn ends(
     ws: &mut Ws,
     want: &BTreeSet<(String, String, u64)>,
 ) -> BTreeSet<(String, String, u64)> {

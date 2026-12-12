@@ -131,10 +131,69 @@ enum Link {
         at: Duration,
         len: Duration,
     },
+    /// FR-148 D98 — as `Plain`, and the acknowledgement clock stops once:
+    /// `len` from `at` after the link's start, what reaches the held ends
+    /// waits, and reaches them at its end (the first packet) and 5 ms after
+    /// (the rest), while the bottleneck's queue drains.
+    Held {
+        bps: u64,
+        rtt: Duration,
+        queue: Duration,
+        at: Duration,
+        len: Duration,
+        ends: Held,
+    },
+    /// FR-148 D98 — as `Plain`, and the return path stops once, as `Held`'s
+    /// `Return` does, where the probe arms it ([`Gap`]) rather than at a
+    /// time.
+    Armed {
+        bps: u64,
+        rtt: Duration,
+        queue: Duration,
+        gap: Gap,
+    },
+}
+
+/// FR-148 D98 — the gap a [`Link::Armed`] cell's probe arms. It comes at the
+/// writer's first step at which the probe's pipe, less J's two messages,
+/// holds [`ARM_OVER`] of what the link carries over the least, with no more
+/// in flight than the pipe: the padding stops at the pipe, so a sample of
+/// the gap reads J/s at most (pipe − 2 messages)/(C·least), and only a pipe
+/// that far over the link's lets it read over the bar. A probe that stops
+/// first arms no gap and reads nothing of one. The return path then holds
+/// what reaches the agent for `len`, the first packet to its end and the
+/// rest 5 ms after. With `still`, the stream makes no frame from the probe's
+/// reach of the link (its pipe at what the link carries over the least) to
+/// its stop: no frame is blocked in the gap. With `stands`, the writer and
+/// the pump stand through it, as the harness's whole process stood still in
+/// its stalls: no step and no frame, the frame due in it made at its end,
+/// while the link delivers and the receiver acknowledges.
+#[derive(Debug, Clone, Copy)]
+struct Gap {
+    len: Duration,
+    still: bool,
+    stands: bool,
+}
+
+/// FR-148 D98 — where a [`Gap`] arms, as `(numerator, denominator)`: the
+/// probe's pipe, less J's two messages, at 1.10 times what the link carries
+/// over the least or more.
+const ARM_OVER: (u64, u64) = (11, 10);
+
+/// FR-148 D98 — which ends a [`Link::Held`] stall holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// What reaches the agent: a return path's gap
+    /// (`shaped_link::shaped_stalled`).
+    Return,
+    /// What reaches either end: the receiver's and the return's, as the
+    /// harness's own stalls held both (`shaped_link::shaped_held`).
+    Both,
 }
 
 impl Link {
-    fn ends(self, t0: Instant) -> (ShapedConn, ShapedConn) {
+    /// The link's two ends; a stall it makes is armed in `slot`.
+    fn ends(self, t0: Instant, slot: &Arc<shaped_link::StallSlot>) -> (ShapedConn, ShapedConn) {
         match self {
             Link::Plain { bps, rtt, queue } => shaped_link::shaped(bps, rtt / 2, queue),
             Link::Lossy {
@@ -178,6 +237,32 @@ impl Link {
                 at,
                 len,
             } => shaped_link::shaped_outaged(bps, rtt / 2, queue, Outages { t0, every: at, len }),
+            Link::Held {
+                bps,
+                rtt,
+                queue,
+                at,
+                len,
+                ends,
+            } => {
+                slot.arm(shaped_link::HostStall { from: t0 + at, len });
+                let slot = Arc::clone(slot);
+                match ends {
+                    Held::Return => shaped_link::shaped_stalled(bps, rtt / 2, queue, slot),
+                    Held::Both => shaped_link::shaped_held(bps, rtt / 2, queue, slot),
+                }
+            }
+            Link::Armed {
+                bps, rtt, queue, ..
+            } => shaped_link::shaped_stalled(bps, rtt / 2, queue, Arc::clone(slot)),
+        }
+    }
+
+    /// The gap the probe arms, on a [`Link::Armed`].
+    fn gap(self) -> Option<Gap> {
+        match self {
+            Link::Armed { gap, .. } => Some(gap),
+            _ => None,
         }
     }
 
@@ -190,7 +275,9 @@ impl Link {
             | Link::Tcp { bps, .. }
             | Link::Policed { bps, .. }
             | Link::Stepped { bps, .. }
-            | Link::Outage { bps, .. } => bps,
+            | Link::Outage { bps, .. }
+            | Link::Held { bps, .. }
+            | Link::Armed { bps, .. } => bps,
         };
         bps * PAYLOAD / PACKET
     }
@@ -210,7 +297,9 @@ impl Link {
             | Link::Tcp { rtt, .. }
             | Link::Policed { rtt, .. }
             | Link::Stepped { rtt, .. }
-            | Link::Outage { rtt, .. } => rtt,
+            | Link::Outage { rtt, .. }
+            | Link::Held { rtt, .. }
+            | Link::Armed { rtt, .. } => rtt,
         }
     }
 }
@@ -324,6 +413,34 @@ struct PumpCounts {
     decreases: AtomicU64,
 }
 
+/// What the session tells the pump at any time: to stop, at the close; and,
+/// for a [`Gap`], to make no frame while `still` is set, and to stand until
+/// the time `stand` holds.
+#[derive(Debug, Default)]
+struct Told {
+    stop: AtomicBool,
+    still: AtomicBool,
+    stand: StdMutex<Option<Instant>>,
+}
+
+/// FR-148 D98 — where a probe armed its [`Gap`]: ms into the probe, and its
+/// pipe and what was in flight at that step.
+#[derive(Debug, Clone, Copy)]
+struct Armed {
+    into: Duration,
+    pipe: u64,
+    inflight: u64,
+}
+
+/// FR-148 D98 — the sample with the best J/s a step took from the gap's
+/// start on: that rate, bytes a second, its lo and its delay.
+#[derive(Debug, Clone, Copy)]
+struct Best {
+    bps: u64,
+    lo: u64,
+    delay: Duration,
+}
+
 fn is_decrease(applied: &AppliedBitrate) -> bool {
     applied.why.to_string().contains("decrease")
 }
@@ -348,8 +465,10 @@ struct Session {
     cap: Arc<AtomicU64>,
     /// When the running probe took its first step, for the pump's burst.
     probe_t0: Arc<StdMutex<Option<Instant>>>,
-    /// Set at the close: the pump stops.
-    stop: Arc<AtomicBool>,
+    /// What the pump is told: to stop, at the close.
+    told: Arc<Told>,
+    /// FR-148 D98 — where the link's stall is armed ([`Gap`]).
+    held: Arc<shaped_link::StallSlot>,
     /// The session's least acknowledgement delay, every tick's.
     least: Option<Duration>,
     /// The acknowledged bytes at each tick of the last 2.25 s.
@@ -359,7 +478,8 @@ struct Session {
 impl Session {
     async fn open(cell: Cell) -> Self {
         let t0 = Instant::now();
-        let (a, b) = cell.link.ends(t0);
+        let held = Arc::new(shaped_link::StallSlot::default());
+        let (a, b) = cell.link.ends(t0, &held);
         let conn = Arc::new(a);
         let (agent, viewer) = shaped_link::pair_opened(
             conn.clone(),
@@ -392,7 +512,8 @@ impl Session {
             counts: Arc::default(),
             cap: Arc::new(AtomicU64::new(u64::MAX)),
             probe_t0: Arc::default(),
-            stop: Arc::default(),
+            told: Arc::default(),
+            held,
             least: None,
             acked: VecDeque::new(),
         };
@@ -404,7 +525,7 @@ impl Session {
             Arc::clone(&session.frames),
             Arc::clone(&session.counts),
             Arc::clone(&session.probe_t0),
-            Arc::clone(&session.stop),
+            Arc::clone(&session.told),
         ));
         tokio::spawn(send(
             video,
@@ -550,9 +671,28 @@ impl Session {
         let mut rounds = Vec::new();
         let mut event_at = None;
         let mut steps = Steps::default();
+        // FR-148 D98: the gap the probe arms ([`Gap`]), and whether its pipe
+        // has held what the link carries over the least.
+        let gap = self.cell.link.gap();
+        let link_least = bytes_in(self.cell.link.payload_bps() / 8, given.least);
+        let mut reached = false;
+        let mut armed: Option<Armed> = None;
+        let mut best: Option<Best> = None;
         let probed = loop {
             let at = self.t0.elapsed();
             let (g, d) = self.read();
+            if armed.is_some()
+                && let Some(s) = g.ack_sample_min
+            {
+                let bps = rate(s.inflight.saturating_sub(2 * msg), s.delay);
+                if best.is_none_or(|b| bps > b.bps) {
+                    best = Some(Best {
+                        bps,
+                        lo: s.inflight,
+                        delay: s.delay,
+                    });
+                }
+            }
             let mut events = Events::default();
             {
                 let list = self.frames.lock().unwrap();
@@ -606,12 +746,48 @@ impl Session {
                     if n > 0 {
                         self.probe.write(&message).await.unwrap();
                     }
+                    // FR-148 D98: the gap, armed at the first step whose pipe,
+                    // less J's two messages, holds ARM_OVER of the link's
+                    // bytes over the least, with nothing of a frame in flight
+                    // over the pipe.
+                    if let Some(gap) = gap
+                        && armed.is_none()
+                    {
+                        if !reached && beside.pipe >= link_least {
+                            reached = true;
+                            if gap.still {
+                                self.told.still.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        let over = beside.pipe.saturating_sub(2 * msg) * ARM_OVER.1;
+                        if over >= link_least * ARM_OVER.0 && g.inflight_bytes <= beside.pipe {
+                            let now = Instant::now();
+                            self.held.arm(shaped_link::HostStall {
+                                from: now,
+                                len: gap.len,
+                            });
+                            armed = Some(Armed {
+                                into: started.elapsed(),
+                                pipe: beside.pipe,
+                                inflight: g.inflight_bytes,
+                            });
+                            if gap.stands {
+                                let until = now + gap.len;
+                                *self.told.stand.lock().unwrap() = Some(until);
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(until))
+                                    .await;
+                                continue;
+                            }
+                        }
+                    }
                 }
-                BesideStep::Stopped(p) => break p,
+                BesideStep::Stopped(p) => break *p,
             }
             tokio::time::sleep(TICK).await;
         };
         let stopped = Instant::now();
+        self.told.still.store(false, Ordering::SeqCst);
+        *self.told.stand.lock().unwrap() = None;
         self.cap.store(u64::MAX, Ordering::SeqCst);
         let link = self.conn.since_mark();
         // The exit, a step a tick: the window lowered, and the pacer off.
@@ -640,6 +816,8 @@ impl Session {
             rounds,
             steps,
             event_to_stop: event_at.map(|e| stopped.saturating_duration_since(e)),
+            armed,
+            best,
         }
     }
 
@@ -650,7 +828,7 @@ impl Session {
     }
 
     async fn close(self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.told.stop.store(true, Ordering::SeqCst);
         let _ = self.agent.close().await;
         let _ = self.viewer.close().await;
     }
@@ -696,7 +874,7 @@ async fn pump(
     frames: Arc<StdMutex<Vec<Frame>>>,
     counts: Arc<PumpCounts>,
     probe_t0: Arc<StdMutex<Option<Instant>>>,
-    stop: Arc<AtomicBool>,
+    told: Arc<Told>,
 ) {
     let mut governor = RateGovernor::new(
         cell.fps,
@@ -719,8 +897,21 @@ async fn pump(
     let mut keyed = false;
     loop {
         every.tick().await;
-        if stop.load(Ordering::SeqCst) {
+        if told.stop.load(Ordering::SeqCst) {
             return;
+        }
+        // FR-148 D98: a gap that stands the sender stands the pump too: the
+        // frame due in it is made at its end, and the next a frame interval
+        // after. A still stream makes no frame.
+        let until = *told.stand.lock().unwrap();
+        if let Some(until) = until
+            && Instant::now() < until
+        {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+            every.reset();
+        }
+        if told.still.load(Ordering::SeqCst) {
+            continue;
         }
         let now = Instant::now();
         if tx.capacity() == 0 {
@@ -853,6 +1044,10 @@ struct Run {
     steps: Steps,
     /// From the key frame, or the first frame with no room, to the stop.
     event_to_stop: Option<Duration>,
+    /// FR-148 D98 — where the probe armed its [`Gap`], and the best J/s a
+    /// step's sample read from then on.
+    armed: Option<Armed>,
+    best: Option<Best>,
 }
 
 impl Run {
@@ -1519,6 +1714,288 @@ async fn beside_a_scroll_burst_mid_probe() {
             )
         },
         |o| ends_on(o, Event::NoRoom),
+    )
+    .await;
+}
+
+/// FR-148 D98 — where a cell's gap comes, after the probe's first step: 300
+/// ms, past its second round at 80 ms with a queue standing, and before most
+/// plateaus there (at 80 ms the harness's plateaus came p10 285 ms, p50 609
+/// ms in). The two stalls that met a probe in the harness's runs met it 227
+/// and 387 ms in.
+const GAP_AT: Duration = Duration::from_millis(300);
+
+/// FR-148 D98 — the gap: the harness's stalls' length (100.6-105.8 ms).
+const GAP_LEN: Duration = Duration::from_millis(100);
+
+/// FR-148 D98 — a sample whose packet left while the acknowledgement clock
+/// stood counts toward nothing: J's best and a plateau's low edge stay
+/// within 5 % of the link. A probe that ended before the gap read nothing
+/// of it, and says so.
+fn within_the_link(o: &Outcome) -> Vec<&'static str> {
+    let Some(r) = &o.run else {
+        return vec!["no probe"];
+    };
+    let p = &r.probed;
+    let c = o.cell.link.payload_bps();
+    let bar = c + c / 20;
+    let mut out = Vec::new();
+    if p.duration <= GAP_AT {
+        out.push("the probe ended before the gap: no reading of it");
+    }
+    if p.judged_bps.is_some_and(|j| j > bar) {
+        out.push("J's carried rate over the link");
+    }
+    if p.ended == Ended::Stop(Stop::Plateau) && p.low_bps > bar {
+        out.push("a plateau's low edge over the link");
+    }
+    out
+}
+
+/// FR-148 D98 — J's best, the pipe's rate and the edges, each over the link.
+fn gap_line(o: &Outcome) -> String {
+    let Some(r) = &o.run else {
+        return format!("GAP | {} | no probe", o.cell.name);
+    };
+    let p = &r.probed;
+    let c = o.cell.link.payload_bps() as f64;
+    let of_c = |bps: u64| format!("{:.3} C", bps as f64 / c);
+    format!(
+        "GAP | {} | {} J {} pipe {} low {} high {} t {} ms rounds {}",
+        o.cell.name,
+        p.ended.as_str(),
+        p.judged_bps.map_or("-".to_owned(), of_c),
+        of_c(p.pipe_bps),
+        of_c(p.low_bps),
+        p.high_bps.map_or("-".to_owned(), of_c),
+        p.duration.as_millis(),
+        p.rounds,
+    )
+}
+
+/// FR-148 D98, a guard — the acknowledgement clock stops 100 ms, 300 ms into
+/// a probe at 4 Mbit/s and 80 ms: what reaches the viewer and the agent
+/// waits, and the bottleneck drains. The writer and the stream run through
+/// the gap, so in-flight stands at the cap in it and the stream's next frame
+/// finds no room: a gap during which the stream's frames are blocked ends
+/// the probe on `no_room`, before any SACK the gap held comes back, and no
+/// sample of it is read. On D97, in 2 runs (both under load), the probe
+/// stopped on `no_room` at 341 and 344 ms, J 0.61 and 0.63 C. The gap that
+/// reaches the over-read blocks no frame: a still stream
+/// ([`beside_a_still_stream_and_a_return_gap_at_the_link`]), or a sender that
+/// stands through it
+/// ([`beside_a_sender_that_stands_through_a_return_gap_at_the_link`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn beside_a_receiver_and_return_gap_mid_probe() {
+    assert_cell(
+        Cell::on(
+            "a receiver and return gap, 100 ms 300 ms in, 4 Mbit/s 80 ms",
+            Link::Held {
+                bps: 4_000_000,
+                rtt: ms(80),
+                queue: Duration::from_secs(1),
+                at: WARM + GAP_AT,
+                len: GAP_LEN,
+                ends: Held::Both,
+            },
+        ),
+        |o| {
+            println!("{}", gap_line(o));
+            within_the_link(o)
+        },
+    )
+    .await;
+}
+
+/// FR-148 D98, a guard — as [`beside_a_receiver_and_return_gap_mid_probe`],
+/// the return alone held: the receiver acknowledges on time, and its SACKs
+/// reach the agent at the gap's end, the first alone and the rest 5 ms
+/// later. The stream's frames are blocked in the gap, so the probe ends on
+/// `no_room` within it. On D97, in 2 runs (both under load), the probe
+/// stopped on `no_room` inside the gap, at 343 and 324 ms, J 0.63 and 0.60 C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn beside_a_return_gap_mid_probe() {
+    assert_cell(
+        Cell::on(
+            "a return gap, 100 ms 300 ms in, 4 Mbit/s 80 ms",
+            Link::Held {
+                bps: 4_000_000,
+                rtt: ms(80),
+                queue: Duration::from_secs(1),
+                at: WARM + GAP_AT,
+                len: GAP_LEN,
+                ends: Held::Return,
+            },
+        ),
+        |o| {
+            println!("{}", gap_line(o));
+            within_the_link(o)
+        },
+    )
+    .await;
+}
+
+/// FR-148 D98 — the bar of a gap the probe arms ([`Gap`]): the gap came,
+/// and neither J's best nor the low edge stands over the link by more than
+/// 5 %.
+fn armed_within_the_link(o: &Outcome) -> Vec<&'static str> {
+    let Some(r) = &o.run else {
+        return vec!["no probe"];
+    };
+    let p = &r.probed;
+    let c = o.cell.link.payload_bps();
+    let bar = c + c / 20;
+    let mut out = Vec::new();
+    if r.armed.is_none() {
+        out.push("no gap: the probe stopped before it armed one");
+    }
+    if p.judged_bps.is_some_and(|j| j > bar) {
+        out.push("J's carried rate over the link");
+    }
+    if p.low_bps > bar {
+        out.push("the low edge over the link");
+    }
+    out
+}
+
+/// FR-148 D98 — where the probe armed its gap: its pipe and what was in
+/// flight, each over what the link carries over the least, and the best J/s
+/// a sample read from then on, with its lo and its delay; the pipe the arm
+/// needs ([`ARM_OVER`]), and with no gap, the pipe at the stop.
+fn armed_line(o: &Outcome) -> String {
+    let Some(r) = &o.run else {
+        return format!("ARMED | {} | no probe", o.cell.name);
+    };
+    let c = o.cell.link.payload_bps() / 8;
+    let link_least = bytes_in(c, r.given.least);
+    let bdp = link_least.max(1) as f64;
+    let needs = link_least * ARM_OVER.0 / ARM_OVER.1 + 2 * r.msg;
+    let armed = r.armed.map_or_else(
+        || {
+            let pipe = bytes_in(r.probed.pipe_bps / 8, r.probed.least + STANDING);
+            format!(
+                "no gap: pipe at the stop {pipe} B ({:.3} C x least)",
+                pipe as f64 / bdp,
+            )
+        },
+        |a| {
+            format!(
+                "armed {} ms in: pipe {} B ({:.3} C x least), in flight {} B ({:.3})",
+                a.into.as_millis(),
+                a.pipe,
+                a.pipe as f64 / bdp,
+                a.inflight,
+                a.inflight as f64 / bdp,
+            )
+        },
+    );
+    let best = r.best.map_or("no sample".to_owned(), |b| {
+        format!(
+            "best J/s from it {:.3} C (lo {} B, s {:.2} ms)",
+            b.bps as f64 / c as f64,
+            b.lo,
+            msf(b.delay),
+        )
+    });
+    format!(
+        "ARMED | {} | least {:.2} ms | arms at pipe {needs} B ({:.3} C x least) | {armed} | {best}",
+        o.cell.name,
+        msf(r.given.least),
+        needs as f64 / bdp,
+    )
+}
+
+/// FR-148 D98 — the link of the two cells whose gap blocks no frame. A
+/// sample whose lo is a pipe's worth of stale bytes reads that pipe, less
+/// J's two messages, over the least, and the pipe grows to D95's bound,
+/// C·(least + [`STANDING`]) and a message, at most: 1.09 C at 4 Mbit/s and
+/// 80 ms, and 1.17 C at 40 ms, where STANDING is a larger share of the
+/// least. So the gap arms where that reading passes 1.10 C ([`ARM_OVER`]):
+/// at 40 ms with the pipe at about 1.21 times what the link carries over
+/// the least, which the probe reached 280 to 390 ms in, in all 4 runs on
+/// D97. The writer's step (2.3 ms on a Windows host) lets the padding alone
+/// reach 4.2 Mbit/s, so the link stays at 4 Mbit/s.
+fn armed_link(gap: Gap) -> Link {
+    Link::Armed {
+        bps: 4_000_000,
+        rtt: ms(40),
+        queue: Duration::from_secs(1),
+        gap,
+    }
+}
+
+/// FR-148 D98, a guard — a still stream: no frame from the probe's reach of
+/// the link to its stop, so none is blocked in the gap, and the writer steps
+/// through it. Where the probe's pipe, less J's two messages, first holds
+/// 1.10 times what the link carries over the least ([`ARM_OVER`]), the
+/// return path holds the SACKs 100 ms while the bottleneck drains. At the
+/// gap's end the first SACK frees two messages, and the writer's padding
+/// leaves with the bytes the link delivered in the gap still in its
+/// in-flight figure; its own SACK comes back over an empty queue, and J/s
+/// reads that stale pipe over the least. The padding stops at the pipe, so
+/// a sample of the gap reads at most (pipe − 2 messages)/(C·least): 1.113
+/// and 1.171 C at the pipes it armed at on D97, at 40 ms, 1.225 and 1.283
+/// times what the link carries over the least. In those 2 runs the best J/s
+/// from the gap read 0.972 C and 1.093 C: over the bar once, not twice, so
+/// the cell guards the bar (1.05 C) and the model's cells, whose gap holds
+/// a frame's bytes over the pipe (1.346 C), are the over-read's proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn beside_a_still_stream_and_a_return_gap_at_the_link() {
+    assert_cell(
+        Cell::on(
+            "a still stream, a return gap of 100 ms at the link, 4 Mbit/s 40 ms",
+            armed_link(Gap {
+                len: GAP_LEN,
+                still: true,
+                stands: false,
+            }),
+        ),
+        |o| {
+            println!("{}", gap_line(o));
+            println!("{}", armed_line(o));
+            armed_within_the_link(o)
+        },
+    )
+    .await;
+}
+
+/// FR-148 D98, a guard — the sender stands: where the probe's pipe, less
+/// J's two messages, first holds 1.10 times what the link carries over the
+/// least ([`ARM_OVER`]), at a step with nothing of a frame in flight over the
+/// pipe, the writer and the pump stand 100 ms while the link delivers, the
+/// receiver acknowledges and the return path holds its SACKs, as in the
+/// harness's stalls the whole process stood still. At the end the pump
+/// makes the frame due in the stand, which fits under the cap, and its
+/// packets leave before the held SACKs come in: the stale bytes are in
+/// their in-flight figure, and their SACKs come back over an empty queue.
+/// The writer then takes the held acknowledgements, the first and, 5 ms
+/// later, the rest at once. The padding stops at the pipe, so its samples of
+/// the gap read at most (pipe − 2 messages)/(C·least); the frame made at the
+/// end is all that stands over the pipe, and its packets queue behind each
+/// other. On D97, at 40 ms, armed at pipes of 1.261 and 1.219 times what the
+/// link carries over the least, the best J/s from the gap read 1.023 C and
+/// 1.038 C (lo 30,943 and 30,686 B, over the pipe at the arm, standing 57.1
+/// and 55.8 ms): under the bar (1.05 C) twice, a guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+async fn beside_a_sender_that_stands_through_a_return_gap_at_the_link() {
+    assert_cell(
+        Cell::on(
+            "a sender that stands, a return gap of 100 ms at the link, 4 Mbit/s 40 ms",
+            armed_link(Gap {
+                len: GAP_LEN,
+                still: false,
+                stands: true,
+            }),
+        ),
+        |o| {
+            println!("{}", gap_line(o));
+            println!("{}", armed_line(o));
+            armed_within_the_link(o)
+        },
     )
     .await;
 }
