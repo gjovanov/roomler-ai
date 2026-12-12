@@ -81,7 +81,7 @@ fn quiet(frame: u64) -> Seen {
 
 fn probed(step: BesideStep) -> Probed {
     match step {
-        BesideStep::Stopped(p) => p,
+        BesideStep::Stopped(p) => *p,
         BesideStep::Write(n) => panic!("still probing ({n} bytes)"),
     }
 }
@@ -295,7 +295,7 @@ fn sack_until(
         if let BesideStep::Stopped(p) =
             b.step(ms(t), &acked(a), &sampled(20_000, delay), quiet(4_000))
         {
-            return Some(p);
+            return Some(*p);
         }
     }
     None
@@ -415,7 +415,7 @@ fn each_event_stops_it_at_its_next_step() {
         assert_eq!(b.pace(), None, "{event:?}: the pacer's pace ends with it");
         assert_eq!(
             b.step(ms(22), &acked(0), &gauges(0, 0), quiet(4_000)),
-            BesideStep::Stopped(p),
+            BesideStep::Stopped(Box::new(p)),
             "{event:?}: a stopped probe answers its reading again"
         );
     }
@@ -506,7 +506,7 @@ fn the_deadline_ends_it_with_a_floor() {
         if let BesideStep::Stopped(p) =
             b.step(ms(t), &acked(t / 10 * MSG), &gauges(8_000, 1), quiet(4_000))
         {
-            break p;
+            break *p;
         }
     };
     assert_eq!(p.padding_bytes, 0);
@@ -578,7 +578,7 @@ fn a_spent_padding_budget_ends_it_with_a_floor() {
         t += 1;
         match b.step(ms(t), &acked(0), &gauges(written, 0), quiet(4_000)) {
             BesideStep::Write(n) => written += n,
-            BesideStep::Stopped(p) => break p,
+            BesideStep::Stopped(p) => break *p,
         }
     };
     assert_eq!((p.ended, p.floor_only), (Ended::Stop(Stop::Budget), true));
@@ -843,6 +843,24 @@ mod model {
         }
     }
 
+    /// FR-148 D98 — the acknowledgement clock stops for `len` from `from`, on
+    /// the link's time: a SACK due at the agent in it reaches the agent at
+    /// its end, the first, and [`STALL_GAP`] after it, the rest, as the
+    /// harness's host stall hands them (`shaped_link::HostStall`), and what
+    /// comes after them waits behind them. With `receiver`, what reaches the
+    /// viewer in it waits for its end too, so the viewer acknowledges it one
+    /// way later: the receiver's tail. The bottleneck goes on.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct Stall {
+        pub(super) from: Duration,
+        pub(super) len: Duration,
+        pub(super) receiver: bool,
+    }
+
+    /// How long after the first SACK a [`Stall`] held the others reach the
+    /// agent.
+    const STALL_GAP: Duration = Duration::from_millis(5);
+
     pub(super) struct Link {
         bps: u64,
         one_way: Duration,
@@ -873,6 +891,11 @@ mod model {
         delay_min: Option<Duration>,
         /// The least delay's sample since the last read, whole (D95, R1‴).
         sample_min: Option<AckSample>,
+        /// FR-148 D98 — the stall, if any ([`Stall`]); the SACKs it held so
+        /// far; and when the last SACK reached the agent.
+        stall: Option<Stall>,
+        held: u32,
+        released: Duration,
     }
 
     impl Link {
@@ -896,6 +919,9 @@ mod model {
                 fast_retransmits: 0,
                 delay_min: None,
                 sample_min: None,
+                stall: None,
+                held: 0,
+                released: Duration::ZERO,
             }
         }
 
@@ -903,6 +929,33 @@ mod model {
         /// `hold` after its write ([`Link::hold`]).
         pub(super) fn held(self, hold: Duration) -> Self {
             Self { hold, ..self }
+        }
+
+        /// FR-148 D98 — the acknowledgement clock stops as `stall` says
+        /// ([`Stall`]).
+        pub(super) fn stall(&mut self, stall: Stall) {
+            self.stall = Some(stall);
+        }
+
+        /// When an arrival due at the viewer at `t` reaches it.
+        fn viewer_at(&self, t: Duration) -> Duration {
+            match self.stall {
+                Some(s) if s.receiver && t >= s.from && t < s.from + s.len => s.from + s.len,
+                _ => t,
+            }
+        }
+
+        /// When a SACK due at the agent at `t` reaches it, behind the one
+        /// before it, and whether the stall held it.
+        fn agent_at(&self, t: Duration) -> (Duration, bool) {
+            let (due, held) = match self.stall {
+                Some(s) if t >= s.from && t < s.from + s.len => {
+                    let end = s.from + s.len;
+                    (if self.held == 0 { end } else { end + STALL_GAP }, true)
+                }
+                _ => (t, false),
+            };
+            (due.max(self.released), held)
         }
 
         pub(super) fn write(&mut self, bytes: u64, padding: bool) {
@@ -974,7 +1027,10 @@ mod model {
                     self.rx += 1;
                     continue;
                 }
-                let arrival = next.flatten().filter(|&t| t <= now);
+                let arrival = next
+                    .flatten()
+                    .map(|t| self.viewer_at(t))
+                    .filter(|&t| t <= now);
                 let timer = self
                     .lone
                     .map(|(since, _)| since + DELAYED_ACK)
@@ -986,14 +1042,23 @@ mod model {
                     (None, None) => break,
                 }
             }
-            while self.back.front().is_some_and(|b| b.at() <= now) {
-                match self.back.pop_front() {
-                    Some(Back::Sack {
+            while let Some(&b) = self.back.front() {
+                let (due, held) = self.agent_at(b.at());
+                if due > now {
+                    break;
+                }
+                self.back.pop_front();
+                self.held += u32::from(held);
+                self.released = due;
+                match b {
+                    Back::Sack {
+                        at,
                         bytes,
                         delay,
                         left_with,
-                        ..
-                    }) => {
+                    } => {
+                        // A SACK the stall held stood the longer.
+                        let delay = delay + (due - at);
                         self.acked += bytes;
                         self.delay_min = Some(self.delay_min.map_or(delay, |d| d.min(delay)));
                         // The gauges' order: the least delay, and of two
@@ -1010,8 +1075,7 @@ mod model {
                             }
                         }));
                     }
-                    Some(Back::Loss { .. }) => self.fast_retransmits += 1,
-                    None => {}
+                    Back::Loss { .. } => self.fast_retransmits += 1,
                 }
             }
         }
@@ -1086,6 +1150,34 @@ struct Shape {
     /// FR-148 D97 (R14) — the path's noise the probe is given, N
     /// ([`Given::noise`]); `None` is none, as the line's `noise=none`.
     noise: Option<Duration>,
+    /// FR-148 D98 — a stall of the acknowledgement clock in the probe
+    /// ([`GapAt`]); `None` is none.
+    gap: Option<GapAt>,
+}
+
+/// FR-148 D98 — where a model cell's acknowledgement clock stops: at the
+/// writer's first step once `rounds` rounds have closed, for as long as the
+/// link takes to carry the pipe then, so the stall holds about a pipe's
+/// worth of SACKs ([`model::Stall`]). With `receiver`, what reaches the
+/// viewer waits as well; with `writer`, the writer stands too, no step, no
+/// frame and no send, as the harness's whole process stood still.
+#[derive(Debug, Clone, Copy)]
+struct GapAt {
+    rounds: u32,
+    receiver: bool,
+    writer: bool,
+}
+
+/// FR-148 D98 — the stall a cell's [`GapAt`] made: when it began, into the
+/// probe; how long it held; and the pipe, the rounds closed and the path's
+/// shown delivery then ([`Beside::slack`]).
+#[derive(Debug, Clone, Copy)]
+struct Stalled {
+    from: Duration,
+    len: Duration,
+    pipe: u64,
+    rounds: u32,
+    shown: u64,
 }
 
 impl Shape {
@@ -1104,6 +1196,7 @@ impl Shape {
             tick: 1,
             hold: Duration::ZERO,
             noise: None,
+            gap: None,
         }
     }
 
@@ -1161,6 +1254,14 @@ struct Outcome {
     rounds: Vec<Kept>,
     /// Frames the cap held in the pending queue during the probe.
     frames_held: u32,
+    /// FR-148 D98 — the stall the cell's [`GapAt`] made, if it came before
+    /// the stop; the most the pipe stood over what the link carries over the
+    /// given least, STANDING and a packet's serialisation, bytes (0 is
+    /// never); and the writer's steps that took acknowledgements, into the
+    /// probe.
+    stalled: Option<Stalled>,
+    over_link: u64,
+    acks: Vec<Duration>,
 }
 
 /// The stream alone for 3 s, then the probe beside it until it stops.
@@ -1202,14 +1303,47 @@ fn run(shape: &Shape) -> Outcome {
         .map(|p| p.wait)
         .max()
         .unwrap_or_default();
+    let room = bytes_in(
+        payload_bps(shape.bps) / 8,
+        given.least + STANDING + packet_time(shape),
+    );
+    let (mut stalled, mut over_link, mut acks) = (None::<Stalled>, 0, Vec::new());
+    let mut last_acked = link.delivery().acked_bytes;
     let mut t = WARM;
     let probed = loop {
         link.advance(ms(t));
+        // FR-148 D98: where the cell's writer stands in its stall, nothing
+        // of the agent's runs: no step, no frame and no send.
+        let into = ms(t - WARM);
+        let stood = shape.gap.is_some_and(|g| g.writer)
+            && stalled.is_some_and(|s| into >= s.from && into < s.from + s.len);
         // The writer steps the machine every `tick`; the link and the
         // stream go on every millisecond.
-        if (t - WARM).is_multiple_of(shape.tick) {
+        if !stood && (t - WARM).is_multiple_of(shape.tick) {
+            if let Some(gap) = shape.gap
+                && stalled.is_none()
+                && b.train.rounds >= gap.rounds
+            {
+                let len = time_of(b.pipe, payload_bps(shape.bps) / 8);
+                link.stall(model::Stall {
+                    from: ms(t),
+                    len,
+                    receiver: gap.receiver,
+                });
+                stalled = Some(Stalled {
+                    from: into,
+                    len,
+                    pipe: b.pipe,
+                    rounds: b.train.rounds,
+                    shown: b.shown,
+                });
+            }
             let g = link.gauges();
             let d = link.delivery();
+            if d.acked_bytes > last_acked {
+                acks.push(into);
+                last_acked = d.acked_bytes;
+            }
             let mut events = Events {
                 no_room: std::mem::take(&mut no_room),
                 ..Events::default()
@@ -1224,6 +1358,7 @@ fn run(shape: &Shape) -> Outcome {
             }
             let before = (b.train.rounds, b.target, b.round_offered, b.train.round.at);
             let step = b.step(ms(t), &d, &g, Seen { frame, events });
+            over_link = over_link.max(b.pipe.saturating_sub(room));
             if b.train.rounds != before.0 {
                 rounds.push(Kept {
                     target: before.1,
@@ -1237,16 +1372,18 @@ fn run(shape: &Shape) -> Outcome {
             }
             match step {
                 BesideStep::Write(n) => link.write(n, true),
-                BesideStep::Stopped(p) => break p,
+                BesideStep::Stopped(p) => break *p,
             }
         }
-        if t.is_multiple_of(every) {
-            link.write(frame, false);
-        }
-        link.send(ms(t), b.pace().and_then(|p| p.cap));
-        if link.frame_waits() {
-            no_room = true;
-            frames_held += 1;
+        if !stood {
+            if t.is_multiple_of(every) {
+                link.write(frame, false);
+            }
+            link.send(ms(t), b.pace().and_then(|p| p.cap));
+            if link.frame_waits() {
+                no_room = true;
+                frames_held += 1;
+            }
         }
         t += 1;
     };
@@ -1285,6 +1422,9 @@ fn run(shape: &Shape) -> Outcome {
             .unwrap_or_default(),
         rounds,
         frames_held,
+        stalled,
+        over_link,
+        acks,
     }
 }
 
@@ -1717,7 +1857,7 @@ fn explore(shape: &Shape, rate_bps: Option<u64>) -> Explored {
             over_link = over_link.max(b.pipe.saturating_sub(room));
             match step {
                 BesideStep::Write(n) => link.write(n, true),
-                BesideStep::Stopped(p) => break p,
+                BesideStep::Stopped(p) => break *p,
             }
         }
         if t.is_multiple_of(every) {
@@ -2032,7 +2172,7 @@ fn over_the_least(b: &mut Beside, over: Duration, upto: u64) -> Option<Probed> {
         t += 20;
         let g = sampled(10_000, ms(60) + over);
         if let BesideStep::Stopped(p) = b.step(ms(t), &acked(t * MSG), &g, quiet(4_000)) {
-            return Some(p);
+            return Some(*p);
         }
     }
     None
@@ -2136,7 +2276,7 @@ fn the_slack_holds_one_message_at_the_link_whatever_the_estimate_reads() {
             if let BesideStep::Stopped(p) =
                 b.step(Duration::from_micros(t), &acked(a), &g, quiet(4_000))
             {
-                stop = Some(p);
+                stop = Some(*p);
                 break;
             }
         }
@@ -2262,7 +2402,7 @@ fn with_nothing_shown_no_sample_judges_full_until_a_round_shows_a_delivery() {
     for t in 9..=30 {
         a += 24_000;
         if let BesideStep::Stopped(p) = b.step(ms(20 * t), &acked(a), &sample(), quiet(4_000)) {
-            stop = Some((20 * t, p));
+            stop = Some((20 * t, *p));
             break;
         }
         if t == 9 {
@@ -2292,7 +2432,7 @@ fn rounds(round: impl Fn(u64) -> (u64, u64), upto: u64) -> (Beside, Option<(u64,
         a += step;
         let g = sampled(inflight, ms(60) + Duration::from_micros(2_500));
         if let BesideStep::Stopped(p) = b.step(ms(t), &acked(a), &g, quiet(4_000)) {
-            return (b, Some((t, p)));
+            return (b, Some((t, *p)));
         }
     }
     (b, None)
@@ -2578,7 +2718,7 @@ fn ended_as(
             g.fast_retransmits = 1;
         }
         if let BesideStep::Stopped(p) = b.step(ms(t), &acked(a), &g, seen) {
-            return (b, p);
+            return (b, *p);
         }
         assert!(t < 3_000, "{end:?}: no end by {t} ms");
     }
@@ -2660,4 +2800,576 @@ fn a_probe_s_low_edge_is_the_best_proof_it_holds_at_every_end() {
         }
     }
     assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// FR-148 D98 — the gap cells' link: 4 Mbit/s of SCTP payload, 500,000
+/// bytes a second, under [`given`]'s least of 60 ms.
+const GAP_LINK: u64 = 500_000;
+
+/// FR-148 D98 — D95's bound on the pipe for a J the link carried. F·J is at
+/// most (least + STANDING)/s times C·s, so the pipe is at most a message and
+/// C over the least and STANDING: 1,200 + 35,000 bytes, as `pipe_bps` (over
+/// the least and STANDING) 8 × 36,200 / 0.07 s.
+const GAP_PIPE_BOUND_BPS: u64 = 4_137_142;
+
+/// The gauges at a step that took a sample of `delay` whose packet left with
+/// `lo` bytes in flight ahead of it (D95, R1‴: the association's pair), with
+/// `inflight` out now and a frame's tail pending, so that the padding pauses
+/// and no budget ends the probe: these cells read the judge.
+fn read_at(lo: u64, delay: Duration, inflight: u64) -> Gauges {
+    Gauges {
+        ack_delay_min: Some(delay),
+        ack_sample_min: Some(AckSample {
+            delay,
+            inflight: lo,
+        }),
+        ..gauges(inflight, MSG)
+    }
+}
+
+/// The gauges at a step that took no acknowledgement.
+fn nothing_at(inflight: u64) -> Gauges {
+    gauges(inflight, MSG)
+}
+
+/// How a gap cell's acknowledgement clock stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// It ran: the control.
+    Ran,
+    /// For 100 ms nothing stepped, as on the harness, where the whole test
+    /// process stood still: twice in one probe, 100.6 to 105.8 ms each.
+    Process,
+    /// For 100 ms the writer stepped and nothing came, as where a receiver
+    /// or a return path stops in the field.
+    Path,
+}
+
+/// One step of a gap cell at `t` ms with `a` bytes acknowledged since the
+/// probe's start: `Some` once it stopped.
+fn step_gap(b: &mut Beside, t: u64, a: u64, g: &Gauges) -> Option<Probed> {
+    match b.step(ms(t), &acked(a), g, quiet(4_000)) {
+        BesideStep::Stopped(p) => Some(*p),
+        BesideStep::Write(_) => None,
+    }
+}
+
+/// What a gap cell's probe read, and the rounds it had closed and the path's
+/// shown delivery at its last step before the gap.
+struct GapRead {
+    probed: Probed,
+    rounds: u32,
+    shown: u64,
+}
+
+/// A stall of the acknowledgement clock by hand, on a 500,000 B/s link at a
+/// least of 60 ms, from `b` after its first step with 34,500 bytes in flight.
+/// The clock runs to 200 ms: two messages every 5 ms, each step's sample
+/// 8 ms over the least with 34,500 bytes ahead (J/s 0.944 C); the pipe grows
+/// to 34,244 bytes, under every one of those samples' lo, so none is a full
+/// judgement. Then, but for the control, it stands 100 ms. At 300 ms the
+/// SACKs the return held come in one step (a sample of 150 ms: its packet
+/// left at 150 ms); at 340 ms the receiver's own, one return later (145 ms,
+/// left at 195 ms); at 363 ms the sample of the packet that left at 300 ms,
+/// the gap's end, stamped before the bunch was taken: 44,800 bytes ahead of
+/// it, 42,400 of which the link had delivered in the gap, over 63 ms and an
+/// empty queue: J/s 1.346 C, and the pipe would grow to 48,311 bytes. Then
+/// the clock runs again: 6 ms over the least with 34,000 bytes ahead (J/s
+/// 0.958 C), samples enough to judge twice. A viewer's event ends it at
+/// 705 ms if nothing did before.
+fn through_a_gap(mut b: Beside, gap: Gap) -> GapRead {
+    let mut before = (b.train.rounds, b.shown);
+    let probed = gap_walk(&mut b, gap, &mut before);
+    GapRead {
+        probed,
+        rounds: before.0,
+        shown: before.1,
+    }
+}
+
+/// [`through_a_gap`]'s steps, to the stop; the rounds closed and the path's
+/// shown delivery at the last step before the gap go in `before`.
+fn gap_walk(b: &mut Beside, gap: Gap, before: &mut (u32, u64)) -> Probed {
+    let (mut t, mut a) = (0_u64, 0_u64);
+    while t < 200 {
+        t += 5;
+        a += 2 * MSG;
+        if let Some(p) = step_gap(b, t, a, &read_at(34_500, ms(68), 34_500)) {
+            return p;
+        }
+    }
+    *before = (b.train.rounds, b.shown);
+    if gap != Gap::Ran {
+        if gap == Gap::Path {
+            // The writer steps through the gap; a frame went out at its start.
+            while t < 295 {
+                t += 5;
+                if let Some(p) = step_gap(b, t, a, &nothing_at(42_800)) {
+                    return p;
+                }
+            }
+        }
+        // The gap's end: what the return held, in one step.
+        a += 20 * MSG;
+        if let Some(p) = step_gap(b, 300, a, &read_at(33_000, ms(150), 27_100)) {
+            return p;
+        }
+        // The receiver's tail: what it held in the gap is acknowledged one
+        // return later.
+        t = 300;
+        while t < 335 {
+            t += 5;
+            if let Some(p) = step_gap(b, t, a, &nothing_at(27_100)) {
+                return p;
+            }
+        }
+        a += 12 * MSG;
+        if let Some(p) = step_gap(b, 340, a, &read_at(33_000, ms(145), 12_700)) {
+            return p;
+        }
+        // The packet that left at the gap's end.
+        a += 2 * MSG;
+        if let Some(p) = step_gap(b, 363, a, &read_at(44_800, ms(63), 10_300)) {
+            return p;
+        }
+        t = 363;
+    }
+    while t < 700 {
+        t += 5;
+        a += 2 * MSG;
+        if let Some(p) = step_gap(b, t, a, &read_at(34_000, ms(66), 34_000)) {
+            return p;
+        }
+    }
+    probed(b.step(
+        ms(t + 5),
+        &acked(a),
+        &nothing_at(34_000),
+        Seen {
+            frame: 4_000,
+            events: Events {
+                viewer: true,
+                ..Events::default()
+            },
+        },
+    ))
+}
+
+/// What a gap cell breaks: J's carried rate or a plateau's low edge over the
+/// link, or the pipe past D95's bound for it; and the control not reading a
+/// plateau, so that its readings would not be the link's.
+fn gap_broken(gap: Gap, p: &Probed, line: &str) -> Vec<String> {
+    let mut broken = Vec::new();
+    if gap == Gap::Ran && p.ended != Ended::Stop(Stop::Plateau) {
+        broken.push(format!(
+            "the control reads no plateau, so the readings are not the link's: {line}"
+        ));
+    }
+    if p.judged_bps.is_some_and(|j| j > 8 * GAP_LINK) {
+        broken.push(format!("J's carried rate over the link: {line}"));
+    }
+    if p.ended == Ended::Stop(Stop::Plateau) && p.low_bps > 8 * GAP_LINK {
+        broken.push(format!("a plateau's low edge over the link: {line}"));
+    }
+    if p.pipe_bps > GAP_PIPE_BOUND_BPS {
+        broken.push(format!("the pipe past D95's bound for the link: {line}"));
+    }
+    broken
+}
+
+/// FR-148 D98 (red first) — a sample whose packet left while the
+/// acknowledgement clock stood counts toward nothing: not J, not the pipe's
+/// growth, not the low edge. On the harness a probe beside a stream read its
+/// low edge at 1.345 C so: two stalls of the test process, about 100 ms
+/// each, held the receiver's SACKs and the return's, and 51.9 kB of the
+/// sample's 59.6 kB in flight had already crossed the bottleneck, 31.0 kB
+/// that the receiver held and 20.9 kB late on the return (without them, J/s
+/// 0.125 C). Here, by hand ([`through_a_gap`]), the gap's sample is J's
+/// best, 1.346 C, and grows the pipe past D95's bound for the link, both
+/// where nothing stepped in the gap (the harness's stall) and where the
+/// writer stepped through it (the field's). The same probe with the clock
+/// running reads a plateau at 0.958 C: the readings themselves are the
+/// link's.
+#[test]
+fn a_sample_whose_packet_left_in_an_acknowledgement_gap_counts_toward_nothing() {
+    let mut broken = Vec::new();
+    for gap in [Gap::Ran, Gap::Process, Gap::Path] {
+        let p = through_a_gap(started(34_500), gap).probed;
+        let line = format!(
+            "{gap:?}: {:?} after {:?}, low {} high {:?}, J {:?}, pipe {} bps",
+            p.ended, p.duration, p.low_bps, p.high_bps, p.judged_bps, p.pipe_bps
+        );
+        println!("{line}");
+        broken.extend(gap_broken(gap, &p, &line));
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// FR-148 D98 — a probe beside a still screen: the stream delivered two
+/// messages over the clock's last second, so it showed nothing (`shown` 0),
+/// and then the screen woke: a frame of 34,500 bytes in flight at the start.
+fn beside_a_still_screen() -> Beside {
+    let mut b = Beside::new(
+        1_200,
+        Given {
+            rate_bps: 19_200,
+            delivered: (2 * MSG, Duration::from_secs(1)),
+            ..given()
+        },
+    );
+    assert_eq!(b.shown, 0);
+    assert_eq!(
+        b.step(ms(0), &acked(0), &gauges(34_500, 0), quiet(4_000)),
+        BesideStep::Write(0)
+    );
+    b
+}
+
+/// FR-148 D98 (red first) — beside a still screen, the gap comes after the
+/// probe's own rounds showed a delivery. At the start nothing was shown, so a
+/// gap's measure read at the start would stand over every stall for the
+/// probe's life; the first two rounds close at 75 and 150 ms and show
+/// 448,000 B/s, and the gap of [`through_a_gap`] comes in the third. Its
+/// sample is J's best, 1.346 C, and grows the pipe past D95's bound, where
+/// nothing stepped and where the writer stepped through it; with the clock
+/// running the probe reads a plateau at the link.
+#[test]
+fn beside_a_still_screen_a_gap_after_its_first_rounds_counts_toward_nothing() {
+    let mut broken = Vec::new();
+    for gap in [Gap::Ran, Gap::Process, Gap::Path] {
+        let r = through_a_gap(beside_a_still_screen(), gap);
+        let p = &r.probed;
+        let line = format!(
+            "{gap:?}: rounds {} and shown {} B/s before the gap; {:?} after {:?}, low {} high {:?}, \
+             J {:?}, pipe {} bps",
+            r.rounds, r.shown, p.ended, p.duration, p.low_bps, p.high_bps, p.judged_bps, p.pipe_bps
+        );
+        println!("{line}");
+        if r.rounds < 2 || r.shown == 0 {
+            broken.push(format!(
+                "the gap came before the third round, or with nothing shown: {line}"
+            ));
+        }
+        broken.extend(gap_broken(gap, p, &line));
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// FR-148 D98 — a low-rate cell: `bps` at 80 ms, the stream at 0.8 of the
+/// link, as the relay's near the link, so the pipe starts near what the link
+/// carries over the least, and `gap` its stall ([`GapAt`]).
+fn at_a_low_rate(bps: u64, gap: Option<GapAt>) -> Shape {
+    Shape {
+        stream_bps: payload_bps(bps) * 8 / 10,
+        gap,
+        ..Shape::grid(bps, 80)
+    }
+}
+
+/// A stalled cell's line: the probe's, J and the low edge against C, the
+/// stall, and the spacing of the writer's steps that took
+/// acknowledgements: the longest that the stall or the least after it
+/// touched, and the longest of the rest, with 16 packets at the path's shown
+/// delivery at the stall.
+fn stalled_line(shape: &Shape, o: &Outcome) -> String {
+    let c = payload_bps(shape.bps);
+    let p = &o.probed;
+    let of_c = |bps: u64| format!("{:.3} C", bps as f64 / c as f64);
+    let (mut stall_gap, mut clean_gap) = (Duration::ZERO, Duration::ZERO);
+    for w in o.acks.windows(2) {
+        let gap = w[1] - w[0];
+        let touched = o
+            .stalled
+            .is_some_and(|s| w[1] >= s.from && w[0] <= s.from + s.len + o.given.least);
+        if touched {
+            stall_gap = stall_gap.max(gap);
+        } else {
+            clean_gap = clean_gap.max(gap);
+        }
+    }
+    let stall = o.stalled.map_or("none".to_owned(), |s| {
+        format!(
+            "at {} ms in round {} for {:.1} ms, pipe {} B, shown {} (16 packets at it {:.1} ms)",
+            s.from.as_millis(),
+            s.rounds + 1,
+            ms_f(s.len),
+            s.pipe,
+            of_c(s.shown * 8),
+            ms_f(time_of(16 * MSG, s.shown)),
+        )
+    });
+    format!(
+        "{} | gap {:?} | J {} low {} pipe over the link's {} B | stall {stall} | steps that took \
+         acks: the stall's longest spacing {:.1} ms, the rest's {:.1} ms",
+        describe(shape, o),
+        shape.gap,
+        p.judged_bps.map_or("-".to_owned(), of_c),
+        of_c(p.low_bps),
+        o.over_link,
+        ms_f(stall_gap),
+        ms_f(clean_gap),
+    )
+}
+
+/// FR-148 D98 — at 0.4 and 1 Mbit/s and 80 ms, beside a stream
+/// at 0.8 of the link, a stall that holds about a pipe's worth of SACKs, the
+/// shape of the harness's at a low rate: in the probe's second round the
+/// acknowledgement clock stops for as long as the link takes to carry the
+/// pipe, the receiver's arrivals and the return's SACKs held, with the
+/// writer stepping through it (the field's) or standing too (the harness's).
+/// J's carried rate and the low edge stay at the link or under, and the pipe
+/// within what the link carries over the least, STANDING and a packet; the
+/// control runs with no stall.
+///
+/// A guard, green on D97: at 0.4 Mbit/s the stall, 129 ms in the second
+/// round, lifts J from 0.840 to 0.883 C where the writer steps through it,
+/// and the budget ends the probe; at 1 Mbit/s a frame finds no room in the
+/// stall where the writer steps (J 0.815 C), and the budget ends it where
+/// the writer stands. The steps that took acknowledgements were 130 and 93
+/// ms apart across the stall, and 69 and 26 ms at most elsewhere; 16
+/// packets at the shown delivery are 523 and 201 ms.
+#[test]
+fn a_stall_that_holds_a_pipe_s_worth_of_sacks_at_a_low_rate_reads_within_the_link() {
+    let mut broken = Vec::new();
+    for bps in [400_000, 1_000_000] {
+        for gap in [
+            None,
+            Some(GapAt {
+                rounds: 1,
+                receiver: true,
+                writer: false,
+            }),
+            Some(GapAt {
+                rounds: 1,
+                receiver: true,
+                writer: true,
+            }),
+        ] {
+            let shape = at_a_low_rate(bps, gap);
+            let o = run(&shape);
+            let line = stalled_line(&shape, &o);
+            println!("{line}");
+            let c = payload_bps(bps);
+            let p = &o.probed;
+            if gap.is_some() && o.stalled.is_none() {
+                broken.push(format!("the probe ended before its stall: {line}"));
+            }
+            if p.judged_bps.is_some_and(|j| j > c) {
+                broken.push(format!("J's carried rate over the link: {line}"));
+            }
+            if p.low_bps > c {
+                broken.push(format!("the low edge over the link: {line}"));
+            }
+            if o.over_link > 0 {
+                broken.push(format!("the pipe over the link's: {line}"));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// The step at `t` ms that ends a probe on a viewer's event, `a` bytes
+/// acknowledged: what it read.
+fn viewer_at(b: &mut Beside, t: u64, a: u64) -> Probed {
+    probed(b.step(
+        ms(t),
+        &acked(a),
+        &nothing_at(34_500),
+        Seen {
+            frame: 4_000,
+            events: Events {
+                viewer: true,
+                ..Events::default()
+            },
+        },
+    ))
+}
+
+/// FR-148 D98 — a gap in the acknowledgement clock opens a window: at a step
+/// that took acknowledgements more than G after the one before it, with
+/// bytes in flight after that one. G is 16 packets at the 247,600 B/s shown
+/// at the start, 77.544 ms: a gap of 77 ms opens none, one of 78 ms opens
+/// one, from the step before it to a least (60 ms) after it, and one that
+/// begins within it merges into it. The step's own sample counts toward
+/// nothing: the gap's, J/s 1.346 C at [`GAP_LINK`] ([`through_a_gap`]),
+/// moves neither J nor the pipe. The probe reads, for its line, the windows
+/// opened, their length, overlaps once, the samples refused, and the
+/// spacing of its steps.
+#[test]
+fn a_gap_in_the_acknowledgement_clock_opens_a_window_and_its_sample_counts_toward_nothing() {
+    let mut b = started(34_500);
+    assert_eq!(b.gap(), Some(Duration::from_micros(77_544)));
+    let at = |lo, s| read_at(lo, ms(s), 34_500);
+    assert_eq!(step_gap(&mut b, 10, 2 * MSG, &at(34_500, 68)), None);
+    let (j, pipe) = (b.judged, b.pipe);
+    assert_eq!(j, Some(rate(34_500 - 2 * MSG, ms(68))));
+    // 77 ms: no window.
+    assert_eq!(step_gap(&mut b, 87, 4 * MSG, &at(34_500, 68)), None);
+    assert!(b.windows.is_empty(), "{:?}", b.windows);
+    assert_eq!((b.opened, b.refused), (0, 0));
+    // 78 ms: a window, from 87 ms to a least after 165 ms; its sample, a
+    // packet that left at 102 ms, refused.
+    assert_eq!(step_gap(&mut b, 165, 6 * MSG, &at(44_800, 63)), None);
+    assert_eq!(b.windows, vec![(ms(87), ms(225))]);
+    assert_eq!((b.opened, b.refused, b.judged, b.pipe), (1, 1, j, pipe));
+    // 85 ms: a second window, from 165 ms, within the first: one window.
+    assert_eq!(step_gap(&mut b, 250, 8 * MSG, &at(44_800, 63)), None);
+    assert_eq!(b.windows, vec![(ms(87), ms(310))]);
+    assert_eq!((b.opened, b.refused, b.judged, b.pipe), (2, 2, j, pipe));
+    let p = viewer_at(&mut b, 255, 8 * MSG);
+    assert_eq!(p.ended, Ended::Event(Event::Viewer));
+    // The window to the stop, 168 ms; the steps 10, 77, 78, 85 and 5 ms
+    // apart.
+    assert_eq!((p.windows, p.windows_len, p.refused), (2, ms(168), 2));
+    assert_eq!((p.step_p50, p.step_max), (ms(77), ms(85)));
+}
+
+/// FR-148 D98 — G is 16 packets at what the path was shown to deliver
+/// (`shown`, as it stands), or 40 ms where that is less; and none while
+/// nothing was shown, so beside a still screen no gap opens a window until
+/// a round closes and shows a delivery. Here a gap of 290 ms with a frame in
+/// flight, before any round: its sample counts.
+#[test]
+fn g_is_sixteen_packets_at_the_shown_delivery_or_40_ms_and_none_while_nothing_was_shown() {
+    let mut b = started(34_500);
+    assert_eq!(b.gap(), Some(Duration::from_micros(77_544)));
+    b.shown = 448_000;
+    assert_eq!(b.gap(), Some(Duration::from_micros(42_857)));
+    b.shown = 600_000;
+    assert_eq!(b.gap(), Some(GAP_FLOOR));
+    b.shown = 0;
+    assert_eq!(b.gap(), None);
+    let mut b = beside_a_still_screen();
+    assert_eq!(b.gap(), None);
+    let at = |lo, s| read_at(lo, ms(s), 34_500);
+    assert_eq!(step_gap(&mut b, 10, 2 * MSG, &at(34_500, 68)), None);
+    assert_eq!(step_gap(&mut b, 300, 4 * MSG, &at(44_800, 63)), None);
+    assert_eq!(b.train.rounds, 0);
+    assert!(b.windows.is_empty(), "{:?}", b.windows);
+    assert_eq!((b.opened, b.refused), (0, 0));
+    assert_eq!(b.judged, Some(rate(44_800 - 2 * MSG, ms(63))));
+}
+
+/// FR-148 D98 — a sample whose packet was in flight across a window counts
+/// toward nothing, whenever it left: before the window's start (its delay
+/// holds the gap), or within the window, which ends a least after the
+/// gap's last step; one that left at the window's end or after it counts.
+/// Here the gap of 90 ms ends at 100 ms, its window from 10 to 160 ms: the
+/// samples of the packets that left at 5 and 155 ms, either of which would
+/// lift J and the pipe, move neither; the one that left at 161 ms does.
+#[test]
+fn a_sample_whose_packet_was_in_flight_across_a_window_counts_toward_nothing() {
+    let mut b = started(34_500);
+    let at = |lo, s| read_at(lo, ms(s), 34_500);
+    assert_eq!(step_gap(&mut b, 10, 2 * MSG, &at(34_500, 68)), None);
+    let (j, pipe) = (b.judged, b.pipe);
+    assert_eq!(step_gap(&mut b, 100, 4 * MSG, &at(34_500, 68)), None);
+    assert_eq!(b.windows, vec![(ms(10), ms(160))]);
+    assert_eq!(b.refused, 1);
+    // Left at 5 ms: J/s 480,000 B/s.
+    assert_eq!(step_gap(&mut b, 150, 6 * MSG, &at(72_000, 145)), None);
+    assert_eq!((b.refused, b.judged, b.pipe), (2, j, pipe));
+    // Left at 155 ms: J/s 942,222 B/s.
+    assert_eq!(step_gap(&mut b, 200, 8 * MSG, &at(44_800, 45)), None);
+    assert_eq!((b.refused, b.judged, b.pipe), (3, j, pipe));
+    assert!(b.crosses(ms(250), ms(91)), "left at 159 ms");
+    assert!(
+        !b.crosses(ms(250), ms(90)),
+        "left at 160 ms, the window's end"
+    );
+    // Left at 161 ms: J/s 476,404 B/s, over the first sample's.
+    assert_eq!(step_gap(&mut b, 250, 10 * MSG, &at(44_800, 89)), None);
+    assert_eq!(b.refused, 3);
+    assert_eq!(b.judged, Some(rate(44_800 - 2 * MSG, ms(89))));
+    assert!(b.pipe > pipe, "{} over {pipe}", b.pipe);
+}
+
+/// FR-148 D98 — a closed round a window touched enters neither the path's
+/// shown delivery, read over the round's own span, nor the full-pipe rule,
+/// read over two rounds: its delivery holds the gap, and is neither a
+/// growth nor a stall. The first two rounds close at 75 and 150 ms and show
+/// 448,000 B/s (G 42.857 ms); a burst of 200,000 bytes leaves at 155 ms,
+/// and the clock stands until a step takes 60,000 bytes and closes the
+/// third round. After 42 ms, under G, the round shows 800,000 B/s and the
+/// rule's first reading is 656,000 B/s over the second and third rounds.
+/// After 45 ms a window opens from 155 to 260 ms, and neither counts; the
+/// pipes the rule's next reading answers and what this round offered move
+/// on all the same. The fourth round, from 200 ms, is touched too. The
+/// fifth, from 320 ms, is not, and shows its delivery, but the rule's
+/// reading over it and the fourth is skipped; the sixth's is its first.
+#[test]
+fn a_round_a_window_touched_enters_neither_the_shown_delivery_nor_the_full_pipe_rule() {
+    let through = |gap: u64| {
+        let mut b = started(34_500);
+        let mut a = 0;
+        for t in (5..=150).step_by(5) {
+            a += 2 * MSG;
+            assert_eq!(
+                step_gap(&mut b, t, a, &read_at(34_500, ms(68), 34_500)),
+                None
+            );
+        }
+        assert_eq!((b.train.rounds, b.shown), (2, 448_000));
+        assert_eq!(b.gap(), Some(Duration::from_micros(42_857)));
+        a += 2 * MSG;
+        assert_eq!(
+            step_gap(&mut b, 155, a, &read_at(34_500, ms(68), 200_000)),
+            None
+        );
+        let before = (b.closed_pipes, b.round_offer);
+        a += 60_000;
+        let g = read_at(34_500, ms(68), 140_000);
+        assert_eq!(step_gap(&mut b, 155 + gap, a, &g), None);
+        assert_eq!(b.train.rounds, 3);
+        (b, a, before)
+    };
+    let (c, _, _) = through(42);
+    assert!(c.windows.is_empty(), "{:?}", c.windows);
+    assert_eq!((c.shown, c.followed), (800_000, 656_000));
+    let (mut b, mut a, (pipes, offer)) = through(45);
+    assert_eq!(b.windows, vec![(ms(155), ms(260))]);
+    assert_eq!((b.shown, b.followed, b.stalled), (448_000, 0, 0));
+    assert_eq!(b.closed_pipes, [pipes[1], b.pipe]);
+    assert_ne!(b.round_offer, offer);
+    let mut t = 200;
+    for (rounds, closed, shown, followed) in [
+        (4, 320, 448_000, 0),
+        (5, 440, 1_180_000, 0),
+        (6, 560, 1_180_000, 1_200_000),
+    ] {
+        while b.train.rounds < rounds {
+            t += 5;
+            a += 6_000;
+            assert_eq!(
+                step_gap(&mut b, t, a, &read_at(34_500, ms(68), 140_000)),
+                None
+            );
+        }
+        assert_eq!(
+            (t, b.shown, b.followed, b.stalled),
+            (closed, shown, followed, 0),
+            "round {rounds}"
+        );
+    }
+    assert_eq!(b.windows.len(), 1);
+}
+
+/// FR-148 D98 — the stall stop reads the gap that a step's acknowledgements
+/// end, with what stood in flight before them. Where nothing stepped
+/// through the gap, the step after it took acknowledgements, and read after
+/// them the clock had never stood. 600 ms with 34,500 bytes in flight is
+/// past its bound, 2 × (200 + 60) = 520 ms: a stall; 500 ms is not.
+#[test]
+fn the_stall_stop_reads_the_gap_a_step_s_acknowledgements_end() {
+    for (gap, stall) in [(500, false), (600, true)] {
+        let mut b = started(34_500);
+        let g = read_at(34_500, ms(68), 34_500);
+        assert_eq!(step_gap(&mut b, 50, 2 * MSG, &g), None);
+        let p = step_gap(&mut b, 50 + gap, 4 * MSG, &g);
+        assert_eq!(
+            p.map(|p| p.ended),
+            stall.then_some(Ended::Stop(Stop::Stall)),
+            "{gap} ms"
+        );
+    }
 }

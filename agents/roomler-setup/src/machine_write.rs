@@ -35,6 +35,15 @@
 //! `machine_global_config_path()`. Every other install (an elevated wizard, the
 //! per-user and plain machine-wide roles) runs the same two functions,
 //! [`prepare`] and [`write`], in its own process.
+//!
+//! FR-145 P3b-3 — Setup spends the enrollment token only on a machine tree its
+//! save will accept. Before the enroll, after the parent's take and seal and
+//! the take of an existing machine folder that an account other than an
+//! administrator owns, whatever they answered, Setup looks at `%ProgramData%`,
+//! the parent and the machine folder (`seal_parent`, on Windows). It stops
+//! there wherever the save's own hold after the enroll would refuse them: a
+//! link, an entry that is not a folder, one that ends elsewhere, or a folder
+//! such an account still owns. An absent machine folder is no stop.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -253,11 +262,13 @@ pub fn write(
     // that org's row, never the primary's (the config's top-level ids).
     let (agent_id, tenant_id) = roomlerd::enrollment::enrolled_identity(&cfg, &outcome);
     let added_org = roomlerd::enrollment::is_added_org(&outcome);
-    // #3609 — the machine folder is taken for Administrators first, the owner
-    // and nothing else, so the save's own repair seals it: the repair never
-    // takes over a folder another account made (a person's daemon stages
-    // received files below it). This runs as an administrator: an elevated
-    // wizard, or the step. Best-effort, said if it fails.
+    // #3609 — the machine folder is taken for Administrators first, so the
+    // save's own repair seals it: the repair never takes over a folder another
+    // account made (a person's daemon stages received files below it). From an
+    // account that is not an administrator, the take also leaves that account
+    // no entry of the folder's own (FR-145 P3b-3). This runs as an
+    // administrator: an elevated wizard, or the step. Best-effort, said if it
+    // fails.
     #[cfg(target_os = "windows")]
     if is_system_context && let Err(e) = roomlerd::config::take_machine_folder(config_path) {
         warnings.push(format!(
@@ -469,39 +480,69 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// then sealed through one handle to it, the one that judged it a plain folder
 /// (`config::seal_machine_parent`). A parent that is not a plain folder, or
 /// holds an explicit entry that is neither an allow nor a deny, is not sealed:
-/// it and all it holds keep their permissions. The warnings, for the person.
+/// it and all it holds keep their permissions. A take or a seal that fails is
+/// a warning, and no seal follows a take that failed, so a parent the take
+/// could not take stays as found for the look below. The warnings, for the
+/// person.
 ///
 /// `Err` when what the machine folder holds could not be kept aside, or a
 /// folder could not be closed while the save judges what it holds
 /// (`config::Untaken::Stopped`): the install stops there, before the enroll
-/// spends the token, saying so.
+/// spends the token, saying so. So does (FR-145 P3b-3) a take that wrote the
+/// parent's owner but not its DACL, where the parent as the take leaves it is
+/// refused: the machine tree's check at a start would refuse it, or the look
+/// below would be refused its open of it. The words say what refuses it, and
+/// how to reset the parent's permissions.
 ///
-/// FR-145 P3b — once the parent is taken and sealed, what is at the machine
-/// folder (`config::check_machine_folder_before_the_token`, which makes
-/// nothing): a link, an entry that is not a folder, or one that ends
-/// elsewhere there stops the install the same way. A take or a seal that
-/// fails is a warning, and then the machine folder is not looked at; a link
-/// not found costs the token, and the save's own hold then refuses it.
+/// FR-145 P3b-3 — then an existing machine folder that an account other than
+/// an administrator owns is taken for Administrators
+/// (`config::take_existing_machine_folder`, which makes nothing), so that
+/// account holds no right in it while the enroll runs; a take that fails is a
+/// warning, and one that wrote the folder's owner but not its DACL says so: the
+/// save after the enroll seals that folder, and that account then keeps no
+/// entry there. Such a take stops the install instead, as at the parent, where
+/// the folder as it leaves it is refused: an entry that account still holds
+/// is its way back in until that save, after the token. The look below then
+/// does not run. Last, whatever the takes and the seal answered, Setup looks at the
+/// parent and the machine folder (`config::check_machine_folder_before_the_token`,
+/// which makes nothing): Setup spends the enrollment token only on a machine
+/// tree its save will accept. A link, an entry that is not a folder, or one
+/// that ends elsewhere at either, or either still owned by such an account
+/// (its take failed, or `ROOMLERD_MACHINE_TREE_REPAIR=0` turned it off), stops
+/// the install the same way: the save after the enroll would refuse it. So
+/// does (FR-145 P3b-3) a link, an entry that is not a folder, or one that ends
+/// elsewhere at `%ProgramData%` itself, in words that name no command. Any
+/// change made to the tree after the look still costs the token: the save's
+/// own hold, its repair or the service's check then refuses what changed or
+/// seals it, and nothing is written through it.
 #[cfg(target_os = "windows")]
 pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
-    if let Err(e) = roomlerd::config::take_machine_parent(config_path) {
-        return untaken(e, |e| {
+    let mut warnings = match roomlerd::config::take_machine_parent(config_path) {
+        Err(e) => untaken(e, |e| {
             format!(
                 "could not take the machine-global config directory's parent for Administrators ({e})"
             )
-        });
+        })?,
+        Ok(_) => match roomlerd::config::seal_machine_parent(config_path) {
+            Err(e) => untaken(e, |e| {
+                format!(
+                    "could not restrict permissions on the machine-global config directory ({e})"
+                )
+            })?,
+            Ok(()) => Vec::new(),
+        },
+    };
+    if let Err(e) = roomlerd::config::take_existing_machine_folder(config_path) {
+        warnings.extend(untaken(e, |e| {
+            format!("could not take the machine-global config folder for Administrators ({e})")
+        })?);
     }
-    if let Err(e) = roomlerd::config::seal_machine_parent(config_path) {
-        return untaken(e, |e| {
-            format!("could not restrict permissions on the machine-global config directory ({e})")
-        });
+    if let Err(e) = roomlerd::config::check_machine_folder_before_the_token(config_path) {
+        warnings.extend(untaken(e, |e| {
+            format!("could not look at the machine-global config directory and folder ({e})")
+        })?);
     }
-    match roomlerd::config::check_machine_folder_before_the_token(config_path) {
-        Ok(()) => Ok(Vec::new()),
-        Err(e) => untaken(e, |e| {
-            format!("could not look at the machine-global config folder ({e})")
-        }),
-    }
+    Ok(warnings)
 }
 
 /// What the read as found (`prepared`, from [`prepare`]) gives the person once
@@ -1048,8 +1089,9 @@ mod tests {
     mod on_ntfs {
         use super::*;
         use roomler_node_core::machine_tree::test_support::{
-            MissingConfig, USERS, aces, another_account, elevated_or_skip, icacls, junction,
-            local_guest, me, missing_config, names, owner, protected, sddl, sealed, set_dacl,
+            GUESTS, MissingConfig, USERS, aces, another_account, elevated_or_skip, icacls,
+            junction, local_guest, me, missing_config, names, owner, protected, same_account, sddl,
+            sealed, set_dacl,
         };
         use roomler_node_core::machine_tree::{self, MachineTree};
 
@@ -1067,6 +1109,12 @@ mod tests {
         const SAID_ALONE_TEST: &str = "machine_write::tests::on_ntfs::an_elevated_setup_that_stops_before_the_token_says_only_why";
         const ENTRY_TEST: &str = "machine_write::tests::on_ntfs::a_machine_folder_that_is_no_folder_or_ends_elsewhere_stops_setup_before_the_token";
         const KEPT_BY_REFUSED_TEST: &str = "machine_write::tests::on_ntfs::setup_stops_before_the_token_where_a_save_cannot_hold_the_machine_folder_to_keep_aside";
+        const TAKEN_BEFORE_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_machine_folder_another_account_owns_before_the_token";
+        const NOT_TAKEN_TEST: &str = "machine_write::tests::on_ntfs::a_machine_folder_another_account_still_owns_stops_setup_before_the_token";
+        const LOOK_TEST: &str = "machine_write::tests::on_ntfs::the_look_stops_setup_before_the_token_at_a_parent_its_save_would_refuse";
+        const BASE_TEST: &str = "machine_write::tests::on_ntfs::a_program_data_that_is_a_link_no_folder_or_ends_elsewhere_stops_setup_before_the_token";
+        const PARENT_KEPT_OUT_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_parent_that_keeps_administrators_out_before_the_token";
+        const FOLDER_KEPT_OUT_TEST: &str = "machine_write::tests::on_ntfs::setup_takes_a_machine_folder_that_keeps_administrators_out_before_the_token";
         /// A config with a key no build writes, planted in the machine folder.
         const PLANTED: &str = "server_url = \"https://roomler.ai\"\nagent_token = \"tok\"\n\
                                agent_id = \"aid\"\ntenant_id = \"tid\"\nmachine_id = \"mid\"\n\
@@ -1456,10 +1504,12 @@ mod tests {
 
         /// #4488 — `ROOMLERD_MACHINE_TREE_REPAIR=0` skips the take of the
         /// machine config's parent and never its seal: a parent that is a
-        /// link is refused by the take, in its words, and with the switch off
-        /// by the seal, in its own; a plain parent a person made is sealed
-        /// either way, and ends the same. A child process runs each case, with
-        /// `%ProgramData%` a stand-in, as [`the_wizard_and_its_step`] does.
+        /// link is refused by the take, in its words, or with the switch off
+        /// taken not at all, and by the seal, in its own; a plain parent a
+        /// person made is sealed either way, and ends the same. FR-145 P3b-3:
+        /// Setup's look then stops at such a link before the token, either
+        /// way. A child process runs each case, with `%ProgramData%` a
+        /// stand-in, as [`the_wizard_and_its_step`] does.
         #[test]
         fn the_repair_switch_skips_the_parents_take_and_never_its_seal() {
             if let Some(root) = std::env::var_os(ROOT) {
@@ -1503,27 +1553,39 @@ mod tests {
             assert!(config_path.starts_with(root), "{}", config_path.display());
             let parent = root.join("ProgramData").join("roomler");
             let repair_off = std::env::var_os("ROOMLERD_MACHINE_TREE_REPAIR").is_some();
-            let warnings = seal_parent(&config_path).expect("the seal goes on");
             match std::env::var(CASE).as_deref() {
                 Ok("link") => {
+                    use roomlerd::config::Untaken;
                     let link = format!(
                         "{} is a link (a junction or a symbolic link), not a plain folder",
                         parent.display()
                     );
-                    let said = if repair_off {
-                        format!(
-                            "could not restrict permissions on the machine-global config \
-                             directory ({link})"
-                        )
-                    } else {
-                        format!(
-                            "could not take the machine-global config directory's parent for \
-                             Administrators ({link})"
-                        )
+                    match roomlerd::config::take_machine_parent(&config_path) {
+                        Ok(false) if repair_off => {}
+                        Err(Untaken::Failed(why)) if !repair_off => assert_eq!(why, link),
+                        other => panic!("the take, repair off {repair_off}: {other:?}"),
+                    }
+                    assert_eq!(
+                        roomlerd::config::seal_machine_parent(&config_path),
+                        Err(Untaken::Failed(link))
+                    );
+                    let said = match seal_parent(&config_path) {
+                        Ok(warnings) => {
+                            panic!("Setup would go on to spend the token: {warnings:?}")
+                        }
+                        Err(failure) => failure.message,
                     };
-                    assert_eq!(warnings, vec![said]);
+                    assert!(
+                        said.contains(&format!("{} is a link", parent.display())),
+                        "{said}"
+                    );
+                    assert!(
+                        said.contains(crate::orchestrator_agent::NOTHING_SPENT),
+                        "{said}"
+                    );
                 }
                 Ok("plain") => {
+                    let warnings = seal_parent(&config_path).expect("the seal goes on");
                     assert!(warnings.is_empty(), "{warnings:?}");
                     let got = sddl(&parent);
                     assert_eq!(owner(&got), "BA", "{got}");
@@ -2099,6 +2161,15 @@ mod tests {
         /// [`run_the_child`] with `envs` set in the child, once FR-145's
         /// switches are taken out of what it inherits.
         fn run_the_child_with(test: &str, root: &Path, envs: &[(&str, &str)]) {
+            if let Err(said) = the_child_said(test, root, envs) {
+                panic!("{said}");
+            }
+        }
+
+        /// [`run_the_child_with`]'s run, answering what a child that failed,
+        /// or did not run the case, said, so that a test of several cases
+        /// says each case's answer.
+        fn the_child_said(test: &str, root: &Path, envs: &[(&str, &str)]) -> Result<(), String> {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args([test, "--exact", "--nocapture", "--test-threads=1"])
@@ -2117,8 +2188,668 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert!(out.status.success(), "{envs:?}: {said}");
-            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+            if !out.status.success() {
+                return Err(format!("{envs:?}: {said}"));
+            }
+            if !said.contains(CHECKED) {
+                return Err(format!("{envs:?}: the child did not run the case: {said}"));
+            }
+            Ok(())
+        }
+
+        /// The names a folder holds, sorted.
+        fn names_in(folder: &Path) -> Vec<String> {
+            let mut held: Vec<String> = std::fs::read_dir(folder)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            held.sort();
+            held
+        }
+
+        /// FR-145 P3b-3 — Setup where an account that is not an administrator
+        /// (Guests) owns the machine folder, holds an entry of its own on it
+        /// and made a folder in it: once the parent is taken and sealed, and
+        /// before the enroll spends the token, Setup takes the machine folder
+        /// for Administrators, and no entry on it names that account. It makes
+        /// nothing: the folder holds what it held, and what that account made
+        /// in it keeps its owner.
+        #[test]
+        fn setup_takes_a_machine_folder_another_account_owns_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_take_before_the_token(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's take of the machine folder before the token") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let folder = stand_in(root.path()).join("roomler").join("roomler");
+            let staging = folder.join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            assert!(icacls(
+                &folder,
+                &["/grant", &format!("*{GUESTS}:(OI)(CI)F")]
+            ));
+            for dir in [&folder, &staging] {
+                assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+            }
+            let staging_owner = owner(&sddl(&staging));
+            run_the_child(TAKEN_BEFORE_TEST, root.path());
+            let taken = sddl(&folder);
+            println!("SDDL P3b2-R8-2a {taken}");
+            assert_eq!(owner(&taken), "BA", "{taken}");
+            assert!(!names(&taken, GUESTS), "no entry names Guests: {taken}");
+            assert_eq!(names_in(&folder), ["staging"], "nothing is made");
+            assert_eq!(
+                owner(&sddl(&staging)),
+                staging_owner,
+                "what that account made keeps its owner"
+            );
+        }
+
+        /// [`TAKEN_BEFORE_TEST`]'s child, on the stand-in under `root`:
+        /// Setup's read and the parent's seal, as Setup runs them before the
+        /// enroll, go on with nothing to say.
+        fn the_take_before_the_token(root: &Path) {
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            match prepare(&config_path).and_then(|_| seal_parent(&config_path)) {
+                Ok(warnings) => assert!(warnings.is_empty(), "{warnings:?}"),
+                Err(failure) => panic!("Setup stopped: {}", failure.message),
+            }
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-3 — Setup where an account that is not an administrator
+        /// (Guests) owns the machine folder, and no take of it runs before the
+        /// token: its DACL lets Administrators read it and nothing more, and
+        /// this process does not hold the right to restore files (the child
+        /// removes it, as a policy that takes it from Administrators does), so
+        /// it may not change the folder's owner (`untakeable`), or
+        /// `ROOMLERD_MACHINE_TREE_REPAIR=0` turns the take off (`repair-off`).
+        /// The save after the enroll would refuse such a folder, so Setup
+        /// stops before the enroll spends the token, saying that the folder
+        /// could not be taken for Administrators, or which variable turned the
+        /// take off. The folder keeps its owner and DACL, and nothing is made
+        /// in it.
+        #[test]
+        fn a_machine_folder_another_account_still_owns_stops_setup_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_folder_not_taken(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup beside a machine folder it does not take") {
+                return;
+            }
+            for case in ["repair-off", "untakeable"] {
+                let root = tempfile::tempdir().unwrap();
+                let folder = stand_in(root.path()).join("roomler").join("roomler");
+                assert!(icacls(&folder, &["/setowner", &format!("*{GUESTS}")]));
+                // Protected, so that the parent's seal hands it nothing.
+                let administrators = match case {
+                    "untakeable" => "0x1200a9",
+                    _ => "FA",
+                };
+                set_dacl(
+                    &folder,
+                    &format!("D:P(A;OICI;FA;;;BG)(A;OICI;{administrators};;;BA)(A;OICI;FA;;;SY)"),
+                );
+                let found = sddl(&folder);
+                let mut envs = vec![(CASE, case)];
+                if case == "repair-off" {
+                    envs.push(("ROOMLERD_MACHINE_TREE_REPAIR", "0"));
+                }
+                run_the_child_with(NOT_TAKEN_TEST, root.path(), &envs);
+                assert_eq!(
+                    sddl(&folder),
+                    found,
+                    "{case}: the folder keeps its owner and DACL"
+                );
+                assert!(
+                    names_in(&folder).is_empty(),
+                    "{case}: nothing is made in it"
+                );
+            }
+        }
+
+        /// [`NOT_TAKEN_TEST`]'s child, on the stand-in under `root`: Setup's
+        /// read and the parent's seal, as Setup runs them before the enroll.
+        fn the_folder_not_taken(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let folder = config_path.parent().unwrap().to_path_buf();
+            let why = match std::env::var(CASE).as_deref() {
+                Ok("untakeable") => {
+                    remove_the_restore_privilege();
+                    "it could not be taken for Administrators"
+                }
+                Ok("repair-off") => {
+                    "ROOMLERD_MACHINE_TREE_REPAIR=0 turns off its take for Administrators"
+                }
+                other => panic!("no such case: {other:?}"),
+            };
+            let said = match prepare(&config_path).and_then(|_| seal_parent(&config_path)) {
+                Ok(warnings) => panic!("Setup would go on to spend the token: {warnings:?}"),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            assert!(
+                said.contains(&format!(
+                    "{} is owned by another account ({GUESTS}), and {why}",
+                    folder.display()
+                )),
+                "it says whose the folder is, and why it was not taken: {said}"
+            );
+            // FR-145 P3b-3 — an elevated prompt's command is refused there, or
+            // can do no more than the take did.
+            assert!(
+                !said.contains("takeown") && !said.contains("icacls"),
+                "and it names no command: {said}"
+            );
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-3 — Setup where an account that is not an administrator
+        /// (Guests) owns the parent, `%ProgramData%\roomler`, and its protected
+        /// DACL keeps Administrators from changing its owner and permissions:
+        /// it lets them and SYSTEM read it and nothing more (`read`), or names
+        /// neither (`none`), and no machine folder is there. An elevated Setup
+        /// may take such a folder: before the enroll spends the token,
+        /// Administrators own it, no entry on it names Guests, and Setup goes
+        /// on. No machine folder is made. Each case runs in a child that holds
+        /// the rights that override a DACL disabled, as a prompt from the Start
+        /// menu and the service do ([`disable_the_override_privileges`]).
+        #[test]
+        fn setup_takes_a_parent_that_keeps_administrators_out_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                disable_the_override_privileges();
+                return the_take_before_the_token(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's take of a parent that keeps Administrators out") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in ["read", "none"] {
+                let root = tempfile::tempdir().unwrap();
+                let parent = stand_in(root.path()).join("roomler");
+                std::fs::remove_dir(parent.join("roomler")).unwrap();
+                keep_administrators_out(&parent, case);
+                if let Err(said) =
+                    the_child_said(PARENT_KEPT_OUT_TEST, root.path(), &[(CASE, case)])
+                {
+                    failed.push(format!("{case}: {said}"));
+                    continue;
+                }
+                let taken = sddl(&parent);
+                println!("SDDL P3b3-T75-{case} {taken}");
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) {
+                    failed.push(format!(
+                        "{case}: Administrators own it, and no entry names Guests: {taken}"
+                    ));
+                }
+                if std::fs::symlink_metadata(parent.join("roomler")).is_ok() {
+                    failed.push(format!("{case}: no machine folder is made"));
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// FR-145 P3b-3 — the same at an existing machine folder, below a
+        /// parent Administrators own: Guests own the folder, and its
+        /// protected DACL lets Administrators and SYSTEM read it and nothing
+        /// more (`read`), or names neither (`none`). Before the enroll spends
+        /// the token, Administrators own it, no entry on it names Guests, and
+        /// Setup goes on. Nothing is made in it. Each case in a child that
+        /// holds the rights that override a DACL disabled, as for the parent.
+        #[test]
+        fn setup_takes_a_machine_folder_that_keeps_administrators_out_before_the_token() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                disable_the_override_privileges();
+                return the_take_before_the_token(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's take of a machine folder that keeps Administrators out") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in ["read", "none"] {
+                let root = tempfile::tempdir().unwrap();
+                let folder = stand_in(root.path()).join("roomler").join("roomler");
+                keep_administrators_out(&folder, case);
+                if let Err(said) =
+                    the_child_said(FOLDER_KEPT_OUT_TEST, root.path(), &[(CASE, case)])
+                {
+                    failed.push(format!("{case}: {said}"));
+                    continue;
+                }
+                let taken = sddl(&folder);
+                println!("SDDL P3b3-T76-{case} {taken}");
+                if !same_account(&owner(&taken), "BA") || names(&taken, GUESTS) {
+                    failed.push(format!(
+                        "{case}: Administrators own it, and no entry names Guests: {taken}"
+                    ));
+                }
+                if !names_in(&folder).is_empty() {
+                    failed.push(format!("{case}: nothing is made in it"));
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// Give `dir` to Guests, with a protected DACL that keeps
+        /// Administrators from changing its owner and permissions: full
+        /// control for Guests, and for Administrators and SYSTEM read only
+        /// (`read`) or no entry at all (`none`).
+        fn keep_administrators_out(dir: &Path, case: &str) {
+            assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+            set_dacl(
+                dir,
+                match case {
+                    "read" => "D:P(A;OICI;FA;;;BG)(A;OICI;0x1200a9;;;BA)(A;OICI;0x1200a9;;;SY)",
+                    "none" => "D:P(A;OICI;FA;;;BG)",
+                    other => panic!("no such case: {other}"),
+                },
+            );
+        }
+
+        /// FR-145 P3b-3 — this process's token as a prompt from the Start menu
+        /// and the service hold it: the rights to back up and restore files and
+        /// to take ownership held but disabled. A shell may start this process
+        /// with the first two enabled, and an open with backup intent then
+        /// passes on the process's own rights: here Setup's take has only what
+        /// it turns on for its own thread, and its second open reads the
+        /// entry's attributes through the folder above's list right, as in
+        /// production. Disabled, not removed, so that the take may turn the
+        /// right to restore on. Only in a child process that runs one case.
+        fn disable_the_override_privileges() {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+            use windows_sys::Win32::Security::{
+                AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+                SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+                TOKEN_QUERY,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: this process's pseudo-handle; `token` is written on
+            // success and closed below.
+            let opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                )
+            };
+            assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+            for name in [SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME] {
+                let mut luid = LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                };
+                // SAFETY: a NUL-terminated name, and a LUID to write.
+                let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) };
+                assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
+                // Attributes 0: disabled, still held.
+                let state = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: 0,
+                    }],
+                };
+                // SAFETY: a token opened for TOKEN_ADJUST_PRIVILEGES, one
+                // entry, and no previous state asked for.
+                let adjusted = unsafe {
+                    AdjustTokenPrivileges(
+                        token,
+                        0,
+                        &state,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                // Read before CloseHandle, which may set it again.
+                let said = std::io::Error::last_os_error();
+                // ERROR_NOT_ALL_ASSIGNED: the token does not hold it, as an
+                // elevated token does.
+                assert!(
+                    adjusted != 0 && said.raw_os_error() != Some(1300),
+                    "disabling a right an elevated token holds: {said}"
+                );
+            }
+            // SAFETY: the handle OpenProcessToken gave, closed once.
+            unsafe { CloseHandle(token) };
+        }
+
+        /// FR-145 P3b-3 — this process's token without the right to restore
+        /// files, as on a computer whose policy takes "Restore files and
+        /// directories" from Administrators: Setup's take may then not open
+        /// an entry whose DACL keeps Administrators out. Removed, not
+        /// disabled, so that no thread may turn it on again. Only in a child
+        /// process that runs one case.
+        fn remove_the_restore_privilege() {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+            use windows_sys::Win32::Security::{
+                AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+                SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+                TOKEN_QUERY,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: this process's pseudo-handle; `token` is written on
+            // success and closed below.
+            let opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                )
+            };
+            assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+            let mut luid = LUID {
+                LowPart: 0,
+                HighPart: 0,
+            };
+            // SAFETY: a NUL-terminated name, and a LUID to write.
+            let found =
+                unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) };
+            assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
+            let state = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_REMOVED,
+                }],
+            };
+            // SAFETY: a token opened for TOKEN_ADJUST_PRIVILEGES, one entry,
+            // and no previous state asked for.
+            let adjusted = unsafe {
+                AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &state,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            // Read before CloseHandle, which may set it again.
+            let said = std::io::Error::last_os_error();
+            // SAFETY: the handle OpenProcessToken gave, closed once.
+            unsafe { CloseHandle(token) };
+            // ERROR_NOT_ALL_ASSIGNED: the token held no such privilege.
+            assert!(
+                adjusted != 0 && said.raw_os_error() != Some(1300),
+                "removing SeRestorePrivilege: {said}"
+            );
+        }
+
+        /// FR-145 P3b-3 — Setup's look before the token at the parent,
+        /// `%ProgramData%\roomler`, runs whatever the parent's take and seal
+        /// answered, and stops the install before the enroll spends the token
+        /// wherever the save's own hold would refuse the parent, saying what
+        /// it found there and what to do. Each case in a child process, with
+        /// `%ProgramData%` a stand-in:
+        ///
+        /// - `swapped`: a plain folder at Setup's read, and a junction at the
+        ///   parent's take: a link;
+        /// - `denied-link`: a junction this process may not open as itself:
+        ///   the folder above lists it as a link;
+        /// - `untaken`: a folder another account owns whose DACL lets
+        ///   Administrators read it and nothing more, in a child that does not
+        ///   hold the right to restore files (removed, as a policy that takes
+        ///   it from Administrators does), so its take fails: it is still that
+        ///   account's;
+        /// - `file`: a file at the parent's name;
+        /// - `short-name`: a folder whose short name is the parent's name, so
+        ///   that the name ends elsewhere.
+        ///
+        /// With `ROOMLERD_MACHINE_TREE_HELD=0` (`held-off`, a file at the
+        /// parent's name) the look does nothing, and Setup goes on with the
+        /// take's warning, as before the look. Nothing is made where a junction
+        /// leads.
+        #[test]
+        fn the_look_stops_setup_before_the_token_at_a_parent_its_save_would_refuse() {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_look_at_the_parent(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's look at the parent before the token") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in [
+                "swapped",
+                "denied-link",
+                "untaken",
+                "file",
+                "short-name",
+                "held-off",
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let program_data = stand_in(root.path());
+                let parent = program_data.join("roomler");
+                let elsewhere = root.path().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                let guests = format!("*{GUESTS}");
+                match case {
+                    "swapped" => assert!(icacls(&parent, &["/setowner", &guests])),
+                    "denied-link" => {
+                        std::fs::remove_dir_all(&parent).unwrap();
+                        junction(&parent, &elsewhere);
+                        assert!(icacls(&parent, &["/deny", "*S-1-5-32-544:(F)", "/L"]));
+                    }
+                    "untaken" => {
+                        // No machine folder: an absent one is no stop.
+                        std::fs::remove_dir(parent.join("roomler")).unwrap();
+                        assert!(icacls(&parent, &["/setowner", &guests]));
+                        set_dacl(
+                            &parent,
+                            "D:P(A;OICI;FA;;;BG)(A;OICI;0x1200a9;;;BA)(A;OICI;FA;;;SY)",
+                        );
+                    }
+                    "file" | "held-off" => {
+                        std::fs::remove_dir_all(&parent).unwrap();
+                        std::fs::write(&parent, b"x").unwrap();
+                    }
+                    _ => {
+                        std::fs::remove_dir_all(&parent).unwrap();
+                        let long = program_data.join("roomler-long");
+                        std::fs::create_dir(&long).unwrap();
+                        if !short_name(&long, "ROOMLER") {
+                            eprintln!(
+                                "SKIPPED the short-name case of {LOOK_TEST}: this volume gives no \
+                                 short names, so it proved nothing here"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let mut envs = vec![(CASE, case)];
+                if case == "held-off" {
+                    envs.push(("ROOMLERD_MACHINE_TREE_HELD", "0"));
+                }
+                let said = the_child_said(LOOK_TEST, root.path(), &envs);
+                if case == "denied-link" {
+                    assert!(icacls(&parent, &["/remove:d", "*S-1-5-32-544", "/L"]));
+                }
+                if let Err(said) = said {
+                    failed.push(format!("{case}: {said}"));
+                }
+                assert!(
+                    names_in(&elsewhere).is_empty(),
+                    "{case}: nothing is made where a junction leads"
+                );
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// [`LOOK_TEST`]'s child, on the stand-in under `root`: Setup's read
+        /// where it goes on (`swapped`, `untaken`), and the parent's seal, as
+        /// Setup runs them before the enroll.
+        fn the_look_at_the_parent(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let program_data = root.join("ProgramData");
+            let parent = program_data.join("roomler");
+            let case = std::env::var(CASE).unwrap();
+            if case == "untaken" {
+                remove_the_restore_privilege();
+            }
+            if matches!(case.as_str(), "swapped" | "untaken")
+                && let Err(failure) = prepare(&config_path)
+            {
+                panic!("Setup's read stopped: {}", failure.message);
+            }
+            if case == "swapped" {
+                std::fs::rename(&parent, program_data.join("roomler-was")).unwrap();
+                junction(&parent, &root.join("elsewhere"));
+            }
+            let said = match (case.as_str(), seal_parent(&config_path)) {
+                ("held-off", Ok(warnings)) => {
+                    assert!(
+                        warnings
+                            .iter()
+                            .any(|w| w.contains(&parent.display().to_string())),
+                        "the take's warning names the parent: {warnings:?}"
+                    );
+                    println!("{CHECKED}");
+                    return;
+                }
+                (_, Ok(warnings)) => {
+                    panic!("Setup would go on to spend the token: {warnings:?}")
+                }
+                (_, Err(failure)) => failure.message,
+            };
+            let parent = parent.display();
+            let what = match case.as_str() {
+                "swapped" | "denied-link" => format!("{parent} is a link"),
+                "untaken" => format!(
+                    "{parent} is owned by another account ({GUESTS}), and it could not be taken \
+                     for Administrators"
+                ),
+                "file" => format!("{parent} is not a folder"),
+                "short-name" => format!("{parent} ends elsewhere"),
+                other => panic!("no such case: {other}"),
+            };
+            assert!(
+                said.contains(&what),
+                "it says what is at the parent: {said}"
+            );
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            // FR-145 P3b-3 — no command an elevated prompt would run there.
+            assert!(
+                !said.contains("takeown") && !said.contains("icacls"),
+                "it names no command: {said}"
+            );
+            println!("{CHECKED}");
+        }
+
+        /// FR-145 P3b-3 — Setup where `%ProgramData%` itself, the folder the
+        /// save's walk starts from, is not one it writes through: a junction
+        /// to a tree (`link`), a file (`file`), or a name reached through a
+        /// junction above it, so that it ends elsewhere (`elsewhere`). The
+        /// look stops Setup before the token, saying what was found there and
+        /// that the machine-global install does not write through it, and
+        /// never that anything be moved. Setup's read stops there first: its
+        /// probe holds the machine folder from the same base. Nothing is made
+        /// or changed in the tree behind the junctions, and the file keeps
+        /// what it holds.
+        #[test]
+        fn a_program_data_that_is_a_link_no_folder_or_ends_elsewhere_stops_setup_before_the_token()
+        {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_base_that_stops(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup where %ProgramData% is not a folder it writes through") {
+                return;
+            }
+            let mut failed = Vec::new();
+            for case in ["link", "file", "elsewhere"] {
+                let root = tempfile::tempdir().unwrap();
+                // The tree a walk through either junction would find.
+                let real = root.path().join("real");
+                std::fs::create_dir(&real).unwrap();
+                let program_data = stand_in(&real);
+                match case {
+                    "link" => junction(&root.path().join("ProgramData"), &program_data),
+                    "file" => std::fs::write(root.path().join("ProgramData"), b"x").unwrap(),
+                    _ => junction(&root.path().join("above"), &real),
+                }
+                let entries = [
+                    program_data.join("roomler"),
+                    program_data.join("roomler").join("roomler"),
+                ];
+                let found: Vec<String> = entries.iter().map(|entry| sddl(entry)).collect();
+                if let Err(said) = the_child_said(BASE_TEST, root.path(), &[(CASE, case)]) {
+                    failed.push(format!("{case}: {said}"));
+                }
+                let now: Vec<String> = entries.iter().map(|entry| sddl(entry)).collect();
+                assert_eq!(
+                    now, found,
+                    "{case}: the tree behind it keeps its owners and DACLs"
+                );
+                assert!(
+                    names_in(&entries[1]).is_empty(),
+                    "{case}: nothing is made in the machine folder behind it"
+                );
+                if case == "file" {
+                    assert_eq!(
+                        std::fs::read(root.path().join("ProgramData")).unwrap(),
+                        b"x",
+                        "the file keeps what it holds"
+                    );
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        }
+
+        /// [`BASE_TEST`]'s child, on the stand-in under `root`: Setup's read,
+        /// then the parent's seal and the look, as Setup runs them before the
+        /// enroll, each asked on its own.
+        fn the_base_that_stops(root: &Path) {
+            use crate::orchestrator_agent::NOTHING_SPENT;
+            let case = std::env::var(CASE).unwrap();
+            let program_data = if case == "elsewhere" {
+                root.join("above").join("ProgramData")
+            } else {
+                root.join("ProgramData")
+            };
+            roomler_node_core::appdirs::test_fixture::program_data_is(program_data.clone());
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let base = program_data.display();
+            let what = match case.as_str() {
+                "link" => format!("{base} is a link"),
+                "file" => format!("{base} is not a folder"),
+                "elsewhere" => format!("{base} ends elsewhere"),
+                other => panic!("no such case: {other}"),
+            };
+            match prepare(&config_path) {
+                Ok(_) => panic!("Setup's read would go on"),
+                Err(failure) => assert!(
+                    failure.message.contains(&what) && failure.message.contains(NOTHING_SPENT),
+                    "the read stops, saying what is there: {}",
+                    failure.message
+                ),
+            }
+            let said = match seal_parent(&config_path) {
+                Ok(warnings) => panic!("Setup would go on to spend the token: {warnings:?}"),
+                Err(failure) => failure.message,
+            };
+            assert!(said.contains(&what), "it says what is there: {said}");
+            assert!(
+                said.contains("the machine-global install does not write through it"),
+                "{said}"
+            );
+            assert!(!said.contains("move it"), "nothing is to be moved: {said}");
+            assert!(said.contains(NOTHING_SPENT), "{said}");
+            println!("{CHECKED}");
         }
 
         /// FR-145 P3b — Setup's seal of the parent on a fresh host, where
