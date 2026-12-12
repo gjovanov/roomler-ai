@@ -1,9 +1,9 @@
 # FR-164: One lock state — every part of the agent reads the console's lock from the session's own lock state
 
-**Issue:** [#4853](https://github.com/gjovanov/roomler-ai/issues/4853) · **Status:** claimed with #4853. P1 merged as
-#4862 and rides agent-v0.4.245; P2a (#4882, built on `fr164-p2a-one-flight`) gives each kind of lock read one read
-in flight, bounded, with a ceiling for a read that never returns and a kill switch of its own, and rides
-agent-v0.4.246; P2's field reads follow on that release.
+**Issue:** [#4853](https://github.com/roomler/roomler-ai/issues/4853) · **Status:** claimed with #4853. P1 merged as
+#4862 and rides agent-v0.4.245; P2a merged as #4882, gives each kind of lock read one read in flight, bounded, with a
+ceiling for a read that never returns and a kill switch of its own, and rides agent-v0.4.246; P2's field reads run on
+that release, and #4853 records each one.
 
 ## Goal
 
@@ -220,7 +220,7 @@ person's, comes before any move of keep busy's. No person's input known is never
 | P2a, past a ceiling: `lock_state: a lock reading has been in flight past its ceiling` (`lock_state.rs:1986`), and when that read returns, at INFO, `lock_state: a lock reading past its ceiling returned` (`:2085`) | `caller=`, `after_ms=` and `parked=` |
 | P2a, at the cap: `lock_state: this kind's lock readings past their ceiling are at their cap; no reading starts, and each reads as nothing answered, until one of them returns` (`lock_state.rs:1971`), once per run, the one line at the cap: each caller does what the caller table's `source=none` column says, and the monitor's poll keeps its row | `caller=`, `parked=` and `stale_ms=` |
 | P2a, no reader: `lock_state: a lock reading could not start its kind's reader` (`lock_state.rs:2037`), once per run, which the next reader that starts ends | `caller=` and `error=` |
-| P2a's kill switch: `lock_state: each kind of lock reading shares one reading in flight`, `lock_state: every lock reading is a reading of its own, as before P2a (the kill switch)` (`lock_state.rs:541`, `:543`) | `lock_one_flight=` and `from_env=` |
+| P2a's kill switch: `lock_state: each kind of lock reading shares one reading in flight`, `lock_state: every lock reading is a reading of its own, as before P2a (the kill switch)` (`lock_state.rs:541`, `:543`), on a change of the switch only (`adopt_one_flight`, `lock_state.rs:535`): the switch starts on, so a daemon that starts with it on writes neither line, one that starts with it off writes the second once, and a set of the key that changes it writes the line of its new state | `lock_one_flight=` and `from_env=` |
 
 ### The guard
 
