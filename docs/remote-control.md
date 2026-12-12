@@ -7645,6 +7645,73 @@ transform worker painted it, and the record that closes it (`closed`, `retried` 
 `abandoned`) when `<video>` did, so `video` is in the denominator. A read of
 `first_frame` records alone would leave out every attempt `<video>` painted.
 
+### 11.24 A candidate's reader reads on past an error about an earlier datagram (#4945)
+
+A session's direct path ([§4.3](#43-why-p2p-not-always-sfu)) rides one of the agent's local ICE candidates, and every local candidate has one reader: a task that receives on the candidate's conn and hands each datagram to the agent (`recv_loop`, `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:1482`). Upstream's ended on the first receive error of any kind, and the task that ran it dropped the reason unlogged (`start_candidate`, `:1407-1414`). On Windows that first error is often not about the socket. An unconnected UDP socket reports an ICMP port-unreachable, drawn by one of its own earlier datagrams, as WSAECONNRESET (10054) on its next receive, an ICMP time-exceeded as WSAENETRESET (10052), and a datagram larger than the buffer as WSAEMSGSIZE (10040). The candidate then stayed advertised and paired, still sending, with nothing reading it, and a browser on the same LAN fell to the relay (roomler/roomler-ai#4945). The overlay's carrier socket and its MagicDNS resolver had died the same way, and read on since (`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:33`). The ICE readers take the same rule (`ReadPast`, `agent_internal.rs:1703`):
+
+```mermaid
+flowchart TD
+    R["receive on the candidate's conn"] -->|a datagram| H["hand it to the agent"]
+    H --> R
+    R -->|an error| C{"is the closed channel gone?"}
+    C -->|yes: a close| Q["end, saying nothing"]
+    C -->|no| T{"its own OS socket, and an error about an earlier datagram?"}
+    T -->|no| E["end, with one WARN naming the candidate and the error"]
+    T -->|yes| B{"are its errors more than 40 ms ahead of the clock, at 100 µs each?"}
+    B -->|no: read on, the first said once| R
+    B -->|yes| P["wait until they are 20 ms ahead, or end on a close; the first wait said once"] --> R
+```
+
+| The candidate's conn | An error about an earlier datagram | Any other error | A close |
+|---|---|---|---|
+| its own OS socket: a host or server-reflexive candidate (bound at `agent_gather.rs:416`, `:639`, `:804`) | read on at the pace below, said once per candidate | the reader ends, said once | the reader ends, saying nothing |
+| a relay candidate's: the TURN client's relay conn, whose errors report the session, so a closed session fails every receive | the reader ends, said once: reading on would spin | the reader ends, said once | the reader ends, saying nothing |
+
+"An error about an earlier datagram" is `ConnectionReset`, `ConnectionRefused`, `Interrupted`, `WouldBlock`, or OS error 10040 or 10052 (`recv_error_is_transient`, `agent_internal.rs:1823`). std reads the last two as `Uncategorized`, hence the raw codes. 10052 is in because Microsoft documents `SIO_UDP_NETRESET`, which reports a time-exceeded on the next receive, as on by default, and on Windows 11 each send with a TTL of 1 drew one 10052, which the receive that reported it consumed. The overlay's set is the same less 10052, so change both together. A close is told apart from an error the close caused by the closed channel: `CandidateBase::close` drops it before it closes the conn (`crates/vendored/webrtc-ice/src/candidate/candidate_base.rs:244-262`), and the reader looks at it before it judges an error (`closing`, `agent_internal.rs:1839`).
+
+**The pace is a clock, not a count.** Each such error reports one packet that arrived, an ICMP message or an oversized datagram, and the receive that reports it consumes it, so the reader turns once per packet, as it does for data. Should errors come faster than any sends of the agent's own can draw, or one repeat at once with nothing to consume, the pace bounds them (`ReadPast::error`, `agent_internal.rs:1757`; the numbers, `:1647-1665`):
+
+| The pace | |
+|---|---|
+| each error read past costs | 100 µs of the reader's time (`READ_PAST_EACH`): 10,000 a second (`READ_PAST_RATE`) |
+| the reader's errors may run ahead of the clock by | 40 ms (`READ_PAST_AHEAD`): the first 400 of a burst go at once (`READ_PAST_BURST`) |
+| an error that takes them further | is read past, and then the reader waits until they are 20 ms ahead, a wait that ends on a close too (`:1566-1569`) |
+| in any span | the reader reads past at most 401 errors plus 10,000 a second, whatever its timer's tick, so an error that repeats at once cannot spin a core; and the pace never ends the reader |
+| errors slower than that | never make it wait, however many come with no datagram between them |
+| a datagram queued behind N errors | is read at most N × 100 µs + 20 ms after the first of them is, plus one tick of the timer; after 40 ms with no error, the first 400 go at once |
+
+The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1596`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:173`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
+
+**Why a rule in the reader, not `SIO_UDP_CONNRESET` off.** The ioctl would be set at every bind, and the sockets reach the agent as webrtc-util's type-erased `Arc<dyn Conn>`, so each bind would need a downcast, `windows-sys` and `unsafe`. It would not cover 10040, nor 10052 short of a second ioctl (`SIO_UDP_NETRESET`), and a reader that ended for any other reason would still say nothing. One rule in the one reader covers every local candidate, whatever bound its socket, and its cells reach it on every platform.
+
+**The lines** are said at WARN, which the daemon's default filter keeps (`crates/agent-core/src/logging.rs:496`), through `reader_warns` (`agent_internal.rs:1850`). `<candidate>` names the candidate's type and address:
+
+| When | The line |
+|---|---|
+| a host or server-reflexive reader reads past its first error | `[<agent>]: <candidate>: a receive reported an error about an earlier datagram (<error>); its reader reads on. Said once per candidate (#4945)` |
+| its first wait | `[<agent>]: <candidate>: receive errors came faster than 10000 a second, more than 400 at once (<error>); its reader reads past at most 10000 a second while they do. Said once per candidate (#4945)` |
+| a reader ends on an error | `[<agent>]: <candidate>: its reader ended on a receive error (<error>); the candidate stays advertised and paired, with nothing reading it (#4945)` |
+
+At DEBUG it says each of the first 64 errors in a row it reads past after the first (`read on past <error>`), and each later wait that begins after its errors were paid up (`receive errors came faster than 10000 a second again (<error>); its reader paces them`).
+
+**Not covered.** turn 0.9's own client reads its TURN server on a socket of its own and ends that loop on its first error, saying so at DEBUG (`turn-0.9.0/src/client/mod.rs:249-253`, a crates.io crate, not vendored). The UDP mux's worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:163`) ends on any error too, and the agent sets up no mux. The overlay's set (`udp_recv.rs:33`) does not hold 10052 yet.
+
+**The cells** (`crates/vendored/webrtc-ice/src/agent/agent_reader_test.rs`), each red on the unfixed reader. The pace's run on tokio's paused clock, so their times are exact on any machine:
+
+| Cell | Runs on | It proves |
+|---|---|---|
+| `a_host_or_srflx_reader_reads_on_past_an_error_about_an_earlier_datagram` | every platform | for 10054 as `ConnectionReset`, for `ConnectionRefused`, `Interrupted`, `WouldBlock`, 10040 and 10052, a host and a server-reflexive reader read on, the datagram after the error reaches the agent whole, three errors make one line, and a close ends the reader with none |
+| `a_relay_reader_ends_on_a_reset_with_one_warning` | every platform | a relay reader ends on `ConnectionReset` and on turn's own `ConnectionAborted`, reads nothing after it, and says so once, naming the error |
+| `an_error_of_another_kind_ends_the_reader_with_one_warning` | every platform | `NotConnected`, `InvalidInput`, another io error and an error that is not the OS's each end a host reader, with one line naming its type and the error |
+| `an_error_that_repeats_at_once_does_not_spin_the_reader` | every platform | an error on every receive, each taking 10 µs of the clock (100,000 a second, spun): in 300 ms, at least 401 receives and at most 300 ms / 100 µs + 402 (3,245), two lines, the reader still running, and a close ends it |
+| `a_datagram_behind_a_burst_of_errors_is_read_within_the_bound` | every platform | 1,000 errors at once, then a datagram: read within 1,000 × 100 µs + 20 ms + 1 ms, 121 ms (63 ms), with two lines |
+| `errors_slower_than_the_pace_never_make_the_reader_wait` | every platform | 100 errors 1 ms apart, then a datagram: read 100 ms after the first, with no wait and one line |
+| `the_first_400_errors_of_a_burst_go_at_once_and_a_close_ends_a_wait_at_once` | every platform | 400 errors at once, then a datagram: read at once; the 401st error makes the reader wait, and a close ends the wait at once |
+| `windows::a_host_candidate_that_drew_a_port_unreachable_still_answers_a_binding_request` | Windows | a real socket on loopback sends to a closed port until its reader has read past a port-unreachable, and a browser's binding request after it is still answered, with one line naming 10054 |
+| `windows::a_host_candidate_under_a_flood_of_port_unreachables_answers_within_the_bound` | Windows | a real socket sends 2,000 datagrams a second to a closed port, and a browser's binding request 300 ms in is answered within 500 ms (about 16 ms on Windows 11), with one line |
+
+The seven run on Linux with the fork's whole suite, in the `webrtc-ice` entry of `ci.yml`'s `vendored-tests` matrix; all nine run on Windows in `test-binds.yml`'s `vendored-webrtc-ice-windows`, under the bind audit, and the job fails when fewer than nine pass ([testing.md](testing.md#how-tests-bind-4500)).
+
 ## 12. Performance targets & budget
 
 ### 12.0 Input to photon, measured (FR-98)

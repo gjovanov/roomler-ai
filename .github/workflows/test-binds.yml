@@ -12,10 +12,20 @@ name: Test binds
 #     entry, #4503), the three that bind off loopback on purpose (a STUN
 #     server on the internet, mDNS) too, since they are ignored on Windows
 #     only. That matrix holds one entry per fork, so this run is a job here;
+#   * the vendored webrtc-ice fork's reader cells on Windows (#4945). Their
+#     subject is a Windows socket's: an ICMP port-unreachable an earlier
+#     datagram drew comes back as WSAECONNRESET on the next receive, which an
+#     unconnected socket on Linux never reports. The matrix runs the fork's
+#     whole suite on Linux; the rest of it gathers on every interface and
+#     binds the mDNS port, so only the reader cells run here;
 #   * the audit report's own cases, on made-up events.
 #
 # Its own workflow, path-filtered to the webrtc forks and the audit's scripts:
-# a job in ci.yml runs on every PR that is not docs-only.
+# a job in ci.yml runs on every PR that is not docs-only. Also on what the
+# forks build against without a line of their own changing (#4945): the
+# workspace's Cargo.lock, which both Windows jobs seed from, so a bump of
+# tokio, webrtc-util or turn reruns them; and tcp-turn-conn, the webrtc-ice
+# fork's path dependency.
 on:
   pull_request:
     paths:
@@ -23,6 +33,8 @@ on:
       - 'crates/vendored/webrtc-ice/**'
       - 'crates/vendored/webrtc-sctp/**'
       - 'crates/vendored/rtp/**'
+      - 'crates/tcp-turn-conn/**'
+      - 'Cargo.lock'
       - 'scripts/test-binds-*'
       - 'scripts/vendored-webrtc-test.sh'
       - '.github/workflows/test-binds.yml'
@@ -33,6 +45,8 @@ on:
       - 'crates/vendored/webrtc-ice/**'
       - 'crates/vendored/webrtc-sctp/**'
       - 'crates/vendored/rtp/**'
+      - 'crates/tcp-turn-conn/**'
+      - 'Cargo.lock'
       - 'scripts/test-binds-*'
       - 'scripts/vendored-webrtc-test.sh'
       - '.github/workflows/test-binds.yml'
@@ -76,8 +90,47 @@ jobs:
       - name: Build the fork's tests
         run: bash scripts/vendored-webrtc-test.sh --no-run
       # GNU `timeout`, by path (Windows has a timeout.exe that only waits):
-      # upstream's mDNS tests have hung for minutes on Windows (why ci.yml's
-      # vendored-tests matrix skips four in its webrtc-ice entry), and the
-      # report must still run after one.
+      # upstream's mDNS tests have hung for minutes on Windows, and the report
+      # must still run after one.
       - name: Run them under the bind audit
         run: bash scripts/test-binds-run.sh 'webrtc-*.exe' /usr/bin/timeout 1200 bash scripts/vendored-webrtc-test.sh
+
+  # #4945 — a local ICE candidate's reader reads on past an error about an
+  # earlier datagram. The cells on every platform run in ci.yml's
+  # vendored-tests matrix (its webrtc-ice entry), on Linux; the two whose
+  # subject is Windows's own (a host candidate that drew port-unreachables
+  # still answers a binding request, and within the reader's bound under a
+  # flood of them) run only here. Seeded from the workspace's Cargo.lock, as
+  # the matrix entry is.
+  vendored-webrtc-ice-windows:
+    name: Vendored webrtc-ice reader cells on Windows, every bind on loopback
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      # Built first, outside the audit: the audit then covers the run alone.
+      - name: Build the fork's tests
+        run: |
+          cp Cargo.lock crates/vendored/webrtc-ice/Cargo.lock
+          cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib --no-run
+      # `cargo test` passes a filter that matches nothing, so a renamed module
+      # or cell would leave this job green with nothing run: the step counts
+      # the cells that passed, at least the nine there are (seven on every
+      # platform, two of Windows's own). A cell removed on purpose lowers the
+      # number with it.
+      - name: Run the reader cells under the bind audit
+        run: |
+          bash scripts/test-binds-run.sh 'webrtc_ice-*.exe' /usr/bin/timeout 600 cargo test --manifest-path crates/vendored/webrtc-ice/Cargo.toml --lib agent_reader_test 2>&1 | tee reader-cells.txt
+          passed=$(sed -n -E 's/^test result: ok\. ([0-9]+) passed.*/\1/p' reader-cells.txt | tail -1)
+          if [ "${passed:-0}" -lt 9 ]; then
+            echo "::error title=webrtc-ice reader cells::${passed:-0} reader cells passed, fewer than the 9 there are: a filter that matches nothing passes cargo test (#4945)"
+            exit 1
+          fi
+          echo "the reader cells: $passed passed"
