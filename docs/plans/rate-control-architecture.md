@@ -230,7 +230,7 @@ before B2: done in #4061).
 
 1. **Own-adapter `ip_filter` at gather** — `SettingEngine::set_ip_filter` next to `peer.rs:350`
    (`vendored/webrtc/src/api/setting_engine/mod.rs:202–204`, evaluated per address in
-   `webrtc-ice/src/util/mod.rs:129–132`) with the addresses **on our own adapters**, not a CIDR:
+   `webrtc-ice/src/util/mod.rs:187–190`) with the addresses **on our own adapters**, not a CIDR:
    `if_addrs::get_if_addrs()` filtered by `is_overlay_iface(name)` on Windows/Linux, plus LocalAPI
    `status().overlay_ip/ip6` (`localapi/src/lib.rs:196–200`) for macOS `utunN`. An ISP CGNAT
    address lives on the physical NIC and is never dropped — this retires the objection at

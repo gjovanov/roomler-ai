@@ -56,6 +56,16 @@
 #     their sockets. `ServerSocketBind::Unspecified`, the default, binds the
 #     `0.0.0.0` or `[::]` upstream binds; `Loopback` is set only by a test's
 #     confinement. Cells: `server_socket_bind_tests` in agent_gather.rs.
+#   - src/util/mod.rs (#4947): `local_interfaces` reads each address of the
+#     OS's interface list as the host holds it. On Windows, webrtc-util 0.10.0
+#     lists every IPv6 address with the two bytes of each 16-bit group swapped
+#     (its `src/ifaces/ffi/windows/mod.rs:267`), so every IPv6 bind failed
+#     with 10049 and the address filters judged an address the host does not
+#     hold. `host_order` swaps them back before the loopback rule and the
+#     filters read it; a vnet's list is taken as given. A link-local IPv6
+#     address gets no host candidate on any OS. Cells: src/util/util_test.rs,
+#     and the OS's own list in tunnel-core's
+#     `transport::webrtc_dc::tests::windows_host_addresses`.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]

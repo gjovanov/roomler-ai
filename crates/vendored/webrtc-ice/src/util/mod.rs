@@ -2,7 +2,7 @@
 mod util_test;
 
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use stun::agent::*;
@@ -12,6 +12,7 @@ use stun::message::*;
 use stun::textattrs::*;
 use stun::xoraddr::*;
 use tokio::time::Duration;
+use util::vnet::interface::Interface;
 use util::vnet::net::*;
 use util::Conn;
 
@@ -101,8 +102,64 @@ pub async fn local_interfaces(
     network_types: &[NetworkType],
     include_loopback: bool,
 ) -> HashSet<IpAddr> {
+    host_ips(
+        vnet.get_interfaces().await,
+        lists_groups_reversed(vnet),
+        interface_filter,
+        ip_filter,
+        network_types,
+        include_loopback,
+    )
+}
+
+/// Roomler patch (#4947): does `vnet`'s interface list hold each IPv6 address
+/// with the two bytes of every 16-bit group swapped? The OS's list on Windows
+/// does. webrtc-util 0.10.0 builds each IPv6 address there from `in6_addr`
+/// read as eight words in the host's byte order
+/// (`(*in6_addr.sin6_addr.u.Word()).into()`, `src/ifaces/ffi/windows/mod.rs:267`),
+/// and Windows is little-endian: `::1` is listed as `::100`, `fe80::…` as
+/// `80fe::…`, the overlay's `fd72:6f6f:6d6c::…` as `72fd:6f6f:6c6d::…`. No
+/// such address is the host's, so every IPv6 bind failed with 10049
+/// (WSAEADDRNOTAVAIL) and a Windows agent gathered no IPv6 host candidate,
+/// while the loopback rule and the address filters judged an address the
+/// host does not hold. A vnet's list holds its addresses as they were given,
+/// and Linux and macOS read `getifaddrs`, byte for byte.
+pub(crate) fn lists_groups_reversed(vnet: &Net) -> bool {
+    cfg!(all(windows, target_endian = "little")) && !vnet.is_virtual()
+}
+
+/// Roomler patch (#4947): `ip` as the host holds it, read from a list that
+/// [`lists_groups_reversed`]: each 16-bit group of an IPv6 address gets its
+/// two bytes back in order. An IPv4 address is read right on every OS.
+pub(crate) fn host_order(ip: IpAddr, groups_reversed: bool) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) if groups_reversed => {
+            IpAddr::V6(Ipv6Addr::from(v6.segments().map(u16::swap_bytes)))
+        }
+        ip => ip,
+    }
+}
+
+/// Roomler patch (#4947): a link-local IPv6 address (`fe80::/10`) gets no host
+/// candidate, on any OS. The list drops its scope, so it would be bound with
+/// none, which Linux refuses (EINVAL); RFC 8445 §5.1.1.1 leaves it out next
+/// to a privacy address, and browsers do not offer one.
+fn is_ipv6_link_local(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
+}
+
+/// Roomler patch (#4947): [`local_interfaces`] over a list already read. Each
+/// address is put in the host's byte order before the loopback rule, the
+/// link-local rule and the filters judge it.
+pub(crate) fn host_ips(
+    interfaces: Vec<Interface>,
+    groups_reversed: bool,
+    interface_filter: &Option<InterfaceFilterFn>,
+    ip_filter: &Option<IpFilterFn>,
+    network_types: &[NetworkType],
+    include_loopback: bool,
+) -> HashSet<IpAddr> {
     let mut ips = HashSet::new();
-    let interfaces = vnet.get_interfaces().await;
 
     let (mut ipv4requested, mut ipv6requested) = (false, false);
     for typ in network_types {
@@ -122,9 +179,10 @@ pub async fn local_interfaces(
         }
 
         for ipnet in iface.addrs() {
-            let ipaddr = ipnet.addr();
+            let ipaddr = host_order(ipnet.addr(), groups_reversed);
 
             if (!ipaddr.is_loopback() || include_loopback)
+                && !is_ipv6_link_local(&ipaddr)
                 && ((ipv4requested && ipaddr.is_ipv4()) || (ipv6requested && ipaddr.is_ipv6()))
                 && ip_filter
                     .as_ref()
