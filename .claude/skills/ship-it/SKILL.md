@@ -108,7 +108,7 @@ The updater runs what it downloads as the daemon identity: root under systemd; o
 - 🔒 **`0.4.109` is RESERVED** for the FR-85 macOS canary (branch `fr85-canary-0.4.109`, never merged; `recording` in the macOS build line only; reserved 2026-09-27, after 0.4.108).
   - **Never tag `agent-v0.4.109`.** The fleet release after it was `0.4.110`, and no `agent-v0.4.109` tag exists.
   - **A canary takes the NEXT number, never one past it**: re-enabling `auto_update` on the canary host must carry it to the very next fleet release. A canary numbered above a fleet release cut later from a newer master strands the host (the updater only moves up), and the version order stops matching source age.
-  - The macOS canary PASSED on 2026-09-27. Its update helper was left intact so that `0.4.110` would replace it, and `agent-v0.4.110` has since been published.
+  - The macOS canary PASSED on 2026-09-27. Its update helper was left intact so that `0.4.110` would replace it, and `agent-v0.4.110` has since been published. The supervised MacBook reports the fleet's current version (`0.4.246`, read 2026-12-12), so the canary build is no longer installed.
 - 📜 **The LGPL offer must describe what the tag ships.** release-agent's FR-24 gate refuses a tag while the `…corresponding-source.inputs.txt` on `vendored-ffmpeg-9.0.1` disagrees with the checkout's FFmpeg patches, vcpkg baseline, or vendor recipe (`vendor-ffmpeg-windows.yml`, `vendor-ffmpeg-macos.yml`, which carry the configure options; checked since FR-85 P4c).
   - **After any change to one of them, dispatch `lgpl-source-offer.yml` on master before tagging.**
   - `0.4.110` was the first tag that needed it: P4c changed the recipe and brought the recorder into `full`.
