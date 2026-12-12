@@ -1,6 +1,6 @@
 # FR-99: Privacy mode — the person at the host sees a notice instead of the desktop, and the session ends locked
 
-**Issue:** [#2091](https://github.com/gjovanov/roomler-ai/issues/2091) · **Status:** proposed 2026-10-13 — spec
+**Issue:** [#2091](https://github.com/roomler/roomler-ai/issues/2091) · **Status:** proposed 2026-10-13 — spec
 and claim · **Owner:** the Windows agent (the user-context worker, SystemContext), the hub (the permission
 bit), the viewer (the toggle) · **Anchors:** master `c689d26a0` · **Program:**
 [StarDesk teardown](../plans/stardesk-teardown-program.md), wave 1 · **Builds on:**

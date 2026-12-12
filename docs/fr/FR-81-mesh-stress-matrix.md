@@ -1,6 +1,6 @@
 # FR-81: Overlay stress matrix — latency, throughput and carrier stability from a throwaway VM
 
-**Issue:** [#1546](https://github.com/gjovanov/roomler-ai/issues/1546) ·
+**Issue:** [#1546](https://github.com/roomler/roomler-ai/issues/1546) ·
 **Status:** **closed 2026-09-25** — all nine criteria met. Reference run `20260924-155559` (every
 target on agent 0.4.101): PASS 26/0, SSH 30/30, 0 transitions over 189 **measured** samples on
 every pair. Docs: [`testing.md` → the overlay stress lane](../testing.md#the-overlay-stress-lane-fr-81).

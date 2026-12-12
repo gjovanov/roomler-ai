@@ -4,7 +4,7 @@
 
 **Anchors:** master `146795beb` (closed 2026-08-27): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#784](https://github.com/gjovanov/roomler-ai/issues/784)
+**Issue:** [#784](https://github.com/roomler/roomler-ai/issues/784)
 **Status:** implementation in progress (P1 backend → P2 UI)
 
 ## Goal

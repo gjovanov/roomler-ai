@@ -1,6 +1,6 @@
 # FR-127: A meeting grows past one worker — receive what is visible, simulcast layers, and a room piped across workers
 
-**Issue:** [#2985](https://github.com/gjovanov/roomler-ai/issues/2985) · **Status:** P0 done 2026-10-27 — the design below
+**Issue:** [#2985](https://github.com/roomler/roomler-ai/issues/2985) · **Status:** P0 done 2026-10-27 — the design below
 is read against the code, and each phase is specified so that a separate worker builds it from this document ·
 **Owner:** conference (the mediasoup SFU and the call UI) · **Anchors:** master `9c0b95507`, every one verified by P0 on
 2026-10-27 — §2 and §3 read the code as it stood before P1; what P1 built is anchored from

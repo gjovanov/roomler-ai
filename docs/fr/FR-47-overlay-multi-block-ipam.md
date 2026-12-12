@@ -1,6 +1,6 @@
 # FR-47: One address space per org — carve by default, grow without renumbering
 
-**Issue:** [#1071](https://github.com/gjovanov/roomler-ai/issues/1071) ·
+**Issue:** [#1071](https://github.com/roomler/roomler-ai/issues/1071) ·
 **Status:** shipped — P0–P6 complete; **every criterion an agent can reach is field-verified** (AC1, AC2, AC6, AC7 on prod 2026-08-31; AC3 on a throwaway stack 2026-10-30; the docs). Open, and the operator's: AC4–AC5, the growth half (P5a–e) that ships **dark** behind `overlay.multi_block_enabled` (FR-68 P7 decides the flag), and AC8's page, which nothing wires yet (`[~]`) · **Owner:** overlay/networking
 
 ## Goal
@@ -223,7 +223,7 @@ and the operator's call: FR-68 P7 decides the flag.
 - [x] **AC1** A newly created organization receives a disjoint block with no operator action.
       Prod 2026-08-31: the registry's `end_slot` pinned the next org to `100.65.8.0/22`
       before the deploy, and it landed there
-      ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)).
+      ([#1071](https://github.com/roomler/roomler-ai/issues/1071#issuecomment-5486110349)).
       CI pins the default: `the_shipped_default_carves_a_block_for_a_new_org`
       (`crates/tests/src/overlay_tests.rs:2660`).
 - [x] **AC2** Two organizations can never be issued overlapping ranges — asserted by test, and by
@@ -231,9 +231,9 @@ and the operator's call: FR-68 P7 decides the flag.
       Tests: `blocks_are_disjoint_across_tenants` (`crates/tests/src/overlay_tests.rs:2421`)
       and `aligned_starts_are_never_partially_overlapping`
       (`crates/remote_control/src/models.rs:10784`). Prod 2026-08-31: no network left on the
-      `/10` ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)),
+      `/10` ([#1071](https://github.com/roomler/roomler-ai/issues/1071#issuecomment-5486110349)),
       and the P3 dry run that listed every network found all four on `100.65.x`
-      ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486189495)).
+      ([#1071](https://github.com/roomler/roomler-ai/issues/1071#issuecomment-5486189495)).
 - [x] **AC3** A device that cannot be allocated an address receives a stated reason, and
       `roomler status` shows it.
       2026-10-30, on a throwaway stack running the server image prod ran that day and the
@@ -251,14 +251,14 @@ and the operator's call: FR-68 P7 decides the flag.
       Prod 2026-08-31: `reconcile-hosts` released exactly 17 (`[1,3,5,8–13,16–23]`) and
       refused 0. The pool then held 18, no pooled ordinal was held by a live node, and a
       second dry run read `orphaned: []`
-      ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486189495)).
+      ([#1071](https://github.com/roomler/roomler-ai/issues/1071#issuecomment-5486189495)).
 - [x] **AC7** Both legacy networks are migrated; `100.64.0.0/10` holds no live node.
       As it happened, one was migrated and one was deleted. `demo` was renumbered onto
       `100.65.12.0/22`, every node keeping its ordinal
-      ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)).
+      ([#1071](https://github.com/roomler/roomler-ai/issues/1071#issuecomment-5486110349)).
       The other belonged to a tenant row that no longer existed, so there was no org to
       migrate. It was deleted by operator decision after a backup
-      ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5485248072)).
+      ([#1071](https://github.com/roomler/roomler-ai/issues/1071#issuecomment-5485248072)).
       Prod 2026-08-31: 0 live nodes on `100.64.x`.
 - [~] **AC8** Registry `headroom` is alerted on, and the shared-`/10` carve-failure fallback pages.
       Met: both conditions emit a structured alert line. The carve-failure fallback logs

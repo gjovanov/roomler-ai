@@ -1,6 +1,6 @@
 # FR-111: Touch controls — a phone or tablet as a real controller
 
-**Issue:** [#2359](https://github.com/gjovanov/roomler-ai/issues/2359) · **Status:** done — every criterion
+**Issue:** [#2359](https://github.com/roomler/roomler-ai/issues/2359) · **Status:** done — every criterion
 field-verified: P1–P4 merged and live (P4a #2413, P4b #2418; promoted 2026-10-18 00:15Z), AC1–AC7 ticked,
 every open decision settled by the operator (1–4 on 2026-10-17, 5–6 on 2026-10-18); P5 (native touch) not
 built, by decision 3 · **Owner:** the viewer's input path

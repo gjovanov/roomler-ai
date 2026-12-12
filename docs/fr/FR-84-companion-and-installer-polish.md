@@ -1,9 +1,9 @@
 # FR-84: The companion and the installer, finished — it starts after install, explains itself, and its pages hold still
 
-**Issue:** [#1633](https://github.com/gjovanov/roomler-ai/issues/1633) · **Status:** **closed 2026-09-26 — all 14 criteria field-verified** — shipped in 0.4.103; field fixes #1682 + #1688 in 0.4.104 and #1703 in 0.4.105 ·
-**Related:** [#1631](https://github.com/gjovanov/roomler-ai/issues/1631) (web: RC view stuck on the previous device) ·
-[#1632](https://github.com/gjovanov/roomler-ai/issues/1632) (a terminated session leaves the consent prompt up) ·
-[#1035](https://github.com/gjovanov/roomler-ai/issues/1035) (a route port held by a companion the daemon spawned) ·
+**Issue:** [#1633](https://github.com/roomler/roomler-ai/issues/1633) · **Status:** **closed 2026-09-26 — all 14 criteria field-verified** — shipped in 0.4.103; field fixes #1682 + #1688 in 0.4.104 and #1703 in 0.4.105 ·
+**Related:** [#1631](https://github.com/roomler/roomler-ai/issues/1631) (web: RC view stuck on the previous device) ·
+[#1632](https://github.com/roomler/roomler-ai/issues/1632) (a terminated session leaves the consent prompt up) ·
+[#1035](https://github.com/roomler/roomler-ai/issues/1035) (a route port held by a companion the daemon spawned) ·
 FR-11 (server-side grids) · FR-27 (consent surfaces) · FR-61 (vmtest)
 
 **Anchors:** master `1d1b2b2c4` (closed 2026-09-26): this spec is the record of the work, and its line anchors read at that commit.

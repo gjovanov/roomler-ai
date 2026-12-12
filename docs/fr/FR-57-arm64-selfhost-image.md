@@ -4,7 +4,7 @@
 
 **Anchors:** master `7a71dcd63` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1161](https://github.com/gjovanov/roomler-ai/issues/1161) ·
+**Issue:** [#1161](https://github.com/roomler/roomler-ai/issues/1161) ·
 Status: **P1 proven; P2/P3 in this PR** (2026-09-01) · Follows
 [FR-42](FR-42-selfhost-verified-on-a-clean-box.md) (#967), which shipped the
 amd64 image and put arm64 explicitly out of scope.
@@ -104,7 +104,7 @@ recorded result rather than a silent gap.
       the missing architecture (`publish-selfhost-image.yml`). Never watched: of the last
       29 runs, none failed on arm64 alone (read 2026-11-02; the three failures were amd64).*
 
-Evidence: [#1161 — Result, published multi-arch](https://github.com/gjovanov/roomler-ai/issues/1161#issuecomment-5499495658).
+Evidence: [#1161 — Result, published multi-arch](https://github.com/roomler/roomler-ai/issues/1161#issuecomment-5499495658).
 *Three ticked and two marked partial 2026-11-02.*
 
 ## Out of scope

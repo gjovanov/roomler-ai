@@ -1,6 +1,6 @@
 # FR-93: Linux Wayland out of the box — a stock desktop install is seen, driven and told, and a lab proves it
 
-**Issue:** [#1972](https://github.com/gjovanov/roomler-ai/issues/1972) · **Status:** P1 merged 2026-10-11 and
+**Issue:** [#1972](https://github.com/roomler/roomler-ai/issues/1972) · **Status:** P1 merged 2026-10-11 and
 field-verified on the lab: GNOME 50, and KDE Plasma 6.7 on Fedora 44. P2a (mutter only, #2019), P2b (the
 desktop brief and the server's count, #2028) and P2c (#2020) shipped in **0.4.130** (2026-10-12), with the server
 promoted. P2d is decided (operator, 2026-10-12): the portal waits for it. P2d-1, the agent half, shipped in

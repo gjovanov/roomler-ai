@@ -1,6 +1,6 @@
 # Screen recording
 
-> **FR-85** ([#1634](https://github.com/gjovanov/roomler-ai/issues/1634),
+> **FR-85** ([#1634](https://github.com/roomler/roomler-ai/issues/1634),
 > [spec](fr/FR-85-hq-screen-recording.md)). **Status: P1 (the recorder core
 > and its mouse pointer, §1; its audio on Windows and Linux; and on Windows
 > and Linux the identity rule: it runs as the person at the device, or, for a
@@ -78,9 +78,9 @@ session beside the recording) the first two cells after the guest booted read 0.
 (22 minutes in, with every recorder thread raised to nice −10). Every cell from 35 minutes on read 0.01–0.03 %,
 including a repeat of the first cell with nothing changed (0.011 %, 87 minutes in). With a session beside the
 recording, the recorder, the session's encoder and Xorg together used about one core of the eight
-([the cells](https://github.com/gjovanov/roomler-ai/issues/3492#issuecomment-7013382966)). So on 8 vCPUs the
+([the cells](https://github.com/roomler/roomler-ai/issues/3492#issuecomment-7013382966)). So on 8 vCPUs the
 session's encoder does not starve the recorder, and what cost the early ticks is not known.
-[#3492](https://github.com/gjovanov/roomler-ai/issues/3492), which would have given the recorder the CPU first, was
+[#3492](https://github.com/roomler/roomler-ai/issues/3492), which would have given the recorder the CPU first, was
 closed as not reproduced in steady state. AC1's bound is held to hosts with a hardware encoder (decided 2026-11-05).
 
 ⚠️ **Measured: on a Mac, the recorder's own disk check cost a tick every 5 s.** On a MacBook (Apple M5 Pro,
@@ -97,7 +97,7 @@ folder's own volume (§5). A check that takes 120 ms, asked every 250 ms, cost a
 the loop, and costs it none now (`tests/recorder.rs`). On release 0.4.201, which carries P7, the same MacBook
 recorded 10:29 beside a relay-capped session with 0 late ticks of 18,871, and 2:33 with no session with 0 of 4,598.
 
-⚠️ **A recording holds the display** ([#3467](https://github.com/gjovanov/roomler-ai/issues/3467)). On an X11
+⚠️ **A recording holds the display** ([#3467](https://github.com/roomler/roomler-ai/issues/3467)). On an X11
 host nobody had touched for five minutes, a viewer that connected made display match
 ([`display-match.md`](display-match.md)) switch the display to the viewer's size under a running recording
 (release 0.4.199). A local recording kept its frame size, but everything outside the matched area froze until the

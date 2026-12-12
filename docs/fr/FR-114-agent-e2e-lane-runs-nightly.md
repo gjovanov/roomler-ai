@@ -1,6 +1,6 @@
 # FR-114: The agent-e2e lane runs every night — remote-session specs against a real agent in the e2e namespace
 
-**Issue:** [#2524](https://github.com/gjovanov/roomler-ai/issues/2524) · **Status:** ✅ **closed 2026-10-20**, every
+**Issue:** [#2524](https://github.com/roomler/roomler-ai/issues/2524) · **Status:** ✅ **closed 2026-10-20**, every
 criterion ticked. P1 + P2 shipped 2026-10-19 (#2534 `27e0a35ca`; deploy #45 `225cbb9cc`); the first nightly (2026-10-20
 01:30Z) ran all seven agent-e2e tests and passed them. Proposed 2026-10-19 on the operator's go-ahead (*"do the test based on your best judgement … proceed"*) · **Owner:** testing (the
 e2e pod lane) · **Anchors:** master `3b1852db6` · **Builds on:** `scripts/e2e-k8s/AGENT-E2E.md` (the harness as it

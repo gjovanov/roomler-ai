@@ -1,6 +1,6 @@
 # Relative mouse — Pointer Lock for apps that capture the pointer
 
-> **Status** (FR-109, [#2333](https://github.com/gjovanov/roomler-ai/issues/2333); spec:
+> **Status** (FR-109, [#2333](https://github.com/roomler/roomler-ai/issues/2333); spec:
 > [`docs/fr/FR-109-relative-mouse.md`](fr/FR-109-relative-mouse.md))
 >
 > | Phase | What | State |

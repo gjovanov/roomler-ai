@@ -1,6 +1,6 @@
 # FR-119: High-refresh streaming — 120 fps on a direct path when the host can sustain it, and the viewer asked
 
-**Issue:** [#2670](https://github.com/gjovanov/roomler-ai/issues/2670) · **Status:** proposed 2026-10-21 —
+**Issue:** [#2670](https://github.com/roomler/roomler-ai/issues/2670) · **Status:** proposed 2026-10-21 —
 spec and claim · **Owner:** the agent's capture, encode and rate path, the viewer's settings and decode path ·
 **Anchors:** master `28156b3af` · **Program:** [StarDesk teardown](../plans/stardesk-teardown-program.md), wave 2
 ("high refresh": D1, then D2) · **Builds on:** [FR-118](FR-118-gpu-resident-frames.md) (the encode stage under

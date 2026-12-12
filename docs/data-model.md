@@ -279,7 +279,7 @@ FR-90, now parked off master, wrote 22 collections. Its modules gave 21 of them 
 `vault_versions`, `vault_audit`, `vault_leases`, `vault_activity`, `vault_approvals`, `vault_roles`
 and `vault_policies`. The 22nd, `brain_revs`, had none. They stay in any database that holds them,
 and no code reads or writes them. Their schemas are on
-[`park/hive-fr90`](https://github.com/gjovanov/roomler-ai/tree/park/hive-fr90).
+[`park/hive-fr90`](https://github.com/roomler/roomler-ai/tree/park/hive-fr90).
 
 > [!WARNING]
 > **Parked does not mean frozen.** Boot drops no collection and no index: `apply_index_sets`

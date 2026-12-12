@@ -1,6 +1,6 @@
 # FR-23: Company identity on the site, and one product on both domains
 
-**Issue:** [#827](https://github.com/gjovanov/roomler-ai/issues/827)
+**Issue:** [#827](https://github.com/roomler/roomler-ai/issues/827)
 **Status:** **CLOSED 2026-09-08** — Apple enrolment 5XS5WN8R99 resolved (Team `4TG7586MY5`,
 G ROX EOOD); every criterion met or explicitly withdrawn (phase 4 skipped, phase 5 shipped
 as a 301). ⚠️ Apple states no reason for a review clearing, so the wrong phone number is the

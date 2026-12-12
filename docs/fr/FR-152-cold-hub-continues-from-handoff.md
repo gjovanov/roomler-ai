@@ -1,6 +1,6 @@
 # FR-152: A cold hub continues from its handoff — a prompt nobody typed starts a fresh context, not a full re-read
 
-**Issue:** [#4290](https://github.com/gjovanov/roomler-ai/issues/4290) · **Status:** closed 2026-11-30, with every
+**Issue:** [#4290](https://github.com/roomler/roomler-ai/issues/4290) · **Status:** closed 2026-11-30, with every
 criterion verified. P3's lab covered AC1 to AC7. AC8 held over seven days on the live hubs, from 2026-11-23 18:17:35Z
 to 11-30 18:17:35Z: every prompt nobody typed that met a cold cache with a re-read of 150k or more has its
 `events.log` line. Claimed 2026-11-22; D1 decided the same day (allow); P0 done the same day; P1, P2, P3's lab and P4

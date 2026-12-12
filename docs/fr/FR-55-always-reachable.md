@@ -3,7 +3,7 @@
 
 **Status:** P0 measured, P1 + P2 shipped (`agent-v0.4.45` / `0.4.46`), P3 deferred on
 evidence and then built under FR-97 P3b (2026-10-17, the last section), **P4 built in
-[#3148](https://github.com/gjovanov/roomler-ai/pull/3148) (2026-10-30)**: a device going
+[#3148](https://github.com/roomler/roomler-ai/pull/3148) (2026-10-30)**: a device going
 to sleep says so first and reads *asleep* instead of *offline* (§P4 design),
 **field-verified on Linux on the released `0.4.190`** (2026-10-31, field log), with the
 same read made on Windows (2026-11-01, the chip by eye 2026-11-20) and still owed on a Mac;
@@ -11,7 +11,7 @@ P5 open — and ⚠️ **P2's AC-power arm FAILS in the field**: a Mac that
 falls asleep on battery and is then plugged in stays asleep all night with our
 assertion held (2026-09-24, field log). This line read "proposed" until then, with the
 field log empty, while P0–P2 had shipped and been measured — the record below restores
-that history. Tracking issue: [#1154](https://github.com/gjovanov/roomler-ai/issues/1154). Anchors verified against
+that history. Tracking issue: [#1154](https://github.com/roomler/roomler-ai/issues/1154). Anchors verified against
 master `40da643d`.
 
 ## Goal

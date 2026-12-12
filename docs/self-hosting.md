@@ -711,7 +711,7 @@ Run `up -d` for the whole file, never for `roomler` alone: that
 
 ⚠️ **Agent updates are a separate track from your server.** Enrolled agents ask
 *your* server for the current release, but that endpoint proxies the upstream
-[GitHub releases](https://github.com/gjovanov/roomler-ai/releases) — it does not
+[GitHub releases](https://github.com/roomler/roomler-ai/releases) — it does not
 serve builds you produced. Your server is the download host (so corporate
 allow-lists only need to trust your hostname, and `github.com` need not be
 reachable from the endpoint), while the *version* your fleet converges on is the
@@ -799,6 +799,6 @@ anything; on this server that name carries no limits (`Core::plans_sold`,
 
 ## Getting help
 
-[Open an issue](https://github.com/gjovanov/roomler-ai/issues). Include
+[Open an issue](https://github.com/roomler/roomler-ai/issues). Include
 `docker compose ... logs roomler | tail -100`, your OS, and whether you are
 behind a reverse proxy — those three answer most of it.

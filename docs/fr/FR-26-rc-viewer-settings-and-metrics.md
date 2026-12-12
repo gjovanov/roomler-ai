@@ -2,7 +2,7 @@
 
 **Anchors:** master `cfaa6aea9` (closed 2026-08-29): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#840](https://github.com/gjovanov/roomler-ai/issues/840)
+**Issue:** [#840](https://github.com/roomler/roomler-ai/issues/840)
 **Status:** shipped in #845 — **field-verified 2026-08-29, all criteria met**
 
 > **Renumbered from FR-24.** #838 (licensing split) claimed FR-24 in the same

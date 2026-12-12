@@ -2,7 +2,7 @@
 
 **Anchors:** master `8c154c2d9` (closed 2026-11-08): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1041](https://github.com/gjovanov/roomler-ai/issues/1041) · **Status:** P1 → P3c COMPLETE and field-verified — **a Wayland desktop is captured through the portal and delivered to the daemon as a correct picture**. **P4 (RemoteDesktop input) FIELD-VERIFIED** — injection lands to the exact requested pixel, scroll sign correct, restore round trip clean. **P5 (mutter direct) FIELD-VERIFIED on WSL2, through the daemon's own cascade, encoding with `av1_nvenc` at native 1920×1080 in 11.4 ms — AC2 met** (2026-09-25). **AC8 met 2026-11-02, on FR-93 P2c's pill; every criterion is ticked, and P5b is [#3343](https://github.com/gjovanov/roomler-ai/issues/3343).** **Docs:** [`docs/linux-capture.md`](../linux-capture.md) · **Owner:** agent / capture
+**Issue:** [#1041](https://github.com/roomler/roomler-ai/issues/1041) · **Status:** P1 → P3c COMPLETE and field-verified — **a Wayland desktop is captured through the portal and delivered to the daemon as a correct picture**. **P4 (RemoteDesktop input) FIELD-VERIFIED** — injection lands to the exact requested pixel, scroll sign correct, restore round trip clean. **P5 (mutter direct) FIELD-VERIFIED on WSL2, through the daemon's own cascade, encoding with `av1_nvenc` at native 1920×1080 in 11.4 ms — AC2 met** (2026-09-25). **AC8 met 2026-11-02, on FR-93 P2c's pill; every criterion is ticked, and P5b is [#3343](https://github.com/roomler/roomler-ai/issues/3343).** **Docs:** [`docs/linux-capture.md`](../linux-capture.md) · **Owner:** agent / capture
 
 ## Goal
 
@@ -451,7 +451,7 @@ precedent (`current_exe()`, `#[command(hide = true)]`).
   disappears; if it does not, the portal's RemoteDesktop interface is the only
   input path and P4 is mandatory. One nested session answers it.
 - **P5b — session resolution for hosts with no graphical logind session** (now
-  [#3343](https://github.com/gjovanov/roomler-ai/issues/3343)).
+  [#3343](https://github.com/roomler/roomler-ai/issues/3343)).
   Surfaced 2026-09-25 (field log): as shipped, `mutter_capture` cannot serve a
   host whose compositor user has no `x11`/`wayland` logind session — WSL2, and
   any headless-mutter box — because `helper::spawn_child` resolves the session

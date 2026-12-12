@@ -1,6 +1,6 @@
 # FR-101: Remote-desktop session hygiene — sensitive features off by policy, the audit that exists emitted, sessions that end, the transport hardened
 
-**Issue:** [#2093](https://github.com/gjovanov/roomler-ai/issues/2093) · **Status:** done — every
+**Issue:** [#2093](https://github.com/roomler/roomler-ai/issues/2093) · **Status:** done — every
 criterion field-verified (AC1's last half, Safari, on 2026-10-17); AC8 amended by the operator on 2026-10-18
 to "IPv4-only TURN, by design, documented" and verified against production's DNS · **Owner:** the agent (permission masking, the transport), the hub (policy, audit, limits),
 the viewer (defaults) · **Anchors:** master `c689d26a0` · **Program:**
@@ -315,7 +315,7 @@ and gives labs an explicit escape before the default flips.
   for "accepted on today's configuration (red)". No such red exists: webrtc-srtp's `Session::new` had
   always given sessions a 64-packet window (§2). The first red came from a bare `Context`, which no
   session builds.* **Verified** by FR-16 L0 in CI on #2130's merged head
-  ([job 115548206168](https://github.com/gjovanov/roomler-ai/actions/runs/38470382360/job/115548206168),
+  ([job 115548206168](https://github.com/roomler/roomler-ai/actions/runs/38470382360/job/115548206168),
   Linux): `replay` 0/3 and `legacy` 0/3 refused, `unguarded` 9/9 obeyed (12 IDRs against 4).
 - [x] **AC3:** a config with `server_url = "http://roomler.ai"` signals over `wss://` after P1, while
   `http://127.0.0.1` stays `ws://`. **Verified** 2026-10-15 (field log row 10), on one guest with the same
@@ -349,7 +349,7 @@ and gives labs an explicit escape before the default flips.
 - [x] **AC7:** a caller hammering session requests at one device is refused after the limit with a
   rate-limit reason, and an unauthenticated caller is refused by identity first. **Verified** (#2142
   `74992e909`): `rc_request_ceiling_tests` in CI's integration lane
-  ([job 115569893051](https://github.com/gjovanov/roomler-ai/actions/runs/38476959531/job/115569893051),
+  ([job 115569893051](https://github.com/roomler/roomler-ai/actions/runs/38476959531/job/115569893051),
   569 passed). The owner is refused `rate_limited` on request 61 of 60, another device is untouched,
   and a member without the right gets `permission_denied` all 61 times, never `rate_limited`.
 - [x] **AC8 (amended 2026-10-18, the operator's decision):** TURN's address family is settled and

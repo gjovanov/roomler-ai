@@ -1,7 +1,7 @@
 # FR-151: On a Mac, an update waits for live work
 
-**Issue:** [#4288](https://github.com/gjovanov/roomler-ai/issues/4288) · **Status:** closed 2026-11-25, every criterion ticked. Claimed 2026-11-22; P0 done (#4243's design, its ruling and the operator's answers); P2 merged 2026-11-22 (#4299, `04ea2d1bf`) and served from 2026-11-23; P1 merged 2026-11-24 (#4297, `93a9ec85f`), released in 0.4.235 and field-read on twelve lab Macs the same day; P3 not built, by D1; the docs merged 2026-11-25 (#4422, `de523a98f`, AC11)
-**From:** [#4243](https://github.com/gjovanov/roomler-ai/issues/4243): its [design](https://github.com/gjovanov/roomler-ai/issues/4243#issuecomment-7078923220), the coordinator's [ruling](https://github.com/gjovanov/roomler-ai/issues/4243#issuecomment-7079182419) and the operator's [answers](https://github.com/gjovanov/roomler-ai/issues/4243#issuecomment-7079545326). Where they differ, the latest wins.
+**Issue:** [#4288](https://github.com/roomler/roomler-ai/issues/4288) · **Status:** closed 2026-11-25, every criterion ticked. Claimed 2026-11-22; P0 done (#4243's design, its ruling and the operator's answers); P2 merged 2026-11-22 (#4299, `04ea2d1bf`) and served from 2026-11-23; P1 merged 2026-11-24 (#4297, `93a9ec85f`), released in 0.4.235 and field-read on twelve lab Macs the same day; P3 not built, by D1; the docs merged 2026-11-25 (#4422, `de523a98f`, AC11)
+**From:** [#4243](https://github.com/roomler/roomler-ai/issues/4243): its [design](https://github.com/roomler/roomler-ai/issues/4243#issuecomment-7078923220), the coordinator's [ruling](https://github.com/roomler/roomler-ai/issues/4243#issuecomment-7079182419) and the operator's [answers](https://github.com/roomler/roomler-ai/issues/4243#issuecomment-7079545326). Where they differ, the latest wins.
 **Builds on:** #3429's slice 1 (#4225: `busy.rs`, `updater::periodic_gate`, `decide_defer`), #4245 and #4253 (`UpdateAsk`, `cycle_arm`, `CycleArm::defers_after`), [FR-147](FR-147-root-out-of-homes-macos.md) (the person's child and its envelope), [FR-5](FR-5-macos-unattended-update-chain.md) (the macOS update half)
 **Related:** #4244 (the Windows gap, FR-94), FR-43 and FR-141 (the Mac's shapes)
 
@@ -346,49 +346,49 @@ each box ticked only with its log line.
 - [x] **AC1** (RED first): on the release before P1, a lab Mac's helper install cuts a live remote-control session (F0).
   Read 2026-11-23 on the published 0.4.231: a wake with a session live, and the helper installed at once with no
   defer line; the viewer lost the session
-  ([step log](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7085357140),
-  [lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)).
+  ([step log](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7085357140),
+  [lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)).
 - [x] **AC2** (per-user Mac): a live session makes the helper defer, with `person=answered` in its log line. The
   session holds, and the install comes within the hour after it ends (F1, F2).
   Read 2026-11-24 on 0.4.235: F1 on four per-user Macs, each `… cycle=due root=not_running person=answered` with the
-  session held ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)); after the
+  session held ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)); after the
   session ended, the helper's own recheck installed 3606 s after the defer, with no wake
-  ([lane 2](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7144609181)).
+  ([lane 2](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7144609181)).
 - [x] **AC3** (one-row Mac): the same, with both halves answered (F1b).
   Read 2026-11-24 on 0.4.235: the defer with `root=answered person=answered`, the session held
-  ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)), and the helper's own
+  ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)), and the helper's own
   recheck installed 3603 s after the defer, with no wake
-  ([lane 2](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7144609181)).
+  ([lane 2](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7144609181)).
 - [x] **AC4** (wakes never count): ten minutes of wakes leave the defer count unchanged, with at most one cycle a
   minute (F3).
   Read 2026-11-24 on 0.4.235: 11 wake cycles 60 to 62 s apart, each `consecutive_defers=1 … cycle=wake`, and the due
-  time did not move ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)).
+  time did not move ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)).
 - [x] **AC5** (two halves): an SSH connection to the root half defers; a push recorded by the root half installs over a
   person's session; neither a person's push nor their click cuts the root half's SSH connection (F4, F5).
   Read 2026-11-24 on 0.4.235, on two-row Macs: `busy=1 SSH connection(s)` deferred; a push to the root half's row
   installed over a person's session with `forced update proceeding despite: 1 remote-control session(s)`; a push to
   the person's row and the person's click each deferred with no force, and the SSH connection ran until its client
-  ended it ([lane 2](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7144609181)).
+  ended it ([lane 2](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7144609181)).
 - [x] **AC6** ("Apply update"): the person's click installs at once over a session on their own desktop, on a
   per-user Mac and on a one-row Mac (F6).
   Read 2026-11-24 on 0.4.235, by the command the button runs: `forced update proceeding despite: 1 remote-control
   session(s)`, then the install, on a per-user Mac and on a one-row Mac
-  ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)).
+  ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)).
 - [x] **AC7** (reboot and cap): a reboot in the middle of a chain keeps the count, and the cap forces the install, with
   the warning naming the work (F7, F8).
   Read 2026-11-24 on 0.4.235: the budget came through a reboot with `defers` 1, and the next due cycle read
   `consecutive_defers=2`; a budget written with `defers` 7 and a past due time forced the install with the warning
-  ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)).
+  ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)).
 - [x] **AC8** (kill switch and the empty Mac): the kill switch installs over live work. With nobody at the console and
   no root half, the install goes ahead as today (F9, F10).
   Read 2026-11-24 on 0.4.235: the switch, touched with no wake, installed over a live session; with nobody at the
   console and no root half, `the install goes ahead root="not_running" person="not_running"`
-  ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)).
+  ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)).
 - [x] **AC9** (`install.sh`): its uninstall stops a waiting helper at once, and waits only for one that is installing.
   The server serves this before the agent release that carries P1.
   Read 2026-11-24 with the served script and 0.4.235: a waiting helper stopped at once (`why=Stopped`), and an
   installing one was waited for until `installer(8)` exited. The script has carried #4299 since 2026-11-23, a day
-  before 0.4.235 ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)).
+  before 0.4.235 ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)).
 - [x] **AC10** (tests): the cells above pass in CI on the lanes that build them, the behaviour cells shown RED on P1's
   seam first.
   Read 2026-11-25: on #4297's last head (`e20cc8bfb`) every cell passes in CI, across four lanes with no failure.
@@ -396,7 +396,7 @@ each box ticked only with its log line.
   (`mac_the_childs_socket_is_the_daemons`), the macOS-only behaviour cell that list leaves out, was shown RED in CI's
   macOS lane by the draft #4426, closed unmerged, whose one change gives `child_socket_path()` the seam's body: it
   returns `None`. H6 panicked at its `expect` ("this account has a private temp folder"), the only failure among the
-  447 tests that step ran ([job](https://github.com/gjovanov/roomler-ai/actions/runs/45523465939/job/138901655609)).
+  447 tests that step ran ([job](https://github.com/roomler/roomler-ai/actions/runs/45523465939/job/138901655609)).
 - [x] **AC11** — Docs updated in house style (tables, the helper's cycle as a mermaid flow, `file:line` anchors):
   `docs/installation.md`'s "An update waits for live work (#3429)" with the macOS rows and the helper's log lines; the
   helper plist's header; FR-5's note; wherever the docs list the LocalAPI verbs; this spec's field log; and a row in
@@ -457,7 +457,7 @@ None: D1 was decided on 2026-11-24 (Decisions).
 
 | date | what | result |
 |---|---|---|
-| 2026-11-23 | P1's field gate before its merge, on lab Macs, 08:06Z to 08:40Z: F0 on the published 0.4.231, the release before P1; F1, F1b and F2 on a candidate build of the branch (`d4e665301`) with 0.4.233 on its feed ([step log](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7085357140)) | **F0 RED** (AC1): a wake with a session live, and the helper installed at once with no defer line; the viewer lost the session, and its redial came back on 0.4.233. **F1 GREEN** on a per-user Mac: `deferring the install: busy=1 remote-control session(s) … root=not_running person=answered`, and the session held. **F1b GREEN** on a one-row Mac: the same line with `root=answered person=answered`. **F2 GREEN**: once the session ended, a wake reached the waiting helper, which logged `the install goes ahead` 4 s later and installed |
-| 2026-11-24 | lane 1, after publication: eight lab Macs (seven per-user, one one-row; macOS 15.7.7, Apple Silicon), each a fresh clone that installed the published 0.4.235 and had 0.4.236 on its feed, 12:46Z to 15:41Z ([lane 1](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7137389192)) | AC1 (F0 above), AC4 and AC6 to AC9 GREEN. F1 on four per-user Macs and F1b deferred, and the sessions held; F2 installed at a wake 87 s after the session ended. F3: 11 wake cycles 60 to 62 s apart, the count at 1 and the due time unmoved. F6: the person's `roomlerd self-update` installed at once over a session on their own desktop, on a per-user and on a one-row Mac. F7: the count came through a reboot (the boot's run held by the opt-out marker), and the next due cycle read `consecutive_defers=2`. F8: a budget at 7 forced the install, with the warning. F9: the kill switch, touched with no wake, installed over a live session. F10: nobody at the console and no root half, `root="not_running" person="not_running"`, installed. `install.sh --uninstall`: a waiting helper stopped at once (`why=Stopped`), and an installing one was waited for until `installer(8)` exited. Owed after it: the install at the helper's own recheck (AC2, AC3) and F4, F5 (AC5) |
-| 2026-11-24 | lane 2, after publication: four lab Macs (one one-row, one per-user, two two-row), each a fresh clone that installed the published 0.4.235 and had 0.4.236 on its feed, 17:30Z to 20:11Z ([lane 2](https://github.com/gjovanov/roomler-ai/issues/4288#issuecomment-7144609181)) | AC2, AC3 and AC5 GREEN. With no wake, the helper's own recheck installed 3606 s after the defer on the per-user Mac and 3603 s after it on the one-row Mac, and the run that deferred is the run that installed. F4: an SSH connection to the root half deferred (`busy=1 SSH connection(s)`). F5: a push to the person's row and the person's click each deferred with no force, `consecutive_defers` stayed 1 while `next_check_secs` counted down, and the SSH connection ran until its client ended it. On a second two-row Mac, a push to the root half's row installed over a person's session with `forced update proceeding despite: 1 remote-control session(s)`, and the viewer's redial restored the session on 0.4.236 |
+| 2026-11-23 | P1's field gate before its merge, on lab Macs, 08:06Z to 08:40Z: F0 on the published 0.4.231, the release before P1; F1, F1b and F2 on a candidate build of the branch (`d4e665301`) with 0.4.233 on its feed ([step log](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7085357140)) | **F0 RED** (AC1): a wake with a session live, and the helper installed at once with no defer line; the viewer lost the session, and its redial came back on 0.4.233. **F1 GREEN** on a per-user Mac: `deferring the install: busy=1 remote-control session(s) … root=not_running person=answered`, and the session held. **F1b GREEN** on a one-row Mac: the same line with `root=answered person=answered`. **F2 GREEN**: once the session ended, a wake reached the waiting helper, which logged `the install goes ahead` 4 s later and installed |
+| 2026-11-24 | lane 1, after publication: eight lab Macs (seven per-user, one one-row; macOS 15.7.7, Apple Silicon), each a fresh clone that installed the published 0.4.235 and had 0.4.236 on its feed, 12:46Z to 15:41Z ([lane 1](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7137389192)) | AC1 (F0 above), AC4 and AC6 to AC9 GREEN. F1 on four per-user Macs and F1b deferred, and the sessions held; F2 installed at a wake 87 s after the session ended. F3: 11 wake cycles 60 to 62 s apart, the count at 1 and the due time unmoved. F6: the person's `roomlerd self-update` installed at once over a session on their own desktop, on a per-user and on a one-row Mac. F7: the count came through a reboot (the boot's run held by the opt-out marker), and the next due cycle read `consecutive_defers=2`. F8: a budget at 7 forced the install, with the warning. F9: the kill switch, touched with no wake, installed over a live session. F10: nobody at the console and no root half, `root="not_running" person="not_running"`, installed. `install.sh --uninstall`: a waiting helper stopped at once (`why=Stopped`), and an installing one was waited for until `installer(8)` exited. Owed after it: the install at the helper's own recheck (AC2, AC3) and F4, F5 (AC5) |
+| 2026-11-24 | lane 2, after publication: four lab Macs (one one-row, one per-user, two two-row), each a fresh clone that installed the published 0.4.235 and had 0.4.236 on its feed, 17:30Z to 20:11Z ([lane 2](https://github.com/roomler/roomler-ai/issues/4288#issuecomment-7144609181)) | AC2, AC3 and AC5 GREEN. With no wake, the helper's own recheck installed 3606 s after the defer on the per-user Mac and 3603 s after it on the one-row Mac, and the run that deferred is the run that installed. F4: an SSH connection to the root half deferred (`busy=1 SSH connection(s)`). F5: a push to the person's row and the person's click each deferred with no force, `consecutive_defers` stayed 1 while `next_check_secs` counted down, and the SSH connection ran until its client ended it. On a second two-row Mac, a push to the root half's row installed over a person's session with `forced update proceeding despite: 1 remote-control session(s)`, and the viewer's redial restored the session on 0.4.236 |
 | 2026-11-24 | lane 2's reading of the code, not a cell: a failed feed probe at a waiting helper's due minute (anchors at `agent-v0.4.235`, the same lines on master `d651fa94e`) | the helper logs `update-helper: check skipped`, and the run ends with the budget kept (`agents/roomlerd/src/updater.rs:4601-4603`). The next run is the plist's `StartInterval` of 21600 s (`agents/roomlerd/packaging/macos/com.roomler.update.plist:64-65`), unless a push, the person's ask, a boot or a daemon's outage recheck wakes it first: a daemon on a Mac forwards only pushes and the outage recheck (`updater.rs:3513-3514`, `forward_triggers`). So a server roll or a network drop at that minute can move the next counted cycle from an hour to as much as 6 h. The count is kept, and nothing installs over live work. The lane kept server rolls away from its due minutes. `installation.md`'s log-line table says what the line means |

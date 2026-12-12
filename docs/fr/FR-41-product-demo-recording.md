@@ -109,7 +109,7 @@ The WSL sibling is a genuinely separate machine identity (it already runs its ow
 - [x] `scripts/record-demo.sh` reproduces it end to end from a clean `demo` org
       *Proven the hard way: the first take was lost to a worktree cleanup and
       re-shot from the harness on master, "exactly what the harness was for"
-      ([09-01](https://github.com/gjovanov/roomler-ai/issues/965#issuecomment-5491708816)).
+      ([09-01](https://github.com/roomler/roomler-ai/issues/965#issuecomment-5491708816)).
       The later takes film fleet devices under labels, not a clean `demo` org.*
 - [x] it is embedded at the top of the README, above the pillar sections
       *A GIF preview (`docs/assets/demo-preview.gif`) linking the full MP4, on the
@@ -120,9 +120,9 @@ The WSL sibling is a genuinely separate machine identity (it already runs its ow
       `100.65.4.2`. Removal is final, since a re-enrolled node never gets its old address
       back, so still holding `.4.2` proves the membership was never broken.*
 
-Evidence: [08-31 result](https://github.com/gjovanov/roomler-ai/issues/965#issuecomment-5484395643),
-[09-01 re-shoot](https://github.com/gjovanov/roomler-ai/issues/965#issuecomment-5491708816),
-[09-01 shot, embedded, accepted](https://github.com/gjovanov/roomler-ai/issues/965#issuecomment-5493932498).
+Evidence: [08-31 result](https://github.com/roomler/roomler-ai/issues/965#issuecomment-5484395643),
+[09-01 re-shoot](https://github.com/roomler/roomler-ai/issues/965#issuecomment-5491708816),
+[09-01 shot, embedded, accepted](https://github.com/roomler/roomler-ai/issues/965#issuecomment-5493932498).
 *Five ticked 2026-11-02; two left open for the substitution above.*
 
 ## Open decisions

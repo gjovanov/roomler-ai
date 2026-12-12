@@ -5,7 +5,7 @@
 **Anchors:** master `9e0063b4d` (closed 2026-08-27): this spec is the record of the work, and its line anchors read at that commit.
 
 **Status:** shipped in `agent-v0.4.5` (#785); field gate pending.
-Tracking issue: `FR-10` in gjovanov/roomler-ai/issues. Child of FR-1 (#767), which
+Tracking issue: `FR-10` in roomler/roomler-ai/issues. Child of FR-1 (#767), which
 gated the direct-path rate machinery off relay and left goodput observe-only there.
 
 ## Goal

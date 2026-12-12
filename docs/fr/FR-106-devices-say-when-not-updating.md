@@ -1,6 +1,6 @@
 # FR-106: A device that stops taking updates says so on the devices page
 
-**Issue:** [#2314](https://github.com/gjovanov/roomler-ai/issues/2314) · **Status:** **closed 2026-10-16**. P1
+**Issue:** [#2314](https://github.com/roomler/roomler-ai/issues/2314) · **Status:** **closed 2026-10-16**. P1
 (#2315, `2c0c01d22`) is live since the promote of `hosted-20261016-377f1d4`, and all four criteria are field-verified
 (§8). Spec and claim 2026-10-16, on the operator's "proceed" after FR-96 closed with its D3 open · **Owner:** the
 devices page (UI) ·

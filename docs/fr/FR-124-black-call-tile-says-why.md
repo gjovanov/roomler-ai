@@ -1,6 +1,6 @@
 # FR-124: A black call tile says why — a covered camera is named, a refused start recovers
 
-**Issue:** [#2945](https://github.com/gjovanov/roomler-ai/issues/2945) · **Status:** in progress — P1–P3 (#2949, with the
+**Issue:** [#2945](https://github.com/roomler/roomler-ai/issues/2945) · **Status:** in progress — P1–P3 (#2949, with the
 image-build fix #2951) on production since 2026-10-26 12:42Z (`hosted-20261026-212b254`), and in every image since,
 including the 2026-10-27 rollback target `hosted-20261026-21d7c18`. Field-verified red then green: AC1, AC2, AC4, AC5,
 AC6. AC3 is open for one real-camera check in a dim room (§8)

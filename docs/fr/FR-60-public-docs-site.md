@@ -2,7 +2,7 @@
 
 **Anchors:** master `b9c3747f4` (closed 2026-09-29): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1165](https://github.com/gjovanov/roomler-ai/issues/1165) ·
+**Issue:** [#1165](https://github.com/roomler/roomler-ai/issues/1165) ·
 **Status:** proposed · **Owner:** web/docs
 
 ## Goal
@@ -296,15 +296,15 @@ strongest evidence the ledger has for its own central rule, and because it kept
 happening for exactly the reason the rule names.
 
 **First, at claim time**, `FR-57` was carried by **two** open issues —
-[#1161](https://github.com/gjovanov/roomler-ai/issues/1161) and
-[#1163](https://github.com/gjovanov/roomler-ai/issues/1163) — neither of which
+[#1161](https://github.com/roomler/roomler-ai/issues/1161) and
+[#1163](https://github.com/roomler/roomler-ai/issues/1163) — neither of which
 had reached this ledger. Taking a number already contested by two in-flight
 claims would have manufactured a three-way collision rather than resolving one,
 so this claimed **FR-58** and left 57 to settle between them.
 
 **Then FR-58 was taken anyway.** While this work was on a branch, master
 absorbed nine commits, among them
-[#1170](https://github.com/gjovanov/roomler-ai/issues/1170) — *newsletter
+[#1170](https://github.com/roomler/roomler-ai/issues/1170) — *newsletter
 sending* — carrying a `FR-58` ledger row and `docs/fr/FR-58-newsletter-sending.md`.
 
 ⚠️ **The LEDGER arbitrated, and it moved this claim rather than theirs, even
@@ -315,7 +315,7 @@ memory file would be. A claim that never reached master moves — the same
 resolution FR-50 recorded when #1086 took its number mid-flight.
 
 **Then FR-59 was taken too** — while the FR-58 → FR-59 repair was being made,
-master gained [#1163](https://github.com/gjovanov/roomler-ai/issues/1163)
+master gained [#1163](https://github.com/roomler/roomler-ai/issues/1163)
 (*slow-link latency priority*), which had itself just renumbered off FR-57 for
 the same reason. So this renumbered again, to **FR-60**.
 

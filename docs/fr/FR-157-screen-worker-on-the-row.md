@@ -1,22 +1,22 @@
 # FR-157: A Mac's device row says whether its screen worker is attached, and why not
 
-**Issue:** [#4494](https://github.com/gjovanov/roomler-ai/issues/4494) · **Status:** claimed 2026-11-27, from
-[#3882](https://github.com/gjovanov/roomler-ai/issues/3882). P0, the lab's RED read, is done. P2, the server read, is
+**Issue:** [#4494](https://github.com/roomler/roomler-ai/issues/4494) · **Status:** claimed 2026-11-27, from
+[#3882](https://github.com/roomler/roomler-ai/issues/3882). P0, the lab's RED read, is done. P2, the server read, is
 in production behind its switch, which is off. P1, the agent's word, is merged
-([#4552](https://github.com/gjovanov/roomler-ai/pull/4552), 2026-11-28) and reaches the field with the next agent
+([#4552](https://github.com/roomler/roomler-ai/pull/4552), 2026-11-28) and reaches the field with the next agent
 release. AC1 to AC4 and AC6 are met; nothing else is. D1–D5 were ruled on #4494 on 2026-11-27, as recommended; D6 is
 open, and is P3's.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) (the one-row Mac: the supervisor, the delegation channel,
 `Status.gui_worker`), [FR-93](FR-93-wayland-out-of-the-box.md) P2b (the `desktop` brief: a claim on the row that the
 server counts)
-**Related:** [#3802](https://github.com/gjovanov/roomler-ai/issues/3802) (the field case),
+**Related:** [#3802](https://github.com/roomler/roomler-ai/issues/3802) (the field case),
 [FR-67](FR-67-update-outcome-observability.md) (update outcome observability: the server says it, with no command on
 the host), [FR-149](FR-149-macos-consent-panel-from-the-session.md) (the session panel on a one-row Mac), #3992, #4043
 and #4059 (the worker's words reach the row at once)
 
 **Anchors:** read on master `ef4cd1ff9` (2026-11-27), in the tree. The ones P2 moved or added were read again on its
-pull request, [#4516](https://github.com/gjovanov/roomler-ai/pull/4516). P1's pull request,
-[#4552](https://github.com/gjovanov/roomler-ai/pull/4552), read again every anchor into a file it changes
+pull request, [#4516](https://github.com/roomler/roomler-ai/pull/4516). P1's pull request,
+[#4552](https://github.com/roomler/roomler-ai/pull/4552), read again every anchor into a file it changes
 (`delegate.rs`, `signaling.rs`, `macos_supervisor.rs` and `app.rs` in `agents/roomlerd/src`, and
 `crates/localapi/src/lib.rs`), the ones into `models.rs` that it moved, and its own.
 
@@ -348,8 +348,8 @@ docs; P5 checks that they are whole.
 | phase | what | kill switch | status |
 |---|---|---|---|
 | P0 | the RED read of C1–C4 and the lag's split (C5), on the current release and the current server; no code | none: it reads and changes nothing | done: C1–C4 read RED (AC1) and C5's split (AC2) on 2026-11-27 (the field log); no layer comes near one beat, so P1 goes ahead (D2) |
-| P1 | the agent: `AgentCaps.gui_worker` in `crates/remote_control`, filled by a Mac's daemon, in the hello and at once on each attach, detach and change of the supervisor's state; `Status.gui_worker` takes the same `state` and `reason` (D5) | inert while `ROOMLER__RC__GUI_WORKER_READ` is off, and dropped by an older server | merged 2026-11-28, [#4552](https://github.com/gjovanov/roomler-ai/pull/4552): its tests read RED on a stub, then GREEN, in CI (AC3, AC4); it reaches the field with the next agent release, and P4 reads it there |
-| P2 | the server: the counts in both overviews, the device list's filter, and the word left out of every device response while the switch is off | `ROOMLER__RC__GUI_WORKER_READ`, default off | built, [#4516](https://github.com/gjovanov/roomler-ai/pull/4516): its integration test read RED, then GREEN, in CI (AC6); in production since 2026-11-27 with its switch off (the field log) |
+| P1 | the agent: `AgentCaps.gui_worker` in `crates/remote_control`, filled by a Mac's daemon, in the hello and at once on each attach, detach and change of the supervisor's state; `Status.gui_worker` takes the same `state` and `reason` (D5) | inert while `ROOMLER__RC__GUI_WORKER_READ` is off, and dropped by an older server | merged 2026-11-28, [#4552](https://github.com/roomler/roomler-ai/pull/4552): its tests read RED on a stub, then GREEN, in CI (AC3, AC4); it reaches the field with the next agent release, and P4 reads it there |
+| P2 | the server: the counts in both overviews, the device list's filter, and the word left out of every device response while the switch is off | `ROOMLER__RC__GUI_WORKER_READ`, default off | built, [#4516](https://github.com/roomler/roomler-ai/pull/4516): its integration test read RED, then GREEN, in CI (AC6); in production since 2026-11-27 with its switch off (the field log) |
 | P3 | the devices list: the chip, in the table and the cards (D6) | the same switch: off, the rows carry no word, so there is no chip | not started |
 | P4 | the field read of C1–C5 on the release with P1 and the server with P2 and P3, with the switch turned on in production (the operator's step); a wrong reading turns it off again, and the default turns on once every cell reads green | the switch | not started |
 | P5 | the docs: the field and its wire name, the chip and its page, the macOS row table, the server read, and the `docs/README.md` rows | none: docs | not started |
@@ -391,7 +391,7 @@ docs; P5 checks that they are whole.
 ## Open decisions
 
 The operator ruled D1 to D5 on #4494 on 2026-11-27
-([comment](https://github.com/gjovanov/roomler-ai/issues/4494#issuecomment-7216994923)), each as recommended. D6 stays
+([comment](https://github.com/roomler/roomler-ai/issues/4494#issuecomment-7216994923)), each as recommended. D6 stays
 open.
 
 | decision | ruling (2026-11-27) |

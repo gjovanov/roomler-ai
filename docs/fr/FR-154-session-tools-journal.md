@@ -1,6 +1,6 @@
 # FR-154: The session tools keep a journal — two weeks of records show what each one does, and what to fix
 
-**Issue:** [#4443](https://github.com/gjovanov/roomler-ai/issues/4443) · **Status:** claimed 2026-11-25. D1, D2 and D4
+**Issue:** [#4443](https://github.com/roomler/roomler-ai/issues/4443) · **Status:** claimed 2026-11-25. D1, D2 and D4
 were decided by the operator the same day, and D3, D5 and D6 taken as recommended. P0, P1, P1b and P2 were done the
 same day. Every writer of P3 and P4 has been live since 2026-11-25 except hub-guard's idle part, live since 2026-11-30
 18:40Z in hub-guard 0.7.0 (0.6.1 plus FR-161). The report (P5) is built, 0.2.3 since 2026-12-03. The day-7 read ran

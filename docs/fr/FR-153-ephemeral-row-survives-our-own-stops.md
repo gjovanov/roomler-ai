@@ -1,9 +1,9 @@
 # FR-153: The product's own stops never delete an ephemeral row; only a leave does
 
-**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status:** spec, claimed 2026-11-23; nothing
+**Issue:** [#4337](https://github.com/roomler/roomler-ai/issues/4337) · **Status:** spec, claimed 2026-11-23; nothing
 built. D1 to D8 were ruled by the operator on 2026-11-23, on #4337; D9 is open, for P1a.
-**From:** [#4322](https://github.com/gjovanov/roomler-ai/issues/4322) (every product stop that deletes an ephemeral row,
-read at `d590ab5a2`) and [#4328](https://github.com/gjovanov/roomler-ai/pull/4328) (`docs/ephemeral-nodes.md`
+**From:** [#4322](https://github.com/roomler/roomler-ai/issues/4322) (every product stop that deletes an ephemeral row,
+read at `d590ab5a2`) and [#4328](https://github.com/roomler/roomler-ai/pull/4328) (`docs/ephemeral-nodes.md`
 corrected, `36469d61d`)
 **Builds on:** [FR-51](FR-51-ephemeral-nodes.md) P3 (a clean exit removes the row at once), #1683 (the `update-attempt`
 marker), #3292 (the per-user MSI's `service stop --for-upgrade`), [FR-84](FR-84-companion-and-installer-polish.md) D3

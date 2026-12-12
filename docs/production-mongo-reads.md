@@ -7,7 +7,7 @@ memory it spends.** `kubectl exec -i mongodb-0 -- mongosh` starts it inside the 
 container, so the client's heap and the database share that one 2 GiB limit. Run that way, an
 unbounded read OOM-killed production Mongo on 2026-10-26. On 2026-11-10 two `$text` counts run
 the same way took the container to within 2.3 MB of its limit
-([#3632](https://github.com/gjovanov/roomler-ai/issues/3632)).
+([#3632](https://github.com/roomler/roomler-ai/issues/3632)).
 
 So every read now goes through one runner, which keeps the client in a container of its own on
 the build host and reaches the database through a port-forward.

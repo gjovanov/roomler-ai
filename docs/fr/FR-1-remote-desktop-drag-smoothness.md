@@ -1,7 +1,7 @@
 # FR-1: RustDesk-parity remote-desktop drag smoothness
 
 **Status:** phases P1–P4 shipped + field-verified; P2/P3 shipped, relay-gated after field
-read; P5 shipped in 0.4.4; P6 + P7-HUD shipped in #793 (0.4.6 + web). **Field reads 2026-10-26 and 2026-11-02 (prod `agent_logs`):** P7's end-to-end age is on 96 % of the week's heartbeat windows, and the pill read in a real viewer matches the agent's `viewer_age_ms` (AC8, met 2026-11-08 once #3566's fix #3568 was on production and read GREEN there); P5's `>=45` fps at 2880x1800 Iris-Xe is reached with the frame on the GPU (`zero_copy`, 60 fps, encode 16.3 ms) and not on today's default path (38 fps; AC6, closes with FR-132 or the operator's call); P6's field read is owed (AC7); AC9 is the operator's A/B. Write-up: `docs/remote-desktop-latency.md`. Tracking issue: `FR-1` in gjovanov/roomler-ai/issues.
+read; P5 shipped in 0.4.4; P6 + P7-HUD shipped in #793 (0.4.6 + web). **Field reads 2026-10-26 and 2026-11-02 (prod `agent_logs`):** P7's end-to-end age is on 96 % of the week's heartbeat windows, and the pill read in a real viewer matches the agent's `viewer_age_ms` (AC8, met 2026-11-08 once #3566's fix #3568 was on production and read GREEN there); P5's `>=45` fps at 2880x1800 Iris-Xe is reached with the frame on the GPU (`zero_copy`, 60 fps, encode 16.3 ms) and not on today's default path (38 fps; AC6, closes with FR-132 or the operator's call); P6's field read is owed (AC7); AC9 is the operator's A/B. Write-up: `docs/remote-desktop-latency.md`. Tracking issue: `FR-1` in roomler/roomler-ai/issues.
 
 ## Goal
 

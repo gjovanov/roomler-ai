@@ -1,6 +1,6 @@
 # FR-61: Throwaway-OS install & verify matrix ("vmtest") — every method, every type, every OS, on demand
 
-**Issue**: [#1199](https://github.com/gjovanov/roomler-ai/issues/1199)
+**Issue**: [#1199](https://github.com/roomler/roomler-ai/issues/1199)
 **Status**: built and field-verified — all five lanes green on every release since 0.4.48
 (P0–P8, 2026-09-02..06); the regression-issue lifecycle made real and field-verified
 2026-09-25 (P9); docs landed (P10). Open for the operator's call on AC10 and the close.

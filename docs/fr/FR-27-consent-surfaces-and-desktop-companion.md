@@ -1,6 +1,6 @@
 # FR-27 — Host consent: every mode, every OS, and a desktop companion that works
 
-**Issue:** [#854](https://github.com/gjovanov/roomler-ai/issues/854)
+**Issue:** [#854](https://github.com/roomler/roomler-ai/issues/854)
 **Status:** ✅ **closed 2026-10-26**. Every acceptance criterion is field-verified; the last was macOS "Apply update" from the companion (0.4.172 → 0.4.174, see the 10-26 log entry).
 
 **Anchors:** master `42328ffff` (closed 2026-10-26): this spec is the record of the work, and its line anchors read at that commit.
@@ -576,8 +576,8 @@ Ticked only where a run is recorded in the field log below.
 
 ### 2026-08-29 — 0.4.15 baseline, then 0.4.16
 
-Full write-up on the issue ([baseline](https://github.com/gjovanov/roomler-ai/issues/854#issuecomment-5462090974) ·
-[result](https://github.com/gjovanov/roomler-ai/issues/854#issuecomment-5462384972)). Server
+Full write-up on the issue ([baseline](https://github.com/roomler/roomler-ai/issues/854#issuecomment-5462090974) ·
+[result](https://github.com/roomler/roomler-ai/issues/854#issuecomment-5462384972)). Server
 `v20260829-673a1686220f`; controller is an ADMINISTRATOR who is **not** the devices' owner,
 so `resolve_session_authz` takes the admin-without-override arm and the device's mode applies.
 

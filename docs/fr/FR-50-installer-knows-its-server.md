@@ -4,7 +4,7 @@
 
 **Anchors:** master `9bcb6ed4e` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1083](https://github.com/gjovanov/roomler-ai/issues/1083) ·
+**Issue:** [#1083](https://github.com/roomler/roomler-ai/issues/1083) ·
 Status: **P0 — spec** (2026-08-31) · Child of
 [FR-42](FR-42-selfhost-verified-on-a-clean-box.md) (#967), which found this by
 running the documented self-host path on a clean box.
@@ -181,7 +181,7 @@ that could regress is the population whose served bytes do not change.
       not mention `--server` at all, and `self-hosting.md` names it only as an
       optional override and a fallback for a wrong `ROOMLER_PUBLIC_URL`.*
 
-Evidence for all six: [#1083 — Result, field-verified on production](https://github.com/gjovanov/roomler-ai/issues/1083#issuecomment-5490112040).
+Evidence for all six: [#1083 — Result, field-verified on production](https://github.com/roomler/roomler-ai/issues/1083#issuecomment-5490112040).
 *Ticked 2026-11-02: verified on 09-01, never ticked in the spec.*
 
 ## Out of scope

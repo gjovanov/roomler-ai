@@ -1,6 +1,6 @@
 # FR-107: 4K DRM capture at full frame rate — honour the encode box, read in parallel, then the GPU
 
-**Issue:** [#2317](https://github.com/gjovanov/roomler-ai/issues/2317) · **Status:** **closed 2026-10-17**,
+**Issue:** [#2317](https://github.com/roomler/roomler-ai/issues/2317) · **Status:** **closed 2026-10-17**,
 field-verified on the released **0.4.140**. The spec and claim date from 2026-10-16, on the operator's *"can we
 improve on it"* after a window drag on FR-93 AC12's box ran at 9 fps. P1 and P2 merged in #2320, P2b and P3 in
 #2330. On that box a moving window now holds 27.3 fps on the VP9 path and 28.8 on the RTP track, against 6.3

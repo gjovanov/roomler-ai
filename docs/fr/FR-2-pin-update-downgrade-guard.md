@@ -4,7 +4,7 @@
 
 **Anchors:** master `367820a58` (closed 2026-08-27): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** gjovanov/roomler-ai — `FR-2: pin-update downgrade guard` (filed with this doc)
+**Issue:** roomler/roomler-ai — `FR-2: pin-update downgrade guard` (filed with this doc)
 **Status:** implemented, pending field verification
 
 ## Goal

@@ -1,6 +1,6 @@
 # FR-94: Windows Fleet RPC runs as SYSTEM — a machine trust anchor, a doorbell, and an explicit `console_user`
 
-**Issue:** [#2035](https://github.com/gjovanov/roomler-ai/issues/2035) · **Status:** done. P0 (spec #2036,
+**Issue:** [#2035](https://github.com/roomler/roomler-ai/issues/2035) · **Status:** done. P0 (spec #2036,
 wording #2039, measurements #2086) and P1–P5 (§6: #2099, #2105, #2110) shipped: server
 `hosted-20261013-c6bcdb2`, agent 0.4.133. AC1–AC8 field-verified on 0.4.133 (§7, §10 rows 7–20). Follow-ups
 #2133 and #2134 · **Owner:** fleet (the anchor, the pending store, the claim and result routes), the Windows agent

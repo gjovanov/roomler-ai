@@ -1,6 +1,6 @@
 # Display match — the host's display follows the viewer, never on a screen someone is using
 
-> **Status** (FR-108, [#2322](https://github.com/gjovanov/roomler-ai/issues/2322); spec:
+> **Status** (FR-108, [#2322](https://github.com/roomler/roomler-ai/issues/2322); spec:
 > [`docs/fr/FR-108-display-follows-the-viewer.md`](fr/FR-108-display-follows-the-viewer.md))
 >
 > | Phase | What | State |
@@ -10,7 +10,7 @@
 > | P1b | a locked host switches once unlocked with nobody at it; a person coming back gets their mode back | shipped (0.4.140); field-verified on Windows |
 > | P2 | Linux virtual desktops: the desktop runs on Xorg with the dummy driver, which takes any mode, so the viewer's stage size becomes the mode exactly; restored at the end | shipped in 0.4.143 and field-verified on its released binary (FR-108 §8 row 14; the operator settled decision 4 on 2026-10-17) |
 > | FR-97 P3e-2 | a person's own X11 display (a per-user install in an X11 session): the one active output switched to a mode it lists, presence from the X idle clock, a restore guard a crash cannot strand | shipped in 0.4.148 (#2623); its release check's pointer-clamp hand-back fixed (#2644) |
-> | P1c | a recording holds the display ([#3467](https://github.com/gjovanov/roomler-ai/issues/3467)): a mode switched before it starts goes back first, and every request while it runs is refused `recording`, then decided again at its end | shipped in 0.4.201 and field-verified on its released binary on an X11 host (FR-108 §8 row 16; the operator settled decision 7 on 2026-11-05) ([below](#a-recording-holds-the-display-3467)) |
+> | P1c | a recording holds the display ([#3467](https://github.com/roomler/roomler-ai/issues/3467)): a mode switched before it starts goes back first, and every request while it runs is refused `recording`, then decided again at its end | shipped in 0.4.201 and field-verified on its released binary on an X11 host (FR-108 §8 row 16; the operator settled decision 7 on 2026-11-05) ([below](#a-recording-holds-the-display-3467)) |
 > | P3–P4 | modes no monitor offers, several displays | not built |
 
 ## Why it exists, and what went wrong with it

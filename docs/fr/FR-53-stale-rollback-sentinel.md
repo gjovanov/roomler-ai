@@ -4,7 +4,7 @@
 
 **Anchors:** master `b46d6cab3` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
 
-**Issue:** [#1123](https://github.com/gjovanov/roomler-ai/issues/1123) ·
+**Issue:** [#1123](https://github.com/roomler/roomler-ai/issues/1123) ·
 Status: **P1 implemented; P2 needs a release** (2026-09-01) · Found while shooting FR-41's demo: the
 device on camera was displaying this.
 
@@ -143,7 +143,7 @@ from *never* to *not while the accused version is the one running*.
       without anyone deleting a file by hand
       *Field, 2026-09-01, `macbook-pro` on 0.4.46: `needs-attention.txt` is gone,
       shown by `ls` — not by the one-liner echo, which was a false positive
-      ([#1123 — P2](https://github.com/gjovanov/roomler-ai/issues/1123#issuecomment-5500523381)).*
+      ([#1123 — P2](https://github.com/roomler/roomler-ai/issues/1123#issuecomment-5500523381)).*
 
 *Two ticked and three marked partial 2026-11-02. The partial ones need a sentinel
 planted on a device: no release since has raised one.*

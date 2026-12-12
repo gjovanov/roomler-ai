@@ -334,7 +334,7 @@ Linux runs were `nice -n 10`, and their `clock=` reads `clamped`. The Windows ru
   and `h264_qsv` in hardware on its next rows.
 - **The hello half knows.** On both hosts the same hello's FR-77 cell marks `h264/mf` as
   software. Only the legacy label overclaims, because it is enumeration-only
-  ([`agents/roomlerd/src/encode/caps.rs:1883`](https://github.com/gjovanov/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/caps.rs#L1883)). A reader of `video_cells` is not misled.
+  ([`agents/roomlerd/src/encode/caps.rs:1883`](https://github.com/roomler/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/caps.rs#L1883)). A reader of `video_cells` is not misled.
 - **The join can pass too.** jupiter's two VAAPI encoders opened as its hello says, and mars
   advertises no hardware and opened none.
 - **`dc:vp9:444`'s `fallback` is a different thing.** It says this build has a VP9 hardware
@@ -345,10 +345,10 @@ Linux runs were `nice -n 10`, and their `clock=` reads `clamped`. The Windows ru
   kbps on both and in the 2026-10-30 container, and `dc:vp9:444` 3594 kbps on all four.
 - **A cell the hello advertises and a session may not open.** The laptop's hello lists `av1` in
   `codecs`, yet `rtp:av1` opened `noop`. FFmpeg's AV1 probe adds the codec
-  ([`agents/roomlerd/src/encode/caps.rs:2208`](https://github.com/gjovanov/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/caps.rs#L2208)), the RTP path tries only Media Foundation
-  ([`agents/roomlerd/src/encode/mod.rs:1642`](https://github.com/gjovanov/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/mod.rs#L1642)), and `pick_best_codec` ranks AV1 first with no
-  per-path filter ([`agents/roomlerd/src/signaling.rs:3492`](https://github.com/gjovanov/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/signaling.rs#L3492),
-  [`agents/roomlerd/src/encode/caps.rs:2949`](https://github.com/gjovanov/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/caps.rs#L2949)). The code logs `Session will have no video until
+  ([`agents/roomlerd/src/encode/caps.rs:2208`](https://github.com/roomler/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/caps.rs#L2208)), the RTP path tries only Media Foundation
+  ([`agents/roomlerd/src/encode/mod.rs:1642`](https://github.com/roomler/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/mod.rs#L1642)), and `pick_best_codec` ranks AV1 first with no
+  per-path filter ([`agents/roomlerd/src/signaling.rs:3492`](https://github.com/roomler/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/signaling.rs#L3492),
+  [`agents/roomlerd/src/encode/caps.rs:2949`](https://github.com/roomler/roomler-ai/blob/e1a0e03cb2784b2a9cb1b5b9ec3d46d07a470690/agents/roomlerd/src/encode/caps.rs#L2949)). The code logs `Session will have no video until
   reconnect` there. `agent_logs` holds that line 14 times in the org in 7 days, all on
   CORPLAP-3, whose hello has the same shape, the last on 2026-10-30. None of those batches
   carries a session id, so this shows the path fires, not that a viewer lost its picture. Not
@@ -360,7 +360,7 @@ Who ran it, against the server's 20 rows, 11 of them online:
 |---|---|---|
 | jupiter, mars, a Windows laptop, a Windows desktop | reached | mars on the second try: the first stopped at the check, at load 18 on 16 CPUs |
 | zeus | skipped | Host under memory pressure after an incident the same evening. Its hello matches jupiter's. **Skipped twice more on 2026-11-20**: other jobs' lab guests were running each time, and the check in the command stopped the run ([§ 2026-11-20](#l1-fleet-run-2026-11-20-macbook-1)) |
-| MacBook-1 | skipped, **reached on 2026-11-20** | Two VM guests of another job were running. FR-112's rows on [#2430](https://github.com/gjovanov/roomler-ai/issues/2430) ran `--encoder software`, which cannot read `fallback`. Its VideoToolbox rows ran in hardware on 2026-11-20 ([§ 2026-11-20](#l1-fleet-run-2026-11-20-macbook-1)) |
+| MacBook-1 | skipped, **reached on 2026-11-20** | Two VM guests of another job were running. FR-112's rows on [#2430](https://github.com/roomler/roomler-ai/issues/2430) ran `--encoder software`, which cannot read `fallback`. Its VideoToolbox rows ran in hardware on 2026-11-20 ([§ 2026-11-20](#l1-fleet-run-2026-11-20-macbook-1)) |
 | CORPLAP-1, CORPLAP-2, CORPLAP-3 | not run | `roomler exec` is not used on a corporate laptop |
 | NEO16, NEO16-WSL | not run | Never a target |
 | 9 other rows | offline | |

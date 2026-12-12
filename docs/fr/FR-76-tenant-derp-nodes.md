@@ -1,6 +1,6 @@
 # FR-76 — Tenant-owned DERP nodes: a floor the UDP-blocked population can reach *near them*
 
-**Issue:** [#1454](https://github.com/gjovanov/roomler-ai/issues/1454) · **Status:** P3 built ([#3158](https://github.com/gjovanov/roomler-ai/pull/3158), merged 2026-10-30 as `b818020a3`); P1, P2, P4 and P5 not started · **Opened:** 2026-09-06
+**Issue:** [#1454](https://github.com/roomler/roomler-ai/issues/1454) · **Status:** P3 built ([#3158](https://github.com/roomler/roomler-ai/pull/3158), merged 2026-10-30 as `b818020a3`); P1, P2, P4 and P5 not started · **Opened:** 2026-09-06
 
 ## Goal
 
@@ -126,7 +126,7 @@ easy to mistake for this and it is not.
 |---|---|---|---|
 | P1 | Server: tenant DERP registration + the candidate set in the netmap (advertised only; agents ignore it) | the registration is opt-in; empty set = today's behaviour byte for byte | not started (the open decisions below) |
 | P2 | Agent: measure the candidates, pick the best, **fall back to the control-plane DERP** | `overlay_tenant_derp` (default OFF) | not started |
-| P3 | `derp-relay`: verify the ticket offline against the pinned key; refuse any other network | `DERP_NETWORKS` unset = every network, byte for byte as before; set but empty or malformed refuses to start, so a node that cannot read its scope serves nobody | **built** in [#3158](https://github.com/gjovanov/roomler-ai/pull/3158), parked for review. The offline verification already existed; P3 adds the refusal ([field log](#2026-10-30--p3-a-relay-serving-network-b-refuses-network-as-ticket)) |
+| P3 | `derp-relay`: verify the ticket offline against the pinned key; refuse any other network | `DERP_NETWORKS` unset = every network, byte for byte as before; set but empty or malformed refuses to start, so a node that cannot read its scope serves nobody | **built** in [#3158](https://github.com/roomler/roomler-ai/pull/3158), parked for review. The offline verification already existed; P3 adds the refusal ([field log](#2026-10-30--p3-a-relay-serving-network-b-refuses-network-as-ticket)) |
 | P4 | Field: a DERP node near the corp egress; measure RTT on both Check Point laptops before/after | the switch | not started |
 | P5 | Docs: extend `docs/overlay-communication.md` + a row in `docs/README.md` | — | not started |
 
@@ -141,7 +141,7 @@ easy to mistake for this and it is not.
       that matters*: this feature exists for hosts whose only path is DERP, so a
       bug here does not degrade them — it disconnects them.
 - [x] A ticket for network A is **refused** by a node serving network B.
-      *P3, [#3158](https://github.com/gjovanov/roomler-ai/pull/3158): `DERP_NETWORKS`.
+      *P3, [#3158](https://github.com/roomler/roomler-ai/pull/3158): `DERP_NETWORKS`.
       Locked by `a_relay_serving_one_network_refuses_another_before_registering`
       (403, nothing registered), `the_scope_matches_a_network_id_exactly` and
       `an_empty_or_malformed_derp_networks_refuses_to_start`. The real binaries,

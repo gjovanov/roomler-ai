@@ -2,9 +2,9 @@
 
 **Anchors:** master `9e29aed04` (closed 2026-10-08): this spec is the record of the work, and its line anchors read at that commit.
 
-Issue: [#1826](https://github.com/gjovanov/roomler-ai/issues/1826) · builds on
-[#1819](https://github.com/gjovanov/roomler-ai/pull/1819) (byte-exact exec output, the ceiling notice) ·
-related [#1747](https://github.com/gjovanov/roomler-ai/issues/1747) (the client's stdin reaches the command).
+Issue: [#1826](https://github.com/roomler/roomler-ai/issues/1826) · builds on
+[#1819](https://github.com/roomler/roomler-ai/pull/1819) (byte-exact exec output, the ceiling notice) ·
+related [#1747](https://github.com/roomler/roomler-ai/issues/1747) (the client's stdin reaches the command).
 
 ## Goal
 
@@ -179,8 +179,8 @@ cancelled, refused) is **1**. `exit-status` is sent only after the pump has deli
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
-| P0 | spec + ledger row + issue | — | **in review** [#1830](https://github.com/gjovanov/roomler-ai/pull/1830) — the row was rebased onto master beside the FR-90 claim ([#1828](https://github.com/gjovanov/roomler-ai/pull/1828)), which landed meanwhile: the ledger arbitrated a textual conflict, not a number collision |
-| P1 | `run_streamed` + `StreamRedactor` + Windows drain streaming in the engine; SSH exec on it; `channel_close`/`Drop` cancel; `ssh_exec_streaming`; tests; docs (`docs/roomler-ssh.md` §3, the sftp note, `docs/fleet-rpc.md`, `docs/README.md`) | `ssh_exec_streaming = false` (next daemon restart) | **in review** [#1830](https://github.com/gjovanov/roomler-ai/pull/1830), stacked on #1819: 87/87 `exec::` + `ssh::` tests at default concurrency, twice; the SSH suite's command-running tests now hold one of `MAX_CONCURRENT_PER_AGENT` slots (they share the process-wide `exec::shared()` engine, and a fifth overlapping test was being refused) |
+| P0 | spec + ledger row + issue | — | **in review** [#1830](https://github.com/roomler/roomler-ai/pull/1830) — the row was rebased onto master beside the FR-90 claim ([#1828](https://github.com/roomler/roomler-ai/pull/1828)), which landed meanwhile: the ledger arbitrated a textual conflict, not a number collision |
+| P1 | `run_streamed` + `StreamRedactor` + Windows drain streaming in the engine; SSH exec on it; `channel_close`/`Drop` cancel; `ssh_exec_streaming`; tests; docs (`docs/roomler-ssh.md` §3, the sftp note, `docs/fleet-rpc.md`, `docs/README.md`) | `ssh_exec_streaming = false` (next daemon restart) | **in review** [#1830](https://github.com/roomler/roomler-ai/pull/1830), stacked on #1819: 87/87 `exec::` + `ssh::` tests at default concurrency, twice; the SSH suite's command-running tests now hold one of `MAX_CONCURRENT_PER_AGENT` slots (they share the process-wide `exec::shared()` engine, and a fifth overlapping test was being refused) |
 | P2 | agent release; field verification on the matrix (Linux root daemon, Windows SYSTEM, Windows `console_user` corp laptop, macOS); tick AC1–AC9; close | as P1 | **released** `agent-v0.4.117` → `aab4e9d56` (#1838, 2026-10-07 11:29Z; 28 assets with `.asc`, `setup-v0.4.117` in lockstep, the MSI's ProductVersion bound to the tag by `real_published_msi`); **field-verified** 2026-10-07 — see the log: AC1–AC9 on Linux x86_64 and arm64, Windows `console_user` direct and **relay-carried**, macOS direct, D4 on all three platforms (Windows also over a relay), #1816's quic-v1 check both halves — **the whole matrix is green on 0.4.117**; the close is the operator's |
 
 ## Acceptance criteria
@@ -221,7 +221,7 @@ cancelled, refused) is **1**. `exit-status` is sent only after the pump has deli
 2. **Server-settable?** Recommendation: no (D5). Say if an org needs to switch a fleet back without touching
    each device. *Recommendation stands. Not yet decided.*
 3. ~~**`sftp` as `console_user` on Windows** can now ride the same piped spawn. Follow-up FR, or a P3 here?~~
-   **Settled as a follow-up: [FR-97](FR-97-os-feature-parity.md) P4b** ([#2082](https://github.com/gjovanov/roomler-ai/issues/2082))
+   **Settled as a follow-up: [FR-97](FR-97-os-feature-parity.md) P4b** ([#2082](https://github.com/roomler/roomler-ai/issues/2082))
    runs `sftp-server` as the console user through this spawn, with raw (unredacted) bytes, in the person's
    profile. `docs/roomler-ssh.md` (*File transfer*) has the mechanics.
 4. ~~**Default on for the first release**, with the switch as the fallback — or off for one release first?~~

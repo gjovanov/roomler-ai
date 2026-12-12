@@ -1,6 +1,6 @@
 # FR-112: 60 fps without a hardware encoder — the frame rate follows what the encoder sustains
 
-**Issue:** [#2394](https://github.com/gjovanov/roomler-ai/issues/2394) · **Status:** ✅ **closed 2026-10-18**, every
+**Issue:** [#2394](https://github.com/roomler/roomler-ai/issues/2394) · **Status:** ✅ **closed 2026-10-18**, every
 criterion field-verified on a release (§9).
 - P1, P2a and P2b are in **0.4.142**. The Asahi host sends **56.2 fps** of VP9-444 where 0.4.141 sends 27, H.264
   **56.2** where it sends 28.7, and a still screen costs 15 % CPU instead of 44 %.
@@ -8,9 +8,9 @@ criterion field-verified on a release (§9).
   crossed. P2d (a step-up margin) and its review's follow-ups are in **0.4.143**. There a host that cannot
   sustain 60 settles with no pace change at all, and `ROOMLERD_SW_PACE_UP_MARGIN=0` gives back the old flapping
   (11 moves in 40 s).
-- P4's docs: [#2425](https://github.com/gjovanov/roomler-ai/pull/2425).
-- P3 (macOS, Windows) moved to [#2430](https://github.com/gjovanov/roomler-ai/issues/2430), and the hardware
-  pace's own flaw to [#2432](https://github.com/gjovanov/roomler-ai/issues/2432). P3's requests are measured (§9): on
+- P4's docs: [#2425](https://github.com/roomler/roomler-ai/pull/2425).
+- P3 (macOS, Windows) moved to [#2430](https://github.com/roomler/roomler-ai/issues/2430), and the hardware
+  pace's own flaw to [#2432](https://github.com/roomler/roomler-ai/issues/2432). P3's requests are measured (§9): on
   a hybrid Windows laptop the request doubles H.264's speed for 9–35 % more energy a frame, on a desktop it helps a
   little, and on a Mac it changes nothing. So on Windows a software encoder's thread asks by default, a hardware
   encoder's does not, and on macOS none does (§4). A live session and a laptop on battery are owed there.
@@ -164,7 +164,7 @@ flowchart LR
   carry the DataChannel (SCTP, DTLS), added nothing: 56.3 fps with the clamp on everything, 56.2 with it on the
   runtime alone, 56.3 with only the encode and capture threads (§9). Clamping the runtime would also clock up
   every timer the daemon wakes for, on every host, with no session open.
-- **macOS and Windows ask differently (P3, [#2430](https://github.com/gjovanov/roomler-ai/issues/2430)).** macOS
+- **macOS and Windows ask differently (P3, [#2430](https://github.com/roomler/roomler-ai/issues/2430)).** macOS
   sets the thread's QoS class (`QOS_CLASS_USER_INTERACTIVE`), and Windows takes the thread out of power throttling
   (`SetThreadInformation`, Microsoft's "HighQoS"). Neither passes to the threads it starts (§9), so each request
   covers OpenH264's worker wholly and libvpx's workers not at all. Each default (`DEFAULT_ON`, `HARDWARE_DEFAULT_ON`)
@@ -191,7 +191,7 @@ flowchart LR
   candidate arms (§9) are the evidence, not this sizing argument. The margin has a cost: after a dip, an encoder
   that sustains 60–62.5 fps runs at 55 instead of 60. The hardware pace keeps margin 0. It has the same flaw, but
   on hardware that cost lands on an encoder whose whole point is 60, so the trade is measured on a hardware host
-  first ([#2432](https://github.com/gjovanov/roomler-ai/issues/2432)).
+  first ([#2432](https://github.com/roomler/roomler-ai/issues/2432)).
 - **Never below 0.4.141.** A software pump is never paced below 30, the target it had
   (`RateGovernor::paced_software_fps`, `SW_PACE_FLOOR_FPS`). A host that cannot sustain 30 then runs exactly as
   it did: its loop is slower than the 33 ms cadence, so the gate never waits, and the bitrate base is 30's. Without
@@ -237,9 +237,9 @@ flowchart LR
 | **P1** | the encoder asks for its clock: on Linux a `uclamp_min` on the encoder thread (libvpx's workers inherit it), OpenH264's worker and the capture worker; the VP9-444 pump times its encode (`avg_encode_ms`); the VP9 bench kept as an ignored test | `ROOMLERD_ENCODER_CLOCK=0` | ✅ released in 0.4.142, field-verified on the Asahi host and a per-user lab guest (§9) | S |
 | **P2a** | the VP9-444 pump's tier: target 60, `FpsPace` fed by its encode EWMA and never below 30, the ceiling from the rate it runs at (×√2 at 60); on by default on Linux | `ROOMLERD_SW_FPS_60=0` (back to 30) | ✅ released in 0.4.142, field-verified on the Asahi host (§9) | M |
 | **P2b** | the H.264 RTP pump's tier: target 60 on Linux, the same pace (`SoftwarePace`, shared with P2a) and ceiling, OpenH264's frame rate following the rate it runs at, its runtime settings held until its first frame and its max bitrate moving with the target, the auto-fps-cap left to Windows | `ROOMLERD_SW_FPS_60=0` | ✅ released in 0.4.142, field-verified on the Asahi host (§9) | M |
-| **P2d** | the software pace's steps up wait for headroom: down at once, up only once the estimate clears the higher step by 2.5 fps (`SW_PACE_UP_MARGIN_FPS`); the hardware pace keeps margin 0 until it is measured ([#2432](https://github.com/gjovanov/roomler-ai/issues/2432)) | `ROOMLERD_SW_PACE_UP_MARGIN=0` (0.4.142's pace) | ✅ released in **0.4.143**, field-verified on it (§9): no pace change in 38 and 43 windows where 0.4.142 flapped, and the switch gives the flapping back. Before it: a candidate on the Asahi host (0.4.142's pace 14 moves in 40 s, the margin 2); unit: margin 0 replays 0.4.142's logged field trace window for window | S |
+| **P2d** | the software pace's steps up wait for headroom: down at once, up only once the estimate clears the higher step by 2.5 fps (`SW_PACE_UP_MARGIN_FPS`); the hardware pace keeps margin 0 until it is measured ([#2432](https://github.com/roomler/roomler-ai/issues/2432)) | `ROOMLERD_SW_PACE_UP_MARGIN=0` (0.4.142's pace) | ✅ released in **0.4.143**, field-verified on it (§9): no pace change in 38 and 43 windows where 0.4.142 flapped, and the switch gives the flapping back. Before it: a candidate on the Asahi host (0.4.142's pace 14 moves in 40 s, the margin 2); unit: margin 0 replays 0.4.142's logged field trace window for window | S |
 | ~~**P2c**~~ | ~~software H.264's ≤ 1280-px cap decided by the measured encode~~ — dropped: the viewer's default `original` already overrides the cap (§3), and the host encodes 2048×1080 in 5.5 ms | — | — | — |
-| **P3** | the clock elsewhere, moved to [#2430](https://github.com/gjovanov/roomler-ai/issues/2430) so this FR could close on what Linux measured: macOS (`QOS_CLASS_USER_INTERACTIVE` on the encoder thread, OpenH264's worker and the capture worker) and Windows (the encoder thread and OpenH264's worker out of power throttling); each OS's default for this and for the 60 fps tier follows its own measurement | `ROOMLERD_ENCODER_CLOCK`: `0` never asks, `1` asks on every thread that can, unset asks on a Windows software encoder's thread and nowhere else off Linux | 🟡 the requests are written and measured on one hybrid laptop, one desktop and one Mac (§9). The operator's decision on those numbers: Windows asks by default; macOS stays off; the 60 fps tier stays off on both until a live read. The hardware arm then kept a hardware encoder's thread out of the Windows default (§9), and the default waited for FR-63's read until FR-148 ([#3953](https://github.com/gjovanov/roomler-ai/issues/3953)) superseded FR-63. A laptop on battery, every hardware backend but QSV and the live numbers are owed on #2430 | S |
+| **P3** | the clock elsewhere, moved to [#2430](https://github.com/roomler/roomler-ai/issues/2430) so this FR could close on what Linux measured: macOS (`QOS_CLASS_USER_INTERACTIVE` on the encoder thread, OpenH264's worker and the capture worker) and Windows (the encoder thread and OpenH264's worker out of power throttling); each OS's default for this and for the 60 fps tier follows its own measurement | `ROOMLERD_ENCODER_CLOCK`: `0` never asks, `1` asks on every thread that can, unset asks on a Windows software encoder's thread and nowhere else off Linux | 🟡 the requests are written and measured on one hybrid laptop, one desktop and one Mac (§9). The operator's decision on those numbers: Windows asks by default; macOS stays off; the 60 fps tier stays off on both until a live read. The hardware arm then kept a hardware encoder's thread out of the Windows default (§9), and the default waited for FR-63's read until FR-148 ([#3953](https://github.com/roomler/roomler-ai/issues/3953)) superseded FR-63. A laptop on battery, every hardware backend but QSV and the live numbers are owed on #2430 | S |
 | **P4** | docs: `docs/rate-control.md` (the software tier, the ceiling), `docs/encoders.md` (the clock, why one slice), the `docs/README.md` index row | — | ✅ `encoders.md` § Software encoders (the clock, the tier, OpenH264's settings), `rate-control.md` § Software encoders and two config rows, both index rows | S |
 
 ## 5. Test plan
@@ -458,7 +458,7 @@ waited for the per-session live check.
   release's bytes. Long runs now go in a transient unit, which outlives the session.
 
 **P3, 2026-10-31: what each OS does with the request.** Not a measurement of any clock: those are owed on
-[#2430](https://github.com/gjovanov/roomler-ai/issues/2430). The documentation left two questions open, and P3's
+[#2430](https://github.com/roomler/roomler-ai/issues/2430). The documentation left two questions open, and P3's
 design rests on both.
 
 | Question | Windows 11, build 26300 | macOS |
@@ -550,7 +550,7 @@ ran at one `--bench-fps`.
 **P3, 2026-11-02 01:44–03:00Z: what each request does.** The installed release's `encoder-smoke --bench`, one-shot
 through `roomler exec`, with `ROOMLERD_ENCODER_CLOCK=0` against `=1`, on the same three hosts as the before reads above.
 The hosts moved from 0.4.195 to 0.4.196 during the run. No default moved. The Step log is
-[on #2430](https://github.com/gjovanov/roomler-ai/issues/2430#issuecomment-6568024338).
+[on #2430](https://github.com/roomler/roomler-ai/issues/2430#issuecomment-6568024338).
 
 *Windows: a bigger trap than the 10-31 read saw.*
 
@@ -699,7 +699,7 @@ VP9-444's rows read the same way: 2.46 and 2.48 GHz at a 30 fps cadence at 1080p
 --bench`, one-shot through `roomler exec`, with `ROOMLERD_ENCODER_CLOCK=0` against `=1`, on the hybrid laptop and the
 desktop above. The operator's decision was on for Windows, with the hardware encoders still to be read. #3307 carries it
 for software encoders. The Step log is
-[on #2430](https://github.com/gjovanov/roomler-ai/issues/2430#issuecomment-6593370078).
+[on #2430](https://github.com/roomler/roomler-ai/issues/2430#issuecomment-6593370078).
 
 *The hardware arm.*
 

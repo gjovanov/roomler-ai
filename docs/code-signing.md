@@ -108,8 +108,8 @@ SmartScreen reputation organically from download volume. What signing buys
   the path an end user's download actually takes:
   `spctl -a -vvv -t install` → `source=Notarized Developer ID`,
   `origin=Developer ID Installer: G ROX EOOD (4TG7586MY5)`
-  ([result](https://github.com/gjovanov/roomler-ai/issues/778#issuecomment-5589571740),
-  [on the published artifact](https://github.com/gjovanov/roomler-ai/issues/778#issuecomment-5589756486)).
+  ([result](https://github.com/roomler/roomler-ai/issues/778#issuecomment-5589571740),
+  [on the published artifact](https://github.com/roomler/roomler-ai/issues/778#issuecomment-5589756486)).
   That line is the only check that tells *signed* from *signed AND notarised*.
 - ⚠️ What a *release* carries and what the *machine installing an update*
   checks are different questions — §7b. The agent's own check of a `.pkg`

@@ -1,6 +1,6 @@
 # FR-88: Measure what promotion brings — attribution to an activated device, a link hub, and video on the site
 
-**Issue:** [#1790](https://github.com/gjovanov/roomler-ai/issues/1790) · **Status:** **closed 2026-11-28**: P0–P4
+**Issue:** [#1790](https://github.com/roomler/roomler-ai/issues/1790) · **Status:** **closed 2026-11-28**: P0–P4
 merged and promoted; all 12 criteria met, AC3 last, end to end on production (§5, §8) · **Owner:**
 web / public site + auth · **Anchors:** master `9ddf0aa6b` ·
 **Builds on:** [FR-87](FR-87-blog-and-google-indexing.md) (the static site, purestat on every page),
@@ -237,7 +237,7 @@ measured from their first view. Each phase is its own promote.
   (control).
   **Met 2026-10-31 on real traffic instead of the `fr88-test` probe,** which would have added a
   fake YouTube visit to the data this FR is judged on: §8's 2026-10-31 row, after the data-level
-  read in [the 2026-09-30 step log](https://github.com/gjovanov/roomler-ai/issues/1790#issuecomment-5920437758).
+  read in [the 2026-09-30 step log](https://github.com/roomler/roomler-ai/issues/1790#issuecomment-5920437758).
 - [x] **AC2:** an email sign-up on a local dev server, reached through a UTM landing, stores
   `signup_attribution` with those values. The same sign-up without UTM stores none (control). The
   field is absent from every user-facing response.
@@ -245,7 +245,7 @@ measured from their first view. Each phase is its own promote.
   stored their values ([FR-102 §8](FR-102-growth-observability.md), 2026-10-18), and §8's
   2026-10-31 row reads the rest. The field's absence is
   `the_attribution_reaches_no_user_facing_response`, green on
-  [master](https://github.com/gjovanov/roomler-ai/actions/runs/41193085304).
+  [master](https://github.com/roomler/roomler-ai/actions/runs/41193085304).
 - [x] **AC3:** an OAuth sign-up on local dev (one provider), reached through a UTM landing, stores the
   same values. The Redis key is gone after the callback and expires after 600 s if the callback
   never comes. No new cookie is set (response-header diff against master). An expired key still
@@ -255,7 +255,7 @@ measured from their first view. Each phase is its own promote.
   `oauth_redirect_parks_the_attribution_under_the_csrf_state_with_no_new_cookie`,
   `oauth_attribution_is_applied_only_when_the_account_is_created` and
   `oauth_completion_redirects_with_a_signup_marker_and_no_token`, green on
-  [master](https://github.com/gjovanov/roomler-ai/actions/runs/41193085304). On production, a Google
+  [master](https://github.com/roomler/roomler-ai/actions/runs/41193085304). On production, a Google
   sign-up by an identity with no Roomler account, started from
   `/?utm_source=fr88-ac3&utm_medium=test&utm_campaign=fr88-ac3-e2e`, stored `fr88-ac3`, `test`,
   `fr88-ac3-e2e` and the landing `/` on the account it created. An identity that already has an
@@ -266,10 +266,10 @@ measured from their first view. Each phase is its own promote.
 - [x] **AC5:** `GET /api/admin/stats/attribution` returns signups and activated signups by source for
   a platform admin, and 404 for anyone else. With `fleet` unmounted, `activated` is `null`.
   **Met:** a platform admin's 200 with those fields on production
-  ([step log](https://github.com/gjovanov/roomler-ai/issues/1790#issuecomment-5915258939)). A
+  ([step log](https://github.com/roomler/roomler-ai/issues/1790#issuecomment-5915258939)). A
   signed-in non-admin's 404 and the `null` are `admin_attribution_view_counts_signups_and_activations`
   and `admin_attribution_view_reports_null_activation_without_fleet`, green on
-  [master](https://github.com/gjovanov/roomler-ai/actions/runs/41193085304). Anonymous gets the auth
+  [master](https://github.com/roomler/roomler-ai/actions/runs/41193085304). Anonymous gets the auth
   layer's 401, like every sibling.
 - [x] **AC6:** a scripted pass records exactly one event for each of the four purestat goals, and zero
   with `ANALYTICS = null` (control).
@@ -282,7 +282,7 @@ measured from their first view. Each phase is its own promote.
   hub and `/links` a 301 to it. Checked by `scripts/public-site-smoke.sh` §5c, shown failing on the
   deploy before P2 (§8).
   **Met:** red then green on production for P2
-  ([step log](https://github.com/gjovanov/roomler-ai/issues/1790#issuecomment-5925427841)) and for
+  ([step log](https://github.com/roomler/roomler-ai/issues/1790#issuecomment-5925427841)) and for
   X (§8, 2026-10-11 and -12), and still green on 2026-10-30 (§8).
 - [x] **AC8:** a docs page with `:::video` makes no request to a YouTube host before the click
   (network log), plays after it, passes the Rich Results Test with a `VideoObject`, and keeps
@@ -291,17 +291,17 @@ measured from their first view. Each phase is its own promote.
   **Amended 2026-11-02, the operator's decision:** this first asked for all of it on a blog post's
   `video:` key, which was never built (§3e, as built; §7).
   **Met 2026-11-02 on `/docs/start/what-is-roomler/`,** §8, after the click's first read on P3's
-  deploy ([step log](https://github.com/gjovanov/roomler-ai/issues/1790#issuecomment-6203128624)).
+  deploy ([step log](https://github.com/roomler/roomler-ai/issues/1790#issuecomment-6203128624)).
   One number sits below the bar and is kept: the median of 8 Lighthouse runs is 100 in all four
   categories, and one run read Performance 98, from a garbage-collection pause in the test browser.
 - [x] **AC9:** the served CSP carries `frame-src https://www.youtube-nocookie.com` on the SPA, a docs
   page and a post, every other security header is unchanged (header diff), and a remote-control
   session still connects with its loopback probes unblocked.
   **Met:** `frame-src` before and after, and `connect-src` byte-identical on the remote-control page
-  ([step log](https://github.com/gjovanov/roomler-ai/issues/1790#issuecomment-6203128624)). The SPA,
+  ([step log](https://github.com/roomler/roomler-ai/issues/1790#issuecomment-6203128624)). The SPA,
   a docs page, a post and the header diff are §8's 2026-10-30 row. A real remote-control session
   under this policy connected with 0 violations
-  ([#1100](https://github.com/gjovanov/roomler-ai/issues/1100#issuecomment-6256710513)).
+  ([#1100](https://github.com/roomler/roomler-ai/issues/1100#issuecomment-6256710513)).
 - [x] **AC10:** the privacy policy names the attribution fields, their purpose and retention, and the
   click-to-load embed.
   **Met 2026-11-02 on `hosted-20261102-be06c70`,** §8. Section 2.16 names the fields, the purpose and
@@ -316,7 +316,7 @@ measured from their first view. Each phase is its own promote.
   and without a query both answer exactly as before (`/#pricing`, `/`). Checked by
   `scripts/public-site-smoke.sh`, shown failing on the deploy before P1b (§8).
   **Met:** red then green on production
-  ([step log](https://github.com/gjovanov/roomler-ai/issues/1790#issuecomment-5915258939)), and
+  ([step log](https://github.com/roomler/roomler-ai/issues/1790#issuecomment-5915258939)), and
   still green on 2026-10-30 (§8).
 
 ## 6. Open decisions

@@ -1,6 +1,6 @@
 # FR-91: Scheduled blog publishing — a post goes live without rolling `roomler2`
 
-**Issue:** [#1880](https://github.com/gjovanov/roomler-ai/issues/1880) · **Status:** P0–P2 live since
+**Issue:** [#1880](https://github.com/roomler/roomler-ai/issues/1880) · **Status:** P0–P2 live since
 2026-10-09; P2b, P3 + P4 merged 2026-11-02 and on production, the lane's copy of the carry read GREEN on 2026-11-22
 (AC8, §8) · **Owner:** web / public site + deploy · **Anchors:** master `507f1398e` ·
 **Builds on:** [FR-87](FR-87-blog-and-google-indexing.md) (the blog, its gates, IndexNow),
@@ -188,21 +188,21 @@ onto the same targets it uses today: when **no** campaign parameter is present, 
   **Met 2026-10-09** in P1 (#1883): `ui/docs/__tests__/blog-only.spec.ts` builds both trees and asserts every
   page, the feed and `sitemap-blog.xml` equal once `/blog/assets/` reads `/docs/assets/`, and that the lane
   names nothing under `/docs/assets/`
-  ([step log 2](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6070929601)).
+  ([step log 2](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6070929601)).
 - [x] **AC2:** a new post goes live on production with **zero** `roomler2` restarts and unchanged pod
   ages, measured before and after the publish.
   **Met 2026-11-01** on a real post (§8): `how-does-socks5-proxy-work` was published at 06:00:04Z, between
   pod reads at 05:46:47Z and 06:00:46Z. Both reads show the same two pods on `hosted-20261101-5d59e47`, the
   same start times and 0 restarts, and the last promote was at 03:12Z, before the first read. P2's sync had
   shown the same for a release with no post
-  ([step log 3](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6078426445)).
+  ([step log 3](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6078426445)).
 - [x] **AC3:** the served `/blog/<slug>/` sends CSP, HSTS, X-Frame-Options, X-Content-Type-Options,
   Referrer-Policy and Permissions-Policy byte-identical to `/docs/`, and the `--blog` smoke passes.
   Negative control: drop the include from the blog config, and the smoke fails.
   **Met 2026-10-09:** the negative control in P1 (with the include removed from the lane's config, the header
-  comparisons failed; [step log 2](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6070929601)),
+  comparisons failed; [step log 2](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6070929601)),
   and `public-site-smoke.sh --blog https://roomler.ai` 13/13 in production after P2 routed the edge
-  ([step log 3](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6078426445)). Re-run
+  ([step log 3](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6078426445)). Re-run
   2026-10-30 23:17Z against that morning's release: 13/13 again (§8).
 - [~] **AC4:** `sitemap-blog.xml` and `/blog/feed.xml` list the new post within a minute of publishing,
   and IndexNow answers 200 or 202 for it.
@@ -220,7 +220,7 @@ onto the same targets it uses today: when **no** campaign parameter is present, 
   **Met 2026-10-09** in P1 (#1883): `blog-only.spec.ts` builds a fixture post with an install command both
   ways (exit 1 naming `INSTALL_PAGES`, then exit 0 with the post's URL inside the built carry script), and the
   test failed with the `installCopy` wiring reverted
-  ([step log 2](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6070929601)). In production,
+  ([step log 2](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6070929601)). In production,
   the served carry script lists the lane's `installCopy` posts among its install pages (§8).
 - [~] **AC8:** an organic visit (no UTM) from an external referrer to a post, followed by a signup,
   stores `landing_path=/blog/<slug>/` and `referrer_host` in `signup_attribution`. Nothing is written to
@@ -245,7 +245,7 @@ onto the same targets it uses today: when **no** campaign parameter is present, 
   work.
   **Partly met 2026-10-09:** after each of P2's two reloads, `/ws` and `/derp` answered 401 from `roomler2` as
   in the baseline, `/health`, `/docs/` and `/` answered 200, and a `roomler exec` round trip over an agent's
-  control socket passed ([step log 3](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6078426445)).
+  control socket passed ([step log 3](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6078426445)).
   **Missing:** a remote-desktop connect right after a reload. The exec round trip stood in for it. Owed at
   AC5's two reloads.
 - [x] **AC10:** docs updated or created with mermaid diagrams (`docs/public-site.md`: the publishing
@@ -282,7 +282,7 @@ onto the same targets it uses today: when **no** campaign parameter is present, 
 
 | When (UTC) | What | Result |
 |---|---|---|
-| 2026-10-09 | P1 verified before merge; P2 field-verified in production | [step log 2](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6070929601), [step log 3](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-6078426445) |
+| 2026-10-09 | P1 verified before merge; P2 field-verified in production | [step log 2](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6070929601), [step log 3](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-6078426445) |
 | 2026-10-30 23:05Z | **RED, `BLOG_LANE`:** the image's sitemap index dates `sitemap-blog.xml` `2026-10-17`; the lane's newest post is `2026-10-30T06:00:20Z` | a stale date on every crawl since the lane went on |
 | 2026-10-30 23:17Z | **RED, AC8:** the served `attribution.f2ef772513.js` run on the served `/blog/subnet-router/` (jsdom, no page script), referrer `https://www.google.com/`, no campaign | 0 of 63 links change |
 | 2026-10-30 23:17Z | Positive control for that harness: the same run with `?utm_source=fr91-harness` | 9 links change, both `/register` among them, with `referrer_host` and `landing_path` |
@@ -303,7 +303,7 @@ onto the same targets it uses today: when **no** campaign parameter is present, 
 | 2026-11-02 22:26Z | **Still RED, AC8, the lane's script:** the served `attribution.bd6ed8e979.js` on that post, the same visit. Control: the same run with `?utm_source=fr91-harness` | 0 of 63 links, because a post loads the lane's copy. The control changes 10 |
 | 2026-11-02 22:26Z | The feed: the newest `published` is `2026-11-01T06:00:04Z`, after a post every day from 10-21, and `_release.txt` still names that post | no post yet on 11-02, so nothing built after the merge has reached the lane. The lane's read waits for it |
 | 2026-11-02 22:27Z | The SPA's half: the served `attribution-ChSnkNfg.js` | holds the rule, `"/blog/"` and `startsWith` on the landing path. Code read only: nothing was submitted |
-| 2026-11-22 11:02Z | **GREEN, AC8's carry half, the lane's script** ([the read](https://github.com/gjovanov/roomler-ai/issues/1880#issuecomment-7078363752)): the lane's release `20261111T060009Z-connect-to-raspberry-pi-remotely` (`/blog/_release.txt`), the served `/blog/connect-to-raspberry-pi-remotely/` loading `attribution.55ada1bcea.js` (6621 bytes), the 10-30 harness, referrer `https://www.google.com/`, no campaign | 12 of 74 links change, `/register` 2 of 2, both to `/register?referrer_host=www.google.com&landing_path=%2Fblog%2Fconnect-to-raspberry-pi-remotely%2F`. Plain GETs of public pages: nothing submitted |
+| 2026-11-22 11:02Z | **GREEN, AC8's carry half, the lane's script** ([the read](https://github.com/roomler/roomler-ai/issues/1880#issuecomment-7078363752)): the lane's release `20261111T060009Z-connect-to-raspberry-pi-remotely` (`/blog/_release.txt`), the served `/blog/connect-to-raspberry-pi-remotely/` loading `attribution.55ada1bcea.js` (6621 bytes), the 10-30 harness, referrer `https://www.google.com/`, no campaign | 12 of 74 links change, `/register` 2 of 2, both to `/register?referrer_host=www.google.com&landing_path=%2Fblog%2Fconnect-to-raspberry-pi-remotely%2F`. Plain GETs of public pages: nothing submitted |
 | 2026-11-22 11:02Z | Controls for that read: no referrer; a same-site referrer; the 10-30 script `f2ef772513` on the same visit; and `?utm_source=fr91-harness` with Google | 0 of 74, 0 of 74, 0 of 74 (so the script changed, not the page); the campaign tag changes 12 of 74, `/register` 2 of 2 |
 | 2026-11-22 11:05Z | The same script and visit on two more posts: `/blog/zerotier-alternative/` (the first published after the merge, 11-05) and `/blog/subnet-router/` (the post of the 10-30 RED) | 9 of 67 and 10 of 64, `/register` 2 of 2 on each; no referrer 0 of 67 and 0 of 64 |
 | 2026-11-22 11:05Z | The served bytes against master's `ui/docs/theme/attribution.js` (last commit `be06c7070`), and against the 10-30 copy | equal to master line for line, apart from the baked `INSTALL_PAGES` line (17 entries on 10-30, 24 now). Against the 10-30 copy the diff is that list and the organic rule: `ORGANIC_PREFIX = '/blog/'` and an early return. No script line touches cookies, storage, `fetch`, XHR or `sendBeacon`; after the carry `document.cookie` is empty and both storages hold 0 entries |

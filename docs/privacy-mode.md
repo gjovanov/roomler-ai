@@ -1,6 +1,6 @@
 # Privacy mode
 
-> **FR-99** ([#2091](https://github.com/gjovanov/roomler-ai/issues/2091),
+> **FR-99** ([#2091](https://github.com/roomler/roomler-ai/issues/2091),
 > [spec](fr/FR-99-privacy-mode.md)).
 >
 > **Status: the curtain is released (agent 0.4.136, Windows 10 2004 and later) and

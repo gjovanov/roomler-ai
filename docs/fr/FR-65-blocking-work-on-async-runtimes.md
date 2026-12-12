@@ -1,6 +1,6 @@
 # FR-65 — Blocking work on async runtimes: measure first, then remove
 
-**Issue:** [#1255](https://github.com/gjovanov/roomler-ai/issues/1255) · **Status:** **P0 complete in code and field-read (AC7, 2026-11-20)** — the watch (0.4.55, 100 ms bar, #1259), `open_ms`/`other_ms` (#1279), the `work_us` decision + off-thread encoder open (#1284), the verdict as a pure tested type (#1304), and (#3138, 2026-10-30) its bookkeeping as one tested type, `PassWatch`, with the two defects a 14-day census of its own output found fixed — the heartbeat's window reset blinded it to every stall longer than 2 s, and the FR-79 gate lost the heartbeat pass's own stall — six more regions named, and **its own cost measured: 0.035 % of the frame budget on NEO16 (AC1)**. **5 of 7 criteria ticked** — AC1, AC2, AC5 (forced rekeys bounded on the release that carries P3's gate, read 2026-11-10), AC6 (the caps-probe respawn, measured gone on four hosts) and AC7 (#3138's after-read, 2026-11-20: `reset` and `untimed` at 0 on CORPLAP-1/-2/-3 over 7 days) — AC8 (docs) `[~]`. AC4's read (2026-11-10) shows the runtime starved at times, so AC4 waits for attribution and a fix. The census is a fleet-wide server read since 2026-11-03 (#3372). Next: AC4's attribution. AC3 moved to FR-148's AC12 on 2026-11-28, as [the plan](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-7027613602) proposed. Manual: [`docs/stall-watch.md`](../stall-watch.md). · **Parent:** the FR-62/63/64 rate-control arc (plan `immutable-doodling-neumann`)
+**Issue:** [#1255](https://github.com/roomler/roomler-ai/issues/1255) · **Status:** **P0 complete in code and field-read (AC7, 2026-11-20)** — the watch (0.4.55, 100 ms bar, #1259), `open_ms`/`other_ms` (#1279), the `work_us` decision + off-thread encoder open (#1284), the verdict as a pure tested type (#1304), and (#3138, 2026-10-30) its bookkeeping as one tested type, `PassWatch`, with the two defects a 14-day census of its own output found fixed — the heartbeat's window reset blinded it to every stall longer than 2 s, and the FR-79 gate lost the heartbeat pass's own stall — six more regions named, and **its own cost measured: 0.035 % of the frame budget on NEO16 (AC1)**. **5 of 7 criteria ticked** — AC1, AC2, AC5 (forced rekeys bounded on the release that carries P3's gate, read 2026-11-10), AC6 (the caps-probe respawn, measured gone on four hosts) and AC7 (#3138's after-read, 2026-11-20: `reset` and `untimed` at 0 on CORPLAP-1/-2/-3 over 7 days) — AC8 (docs) `[~]`. AC4's read (2026-11-10) shows the runtime starved at times, so AC4 waits for attribution and a fix. The census is a fleet-wide server read since 2026-11-03 (#3372). Next: AC4's attribution. AC3 moved to FR-148's AC12 on 2026-11-28, as [the plan](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-7027613602) proposed. Manual: [`docs/stall-watch.md`](../stall-watch.md). · **Parent:** the FR-62/63/64 rate-control arc (plan `immutable-doodling-neumann`)
 
 ## Goal
 
@@ -194,7 +194,7 @@ OLD geometry. The viewer must never see a geometry change before its
 
 > **Status 2026-11-10 — read on the release: the runtime is starved at times, and
 > the canary cannot say what starves it.** Seven days on 0.4.199–0.4.208, every device
-> ([#1255](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-6775222002)):
+> ([#1255](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-6775222002)):
 > 6,383 of 790 million wakes came more than 100 ms late, in 7.7 % of the 10-minute
 > windows, most of them on Windows desktops and laptops; 27 of 47 devices never had
 > one. On three hosts the pump's STALLs sit in late windows far above those hosts'
@@ -242,7 +242,7 @@ stall count fell.
 
 > **Status 2026-11-10 — bounded on the release; AC5 met.** Seven days on
 > 0.4.199–0.4.208, every device
-> ([#1255](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-6775222002)):
+> ([#1255](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-6775222002)):
 > 75,857 forced rekeys against 208,210 the week before, the worst minute on any
 > device 32 against 150, and the three busiest hosts at 26, 20 and 32 a minute,
 > where the replay had predicted 46, 17 and 35. Of the 19 devices that poked, 15
@@ -429,7 +429,7 @@ of each is to produce a number.
       carries the canary, beside the STALL census; no released build has its
       lines yet.*
       *2026-11-10, read on the release (7 days on 0.4.199–0.4.208, every device,
-      [#1255](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-6775222002)):
+      [#1255](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-6775222002)):
       **starvation is shown, so this stays open.** 7.7 % of the canary's 10-minute
       windows saw a wake more than 100 ms late (6,383 of 790 million wakes), most of
       them on Windows desktops and laptops, up to a third of one corporate laptop's
@@ -454,7 +454,7 @@ of each is to produce a number.
       lab guest: 30 sweeps in the storm on 0.4.197, 4 on the gate; P3's status
       block). Open: the 7-day read on the release that carries it.
       ✅ **Bounded on the release, 2026-11-10** (7 days on 0.4.199–0.4.208, every
-      device, [#1255](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-6775222002)):
+      device, [#1255](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-6775222002)):
       75,857 forced rekeys against 208,210 the week before; the worst minute on any
       device 32 against 150; the three busiest hosts at 26, 20 and 32 a minute, where
       the replay had predicted 46, 17 and 35. Majors still poke at once (128 Majors,
@@ -499,7 +499,7 @@ of each is to produce a number.
       `reset_no_hb` at 0. The long passes now carry their phase: CORPLAP-2's 29
       `open` lines mean 1.1 s and reach 5.0 s, where its long opens read as
       `reset` before
-      ([the read](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-7045603938)).
+      ([the read](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-7045603938)).
 - [~] **AC8** — Docs: [`docs/stall-watch.md`](../stall-watch.md) in the house
       style (mermaid, tables, `file:line` anchors) for the instrument and for each
       later phase as it ships, and a `docs/README.md` index row.
@@ -559,7 +559,7 @@ _(every entry must carry a before/after from the stall watch.)_
   2026-11-13 17:00Z .. 11-20 17:00Z, every device, the 7 days `agent_logs` holds.
   Every line it counted came from 0.4.219 to 0.4.229, so the whole window is the
   after. Per-device tables:
-  [#1255](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-7045603938).
+  [#1255](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-7045603938).
   - **The database.** Three reads (`--swaps` and `--canary` beside STALL), each
     with its client outside the pod: `mongodb-0` restarts 1 → 1 on all three, and
     `memory.current` 78.7 → 80.8 % of its limit on the first, then flat.
@@ -586,7 +586,7 @@ _(every entry must carry a before/after from the stall watch.)_
   latest full week `agent_logs` holds. 0.4.199, the first release with P3's gate and
   P2's canary, was published at 12:49Z that first day, and the releases after it left
   both unchanged. Per-device tables:
-  [#1255](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-6775222002).
+  [#1255](https://github.com/roomler/roomler-ai/issues/1255#issuecomment-6775222002).
   - **Uptake.** 73 of the 75 devices that logged in the window logged no older build
     in it. The other two are lab guests that run old builds on purpose, and builds
     that are not releases ran only on lab guests. So every number counts released

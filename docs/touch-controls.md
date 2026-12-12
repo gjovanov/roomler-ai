@@ -1,6 +1,6 @@
 # Touch controls — a phone or tablet as a real controller
 
-> **Status** (FR-111, [#2359](https://github.com/gjovanov/roomler-ai/issues/2359); spec:
+> **Status** (FR-111, [#2359](https://github.com/roomler/roomler-ai/issues/2359); spec:
 > [`docs/fr/FR-111-touch-controls.md`](fr/FR-111-touch-controls.md))
 >
 > | Phase | What | State |

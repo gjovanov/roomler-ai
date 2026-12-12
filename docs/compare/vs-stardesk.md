@@ -81,5 +81,5 @@ runs as SYSTEM or root on your machines.
 
 *Checked 2026-10-13 against Roomler's own source and StarDesk's public website and help center; Roomler's own
 price updated 2026-10-20 (FR-115). StarDesk is young and changes quickly. If anything here is wrong or has aged,
-[open an issue](https://github.com/gjovanov/roomler-ai/issues); we would rather fix it than win on a stale
+[open an issue](https://github.com/roomler/roomler-ai/issues); we would rather fix it than win on a stale
 fact.*
